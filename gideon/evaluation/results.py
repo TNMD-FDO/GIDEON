@@ -110,6 +110,15 @@ class ImageAccess:
 
 
 @dataclass(frozen=True, slots=True)
+class PartRunFacts:
+    """The overrides sent on a part's turns, the expected hash, and the reported keys."""
+
+    turn_overrides: Mapping[str, JSONValue]
+    expected_config_hash: str
+    override_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class RunContext:
     """The host seams and runner settings for one evaluation slice.
 
@@ -132,6 +141,9 @@ class RunContext:
     for its default live read.
     ``expected_config_hash`` is prepared for the
     selected Research stack, or None for a slice without a Research surface.
+    ``part_facts`` holds, by part name, the facts prepared for a composite's
+    part that requires overrides. The composite alone reads it, never a
+    runner; a part without requirements runs under the run's own facts.
     ``assessments`` is the optional judge-derived input with grades by query
     and coordinates, the prompt, and the model. Runners may put facts derived
     from it under ``judge`` alone in case results.
@@ -170,6 +182,7 @@ class RunContext:
     override_keys: tuple[str, ...] = field(default=(), kw_only=True)
     turn_generation: str | None = field(default=None, kw_only=True)
     expected_config_hash: str | None = field(default=None, kw_only=True)
+    part_facts: Mapping[str, PartRunFacts] = field(default_factory=dict, kw_only=True)
     unsigned: bool = field(default=False, kw_only=True)
     tuning: bool = field(default=False, kw_only=True)
     started: datetime | None = field(default=None, kw_only=True)

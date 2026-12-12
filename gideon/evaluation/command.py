@@ -5,8 +5,8 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, cast
@@ -17,9 +17,9 @@ from gideon.evaluation import (
     assessments,
     baselines,
     challenger,
-    cross_judge,
     generation,
     keeping,
+    pairing,
     ranked,
     rankmetrics,
     rankmetrics2,
@@ -27,6 +27,7 @@ from gideon.evaluation import (
     reference,
     research_door,
     research_qa_slice,
+    runlists,
     sampling,
     span_grounding,
     stacks,
@@ -56,6 +57,7 @@ from gideon.evaluation.results import (
     CaseResult,
     ImageAccess,
     JSONValue,
+    PartRunFacts,
     RunContext,
     SliceResult,
     no_checkpoint,
@@ -64,6 +66,7 @@ from gideon.evaluation.slices import (
     CONFIG_HASH_KEY,
     DEFINITION_KEY,
     DOOR_KEY,
+    PARTS_KEY,
     REQUIRED_OVERRIDES_KEY,
     SLICE_RUNNERS,
     TURN_OVERRIDES_KEY,
@@ -103,11 +106,17 @@ _MANUAL_KIND: Final[str] = "manual"
 _SMOKE_KIND: Final[str] = "smoke"
 # The nightly kind runs its ordered suites in one process under one engine-lock claim.
 NIGHTLY_KIND: Final[str] = "nightly"
+CANDIDATE_KIND: Final[str] = "candidate"
+WEEKLY_KIND: Final[str] = "weekly-off"
 _DECISION_KIND: Final[str] = "decision"
-_KINDS: Final[frozenset[str]] = frozenset({_MANUAL_KIND, _SMOKE_KIND, NIGHTLY_KIND, _DECISION_KIND})
+_KINDS: Final[frozenset[str]] = frozenset({
+    _MANUAL_KIND, _SMOKE_KIND, NIGHTLY_KIND, CANDIDATE_KIND, WEEKLY_KIND, _DECISION_KIND,
+})
 """The kind words the mode's rules are written for; a word the parser offers outside them is a test failure."""
 NIGHTLY_LOCK_POLL_SECONDS: Final[int] = 60
 _LOAD_FIX: Final[str] = "Correct every listed eval-set finding, then retry."
+_KEEP_FLAG: Final[str] = " --keep <file>"
+_WEEKLY_KEY: Final[str] = "weekly"
 _NO_GPU_FIX: Final[str] = "Run the evaluation on a GPU host, then retry."
 _UNSIGNED_RESULT_FIX: Final[str] = "The runner must select through the loader, then retry."
 _TUNING_RESULT_FIX: Final[str] = "The runner must select through the loader's tuning_cases, then retry."
@@ -132,12 +141,14 @@ class _Mode:
     challenger: bool
 
     def judgement(self, started: datetime, timezone: str) -> window.WindowJudgement:
-        """The weekend span for a decision run, the night for a nightly, the quiet window otherwise."""
+        """Choose the run kind's window and deadline."""
 
         if self.pairs:
             return window.decision_judgement(started, timezone)
         if self.kind == NIGHTLY_KIND:
             return window.nightly_judgement(started, timezone)
+        if self.kind == WEEKLY_KIND:
+            return window.weekly_judgement(started, timezone)
         return window.window_judgement(started, timezone)
 
     @property
@@ -148,9 +159,15 @@ class _Mode:
 
     @property
     def waits_for_engine_lock(self) -> bool:
-        """Manual refuses a holder, smoke passes its caller's nested lock, nightly waits."""
+        """The scheduled kinds wait for a held engine lock until their deadline."""
 
-        return self.kind == NIGHTLY_KIND
+        return self.kind in {NIGHTLY_KIND, WEEKLY_KIND}
+
+    @property
+    def owns_list(self) -> bool:
+        """Whether this kind supplies its own ordered list of passes."""
+
+        return self.kind in {CANDIDATE_KIND, WEEKLY_KIND}
 
     @property
     def pairs(self) -> bool:
@@ -175,6 +192,10 @@ def _challenger_retry(flags: str) -> str:
     """The challenger pair's one command, which names no slice."""
 
     return f"eval run --challenger --stack {CI_STACK}{flags}"
+
+
+def _keep_flag(path: str | None) -> str:
+    return _KEEP_FLAG if path is not None else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +225,8 @@ class _Request:
     thinking_budget: ThinkingArm = None
     keep_path: str | None = None
     width: int | None = None
+    admission: window.WindowJudgement | None = None
+    unnamed: bool = False
 
     @property
     def query_plan_on(self) -> bool:
@@ -219,11 +242,26 @@ class _Request:
             return 1
         return engine.EVAL_WIDTH if self.width is None else self.width
 
+    def width_flag(self, names: Iterable[str]) -> str:
+        """An explicit width, kept on a suite retry whose suites include a wide one."""
+
+        wide = any(spec is not None and spec.wide for spec in map(SLICE_RUNNERS.get, names))
+        return f" --width {self.width}" if self.width is not None and wide else ""
+
     def retry_command(
         self, *, slice_spec: SliceSpec | None = None, flags: str | None = None,
     ) -> str:
         command_flags = self.command_flags if flags is None else flags
-        keep_flag = " --keep <file>" if self.keep_path is not None else ""
+        if self.mode.kind == WEEKLY_KIND:
+            # A pass retry runs the same configuration once by hand.
+            command_flags = command_flags.replace(self.mode.kind_flags, "", 1)
+        if (
+            self.mode.owns_list and slice_spec is not None
+            and CallSurface.ENGINE not in self.run_surfaces(slice_spec)
+        ):
+            # One engine-free pass is a list the engine-free rule refuses --force on.
+            command_flags = command_flags.replace(" --force", "", 1)
+        keep_flag = _keep_flag(self.keep_path)
         if self.mode.challenger:
             return _challenger_retry(command_flags + keep_flag)
         ranked_flag = (
@@ -286,7 +324,7 @@ class _Seams:
 
 @dataclass(frozen=True, slots=True)
 class _Pass:
-    """The identity and challenger settings of one pass through the stages."""
+    """The identity and arm facts of one pass through the stages."""
 
     run_id: str
     prompt_id: str | None = None
@@ -301,7 +339,9 @@ def _resolve_mode(args: argparse.Namespace, slice_name: object) -> tuple[_Mode, 
     decision = bool(getattr(args, "decision", False))
     against = getattr(args, "against", None)
     challenger_mode = bool(getattr(args, "challenger", False))
-    mode = _Mode(_DECISION_KIND if decision and not challenger_mode else kind, challenger_mode)
+    mode = _Mode(kind, challenger_mode)
+    if decision and not challenger_mode and not mode.owns_list:
+        mode = _Mode(_DECISION_KIND, False)
     label = slice_name if isinstance(slice_name, str) and slice_name else "<name>"
     return mode, _paired_flag_problem(label, decision=decision, against=against, kind=kind)
 
@@ -323,6 +363,18 @@ class _RecordFacts:
     hardware_profile: str
     git_sha: str | None
     git_dirty: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ResearchPreparation:
+    """The Research turn settings, report detail, and overrides to record."""
+
+    turn_overrides: Mapping[str, JSONValue] | None
+    expected_config_hash: str
+    overrides: Mapping[str, object]
+    detail: str
+    override_keys: tuple[str, ...]
+    part_facts: Mapping[str, PartRunFacts]
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +402,7 @@ class _Prepared:
     turn_generation: str | None = None
     expected_config_hash: str | None = None
     override_keys: tuple[str, ...] = ()
+    part_facts: Mapping[str, PartRunFacts] = field(default_factory=dict)
     keep_path: Path | None = None
 
 
@@ -387,6 +440,7 @@ class _RunBodyOutcome:
     exit_code: int
     written: bool = False
     partial: bool = False
+    skipped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,6 +603,7 @@ def _compare_reference(
     prepared: _Prepared,
     checkout: Path,
     host: Host,
+    rendered_dir: PathLike,
 ) -> tuple[reference.Comparison, str, bool]:
     """Compare the run with the slice's committed reference and print its lines.
 
@@ -587,6 +642,17 @@ def _compare_reference(
     elif reference_generation is not None and reference_generation != run_generation:
         print("reference: uncompared")
         print(f"reference reason: reference generation {reference_generation} differs from the run generation")
+        if request.mode.kind == CANDIDATE_KIND and run_generation is not None:
+            prior = record.read_prior_candidate(
+                host, rendered_dir, slice_name=slice_name, stack_name=request.paths.name,
+                generation_id=run_generation, set_digest=loaded.digest, before=prepared.started,
+            )
+            if isinstance(prior, Problem):
+                print(f"prior candidate: unread ({prior.problem})")
+            elif prior is None:
+                print("prior candidate: none")
+            else:
+                print(f"prior candidate: {prior.run_id}, started {prior.started_at.date().isoformat()}")
         return reference.UNCOMPARED, reference_version, True
     else:
         current = reference.fold_repeats(
@@ -918,26 +984,31 @@ def _paired_flag_problem(
     return None
 
 
+def _suite_command(names: tuple[str, ...], flags: str) -> str:
+    return _COMMAND + "".join(f" --slice {name}" for name in names) + flags
+
+
 def _suite_problem(
     names: tuple[str, ...], mode: _Mode, command_flags: str, nightly_flags: str, *, supplied_set: bool,
 ) -> Problem | None:
-    """Refuse a name given twice, or more than one name outside the nightly kind.
+    """Refuse repeated names or multiple names for a single-slice run.
 
     ``command_flags`` are the run's own retry flags; ``nightly_flags`` the same
-    run's under the nightly kind, the one kind that takes a list. A supplied set
-    is reprinted as its placeholder, so a retry never scores the release's set.
+    run's under the nightly kind. A supplied set is reprinted as its placeholder,
+    so a retry never scores the release's set.
     """
 
     unique = tuple(dict.fromkeys(names))
-    flags = command_flags if len(unique) == 1 or mode.kind == NIGHTLY_KIND else nightly_flags
+    accepts_list = mode.kind == NIGHTLY_KIND or mode.owns_list
+    flags = command_flags if len(unique) == 1 or accepts_list else nightly_flags
     set_flag = " --set <dir>" if supplied_set else ""
-    retry = "eval run" + "".join(f" --slice {name}" for name in unique) + set_flag + flags
+    retry = _suite_command(unique, set_flag + flags)
     if len(unique) != len(names):
         return Problem(
             "a slice was named more than once",
             f"Run {report.command(retry)}, then retry.",
         )
-    if len(names) > 1 and mode.kind != NIGHTLY_KIND:
+    if len(names) > 1 and not accepts_list:
         return Problem(
             "more than one --slice requires --kind nightly",
             f"Run {report.command(retry)}, then retry.",
@@ -947,11 +1018,17 @@ def _suite_problem(
 
 def _width_flag_problem(
     args: argparse.Namespace, names: tuple[str, ...], mode: _Mode, requested: int, flags: str,
+    *, expanded: tuple[str, ...] | None = None,
 ) -> Problem | None:
-    """Refuse width against the whole selection before it can print a row."""
+    """Refuse width against the whole selection before it can print a row.
 
+    A list kind judges ``expanded``, the suites its list runs, and its retry
+    reprints the caller's own selection, so an unnamed list stays unnamed.
+    """
+
+    judged = names if expanded is None else expanded
     wide = not mode.challenger and any(
-        spec is not None and spec.wide for spec in map(SLICE_RUNNERS.get, names)
+        spec is not None and spec.wide for spec in map(SLICE_RUNNERS.get, judged)
     )
     ceiling = engine.CONCURRENT_SESSIONS_CEILING
     if type(requested) is not int or not 1 <= requested <= ceiling:
@@ -970,7 +1047,8 @@ def _width_flag_problem(
     if mode.challenger:
         retry = _challenger_retry(flags)
     else:
-        retry = "eval run" + "".join(f" --slice {name}" for name in names or ("guardrails",))
+        listed = names if mode.owns_list else names or ("guardrails",)
+        retry = "eval run" + "".join(f" --slice {name}" for name in listed)
         for flag, placeholder in (("set", "<dir>"), ("ranked", "<file>"), ("assessed", "<file>"), ("keep", "<file>")):
             if getattr(args, flag, None) is not None:
                 retry += f" --{flag} {placeholder}"
@@ -982,7 +1060,7 @@ def _width_flag_problem(
 
 def _selection_flag_problem(
     names: tuple[str, ...], mode: _Mode, flags: str, *,
-    unsigned: bool, tuning: bool, supplied_set: bool,
+    unsigned: bool, tuning: bool, supplied_set: bool, stack_flag: str,
 ) -> Problem | None:
     """Refuse selection flags before a slice or nightly suite starts.
 
@@ -1014,6 +1092,9 @@ def _selection_flag_problem(
         None,
     )
     if denied is not None:
+        if mode.owns_list:
+            retry = _suite_command(names, stack_flag + mode.kind_flags)
+            return Problem(f"{flag} is not valid for slice {denied!r}", f"Run {report.command(retry)}, then retry.")
         return Problem(
             f"{flag} is not valid for slice {denied!r}",
             f"Remove {flag} when running --slice {denied}, then retry.",
@@ -1052,7 +1133,7 @@ def _flag_problem(
             f"{report.command('eval run --slice <name> --decision --against <run id>')} and retry.",
         )
     surfaces = request.run_surfaces(slice_spec)
-    if request.force and CallSurface.ENGINE not in surfaces:
+    if request.force and not request.mode.owns_list and CallSurface.ENGINE not in surfaces:
         return Problem(
             f"--force is not valid for slice {slice_name!r}, which does not reach the engine",
             f"Remove --force when running --slice {slice_name}, then retry.",
@@ -1073,7 +1154,7 @@ def _baseline_flag_problem(
 
     given = tuple(f"--{name}" for name in ("baseline", "override") if getattr(args, name, None))
     arm = " and ".join(given)
-    retry = "eval run" + "".join(f" --slice {name}" for name in names)
+    retry = _suite_command(names, "")
     if getattr(args, "set", None) is not None:
         retry += " --set <dir>"
     if getattr(args, "assessed", None) is not None:
@@ -1127,9 +1208,13 @@ def _baseline_flag_problem(
 
     for name in names:
         spec = SLICE_RUNNERS.get(name)
-        if spec is not None and spec.required_overrides:
+        if spec is None:
+            continue
+        for required_name, required in ((name, spec.required_overrides), *spec.part_required_overrides.items()):
+            if not required:
+                continue
             merged = baselines.merge_required_overrides(
-                name, retrieval_overrides, spec.required_overrides, retry_without=fix_required,
+                required_name, retrieval_overrides, required, retry_without=fix_required,
             )
             if isinstance(merged, Problem):
                 return merged
@@ -1244,6 +1329,42 @@ def _paired_decision(
     )
 
 
+def _beside_lines(
+    seams: _Seams, loaded: LoadedSet, slice_name: str, slice_spec: SliceSpec,
+    pass_value: _Pass, run: _RunRepeats,
+) -> tuple[str, ...] | Problem:
+    """Read a weekly arm beside its shipped run using case metrics."""
+
+    assert pass_value.overrides is not None
+    weekly = pass_value.overrides[_WEEKLY_KEY]
+    assert isinstance(weekly, Mapping)
+    shipped_id = weekly["beside"]
+    if shipped_id is None:
+        return ("unpaired, the shipped pass of this slice was not recorded whole",)
+    assert isinstance(shipped_id, str)
+
+    if slice_spec.decision is not None:
+        shipped = _read_comparand(seams.host, seams.rendered_dir, loaded, slice_name, shipped_id)
+        if isinstance(shipped, Problem):
+            return shipped
+        reading = _paired_decision(
+            loaded, run.result, slice_spec, shipped,
+            requested_repeats=run.requested_repeats, completed_repeats=run.completed_repeats,
+        )
+        return (decision_stats.describe(reading),)
+
+    runs = []
+    for run_id in (pass_value.run_id, shipped_id):
+        recorded, problem = record.read_run_metrics(seams.host, seams.rendered_dir, run_id)
+        if problem is not None:
+            return problem
+        assert recorded is not None
+        runs.append(recorded)
+    tested, comparand = runs
+    paired = pairing.pair(loaded, tested, comparand)
+    return paired if isinstance(paired, Problem) else pairing.lines(paired)
+
+
 def _paired_support_line(
     seams: _Seams, loaded: LoadedSet, run: _RunRepeats, comparand: record.ComparandRun,
 ) -> str:
@@ -1342,8 +1463,11 @@ def _prepare_generation(
     )
     retry = request.retry_command(slice_spec=slice_spec, flags=flags)
     # The Pipe follows the live generation, including when the sibling's
-    # derived sample is built but a different generation is serving.
-    if request.paths.name == CI_STACK and name is None and not slice_spec.live_only:
+    # derived sample is built but a different generation is serving. A
+    # candidate's suites read one generation, so its Pipe suite requires the
+    # derived sample itself to be live.
+    derived_live = request.mode.kind == CANDIDATE_KIND and slice_spec.live_only
+    if request.paths.name == CI_STACK and name is None and (derived_live or not slice_spec.live_only):
         selected = generation.sibling_default(
             seams.host, seams.checkout, seams.site_path,
             command_path=retry,
@@ -1358,7 +1482,7 @@ def _prepare_generation(
     )
     if (
         isinstance(resolved, generation.NoLiveGeneration)
-        and request.mode.kind == NIGHTLY_KIND
+        and request.mode.kind in {NIGHTLY_KIND, WEEKLY_KIND}
         and request.paths.name == PRODUCTION_STACK
         and name is None
     ):
@@ -1381,6 +1505,8 @@ def _prepare_generation(
     if slice_spec.live_only and resolved.state != "live":
         promote = report.command(f"index promote {resolved.name}")
         use_live = f"Run {promote}, then retry, or run {report.command(retry)} without --generation."
+        if derived_live and request.generation_name is None:
+            use_live = f"Run {promote}, then run {report.command(retry)}."
         return StageResult(
             "preconditions", False,
             f"generation {resolved.name} is {resolved.state} on the {request.paths.name} stack"
@@ -1407,11 +1533,20 @@ def _turn_generation(request: _Request, resolved: GenerationAccess | None) -> st
     return cast(str | None, request.generation_name)
 
 
+def _override_keys(
+    baseline: str | None, overrides: Mapping[str, JSONValue] | None,
+) -> tuple[str, ...]:
+    """Name the merged override keys that the baseline word does not set."""
+
+    baseline_overrides = {} if baseline is None else baselines.BASELINES[baseline]
+    return tuple(key for key in overrides or () if key not in baseline_overrides)
+
+
 def _prepare_research(
     request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
     retrieval_overrides: Mapping[str, JSONValue] | None, *, profile_name: str,
-) -> str | Problem:
-    """Check the Research door and return the turn configuration hash to record."""
+) -> tuple[str, Mapping[str, PartRunFacts]] | Problem | _Skipped:
+    """Resolve the run hash and each requiring part's facts before probing the door."""
 
     if nogpu.is_no_gpu_host(seams.host):
         # A host without GPUs runs no gideon-api, so no /turn answers there.
@@ -1451,14 +1586,36 @@ def _prepare_research(
     )
     if isinstance(expected_hash, Problem):
         return expected_hash
+    if request.mode.kind == WEEKLY_KIND and request.baseline is not None:
+        shipped_hash = baselines.expected_config_hash(
+            slice_spec.required_overrides or None, reranker=reranker, thinking_budget=request.thinking_budget,
+        )
+        if isinstance(shipped_hash, Problem):
+            return shipped_hash
+        if shipped_hash == expected_hash:
+            return _Skipped(f"{request.baseline} equals the shipped configuration")
+
+    part_facts: dict[str, PartRunFacts] = {}
+    for name, requirement in slice_spec.part_required_overrides.items():
+        part_overrides = baselines.merge_required_overrides(name, retrieval_overrides, requirement)
+        if isinstance(part_overrides, Problem):
+            return part_overrides
+        assert part_overrides is not None
+        part_hash = baselines.expected_config_hash(
+            part_overrides, reranker=reranker, thinking_budget=request.thinking_budget,
+        )
+        if isinstance(part_hash, Problem):
+            return part_hash
+        part_facts[name] = PartRunFacts(part_overrides, part_hash, _override_keys(request.baseline, part_overrides))
+
     problem = research_door.probe(seams.host, request.paths.turns_dir, sibling=request.paths.name == CI_STACK)
-    return expected_hash if problem is None else problem
+    return (expected_hash, part_facts) if problem is None else problem
 
 
 def _research_preconditions(
     request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
-    door_overrides: Mapping[str, object], *, profile_name: str,
-) -> tuple[Mapping[str, JSONValue] | None, str, dict[str, object], str, tuple[str, ...]] | Problem:
+    overrides: Mapping[str, object], *, door_key: str, door_overrides: Mapping[str, object], profile_name: str,
+) -> _ResearchPreparation | Problem | _Skipped:
     """Check the Research door and prepare its run facts and stage detail."""
 
     retrieval_overrides = baselines.merge_required_overrides(
@@ -1466,9 +1623,10 @@ def _research_preconditions(
     )
     if isinstance(retrieval_overrides, Problem):
         return retrieval_overrides
-    expected_hash = _prepare_research(request, seams, slice_spec, resolved, retrieval_overrides, profile_name=profile_name)
-    if isinstance(expected_hash, Problem):
-        return expected_hash
+    research = _prepare_research(request, seams, slice_spec, resolved, retrieval_overrides, profile_name=profile_name)
+    if isinstance(research, (Problem, _Skipped)):
+        return research
+    expected_hash, part_facts = research
     facts: dict[str, object] = {**door_overrides, DOOR_KEY: "turn", CONFIG_HASH_KEY: expected_hash}
     turn_overrides: Mapping[str, JSONValue] | None = retrieval_overrides
     if request.baseline is not None:
@@ -1479,20 +1637,38 @@ def _research_preconditions(
         facts[TURN_OVERRIDES_KEY] = dict(turn_overrides)
     if slice_spec.required_overrides:
         facts[REQUIRED_OVERRIDES_KEY] = sorted(slice_spec.required_overrides)
-    baseline_overrides = {} if request.baseline is None else baselines.BASELINES[request.baseline]
-    override_keys = tuple(key for key in retrieval_overrides or () if key not in baseline_overrides)
+    override_keys = _override_keys(request.baseline, retrieval_overrides)
     label = baselines.baseline_label(request.baseline, override_keys)
     detail = (
         f", door {research_door.TURN_PATH} probed, {label}"
         f"{research_qa_slice.thinking_budget_detail(request.thinking_budget)}"
     )
-    return turn_overrides, expected_hash, facts, detail, override_keys
+    if part_facts:
+        facts[PARTS_KEY] = {
+            name: {
+                CONFIG_HASH_KEY: part.expected_config_hash,
+                TURN_OVERRIDES_KEY: dict(part.turn_overrides),
+                REQUIRED_OVERRIDES_KEY: sorted(slice_spec.part_required_overrides[name]),
+            }
+            for name, part in part_facts.items()
+        }
+        for name, part in part_facts.items():
+            part_label = baselines.baseline_label(request.baseline, part.override_keys)
+            detail += f", part {name} {part_label}, config hash {part.expected_config_hash}"
+    return _ResearchPreparation(
+        turn_overrides=turn_overrides,
+        expected_config_hash=expected_hash,
+        overrides={**overrides, door_key: facts},
+        detail=detail,
+        override_keys=override_keys,
+        part_facts=part_facts,
+    )
 
 
 def _prepare_research_step(
     request: _Request, seams: _Seams, slice_spec: SliceSpec, resolved: GenerationAccess | None,
     overrides: Mapping[str, object], *, profile_name: str,
-) -> tuple[Mapping[str, JSONValue] | None, str, str, Mapping[str, object], tuple[str, ...]] | Problem:
+) -> _ResearchPreparation | Problem | _Skipped:
     """Prepare Research and file its door facts under the registered key."""
 
     key = slice_spec.door_facts_key
@@ -1501,13 +1677,10 @@ def _prepare_research_step(
     assert isinstance(door_overrides, Mapping)
     if slice_spec.door_definition_id is not None:
         door_overrides = {**door_overrides, DEFINITION_KEY: slice_spec.door_definition_id}
-    research = _research_preconditions(
-        request, seams, slice_spec, resolved, door_overrides, profile_name=profile_name,
+    return _research_preconditions(
+        request, seams, slice_spec, resolved, overrides,
+        door_key=key, door_overrides=door_overrides, profile_name=profile_name,
     )
-    if isinstance(research, Problem):
-        return research
-    turn_overrides, expected_hash, door_facts, detail, override_keys = research
-    return turn_overrides, expected_hash, detail, {**overrides, key: door_facts}, override_keys
 
 
 def _on_box_record_facts(
@@ -1530,6 +1703,14 @@ def _on_box_record_facts(
             stack.logs_fix(seams.rendered_dir, record.POSTGRES_SERVICE),
         )
     return _RecordFacts(profile_name, *resolved_provenance)
+
+
+def _site_config(seams: _Seams) -> site.SiteConfig | Problem:
+    result = site.load_site(Path(seams.site_path), host=seams.host)
+    if result.ok and result.config is not None:
+        return result.config
+    fix = result.errors[0].fix if result.errors else "Create a valid site file, then retry."
+    return Problem(site.render_errors(result.errors), fix)
 
 
 def _prepare_on_box(
@@ -1570,13 +1751,10 @@ def _prepare_on_box(
             )
         )
         return None
-    site_result = site.load_site(Path(seams.site_path), host=seams.host)
-    if not site_result.ok or site_result.config is None:
-        detail = site.render_errors(site_result.errors)
-        fix = site_result.errors[0].fix if site_result.errors else "Create a valid site file, then retry."
-        print_stage(StageResult("preconditions", False, detail, fix))
+    config = _site_config(seams)
+    if isinstance(config, Problem):
+        print_stage(StageResult("preconditions", False, config.problem, config.fix))
         return None
-    config = site_result.config
     keep_path: Path | None = None
     if request.keep_path is not None:
         checked = keeping.new_kept_path(seams.host, Path(request.keep_path), seams.checkout)
@@ -1596,12 +1774,15 @@ def _prepare_on_box(
     door_detail = ""
     turn_overrides: Mapping[str, JSONValue] | None = None
     override_keys: tuple[str, ...] = ()
+    part_facts: Mapping[str, PartRunFacts] = {}
     turn_generation: str | None = None
     expected_config_hash: str | None = None
     if CallSurface.ENGINE not in surfaces:
         checkpoint = no_checkpoint
         window_detail = ""
-        if request.mode.kind == NIGHTLY_KIND and not request.mode.challenger:
+        if request.admission is not None:
+            checkpoint = window.deadline_checkpoint(seams.clock, request.admission.end)
+        elif request.mode.kind == NIGHTLY_KIND and not request.mode.challenger:
             night = request.mode.judgement(started, config.office.timezone)
             if not night.inside:
                 detail, _ = window.refusal_text(night)
@@ -1631,10 +1812,17 @@ def _prepare_on_box(
                 request, seams, slice_spec, resolved_generation, overrides,
                 profile_name=config.hardware_profile,
             )
+            if isinstance(research, _Skipped):
+                return research
             if isinstance(research, Problem):
                 print_stage(StageResult("preconditions", False, research.problem, research.fix))
                 return None
-            turn_overrides, expected_config_hash, door_detail, overrides, override_keys = research
+            turn_overrides = research.turn_overrides
+            expected_config_hash = research.expected_config_hash
+            door_detail = research.detail
+            overrides = research.overrides
+            override_keys = research.override_keys
+            part_facts = research.part_facts
             turn_generation = _turn_generation(request, resolved_generation)
         elif CallSurface.RANKED_FILE in surfaces:
             door_detail = ", door ranked-file"
@@ -1669,18 +1857,21 @@ def _prepare_on_box(
             turn_generation=turn_generation,
             expected_config_hash=expected_config_hash,
             override_keys=override_keys,
+            part_facts=part_facts,
             keep_path=keep_path,
         )
-    judgement = request.mode.judgement(started, config.office.timezone)
+    judgement = request.admission
+    if judgement is None:
+        assert not request.mode.owns_list
+        judgement = request.mode.judgement(started, config.office.timezone)
     engine_call_count = (
         None
         if slice_spec.engine_calls is None
         else slice_spec.engine_calls(loaded, cast(str, request.slice_name))
     )
-    # The any-hour allowance sizes a person's ordinary run, not a decision
-    # repeat or a scheduled nightly run.
     waived = (
-        request.mode.allows_any_hour
+        request.admission is None
+        and request.mode.allows_any_hour
         and not judgement.inside
         and engine_call_count is not None
         and engine_call_count <= run.SMOKE_TURNS
@@ -1693,7 +1884,7 @@ def _prepare_on_box(
         )
     else:
         calls_detail = f"{engine_call_count} engine calls, "
-    if not judgement.inside and not waived and not request.force:
+    if request.admission is None and not judgement.inside and not waived and not request.force:
         over = (
             ""
             if engine_call_count is None
@@ -1726,6 +1917,7 @@ def _prepare_on_box(
     )
     first_holder = lock_outcome.holder
     if waited_for_lock:
+        weekly = request.mode.kind == WEEKLY_KIND
         since = (
             ""
             if first_holder is None
@@ -1736,26 +1928,33 @@ def _prepare_on_box(
             f"polling every {NIGHTLY_LOCK_POLL_SECONDS} s until {judgement.end.isoformat()}"
         )
         while lock_outcome.state is backuplock.State.REFUSED:
-            seams.sleep(NIGHTLY_LOCK_POLL_SECONDS)
+            wait_seconds = (
+                min(NIGHTLY_LOCK_POLL_SECONDS, (judgement.end - seams.clock()).total_seconds())
+                if weekly else NIGHTLY_LOCK_POLL_SECONDS
+            )
+            if wait_seconds > 0:
+                seams.sleep(wait_seconds)
             effective_start = seams.clock()
             if effective_start >= judgement.end:
-                # A by-hand retry runs under the manual kind and keeps the
-                # night's stack, baseline, generation, and force.
+                # A by-hand retry keeps this pass's stack, baseline, generation, and force.
                 flags = (
                     request.command_flags
                     if request.mode.challenger
                     else request.command_flags.replace(request.mode.kind_flags, "", 1)
                 )
                 retry = request.retry_command(slice_spec=slice_spec, flags=flags)
+                end_detail = "until the weekly window ended at" if weekly else "through the night's end"
+                next_firing = (
+                    "The next weekly fires Saturday at 07:00 office time. Run"
+                    if weekly else "The next nightly fires at 21:00 office time; run"
+                )
                 print_stage(
                     StageResult(
                         "preconditions",
                         False,
-                        f"engine lock held by {_holder_text(lock_outcome.holder)} through the night's end "
+                        f"engine lock held by {_holder_text(lock_outcome.holder)} {end_detail} "
                         f"{judgement.end.isoformat()}; waited {_waited_duration(started, effective_start)}",
-                        "The next nightly fires at 21:00 office time; run this suite by hand "
-                        "inside the window with "
-                        f"{report.command(retry)}.",
+                        f"{next_firing} this suite by hand inside the window with {report.command(retry)}.",
                     )
                 )
                 return None
@@ -1867,10 +2066,17 @@ def _prepare_on_box(
         research = _prepare_research_step(
             request, seams, slice_spec, resolved_generation, overrides, profile_name=config.hardware_profile,
         )
+        if isinstance(research, _Skipped):
+            return research
         if isinstance(research, Problem):
             print_stage(StageResult("preconditions", False, research.problem, research.fix))
             return None
-        turn_overrides, expected_config_hash, door_detail, overrides, override_keys = research
+        turn_overrides = research.turn_overrides
+        expected_config_hash = research.expected_config_hash
+        door_detail = research.detail
+        overrides = research.overrides
+        override_keys = research.override_keys
+        part_facts = research.part_facts
         turn_generation = _turn_generation(request, resolved_generation)
     if slice_spec.accepts_selection or request.thinking_budget is not None:
         selection_facts: dict[str, object] = {DEFINITION_KEY: research_qa_slice.DEFINITION_ID}
@@ -1895,7 +2101,8 @@ def _prepare_on_box(
         prompt_detail += f", support prompt {support_prompt_id}"
     if judge_retry is not None:
         prompt_detail += f", judge retry seed {judge_retry.seed}"
-    window_detail = window.passing_detail(judgement, request.force)
+    forced = request.force and (request.admission is None or not judgement.inside)
+    window_detail = window.passing_detail(judgement, forced)
     writer = (
         "set supplied, so no writer probe"
         if request.supplied_set
@@ -1925,7 +2132,7 @@ def _prepare_on_box(
         assessments=supplied_assessments,
         checkpoint=window.deadline_checkpoint(seams.clock, judgement.end),
         started=effective_start,
-        forced=request.force,
+        forced=forced,
         overrides=overrides,
         record=record_facts,
         image=image,
@@ -1936,6 +2143,7 @@ def _prepare_on_box(
         turn_generation=turn_generation,
         expected_config_hash=expected_config_hash,
         override_keys=override_keys,
+        part_facts=part_facts,
         keep_path=keep_path,
     )
 
@@ -2236,6 +2444,9 @@ def _run_body(
         print_stage(StageResult("load", False, "eval set was not loaded", _LOAD_FIX))
         return _RunBodyOutcome(1)
     if slice_name not in loaded.slices:
+        if request.unnamed and request.mode.owns_list:
+            print_stage(StageResult("skip", True, f"{slice_name}: not in this eval set", ""))
+            return _RunBodyOutcome(0, skipped=True)
         available = ", ".join(sorted(loaded.slices)) or "none"
         fix = _slice_fix()
         if request.thinking_budget is not None or request.width is not None:
@@ -2286,7 +2497,7 @@ def _run_body(
         return _RunBodyOutcome(1)
     if isinstance(prepared, _Skipped):
         print_stage(StageResult("skip", True, f"{slice_name}: {prepared.detail}", ""))
-        return _RunBodyOutcome(0)
+        return _RunBodyOutcome(0, skipped=True)
 
     comparand: record.ComparandRun | None = None
     if request.mode.pairs:
@@ -2344,6 +2555,7 @@ def _run_body(
         override_keys=prepared.override_keys,
         turn_generation=prepared.turn_generation,
         expected_config_hash=prepared.expected_config_hash,
+        part_facts=prepared.part_facts,
         assessments=prepared.assessments,
         turns=prepared.turns,
         checkout=seams.checkout,
@@ -2446,6 +2658,7 @@ def _run_body(
             prepared=prepared,
             checkout=seams.checkout,
             host=seams.host,
+            rendered_dir=seams.rendered_dir,
         )
     paired: decision_stats.PairedDecision | None = None
     if request.mode.pairs:
@@ -2506,6 +2719,15 @@ def _run_body(
         decision_json=None if paired is None else decision_stats.to_json(paired),
         kept_pin=kept_pin,
     )
+    if request.mode.kind == WEEKLY_KIND and request.baseline is not None and recorded.written and not run_result.partial:
+        beside = _beside_lines(seams, loaded, slice_name, slice_spec, pass_value, run_result)
+        if isinstance(beside, Problem):
+            print_stage(StageResult("beside", True, f"reading unavailable: {beside.problem}", ""))
+        else:
+            detail, *lines = beside
+            print_stage(StageResult("beside", True, detail, ""))
+            for line in lines:
+                print(line)
     record_root_fix = request.record_root_fix(slice_spec)
     rerecord_generation = (
         generation_mismatch and not run_result.partial and request.paths.name == PRODUCTION_STACK
@@ -2588,22 +2810,204 @@ def _challenger_flag_problem(args: argparse.Namespace) -> Problem | None:
     return None
 
 
-def _keep_flag_problem(args: argparse.Namespace, names: tuple[str, ...], path: str) -> Problem | None:
-    """Refuse a keep outside one manual synthesis run before any stage."""
+def _keep_retry() -> str:
+    names = (runlists.CANDIDATE_KEPT,)
+    manual = report.command(_suite_command(names, _KEEP_FLAG))
+    candidate = report.command(_suite_command(names, f" --kind {CANDIDATE_KIND} --stack {CI_STACK}{_KEEP_FLAG}"))
+    return f"Run {manual}, or {candidate}."
 
-    retry = report.command(f"eval run --slice {cross_judge.SLICE} --keep <file>")
+
+def _keep_flag_problem(args: argparse.Namespace, names: tuple[str, ...], path: str) -> Problem | None:
+    """Require a single synthesis run and an absolute kept file path."""
+
+    slice_name = runlists.CANDIDATE_KEPT
+    retry = _keep_retry()
     for name in ("challenger", "decision", "set"):
         value = getattr(args, name, None)
         if value is not None and value is not False:
             flag = f"--{name}"
-            return Problem(f"--keep cannot be combined with {flag}", f"Remove --keep to use {flag}, or run {retry}.")
-    if names != (cross_judge.SLICE,):
-        return Problem(f"--keep requires exactly one --slice {cross_judge.SLICE}", f"Run {retry}.")
-    if getattr(args, "kind", _MANUAL_KIND) != _MANUAL_KIND:
-        return Problem("--keep requires --kind manual", f"Remove --keep to use another run kind, or run {retry}.")
+            return Problem(f"--keep cannot be combined with {flag}", f"Remove --keep to use {flag}. {retry}")
+    if names != (slice_name,):
+        return Problem(f"--keep requires exactly one --slice {slice_name}", retry)
+    kind = getattr(args, "kind", _MANUAL_KIND)
+    if kind not in {_MANUAL_KIND, CANDIDATE_KIND}:
+        return Problem(
+            f"--keep requires --kind {_MANUAL_KIND} or {CANDIDATE_KIND}",
+            f"Remove --keep to use another run kind. {retry}",
+        )
     if not Path(path).is_absolute():
-        return Problem("--keep requires an absolute path", f"Run {retry} with an absolute path.")
+        return Problem("--keep requires an absolute path", f"Choose an absolute path. {retry}")
     return None
+
+
+def _list_passes(
+    args: argparse.Namespace, names: tuple[str, ...], mode: _Mode, stack_name: str,
+    paired_problem: Problem | None,
+) -> tuple[runlists.Pass, ...] | Problem:
+    """Expand the list and refuse flags that would change what it runs."""
+
+    candidate = mode.kind == CANDIDATE_KIND
+    passes = runlists.candidate_passes(names) if candidate else runlists.weekly_passes(names)
+    flags = stacks.flag_fragment(CI_STACK if candidate else stack_name) + mode.kind_flags
+    if isinstance(passes, Problem):
+        full = report.command(_suite_command((), flags))
+        return Problem(passes.problem, f"{passes.fix} For the full list, run {full}.")
+
+    keep_path = getattr(args, "keep", None)
+    retry = report.command(_suite_command(tuple(dict.fromkeys(names)), flags + _keep_flag(keep_path)))
+    fix = f"Run {retry}, then retry."
+    if candidate and stack_name != CI_STACK:
+        return Problem(f"--kind {mode.kind} requires --stack {CI_STACK}", fix if keep_path is None else _keep_retry())
+    if paired_problem is not None:
+        return Problem(paired_problem.problem, fix)
+    for flag in ("baseline", "override", "set", "ranked", "assessed"):
+        if getattr(args, flag, None) is not None:
+            return Problem(f"--{flag} cannot be combined with --kind {mode.kind}", fix)
+    return passes
+
+
+def _admit_list(request: _Request, seams: _Seams, retry: str) -> window.WindowJudgement | None:
+    """Judge the engine window once before dispatching any suite."""
+
+    if seams.host.geteuid() != 0:
+        print_stage(StageResult("admission", False, "root privileges are required", report.root_fix(retry)))
+        return None
+    config = _site_config(seams)
+    if isinstance(config, Problem):
+        print_stage(StageResult("admission", False, config.problem, config.fix))
+        return None
+    judgement = request.mode.judgement(seams.clock(), config.office.timezone)
+    if not judgement.inside and not request.force:
+        detail, fix = window.refusal_text(judgement)
+        if request.mode.kind == WEEKLY_KIND:
+            detail = judgement.description
+        print_stage(StageResult("admission", False, detail, f"{fix} Run {report.command(retry + ' --force')}."))
+        return None
+    detail = window.passing_detail(judgement, request.force and not judgement.inside)
+    if request.mode.kind == CANDIDATE_KIND:
+        # Held from the first pass, so no converge of the sibling from another
+        # checkout lands between two passes recorded under this checkout's commit.
+        taken = backuplock.take(
+            cast(LockingHost, seams.host),
+            # A fixed label: the list's own flags can outgrow what a holder record shows.
+            command=report.command_name(f"eval run --kind {CANDIDATE_KIND} --stack {CI_STACK}"),
+            now=seams.clock(),
+            lock=backuplock.ENGINE_LOCK,
+        )
+        if taken.state is backuplock.State.REFUSED:
+            assert taken.problem is not None
+            print_stage(StageResult("admission", False, taken.problem.problem, taken.problem.fix))
+            return None
+        seams.lock_claim.taken = taken.state is backuplock.State.HELD
+        detail += ", engine lock taken"
+    print_stage(StageResult("admission", True, f"{detail}, deadline {judgement.end.isoformat()}", ""))
+    return judgement
+
+
+def _run_suites(
+    requests: tuple[_Request, ...], seams: _Seams, new_run_id: Callable[[], str],
+) -> int:
+    """Run the suites under one lock claim and report any left past the deadline.
+
+    A suite left undispatched names the suites still to run, never one that ran.
+    """
+
+    exit_code = 0
+    expired = False
+    remaining = ""
+    shipped_ids: dict[str, str] = {}
+    for index, request in enumerate(requests, 1):
+        slice_name = cast(str, request.slice_name)
+        weekly = request.mode.kind == WEEKLY_KIND
+        arm = request.baseline if weekly else None
+        label = f"{index} of {len(requests)}: {slice_name}"
+        if arm is not None:
+            label += f", {baselines.baseline_label(arm, ())}"
+        admission = request.admission
+        if admission is not None and (expired or seams.clock() >= admission.end):
+            if weekly:
+                # Each weekly pass carries its own arm, so each row names its own hand run.
+                own = request.retry_command(slice_spec=SLICE_RUNNERS[slice_name])
+                remaining = f"Inside the window, run {report.command(own)}."
+            elif not expired:
+                left_names = tuple(cast(str, left.slice_name) for left in requests[index - 1:])
+                retry = _suite_command(
+                    left_names,
+                    request.command_flags + request.width_flag(left_names) + _keep_flag(request.keep_path),
+                )
+                remaining = f"Inside the window, run {report.command(retry)}."
+            expired = True
+            exit_code = 1
+            print_stage(StageResult(
+                "suite", False, f"{label} did not start before the deadline {admission.end.isoformat()}",
+                remaining,
+            ))
+            continue
+        run_id = new_run_id()
+        print_stage(StageResult("suite", True, f"{label}, run {run_id}", ""))
+        overrides = None if arm is None else {_WEEKLY_KEY: {"arm": arm, "beside": shipped_ids.get(slice_name)}}
+        outcome = _run_body(request, seams, _Pass(run_id, overrides=overrides))
+        if weekly:
+            whole = outcome.written and not outcome.partial
+            if whole and arm is None:
+                shipped_ids[slice_name] = run_id
+            if (arm is None and outcome.exit_code != 0) or (not outcome.skipped and not whole):
+                exit_code = 1
+        elif request.mode.owns_list:
+            exit_code = max(exit_code, outcome.exit_code)
+        else:
+            exit_code = outcome.exit_code
+    return exit_code
+
+
+def _run_list(
+    request: _Request, seams: _Seams, passes: tuple[runlists.Pass, ...],
+    names: tuple[str, ...], new_run_id: Callable[[], str],
+) -> int:
+    """Check every pass before admission and share that admission across the list."""
+
+    width_flag = request.width_flag(entry.slice for entry in passes)
+    retry = _suite_command(names, request.command_flags + width_flag + _keep_flag(request.keep_path))
+    requests: list[_Request] = []
+    surfaces: set[CallSurface] = set()
+    for entry in passes:
+        merged = baselines.merge_overrides(entry.arm, ())
+        spec = SLICE_RUNNERS[entry.slice]
+        required = merged if isinstance(merged, Problem) else baselines.merge_required_overrides(
+            entry.slice, merged, spec.required_overrides,
+        )
+        if isinstance(required, Problem):
+            fix = f"Correct the arm in the checkout's run list, then run {report.command(retry)}."
+            print(refusal(_COMMAND, required.problem, fix), file=sys.stderr)
+            return 1
+        arm_flags = "" if entry.arm is None else f" --baseline {entry.arm}"
+        selected = replace(
+            request, slice_name=entry.slice, baseline=entry.arm,
+            retrieval_overrides=cast(Mapping[str, JSONValue] | None, merged),
+            arm_flags=arm_flags, command_flags=arm_flags + request.command_flags,
+        )
+        problem = _flag_problem(selected, spec)
+        if problem is not None:
+            retry = _suite_command(
+                names, request.paths.flag_fragment + request.mode.kind_flags + width_flag + _keep_flag(request.keep_path),
+            )
+            print(refusal(_COMMAND, problem.problem, f"Run {report.command(retry)}, then retry."), file=sys.stderr)
+            return 1
+        requests.append(selected)
+        surfaces.update(selected.run_surfaces(spec))
+    if CallSurface.ENGINE in surfaces:
+        admission = _admit_list(request, seams, retry)
+        if admission is None:
+            return 1
+        requests = [replace(selected, admission=admission) for selected in requests]
+    elif request.force:
+        unforced = report.command(_suite_command(names, request.command_flags.replace(" --force", "", 1) + width_flag))
+        print(refusal(
+            _COMMAND, "--force requires at least one suite that reaches the engine",
+            f"Run {unforced}, then retry.",
+        ), file=sys.stderr)
+        return 1
+    return _run_suites(tuple(requests), seams, new_run_id)
 
 
 def run_eval(
@@ -2642,6 +3046,13 @@ def run_eval(
         return 1
     mode, paired_problem = _resolve_mode(args, names[0] if names else None)
     stack_name = getattr(args, "stack", PRODUCTION_STACK)
+    passes: tuple[runlists.Pass, ...] = ()
+    if mode.owns_list:
+        expanded = _list_passes(args, names, mode, stack_name, paired_problem)
+        if isinstance(expanded, Problem):
+            print(refusal(_COMMAND, expanded.problem, expanded.fix), file=sys.stderr)
+            return 1
+        passes = expanded
     stack_flag = stacks.flag_fragment(stack_name)
     force_flag = " --force" if getattr(args, "force", False) else ""
     generation_name = getattr(args, "generation", None)
@@ -2688,7 +3099,10 @@ def run_eval(
         decision_flags = f" --decision --against {against}"
     command_flags = budget_flag + mode_flags + decision_flags + engine_flags + selection_flags
     if requested_width is not None:
-        width_problem = _width_flag_problem(args, names, mode, requested_width, arm_flags + command_flags)
+        listed = tuple(dict.fromkeys(entry.slice for entry in passes)) if mode.owns_list else None
+        width_problem = _width_flag_problem(
+            args, names, mode, requested_width, arm_flags + command_flags, expanded=listed,
+        )
         if width_problem is not None:
             print(refusal(_COMMAND, width_problem.problem, width_problem.fix), file=sys.stderr)
             return 1
@@ -2747,15 +3161,16 @@ def run_eval(
     flag_problem = _selection_flag_problem(
         names, mode, arm_flags + budget_flag + ("" if mode.challenger else stack_flag) + engine_flags + width_flag,
         unsigned=unsigned, tuning=tuning,
-        supplied_set=supplied_root is not None,
+        supplied_set=supplied_root is not None, stack_flag=stack_flag,
     )
     if flag_problem is not None:
         print(refusal(_COMMAND, flag_problem.problem, flag_problem.fix), file=sys.stderr)
         return 1
-    baseline_problem = _baseline_flag_problem(args, names, command_flags + width_flag, arm_flags, retrieval_overrides)
-    if baseline_problem is not None:
-        print(refusal(_COMMAND, baseline_problem.problem, baseline_problem.fix), file=sys.stderr)
-        return 1
+    if not mode.owns_list:
+        baseline_problem = _baseline_flag_problem(args, names, command_flags + width_flag, arm_flags, retrieval_overrides)
+        if baseline_problem is not None:
+            print(refusal(_COMMAND, baseline_problem.problem, baseline_problem.fix), file=sys.stderr)
+            return 1
     command_flags = arm_flags + command_flags
     # Judged before the stack resolves, since a ci stack selects its secrets directory.
     suite_problem = _suite_problem(
@@ -2797,6 +3212,7 @@ def run_eval(
         command_flags=command_flags,
         paired_problem=paired_problem,
         width=requested_width,
+        unnamed=mode.owns_list and not names,
     )
     seams = _Seams(
         host=io,
@@ -2818,19 +3234,13 @@ def run_eval(
 
     try:
         with run.stopping(raise_signal=drain_and_raise), width.stopping():
+            if mode.owns_list:
+                return _run_list(request, seams, passes, names, new_run_id)
             if not mode.challenger:
                 if len(names) <= 1:
                     return _run_body(request, seams, _Pass(new_run_id())).exit_code
-                exit_code = 0
-                for index, name in enumerate(names, 1):
-                    run_id = new_run_id()
-                    print_stage(
-                        StageResult("suite", True, f"{index} of {len(names)}: {name}, run {run_id}", "")
-                    )
-                    exit_code = _run_body(
-                        replace(request, slice_name=name), seams, _Pass(run_id)
-                    ).exit_code
-                return exit_code
+                requests = tuple(replace(request, slice_name=name) for name in names)
+                return _run_suites(requests, seams, new_run_id)
 
             assert entry is not None and subject is not None
             release_id, challenger_id = new_run_id(), new_run_id()

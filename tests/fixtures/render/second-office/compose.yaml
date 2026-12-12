@@ -130,6 +130,12 @@ services:
       - "archive_command=pgbackrest --stanza=gideon archive-push %p"
       - "-c"
       - "archive_timeout=300"
+      - "-c"
+      - "shared_buffers=6GB"
+      - "-c"
+      - "effective_cache_size=12GB"
+      - "-c"
+      - "max_connections=200"
     volumes:
       - "/data/fast/postgres:/var/lib/postgresql"
       - "/data/backup-staging/pgbackrest:/data/backup-staging/pgbackrest"

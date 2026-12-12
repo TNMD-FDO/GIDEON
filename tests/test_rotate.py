@@ -16,7 +16,15 @@ from unittest.mock import patch
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
 from test_announcements import window_query_argv
-from test_apply import PSQL_CORPUS_QUERY, lock_stat, lock_table
+from test_apply import (
+    PSQL_CORPUS_QUERY,
+    SYSTEMCTL_ACTIVE_WEEKLY,
+    SYSTEMCTL_ENABLE_WEEKLY,
+    SYSTEMCTL_LINK_WEEKLY,
+    lock_stat,
+    lock_table,
+    timer_show,
+)
 from test_owui import live_model_actions
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_secrets import (
@@ -710,6 +718,9 @@ def healthy_commands(
         SYSTEMCTL_LINK_NIGHTLY: done(SYSTEMCTL_LINK_NIGHTLY),
         SYSTEMCTL_ENABLE_NIGHTLY: done(SYSTEMCTL_ENABLE_NIGHTLY),
         SYSTEMCTL_ACTIVE_NIGHTLY: done(SYSTEMCTL_ACTIVE_NIGHTLY, stdout="active\n"),
+        SYSTEMCTL_LINK_WEEKLY: done(SYSTEMCTL_LINK_WEEKLY),
+        SYSTEMCTL_ENABLE_WEEKLY: done(SYSTEMCTL_ENABLE_WEEKLY),
+        SYSTEMCTL_ACTIVE_WEEKLY: done(SYSTEMCTL_ACTIVE_WEEKLY, stdout="active\n"),
         SYSTEMCTL_LINK_PROPOSALS: done(SYSTEMCTL_LINK_PROPOSALS),
         SYSTEMCTL_ENABLE_PROPOSALS: done(SYSTEMCTL_ENABLE_PROPOSALS),
         SYSTEMCTL_ACTIVE_PROPOSALS: done(SYSTEMCTL_ACTIVE_PROPOSALS, stdout="active\n"),
@@ -725,6 +736,8 @@ def healthy_commands(
         PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
         **healthy_ingress(),
     }
+    weekly_show = timer_show(SYSTEMCTL_ACTIVE_WEEKLY[-1])
+    commands[weekly_show] = done(weekly_show, stdout="ActiveState=active\nUnitFileState=enabled\nInactiveEnterTimestamp=\n")
     for service in all_service_names():
         command = tuple(
             compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", service)
@@ -974,6 +987,10 @@ class EngineRotation(RealStack):
         self.assertIn((path, 0, 4242), host.chown_calls)
         calls = argv_calls(host)[baseline_calls:]
         self.assertLess(calls.index(PULL), calls.index(PS))
+        weekly_show = timer_show(SYSTEMCTL_ACTIVE_WEEKLY[-1])
+        self.assertLess(calls.index(SYSTEMCTL_LINK_WEEKLY), calls.index(weekly_show))
+        self.assertLess(calls.index(weekly_show), calls.index(SYSTEMCTL_ENABLE_WEEKLY))
+        self.assertLess(calls.index(SYSTEMCTL_ENABLE_WEEKLY), calls.index(SYSTEMCTL_ACTIVE_WEEKLY))
         self.assertIn(SYSTEMCTL_LINK_UPSTREAM_WATCH, calls)
         self.assertIn(SYSTEMCTL_ENABLE_UPSTREAM_WATCH, calls)
         self.assertIn(SYSTEMCTL_ACTIVE_UPSTREAM_WATCH, calls)

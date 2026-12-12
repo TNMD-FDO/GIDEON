@@ -32,6 +32,7 @@ DOOR_KEY: Final[str] = "door"
 CONFIG_HASH_KEY: Final[str] = "config_hash"
 TURN_OVERRIDES_KEY: Final[str] = "turn_overrides"
 REQUIRED_OVERRIDES_KEY: Final[str] = "required_overrides"
+PARTS_KEY: Final[str] = "parts"
 """The run row's door-fact keys: ``eval run`` writes them and ``is_plain_run`` reads them."""
 WIDTH_KEY: Final[str] = "width"
 
@@ -45,8 +46,8 @@ class SliceSpec:
     ``research_reference`` admits a ``--baseline`` or ``--override`` arm and
     requires a plain production reference on the live generation, compared
     only with runs on that generation. It requires the Research surface and
-    reference comparison. ``smoke`` uses the Research surface to run full
-    turns under the shipped configuration and keeps a sibling reference.
+    reference comparison. ``smoke`` keeps a sibling reference and uses the
+    shipped configuration for full turns without required overrides.
     ``regression_fails_gate`` is whether a regressed case fails the slice's
     gate. Reporting regressions alone requires a comparing slice. ``judge-triples``
     keeps none: a triple passes when its grading came back on-schema, which the
@@ -87,6 +88,10 @@ class SliceSpec:
     a slice naming the Research surface. ``accepts_thinking_budget`` admits
     ``--thinking-budget`` for a slice that sends full Research turns.
     ``required_overrides`` supplies retrieval settings for this slice's turns.
+    ``part_required_overrides`` names, by part, the requirements the command
+    prepares, hashes, and records for a composite's part, and ``is_plain_run``
+    reads them back from the row. An entry with part requirements has no requirements
+    of its own because there is no merge order between the two.
     A slice names at least one surface on the box, and the ranked-list file
     alone is not one: a set naming nothing on the box is refused at
     construction.
@@ -125,6 +130,7 @@ class SliceSpec:
     support_prompt: str | None = None
     wide: bool = False
     live_only: bool = False
+    part_required_overrides: Mapping[str, Mapping[str, JSONValue]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.support_prompt is not None and self.support_prompt not in judge.PROMPT_REGISTRY:
@@ -168,6 +174,26 @@ class SliceSpec:
             raise ValueError("a slice requiring query_plan=on must name the engine surface")
         object.__setattr__(self, "required_overrides", required)
 
+        part_required = {
+            name: MappingProxyType(dict(overrides))
+            for name, overrides in self.part_required_overrides.items()
+        }
+        if part_required:
+            if CallSurface.RESEARCH not in self.surfaces:
+                raise ValueError("a slice with part requirements must name the Research surface")
+            if required:
+                raise ValueError("a slice with part requirements cannot require its own overrides")
+            if self.accepts_thinking_budget:
+                raise ValueError("a slice with part requirements cannot accept --thinking-budget")
+            for name, overrides in part_required.items():
+                if not overrides:
+                    raise ValueError(f"part {name!r} must require at least one override")
+                if overrides.get("query_plan") == "on" and CallSurface.ENGINE not in self.surfaces:
+                    raise ValueError(
+                        f"a slice with part {name!r} requiring query_plan=on must name the engine surface"
+                    )
+        object.__setattr__(self, "part_required_overrides", MappingProxyType(part_required))
+
         if CallSurface.RESEARCH in self.surfaces:
             if self.door_facts_key is None:
                 raise ValueError("a slice naming the Research surface must name a door-facts key")
@@ -210,6 +236,22 @@ def is_plain_run(spec: SliceSpec, overrides: Mapping[str, object]) -> bool:
         ):
             return False
         door_keys.update((TURN_OVERRIDES_KEY, REQUIRED_OVERRIDES_KEY))
+    if spec.part_required_overrides:
+        parts = door_facts.get(PARTS_KEY)
+        if not isinstance(parts, Mapping) or parts.keys() != spec.part_required_overrides.keys():
+            return False
+        part_keys = {CONFIG_HASH_KEY, TURN_OVERRIDES_KEY, REQUIRED_OVERRIDES_KEY}
+        for name, requirement in spec.part_required_overrides.items():
+            facts = parts[name]
+            if (
+                not isinstance(facts, Mapping)
+                or facts.keys() != part_keys
+                or not isinstance(facts[CONFIG_HASH_KEY], str)
+                or facts[TURN_OVERRIDES_KEY] != requirement
+                or facts[REQUIRED_OVERRIDES_KEY] != sorted(requirement)
+            ):
+                return False
+        door_keys.add(PARTS_KEY)
     if door_facts.keys() - door_keys:
         return False
 
@@ -417,7 +459,7 @@ _RESEARCH_QA_TREATMENT: Final[SliceSpec] = _with_answer_gates(replace(
     ),
 ))
 _EXISTENCE_CATEGORY: Final = ("research-qa", "existence")
-_RESEARCH_QA_EXISTENCE: Final[SliceSpec] = replace(
+_RESEARCH_QA_EXISTENCE: Final[SliceSpec] = _with_answer_gates(replace(
     _RESEARCH_QA_RETRIEVAL,
     runner=research_qa_slice.runner_for(_EXISTENCE_CATEGORY),
     categories=frozenset({_EXISTENCE_CATEGORY}),
@@ -425,6 +467,7 @@ _RESEARCH_QA_EXISTENCE: Final[SliceSpec] = replace(
     regression_fails_gate=True,
     accepts_thinking_budget=False,
     required_overrides={"query_plan": "on"},
+    turn_calls=research_qa_slice.planned_turn_calls,
     gate_pass="every existence-routed complete answer carried the scope sentence",
     gate_fail=(
         "a turn failed, an existence-routed complete answer lacked the scope sentence, "
@@ -434,7 +477,7 @@ _RESEARCH_QA_EXISTENCE: Final[SliceSpec] = replace(
         "Review the scope line missing and other routes lines in the report and check the "
         "Research service logs, then retry."
     ),
-)
+))
 
 
 def _premise_correction_slice(category: str) -> SliceSpec:
@@ -561,6 +604,7 @@ SMOKE_PARTS: Final[Mapping[str, SliceSpec]] = MappingProxyType(
         "research-qa-unanswerable": _RESEARCH_QA_UNANSWERABLE,
         "research-qa-section-attribution": _RESEARCH_QA_SECTION_ATTRIBUTION,
         "research-qa-treatment": _RESEARCH_QA_TREATMENT,
+        "research-qa-existence": _RESEARCH_QA_EXISTENCE,
     }
 )
 _SMOKE: Final[smoke_slice.Composite] = smoke_slice.Composite(
@@ -593,7 +637,7 @@ SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
     "research-qa-unanswerable": _RESEARCH_QA_UNANSWERABLE,
     "research-qa-section-attribution": _RESEARCH_QA_SECTION_ATTRIBUTION,
     "research-qa-treatment": _RESEARCH_QA_TREATMENT,
-    "research-qa-existence": _with_answer_gates(_RESEARCH_QA_EXISTENCE),
+    "research-qa-existence": _RESEARCH_QA_EXISTENCE,
     "research-qa-trap": _with_answer_gates(_premise_correction_slice("trap")),
     "research-qa-poisoned-premise": _with_answer_gates(_premise_correction_slice("poisoned-premise")),
     "gold-drop": _GOLD_DROP,
@@ -642,5 +686,6 @@ SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
         categories=frozenset(),
         turn_calls=None,
         door_facts_key=_RESEARCH_QA_RETRIEVAL.door_facts_key,
+        part_required_overrides=_SMOKE.part_required_overrides,
     ),
 }

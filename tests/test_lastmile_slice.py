@@ -399,7 +399,7 @@ class LastMileCommand(unittest.TestCase):
             patch.object(command.access, "read_eval_password", return_value=PASSWORD),
             patch.object(command.access, "make_client_factory", return_value=frontend.factory),
             patch.object(command.door, "probe", return_value=command.door.ProbeResult(True, "ready", None)),
-            patch.object(command, "_prepare_research", return_value=FAKE_HASH),
+            patch.object(command, "_prepare_research", return_value=(FAKE_HASH, {})),
             patch.object(command, "_compare_reference") as comparison,
         ):
             outcome = _invoke(argv, **_run_kwargs(host, checkout=checkout))
@@ -413,6 +413,7 @@ class LastMileCommand(unittest.TestCase):
         self.assertIn(
             f"source sets differed: {results[1].case_id} (shared 2, door-only 0, stored-only 0, reordered 1)", stdout,
         )
+        self.assertEqual(results[1].metrics["treatment_panels"], 1)
         self.assertIn("record: ok — skipped", stdout)
         self.assertEqual(len(frontend.deleted_chats), len(results))
         self.assertFalse(any(argv[0] == "git" or sql == "SELECT 1;\n" for argv, sql in host.calls))

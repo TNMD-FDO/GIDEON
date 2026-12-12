@@ -10,12 +10,13 @@ created chat id, and the stored history holds the answer as the service
 released it (on a trip, the released prefix and the refusal). Deletion reports
 a boolean, omitting the background-task key avoids follow-up work, and
 the session token is not limited to an allowlist of endpoints.
-Its three callers are ``gideon.evaluation.turns.run.ApiTurnDriver``, ``engine verify``'s
-frontend case, and ``tests/contract/search_sentinel.py``. Each identifies its
-own turn's chat through ``find_turn_chat`` — the one chat, among those new
-since the turn, whose stored ``history.messages`` holds both minted ids — and
-deletes that chat alone, so two sessions signed in as the one eval identity at
-once neither read nor delete each other's records.
+Its four callers are ``gideon.evaluation.turns.run.ApiTurnDriver``, ``engine verify``'s
+frontend case, ``tests/contract/search_sentinel.py``, and the new-chat case in
+``tests/contract/owui_legal_pipe.py``. Each identifies its own turn's chat
+through ``find_turn_chat`` — the one chat, among those new since the turn,
+whose stored ``history.messages`` holds both minted ids — and deletes that
+chat alone, so two sessions signed in as the one eval identity at once
+neither read nor delete each other's records.
 """
 
 from collections.abc import Callable, Mapping

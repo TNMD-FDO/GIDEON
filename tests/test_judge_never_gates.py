@@ -18,7 +18,12 @@ import test_evaluation_cross_judge_command as cross_judge_cli_fixture
 import test_golddrop_slice
 from test_engine_verify import completed
 from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
-from test_evaluation_run import EvalHost, _invoke_engine_command, fixture_judge_retry
+from test_evaluation_run import (
+    EvalHost,
+    _invoke_engine_command,
+    _nightly_start,
+    fixture_judge_retry,
+)
 from test_guardrails_slice import _DECLINE, SAMPLE_IDS, JudgingDoorHost, _fixture_turns
 from test_judge import (
     PREMISE_CORRECTION_PROMPT,
@@ -73,7 +78,7 @@ from gideon.evaluation.evalset import (
     select_cases,
 )
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE
-from gideon.evaluation.results import CaseResult, RunContext, SliceResult
+from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.evaluation.slices import (
     BUILD_GATES_PARTS,
     SLICE_RUNNERS,
@@ -127,6 +132,17 @@ GATE_FUNCTIONS: tuple[tuple[ModuleType, str, frozenset[str]], ...] = (
 """Every function that prints a gate row, and every helper a gate reads through,
 with the attributes it may read. A ticket whose gate reads something new adds
 its function and its names here."""
+BESIDE_FUNCTIONS: tuple[tuple[ModuleType, str, frozenset[str]], ...] = (
+    (command, "_beside_lines", frozenset({
+        "overrides", "decision", "host", "rendered_dir", "result", "requested_repeats", "completed_repeats",
+        "describe", "run_id", "read_run_metrics", "append", "pair", "lines",
+    })),
+    (command, "_read_comparand", frozenset({"ComparandRun", "read_run_metrics", "slice", "eval_set_version", "version"})),
+    (command, "_paired_decision", frozenset({
+        "decision", "per_case_values", "case_id", "repeat", "metrics", "results", "keys", "cases_by_id",
+        "paired_decision", "run_id", "set_digest", "digest", "ComparandRun", "PairedDecision",
+    })),
+)
 FORBIDDEN_METRIC_NAMES: frozenset[str] = frozenset(
     {"judge", "score", "band", "failure_mode"}
 )
@@ -349,6 +365,43 @@ def _metric_offenders(value: object) -> tuple[str, ...]:
 
 class Invariance(unittest.TestCase):
     """Judge-derived figures do not decide evaluation verdicts."""
+
+    def test_weekly_beside_and_exit_are_invariant_to_judge_and_support_fields(self) -> None:
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        case_id = select_cases(loaded, RETRIEVAL).counted[0]
+        metrics: Mapping[str, JSONValue] = {"held_gold_passages": 1, "met_in_evidence": 1, "end": "complete"}
+        run_id = "22222222-3333-4444-8555-666666666666"
+        shipped = command.record.ComparandRun(
+            run_id, RETRIEVAL, loaded.version, loaded.digest, 1, command.WEEKLY_KIND, False,
+            generation_id=None, overrides={}, stack=PRODUCTION_STACK, results=((case_id, 1, metrics),),
+        )
+        comparison = reference.Comparison("absent", None, (), (), (), (), False)
+        reports = []
+        for score, support in ((0, "unsupported"), (3, "supported")):
+            row = CaseResult(case_id, 1, "pass", metrics, judge={"score": score}, support={"support": support})
+            result = SliceResult(True, "Fictitious retrieval results\n", (row,))
+            with (
+                self.subTest(score=score, support=support),
+                patch.object(command, "_compare_reference", return_value=(comparison, "", False)),
+                patch.object(command, "has_reranker", return_value=True),
+                patch.object(command.record, "read_run_metrics", return_value=(shipped, None)),
+                patch.object(command.record, "read_run_support") as support_reader,
+                patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+            ):
+                code, stdout, stderr, _ = _invoke_engine_command(
+                    EvalHost(), slice_name=RETRIEVAL, stack_name=PRODUCTION_STACK, kind=command.WEEKLY_KIND,
+                    clock=lambda: _nightly_start().replace(hour=12), on_run=Mock(return_value=result),
+                )
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            support_reader.assert_not_called()
+            written = [call.args[2] for call in writer.call_args_list]
+            self.assertEqual([(run.verdict, run.decision) for run in written], [("pass", None)] * 3)
+            lines = [line for line in stdout.splitlines() if line.startswith("beside:")]
+            self.assertEqual(len(lines), 2, stdout)
+            self.assertTrue(all(line.startswith(f"beside: ok — in-evidence vs {run_id}:") for line in lines), lines)
+            reports.append(lines)
+        self.assertEqual(*reports)
 
     def test_support_verdicts_move_only_the_support_documents_and_reports(self) -> None:
         cases = tuple({**_synthesis_case(index), "cluster_id": f"fictitious-cluster-{index}"} for index in (1, 2))
@@ -745,10 +798,10 @@ class MetricNames(unittest.TestCase):
 
 
 class GateAST(unittest.TestCase):
-    """Each gate function reads only the attributes registered for it."""
+    """Gates and the weekly comparison read only their registered attributes."""
 
-    def test_gate_functions_have_no_other_attribute_reads(self) -> None:
-        for module, function_name, allowed in GATE_FUNCTIONS:
+    def test_gate_and_beside_functions_have_no_other_attribute_reads(self) -> None:
+        for module, function_name, allowed in GATE_FUNCTIONS + BESIDE_FUNCTIONS:
             with self.subTest(module=module.__name__, function=function_name):
                 source_path = Path(cast(str, module.__file__))
                 tree = ast.parse(source_path.read_text(encoding="utf-8"))

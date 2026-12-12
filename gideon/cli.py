@@ -33,7 +33,7 @@ from gideon.host.secrets import RotationClass, rotatable_names_by_class
 
 # The eval run's named baselines, held equal to the evaluation registry by the CLI
 # surface test, so the parser stays free of evaluation imports.
-BASELINE_CHOICES: Final = ("off", "plan-off", "plan-on")
+BASELINE_CHOICES: Final = ("off", "plan-off", "plan-on", "rerank-off", "floor-0")
 
 _LANDING: Final = {
     "host gpu": "the escape hatch, pulled only on eval evidence of reranker latency during bulk embedding",
@@ -492,15 +492,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     eval_run.add_argument(
         "--kind",
-        choices=("manual", "smoke", "nightly"),
+        choices=("manual", "smoke", "nightly", "candidate", "weekly-off"),
         default="manual",
-        help="the word the run's record carries for its purpose; nightly also waits for a held engine and stops at 06:00",
+        help=(
+            "the word the run's record carries for its purpose. Nightly waits for a held engine and stops at 06:00. "
+            "Candidate records a full release candidate run on the CI sibling and runs its own list. "
+            "Weekly-off runs its own list on the weekend and records the shipped configuration and each Off arm. "
+            "Only the shipped configuration gates the run."
+        ),
     )
     eval_run.add_argument(
         "--slice",
         action="append",
         metavar="NAME",
-        help="frozen slice to run; repeat with --kind nightly for the night's suites in order",
+        help=(
+            "frozen slice to run. Repeat with --kind nightly for the night's suites in order. "
+            "For a kind with its own list, the names narrow that list."
+        ),
     )
     eval_run.add_argument(
         "--width",
@@ -523,7 +531,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=BASELINE_CHOICES,
         help=(
             "off runs with every model-driven stage off. plan-off runs with only the query plan off. "
-            "plan-on runs with the query plan on."
+            "plan-on runs with the query plan on. With rerank-off, both rerank stages are off and the floor is zero. "
+            "With floor-0, only the abstention floor is set to zero."
         ),
     )
     eval_run.add_argument(
@@ -564,7 +573,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help=(
             "keep a research-qa-synthesis run's graded answers in a new root-only file "
-            "at this absolute path, outside backup roots and every checkout"
+            "at this absolute path, outside backup roots and every checkout. "
+            "Use a single synthesis slice with --kind manual or --kind candidate --stack ci."
         ),
     )
     eval_run.set_defaults(handler=_run_eval, command_path="eval run")
@@ -581,21 +591,28 @@ def build_parser() -> argparse.ArgumentParser:
     eval_pair = eval_sub.add_parser(
         "pair",
         help=(
-            "pair two recorded judgments runs and report paired verdicts, "
-            "unjudged top-ten passages, and lost gold without writing, "
-            "with an optional verdict combining model and attorney grades"
+            "compare two recorded judgments runs on retrieval metrics or pair two arms of recorded research-qa-synthesis runs "
+            "on the judge's grades. Writes nothing and gives no pass or fail."
         ),
         description=(
             "Pair two recorded judgments runs and report each metric's paired verdict beside each arm's "
-            "unjudged top-ten passages and lost gold. This command writes nothing. "
-            "Use --assessed to include a second verdict that combines model grades with the attorneys' grades."
+            "unjudged top-ten passages and lost gold. Use --assessed with judgments to include a second "
+            "verdict that combines model grades with the attorneys' grades. "
+            "The command also pairs two arms of recorded research-qa-synthesis runs on the judge's grades. "
+            "It writes nothing and gives no pass or fail."
         ),
     )
-    eval_pair.add_argument("--run", required=True, metavar="<run id>", help="tested judgments run id")
-    eval_pair.add_argument("--against", required=True, metavar="<run id>", help="comparand judgments run id")
+    eval_pair.add_argument(
+        "--run", action="append", required=True, metavar="<run id>",
+        help="tested run id. Repeat for a synthesis arm.",
+    )
+    eval_pair.add_argument(
+        "--against", action="append", required=True, metavar="<run id>",
+        help="comparand run id. Repeat for a synthesis arm.",
+    )
     eval_pair.add_argument(
         "--assessed", metavar="<file>",
-        help="model assessor's grades file, used with the attorneys' grades for a second verdict",
+        help="judgments only. Combine a model assessor's grades file with the attorneys' grades for a second verdict.",
     )
     eval_pair.set_defaults(handler=_run_pair, command_path="eval pair")
     eval_cross_judge = eval_sub.add_parser(

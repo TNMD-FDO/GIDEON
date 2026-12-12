@@ -373,7 +373,7 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("--slice NAME", command.getvalue())
         self.assertIn("--stack {production,ci}", command.getvalue())
-        self.assertIn("--kind {manual,smoke,nightly}", command.getvalue())
+        self.assertIn("--kind {manual,smoke,nightly,candidate,weekly-off}", command.getvalue())
         self.assertIn("--set DIR", command.getvalue())
         self.assertIn("--ranked FILE", command.getvalue())
         choices = "{" + ",".join(BASELINES) + "}"
@@ -387,10 +387,19 @@ class Help(unittest.TestCase):
         )
         self.assertIn("the word the run's record carries for its purpose", command.getvalue())
         run_help = collapsed(command.getvalue())
+        self.assertIn("Candidate records a full release candidate run on the CI sibling and runs its own list.", run_help)
+        self.assertIn(
+            "Weekly-off runs its own list on the weekend and records the shipped configuration and each Off arm. "
+            "Only the shipped configuration gates the run.",
+            run_help,
+        )
+        self.assertIn("For a kind with its own list, the names narrow that list.", run_help)
         self.assertIn("--ranked FILE ranked-list JSONL file to score in place of calling /turn", run_help)
         self.assertIn(
             f"--baseline {choices} off runs with every model-driven stage off. "
-            "plan-off runs with only the query plan off. plan-on runs with the query plan on.",
+            "plan-off runs with only the query plan off. plan-on runs with the query plan on. "
+            "With rerank-off, both rerank stages are off and the floor is zero. "
+            "With floor-0, only the abstention floor is set to zero.",
             run_help,
         )
         self.assertIn(
@@ -411,10 +420,11 @@ class Help(unittest.TestCase):
         )
         self.assertIn(
             "--keep FILE keep a research-qa-synthesis run's graded answers in a new root-only file "
-            "at this absolute path, outside backup roots and every checkout",
+            "at this absolute path, outside backup roots and every checkout. "
+            "Use a single synthesis slice with --kind manual or --kind candidate --stack ci.",
             run_help,
         )
-        self.assertIn("nightly also waits for a held engine and stops at 06:00", run_help)
+        self.assertIn("Nightly waits for a held engine and stops at 06:00.", run_help)
         self.assertIn(
             "--decision a decision run: five repeats paired against --against's recorded run",
             run_help,
@@ -439,12 +449,8 @@ class Help(unittest.TestCase):
             main(["eval", "--help"])
         self.assertEqual(ctx.exception.code, 0)
         entries = help_entries(group.getvalue())
-        self.assertEqual(
-            entries["pair"],
-            "pair two recorded judgments runs and report paired verdicts, "
-            "unjudged top-ten passages, and lost gold without writing, "
-            "with an optional verdict combining model and attorney grades",
-        )
+        self.assertIn("compare two recorded judgments runs on retrieval metrics", entries["pair"])
+        self.assertIn("Writes nothing and gives no pass or fail.", entries["pair"])
         self.assertEqual(list(entries).index("pair"), list(entries).index("reference") + 1)
 
         out = io.StringIO()
@@ -454,9 +460,12 @@ class Help(unittest.TestCase):
         help_text = collapsed(out.getvalue())
         for phrase in (
             "--run <run id>", "--against <run id>", "--assessed <file>", "paired verdict",
-            "unjudged top-ten passages and lost gold", "writes nothing",
+            "unjudged top-ten passages and lost gold", "writes nothing", "gives no pass or fail",
         ):
             self.assertIn(phrase, help_text)
+        for text in (entries["pair"], help_text):
+            self.assertRegex(text, r"two arms of recorded research-\s?qa-\s?synthesis runs on the judge's grades")
+        self.assertNotRegex(entries["pair"] + help_text, r"(?i)\b(?:ADR[- ]?\d+|spec(?: section)? \d+)|§")
 
     def test_eval_cross_judge_help_lists_the_form_after_pair(self) -> None:
         group = io.StringIO()
@@ -655,12 +664,17 @@ class EvalPairCommands(unittest.TestCase):
     def test_pair_dispatches_through_the_guard(self) -> None:
         tested_id = "11111111-2222-4333-8444-555555555555"
         comparand_id = "22222222-3333-4444-8555-666666666666"
-        argv = ["eval", "pair", "--run", tested_id, "--against", comparand_id]
+        tested_second = "33333333-4444-4555-8666-777777777777"
+        comparand_second = "44444444-5555-4666-8777-888888888888"
+        argv = ["eval", "pair", "--run", tested_id, "--against", comparand_id,
+                "--run", tested_second, "--against", comparand_second]
         with patch("gideon.evaluation.pair_command.run_pair", return_value=0) as run:
             self.assertEqual(main(argv), 0)
             run.assert_called_once()
             args = run.call_args.args[0]
-            self.assertEqual((args.command_path, args.run, args.against), ("eval pair", tested_id, comparand_id))
+            self.assertEqual((args.command_path, args.run, args.against), (
+                "eval pair", [tested_id, tested_second], [comparand_id, comparand_second],
+            ))
 
         error = io.StringIO()
         with (

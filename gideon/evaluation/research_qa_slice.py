@@ -1,4 +1,4 @@
-"""The ``research-qa@9`` definition over a Research turn.
+"""The ``research-qa@10`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -117,12 +117,14 @@ from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@9"
+DEFINITION_ID: Final[str] = "research-qa@10"
 RUN_KEY: Final[str] = "research-qa"
 # The unanswerable templates whose support level is reported by id and never gated.
 REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
 # exempt: derived from one answer, its length retry, and one repair.
 FULL_TURN_ENGINE_CALLS: Final[int] = 3
+# exempt: derived from a full turn plus one plan request.
+PLANNED_FULL_TURN_ENGINE_CALLS: Final[int] = FULL_TURN_ENGINE_CALLS + 1
 # exempt: the depth named by recall@10 is a constant of the definition.
 RECALL_DEPTH_10: Final[int] = 10
 PROBLEMS: Final[frozenset[str]] = frozenset({
@@ -131,8 +133,8 @@ PROBLEMS: Final[frozenset[str]] = frozenset({
     "case-outside-category", "no-cases",
 })
 
-_UNGRADED_ENDS: Final[tuple[EndWord, ...]] = ("truncated", "tripped", "abstained", "unverified")
-_UNGRADED_REASONS: Final[tuple[str, ...]] = (*_UNGRADED_ENDS, "problem", "no-reference")
+UNGRADED_ENDS: Final[tuple[EndWord, ...]] = ("truncated", "tripped", "abstained", "unverified")
+_UNGRADED_REASONS: Final[tuple[str, ...]] = (*UNGRADED_ENDS, "problem", "no-reference")
 
 
 def _in_evidence(metrics: Mapping[str, JSONValue]) -> float | None:
@@ -150,7 +152,7 @@ def _complete_in_evidence(metrics: Mapping[str, JSONValue]) -> float | None:
     end = metrics.get("end")
     if share is None or end == "complete":
         return share
-    return 0.0 if end in _UNGRADED_ENDS else None
+    return 0.0 if end in UNGRADED_ENDS else None
 
 
 IN_EVIDENCE: Final[DecisionMetric] = DecisionMetric(
@@ -446,6 +448,7 @@ def _treatment(
     reading = report_readings.treatment(
         turn.text_facts, turn.report_facts, measurement.displayed_chunks,
         _cited_cluster(case), cast(report_readings.TreatmentState, expected["state"]), listed=measurement.listed,
+        abstained=turn.end == "abstained",
     )
     return reading.passed, {_TREATMENT: {**reading.metrics, "codes": list(reading.codes)}}
 
@@ -926,7 +929,7 @@ def _grading_lines(
         if grading is None:
             if turn.problem is not None:
                 reason = "problem"
-            elif turn.end in _UNGRADED_ENDS:
+            elif turn.end in UNGRADED_ENDS:
                 reason = cast(str, turn.end)
             else:
                 reason = "no-reference"
@@ -1176,11 +1179,16 @@ def turn_calls(eval_set: LoadedSet, slice_name: str) -> int:
     Each turn can request an answer, retry once with thinking off if that
     answer was empty at the length limit, and make one repair call. A turn
     ending at support level ``none`` makes fewer calls, never more. A turn
-    under the query plan makes one more, its plan request, which this bound
-    leaves out: every slice registered with it runs with the plan off.
+    with the query plan on uses ``planned_turn_calls`` to count the plan request.
     """
 
     return len(select_cases(eval_set, slice_name).counted) * FULL_TURN_ENGINE_CALLS
+
+
+def planned_turn_calls(eval_set: LoadedSet, slice_name: str) -> int:
+    """Return the engine-call ceiling for counted full turns including one plan request each."""
+
+    return len(select_cases(eval_set, slice_name).counted) * PLANNED_FULL_TURN_ENGINE_CALLS
 
 
 def runner_for(category: tuple[str, str]) -> Callable[[LoadedSet, str, RunContext], SliceResult]:

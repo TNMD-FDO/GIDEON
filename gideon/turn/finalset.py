@@ -1,4 +1,7 @@
-"""Select and order a research turn's evidence and determine its support exemption."""
+"""Select and order a research turn's evidence and determine its support exemption.
+
+Surviving protected pins with pin seats lead in message order.
+"""
 
 from __future__ import annotations
 
@@ -143,7 +146,11 @@ def choose(
     held_chunk_ids: Mapping[int, Set[str]], found_chunk_ids: Mapping[int, Set[str]], *,
     stage_scored: bool, route: PlanIntent | None = None,
 ) -> FinalSet:
-    """Select from read passages, with held and found chunk ids grouped by object."""
+    """Select from read passages, with held and found chunk ids grouped by object.
+
+    After budget eviction in the mode's order, surviving protected pins that hold
+    a pin seat lead once each in message order. The other hits keep their relative order.
+    """
 
     candidates = sorted(
         (entry for entry in entries if entry.chunk_id in passages), key=lambda entry: (entry.pool_rank, entry.chunk_id),
@@ -164,6 +171,10 @@ def choose(
     pin_seats, protected = _deal_pins(
         candidates, held_chunk_ids, found_chunk_ids, config["final_reserved_exact_object"], stage_scored=stage_scored,
     )
+    protected_order: dict[str, int] = {}
+    for chunk_id in protected.values():
+        if chunk_id in pin_seats:
+            protected_order.setdefault(chunk_id, len(protected_order))
 
     cap = config["per_document_cap"]
     exempt_documents: set[str] = set()
@@ -250,10 +261,9 @@ def choose(
     tokens = sum(passages[entry.chunk_id].token_count for entry in ordered)
     dropped: set[str] = set()
     if tokens > budget:
-        protected_ids = pin_seats.intersection(protected.values())
         # The stable partition keeps each group's bottom-to-top order.
         bottom_up = list(reversed(ordered))
-        bottom_up.sort(key=lambda entry: entry.chunk_id in protected_ids)
+        bottom_up.sort(key=lambda entry: entry.chunk_id in protected_order)
         for entry in bottom_up:
             dropped.add(entry.chunk_id)
             tokens -= passages[entry.chunk_id].token_count
@@ -262,7 +272,8 @@ def choose(
 
     surviving_ids = selected - dropped
     surviving_pins = pin_seats - dropped
-    survivors = (entry for entry in ordered if entry.chunk_id in surviving_ids)
+    survivors = [entry for entry in ordered if entry.chunk_id in surviving_ids]
+    survivors.sort(key=lambda entry: protected_order.get(entry.chunk_id, len(protected_order)))
     hits: list[FinalHit] = []
     for number, entry in enumerate(survivors, start=1):
         passage = passages[entry.chunk_id]

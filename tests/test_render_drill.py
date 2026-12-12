@@ -56,7 +56,10 @@ from gideon.host.render.relay import (
 from gideon.host.render.services.api import ApiService
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService
-from gideon.host.render.services.postgres import PostgresService
+from gideon.host.render.services.postgres import (
+    POSTGRES_SERVER_SETTINGS,
+    PostgresService,
+)
 from gideon.host.render.services.qdrant import QdrantService
 from gideon.host.render.yamlout import dump
 
@@ -93,6 +96,13 @@ class Compose(unittest.TestCase):
                 assert target is not None
                 document = drill_compose_document(rendered_inputs)
                 services = cast(Mapping[str, Mapping[str, object]], document["services"])
+                command = cast(list[str], services[PostgresService.name]["command"])
+                self.assertEqual(command[0], "postgres")
+                self.assertEqual(command[1::2], ["-c"] * len(POSTGRES_SERVER_SETTINGS))
+                self.assertEqual(
+                    command[2::2],
+                    [f"{name}={value}" for name, value in POSTGRES_SERVER_SETTINGS.items()],
+                )
                 cases = (
                     (QdrantService(), QDRANT_STORAGE_MOUNT, QDRANT_SNAPSHOTS_MOUNT),
                     (OpensearchService(), OPENSEARCH_DATA_MOUNT, OPENSEARCH_SNAPSHOTS_MOUNT),

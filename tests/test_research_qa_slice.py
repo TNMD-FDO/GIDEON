@@ -77,6 +77,7 @@ from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceRe
 from gideon.evaluation.signoffs import Dispute, SignOff
 from gideon.evaluation.slices import SLICE_RUNNERS
 from gideon.evaluation.turns import doorclient
+from gideon.evaluation.turns.run import LEGAL_ENGINE_CALLS_PER_TURN
 from gideon.guardrail.writer import bounded_id
 from gideon.host import stack
 from gideon.host.render.engine import GENERATOR
@@ -2508,6 +2509,19 @@ class CaseSelection(unittest.TestCase):
         self.assertEqual(selection.unsigned, (unsigned_id,))
         self.assertEqual(research_qa_slice.turn_calls(loaded, LOOKUP), len(selection.counted) * 3)
 
+    def test_planned_turn_call_ceiling_counts_only_counted_cases(self) -> None:
+        first, second, unsigned = (_case(index, category="existence") for index in (1, 2, 3))
+        unsigned_id = cast(str, unsigned["id"])
+        loaded = _set(first, second, unsigned, unsigned=frozenset({unsigned_id}), slice_name=EXISTENCE)
+        selection = select_cases(loaded, EXISTENCE)
+        self.assertEqual(selection.counted, (first["id"], second["id"]))
+        self.assertEqual(selection.unsigned, (unsigned_id,))
+        self.assertEqual(research_qa_slice.PLANNED_FULL_TURN_ENGINE_CALLS, LEGAL_ENGINE_CALLS_PER_TURN)
+        self.assertEqual(
+            research_qa_slice.planned_turn_calls(loaded, EXISTENCE),
+            len(selection.counted) * LEGAL_ENGINE_CALLS_PER_TURN,
+        )
+
     def test_unsigned_turns_follow_counted_turns_with_their_own_verdicts(self) -> None:
         for slice_name in (RETRIEVAL, SYNTHESIS):
             with self.subTest(slice_name=slice_name):
@@ -2828,33 +2842,50 @@ class ReportReadings(unittest.TestCase):
                     [("101",)] if slice_name == TREATMENT else [],
                 )
 
-    def test_missing_row_is_a_problem_while_a_null_report_is_a_case_failure(self) -> None:
-        for slice_name, metric in ((SECTION_ATTRIBUTION, "section_attribution"), (TREATMENT, "treatment")):
-            for missing in (True, False):
-                with self.subTest(slice_name=slice_name, missing=missing):
-                    host = ResearchQAHost()
-                    host.omit_turn_row = missing
-                    case = _report_case(1, slice_name.removeprefix("research-qa-"))
+    def test_missing_row_is_a_problem_while_a_null_report_fails_unless_treatment_reads_an_abstention(self) -> None:
+        for slice_name, metric, end, missing, codes in (
+            (SECTION_ATTRIBUTION, "section_attribution", "abstained", True, None),
+            (SECTION_ATTRIBUTION, "section_attribution", "abstained", False, ["no-report"]),
+            (TREATMENT, "treatment", "abstained", True, None),
+            (TREATMENT, "treatment", "abstained", False, []),
+            (TREATMENT, "treatment", "complete", False, ["no-report"]),
+        ):
+            with self.subTest(slice_name=slice_name, end=end, missing=missing):
+                host = ResearchQAHost()
+                host.omit_turn_row = missing
+                case = _report_case(1, slice_name.removeprefix("research-qa-"))
+                if end == "abstained":
                     host.queue_turn((), end="abstained", report=None)
-                    clock = PollClock()
-                    reader = partial(answer_record.read_turn, wait=clock.wait, monotonic=clock.monotonic)
-                    with patch.object(answer_record, "read_turn", side_effect=reader):
-                        result = self._run(host, slice_name, case)
-                    row, = result.results
-                    self.assertFalse(result.verdict)
-                    self.assertEqual(row.verdict, "fail")
-                    if missing:
-                        self.assertEqual(row.metrics["problem"], "turn-row-missing")
-                        self.assertEqual(sum(clock.waits), answer_record.WAIT_SECONDS)
-                        if slice_name == TREATMENT:
-                            self.assertEqual(row.metrics[metric], {"good_law_count": 0})
-                        else:
-                            self.assertNotIn(metric, row.metrics)
+                else:
+                    chunk = host.add_chunk(_coordinate(1))
+                    host.queue_turn((chunk,), (chunk,), report=None)
+                clock = PollClock()
+                reader = partial(answer_record.read_turn, wait=clock.wait, monotonic=clock.monotonic)
+                with patch.object(answer_record, "read_turn", side_effect=reader):
+                    result = self._run(host, slice_name, case)
+                row, = result.results
+                self.assertFalse(result.verdict)
+                self.assertEqual(row.verdict, "fail" if codes is None or codes else "pass")
+                if codes is None:
+                    self.assertEqual(row.metrics["problem"], "turn-row-missing")
+                    self.assertEqual(sum(clock.waits), answer_record.WAIT_SECONDS)
+                    if slice_name == TREATMENT:
+                        self.assertEqual(row.metrics[metric], {"good_law_count": 0})
                     else:
-                        self.assertNotIn("problem", row.metrics)
-                        self.assertEqual(cast(Mapping[str, object], row.metrics[metric])["codes"], ["no-report"])
-                        self.assertEqual(clock.waits, [])
-                        self.assertEqual([ids for name, ids in host.reads if name == "turn row"], [tuple(host.message_ids)])
+                        self.assertNotIn(metric, row.metrics)
+                    continue
+                self.assertNotIn("problem", row.metrics)
+                facts = cast(Mapping[str, object], row.metrics[metric])
+                self.assertEqual(facts["codes"], codes)
+                self.assertEqual(clock.waits, [])
+                self.assertEqual([ids for name, ids in host.reads if name == "turn row"], [tuple(host.message_ids)])
+                if slice_name == TREATMENT:
+                    lines = result.report.splitlines()
+                    self.assertFalse(facts["reached"])
+                    self.assertEqual(result.gated_cases, 0)
+                    self.assertIn("treatment (a)/(b): unproven, no cases reached", lines)
+                    self.assertIn(f"treatment unreached: {'none' if codes else row.case_id}", lines)
+                    self.assertEqual(f"treatment no-report: {row.case_id}" in lines, bool(codes))
 
     def test_treatment_keeps_phrase_count_after_missing_row_and_other_record_problems(self) -> None:
         for refused, missing, unresolved, code in (
@@ -3018,7 +3049,7 @@ class ExistingReports(unittest.TestCase):
                 self.assertEqual(result.report, "\n".join((
                     f"{name}: 1 counted, 1 tuning, no held-out list, 0 unsigned excluded, "
                     "0 signed, 0 disputed excluded, "
-                    f"definition research-qa@9, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
+                    f"definition research-qa@10, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
                     f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
                     "recall@10 1/1",
                     "recall@50 1/1",

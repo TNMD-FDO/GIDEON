@@ -78,6 +78,9 @@ class TurnResearch(unittest.TestCase):
                 self.assertIsNone(check_research_config({**RESEARCH_CONFIG, "thinking_budget": value}))
         self.assertEqual(check_research_config({**RESEARCH_CONFIG, "thinking_budget": 0}), "thinking_budget")
 
+    def test_answer_thinking_ships_off(self) -> None:
+        self.assertEqual(RESEARCH_CONFIG[THINKING_BUDGET], "off")
+
     def test_repair_thinking_ships_off_and_admits_only_thinking_budgets(self) -> None:
         self.assertEqual(RESEARCH_CONFIG[REPAIR_THINKING], "off")
         max_tokens = RESEARCH_CONFIG["max_tokens"]
@@ -89,11 +92,10 @@ class TurnResearch(unittest.TestCase):
             with self.subTest(value=invalid):
                 self.assertEqual(check_research_config({**RESEARCH_CONFIG, REPAIR_THINKING: invalid}), REPAIR_THINKING)
 
-    def test_thinking_arm_reads_the_override_or_falls_back_to_the_release_budget(self) -> None:
-        released = RESEARCH_CONFIG["thinking_budget"]
-        self.assertIs(type(released), int)
-        self.assertEqual(thinking_arm(None), released)
-        self.assertEqual(thinking_arm(1), 1)
+    def test_thinking_arm_reads_the_override_or_falls_back_to_the_release_setting(self) -> None:
+        self.assertEqual(thinking_arm(None), "off")
+        budget = 1
+        self.assertEqual(thinking_arm(budget), budget)
         self.assertEqual(thinking_arm("off"), "off")
 
     def test_analysis_repair_ships_off_and_admits_only_off_and_on(self) -> None:

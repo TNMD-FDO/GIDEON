@@ -18,7 +18,7 @@ RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "release_unit": "paragraph",  # E28 measures the unit released after verification.
     "repair_bound": 1,  # E31 measures the bounded repair attempt count.
     "max_tokens": 16_384,  # E30 measures space for reasoning and the answer in one stream.
-    THINKING_BUDGET: 2_600,  # E40 measures the Legal turn reasoning budget.
+    THINKING_BUDGET: "off",  # E40 measures the Legal answer's thinking; off is its safety exit, a budget an eval arm alone.
     REPAIR_THINKING: "off",  # E50 measures the repair call's thinking arm.
     ANALYSIS_REPAIR: "off",  # E57 measures holding analysis-rule breaks for repair.
     "evidence_order": "tier",  # E29 measures the order of evidence in the prompt.

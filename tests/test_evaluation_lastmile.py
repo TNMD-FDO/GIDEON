@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import json
 import re
 import sys
 import unittest
@@ -87,7 +88,8 @@ def stream(
                 payload={**hit, "doc_id": f"fictitious-opinion-{number}", "section_type": "majority"},
                 risk_state="negative" if number == 1 else None,
                 risk_parenthetical="(overruled by Fictitious Octopus)" if number == 1 else None,
-                bare_citation=CITATION,
+                bare_citation=CITATION if number == 1 else "",
+                badges=("unpublished", "persuasive") if number == 1 else ("unknown", "fictitious badge"),
                 treatment_panel={"heading": PANEL_HEADING, "paragraphs": ["Fictitious treatment text."]} if number == 1 else None,
             ))
         text = notice.NOTHING_SURVIVES_NOTICE if end == "unverified" else ""
@@ -135,11 +137,12 @@ def placed(entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     marker = re.compile(r" \[[1-9][0-9]*\]$")
     result = []
     for ordinal, entry in enumerate(entries, 1):
-        citation, separator, text = entry["document"][0].partition("\n\n")
+        citation_block, *documents = entry["document"]
+        label, citation, notes = citation_block.split("\n\n")
         result.append({
             **entry,
             "source": {**entry["source"], "name": marker.sub(f" [{ordinal}]", entry["source"]["name"])},
-            "document": [marker.sub(f" [{ordinal}]", citation) + separator + text, *entry["document"][1:]],
+            "document": ["\n\n".join((label, marker.sub(f" [{ordinal}]", citation), notes)), *documents],
         })
     return result
 
@@ -235,7 +238,7 @@ class LastMile(unittest.TestCase):
         content, sources = render_pipe(stream(
             support="thin", prose="A different fictitious paragraph.", pincite="Fictitious paper opinion at 37",
         ))
-        sources[0]["document"][1] = "A different fictitious treatment document."
+        sources[0]["document"][2] = "A different fictitious treatment document."
         independent = lastmile.compare(door, lastmile.read_stored(content, sources))
         self.assertIsNone(independent.difference)
         self.assertEqual((independent.door_removals, independent.stored_removals, independent.treatment_panels), (2, 0, 1))
@@ -271,7 +274,7 @@ class LastMile(unittest.TestCase):
         door = read_door(frames)
         content, sources = render_pipe(frames)
         first, second = sources
-        extra = {**first, "metadata": [{"source": "e" * 64}]}
+        extra = {**first, "metadata": [{"source": "e" * 64} for _ in first["document"]]}
         for planted, counts in (
             ([second, first], (2, 0, 0, True)),
             ([second], (1, 1, 0, False)),
@@ -285,17 +288,47 @@ class LastMile(unittest.TestCase):
                 self.assertEqual((row.shared, row.door_only, row.stored_only, row.reordered), counts)
         # A moved chip keeping its old marker is not the Pipe's own numbering.
         self.assert_difference(door, content, [second, first], "source", 1)
+        reordered = placed([second, first])
+        reordered[0]["document"][0] = second["document"][0]
+        self.assert_difference(door, content, reordered, "source", 2)
+
+    def test_citation_and_notes_line_breaks_and_bracketed_bare_citation_agree(self) -> None:
+        first, *remaining = stream("unverified")
+        passage = json.loads(first.splitlines()[1].removeprefix(b"data: "))
+        passage.update(
+            bare_citation="Fictitious Quay,\r\nfictitious folio [1]",
+            risk_parenthetical="(overruled by\u2028Fictitious Octopus)",
+            badges=[],
+        )
+        frames = (events.encode("passage", passage), *remaining)
+        door = read_door(frames)
+        content, sources = render_pipe(frames)
+        first_source, second_source = sources
+        reordered = placed([second_source, first_source])
+        # The final bracketed number belongs to this bare citation's text.
+        reordered[1]["document"][0] = first_source["document"][0]
+        self.assertIsNone(lastmile.compare(door, lastmile.read_stored(content, reordered)).difference)
 
     def test_shared_source_text_differences_name_the_door_passage_number(self) -> None:
         frames = stream()
         door = read_door(frames)
         content, sources = render_pipe(frames)
         first, second = sources
-        wrong_cite = {**second, "document": ["Fictitious wrong citation [2]\n\n" + CHIP_DOCUMENT]}
+        citation_block, passage_block = second["document"]
+        citation_label, citation, notes = citation_block.split("\n\n")
+        wrong_cite = {**second, "document": [f"{citation_label}\n\nFictitious wrong citation [2]\n\n{notes}", passage_block]}
+        wrong_notes = {**second, "document": [f"{citation_label}\n\n{citation}\n\n*Fictitious wrong notes*", passage_block]}
+        passage_label, _, _ = passage_block.partition("\n\n")
+        wrong_passage = {**second, "document": [citation_block, f"{passage_label}\n\nFictitious wrong passage."]}
+        flagged_citation, *other_blocks = first["document"]
+        missing_treatment = {**first, "document": [flagged_citation.partition(". Treatment signal ")[0] + "*", *other_blocks]}
         wrong_name = {**second, "source": {"name": "Wrong fictitious name [2]"}}
         wrong_first = {**first, "source": {"name": "Wrong fictitious name [1]"}}
         for planted, number in (
             ([wrong_cite, first], 2),
+            ([wrong_notes, first], 2),
+            ([wrong_passage, first], 2),
+            ([second, missing_treatment], 1),
             ([wrong_name, first], 2),
             ([wrong_name, wrong_first], 1),
         ):
@@ -308,9 +341,9 @@ class LastMile(unittest.TestCase):
         content, sources = render_pipe(frames)
         first, second = sources
         wrong_first = {**first, "source": second["source"]}
-        malformed = {**second, "metadata": [{}]}
+        malformed = {**second, "metadata": [{}, second["metadata"][1]]}
         unrelated = [
-            {**source, "metadata": [{"source": str(ordinal) * 64}]}
+            {**source, "metadata": [{"source": str(ordinal) * 64} for _ in source["document"]]}
             for ordinal, source in enumerate(sources, 1)
         ]
         for planted, ordinal in (
@@ -325,16 +358,15 @@ class LastMile(unittest.TestCase):
         self.assertEqual((row.shared, row.door_only, row.stored_only, row.reordered), (0, 2, 2, False))
         self.assert_difference(door, content, [], "source", 1)
 
-        # A stored-only entry is still a chip: a name, a citation and passage text, a digest's chunk id.
-        stored_only = {**first, "metadata": [{"source": "e" * 64}]}
-        citation = first["document"][0].partition("\n\n")[0]
+        # A stored-only chip follows the same rules as a shared chip.
+        stored_only = {**first, "metadata": [{"source": "e" * 64} for _ in first["document"]]}
+        citation, passage, panel = first["document"]
         for broken in (
             {**stored_only, "source": {"name": ""}},
-            {**stored_only, "document": [""]},
-            {**stored_only, "document": [citation]},
-            {**stored_only, "document": [f"{citation}\n\n"]},
-            {**stored_only, "metadata": [{"source": "e" * 63}]},
-            {**stored_only, "metadata": [{"source": "E" * 64}]},
+            {**stored_only, "document": ["", passage, panel]},
+            {**stored_only, "document": [citation, passage, ""]},
+            {**stored_only, "metadata": [{"source": "e" * 63} for _ in first["document"]]},
+            {**stored_only, "metadata": [{"source": "E" * 64} for _ in first["document"]]},
         ):
             with self.subTest(broken=sorted(broken)):
                 self.assert_difference(door, content, [first, second, broken], "source", 3)
@@ -344,6 +376,44 @@ class LastMile(unittest.TestCase):
         chipless = replace(door, chips=())
         row = self.assert_difference(chipless, content, sources, "source", 1)
         self.assertEqual((row.shared, row.door_only, row.stored_only), (0, 0, 2))
+
+    def test_malformed_source_blocks_and_metadata_use_the_stored_ordinal(self) -> None:
+        frames = stream()
+        door = read_door(frames)
+        content, sources = render_pipe(frames)
+        second, first = placed(sources[::-1])
+        citation_block, passage_block, panel = first["document"]
+        citation_label, citation, notes = citation_block.split("\n\n")
+        passage_label, _, text = passage_block.partition("\n\n")
+        metadata = first["metadata"]
+        cases = (
+            ("one document", {"document": [citation_block], "metadata": metadata[:1]}),
+            ("four documents", {"document": [*first["document"], panel], "metadata": [*metadata, metadata[2]]}),
+            ("wrong citation label", {"document": [f"**Fictitious label**\n\n{citation}\n\n{notes}", passage_block, panel]}),
+            ("wrong passage label", {"document": [citation_block, f"**Fictitious label**\n\n{text}", panel]}),
+            ("labels alone", {"document": [citation_label, passage_label], "metadata": metadata[:2]}),
+            ("empty citation", {"document": [f"{citation_label}\n\n \n\n{notes}", passage_block, panel]}),
+            ("empty notes", {"document": [f"{citation_label}\n\n{citation}\n\n", passage_block, panel]}),
+            ("empty passage", {"document": [citation_block, f"{passage_label}\n\n", panel]}),
+            ("short metadata", {"metadata": metadata[:-1]}),
+            ("old shape", {"document": [f"{citation}\n\n{text}", panel], "metadata": metadata[1:]}),
+        )
+        for label, change in cases:
+            with self.subTest(case=label):
+                self.assert_difference(door, content, [second, {**first, **change}], "source", 2)
+        for index, bad in product((1, 2), ({"source": second["metadata"][0]["source"]}, {}, None)):
+            with self.subTest(metadata_index=index, metadata_entry=bad):
+                broken = metadata.copy()
+                broken[index] = bad
+                self.assert_difference(door, content, [second, {**first, "metadata": broken}], "source", 2)
+
+    def test_source_words_and_line_break_pattern_match_the_pipe(self) -> None:
+        for name in (
+            "_CITATION_LABEL", "_PASSAGE_LABEL", "_PUBLISHED", "_UNPUBLISHED", "_UNKNOWN_PUBLICATION",
+            "_PERSUASIVE_NOTE", "_SOURCE_TREATMENT_NOTE", "_LINE_BREAK",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(getattr(lastmile, name), getattr(PIPE, name))
 
     def test_the_chunk_id_form_is_the_staging_digest(self) -> None:
         # The definition fullmatches the eval set's one SHA-256 home, the staging digest's form.

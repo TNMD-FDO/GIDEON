@@ -26,6 +26,34 @@ POSTGRES_HEALTHCHECK: Mapping[str, object] = {
 # shared memory. The drill and the sibling inherit this through the block.
 POSTGRES_SHM_SIZE_BYTES: Final[int] = 1 << 30
 
+# E64's starting values, inside the 20 GB row (E9); reopened by the first four
+# weeks after go-live of the buffer hit ratio, peak backends against
+# max_connections, and the working set against the row. The drill starts with
+# them too: recovery stops on a max_connections below the backup's.
+POSTGRES_SERVER_SETTINGS: Final[Mapping[str, str]] = {
+    "shared_buffers": "6GB",
+    "effective_cache_size": "12GB",
+    "max_connections": "200",
+}
+
+
+def postgres_argv(*, archive: bool) -> list[str]:
+    """Return the server command with the release settings and optional archiving."""
+
+    argv = ["postgres"]
+    if archive:
+        argv.extend([
+            "-c",
+            "archive_mode=on",
+            "-c",
+            f"archive_command=pgbackrest --stanza={STANZA} archive-push %p",
+            "-c",
+            "archive_timeout=300",
+        ])
+    for name, value in POSTGRES_SERVER_SETTINGS.items():
+        argv.extend(("-c", f"{name}={value}"))
+    return argv
+
 
 class PostgresService(ServiceDefinition):
     """The postgres service in the Compose project."""
@@ -45,15 +73,7 @@ class PostgresService(ServiceDefinition):
                 "PGDATA": PGDATA,
                 "TZ": inputs.site.office.timezone,
             },
-            "command": [
-                "postgres",
-                "-c",
-                "archive_mode=on",
-                "-c",
-                f"archive_command=pgbackrest --stanza={STANZA} archive-push %p",
-                "-c",
-                "archive_timeout=300",
-            ],
+            "command": postgres_argv(archive=True),
             "volumes": [
                 "/data/fast/postgres:/var/lib/postgresql",
                 f"{REPOSITORY_PATH}:{REPOSITORY_PATH}",

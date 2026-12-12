@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from gideon.evaluation import window
+from gideon.host.render.systemd import NIGHTLY_CALENDAR
 
 ZONE = "Etc/UTC"
 
@@ -304,6 +305,53 @@ class NightlyWindow(unittest.TestCase):
             window.nightly_judgement(naive, "America/Chicago"),
             window.nightly_judgement(naive.replace(tzinfo=UTC), "America/Chicago"),
         )
+
+
+class WeeklyWindow(unittest.TestCase):
+    def test_nightly_start_hour_matches_the_timer(self) -> None:
+        timer_start = time.fromisoformat(NIGHTLY_CALENDAR.split()[-1])
+        self.assertEqual(time(window.NIGHTLY_START_HOUR), timer_start)
+
+    def test_weekend_openings_and_deadlines(self) -> None:
+        monday = _monday()
+        saturday = monday + timedelta(days=5)
+        sunday = saturday + timedelta(days=1)
+        next_saturday = saturday + timedelta(days=7)
+        start = time(window.QUIET_WINDOW_END_HOUR)
+        end = time(window.NIGHTLY_START_HOUR)
+        cases = (
+            (monday, time(12), False, saturday),
+            (saturday, time(start.hour - 1, 59), False, saturday),
+            (saturday, start, True, saturday),
+            (saturday, time(end.hour - 1, 59), True, next_saturday),
+            (saturday, end, False, next_saturday),
+            (sunday, start, True, next_saturday),
+            (sunday, end, False, next_saturday),
+        )
+        for day, local_time, inside, opens_on in cases:
+            clock = datetime.combine(day, local_time, tzinfo=ZoneInfo(ZONE))
+            with self.subTest(clock=clock):
+                judgement = window.weekly_judgement(clock, ZONE)
+                self.assertEqual(judgement.inside, inside)
+                self.assertEqual(judgement.next_opening, clock if inside else _morning(opens_on))
+                expected_end = datetime.combine(day, end, tzinfo=clock.tzinfo) if inside else window.window_judgement(clock, ZONE).end
+                self.assertEqual(judgement.end, expected_end)
+
+    def test_daylight_saving_weekend_uses_each_days_local_deadline(self) -> None:
+        zone = ZoneInfo("America/Chicago")
+        saturday = date(2026, 3, 7)
+        sunday = saturday + timedelta(days=1)
+        before_change = _morning(saturday, zone.key)
+        after_change = _morning(sunday, zone.key)
+        saturday_run = window.weekly_judgement(before_change.astimezone(UTC), zone.key)
+        sunday_run = window.weekly_judgement(after_change.astimezone(UTC), zone.key)
+        self.assertTrue(saturday_run.inside and sunday_run.inside)
+        self.assertEqual(saturday_run.next_opening, before_change)
+        self.assertEqual(sunday_run.next_opening, after_change)
+        end_time = time(window.NIGHTLY_START_HOUR)
+        self.assertEqual(saturday_run.end, datetime.combine(saturday, end_time, tzinfo=zone))
+        self.assertEqual(sunday_run.end, datetime.combine(sunday, end_time, tzinfo=zone))
+        self.assertNotEqual(saturday_run.end.utcoffset(), sunday_run.end.utcoffset())
 
 
 if __name__ == "__main__":

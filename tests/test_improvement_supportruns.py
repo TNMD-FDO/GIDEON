@@ -54,6 +54,7 @@ class SupportReader(unittest.TestCase):
         )
         sql = " ".join(raw_sql.split())
         for clause in (
+            "WHERE run.stack = 'production' AND NOT run.partial AND run.kind IN ('manual', 'nightly', 'weekly-off')",
             "CASE WHEN NOT (result.metrics ? 'problem') THEN result.run_id END AS result_run_id",
             "CASE WHEN NOT (result.metrics ? 'problem') "
             f"AND result.support->>'definition' = '{span_grounding.DEFINITION_ID}' "
@@ -175,6 +176,25 @@ class SupportReader(unittest.TestCase):
                 self.assertEqual(
                     self._read((*self.newest, "|".join(original))), self._read(self.newest),
                 )
+
+    def test_weekly_shipped_run_supplies_figures_and_arm_is_dropped(self) -> None:
+        shipped = self.newest[0].split("|")
+        shipped[0] = "00000000-0000-4000-8000-0000000001fd"
+        shipped[1] = "2099-01-22T09:00:00Z"
+        shipped[-2] = "2"
+        arm = shipped.copy()
+        arm[0] = "00000000-0000-4000-8000-0000000001fe"
+        arm[1] = "2099-01-23T09:00:00Z"
+        arm[5] = '{"research":{"baseline":"floor-0"}}'
+        arm[-2] = "3"
+        measured = ("|".join(shipped), *self.newest[1:])
+        graded = sum(int(line.split("|")[-3]) for line in measured)
+        unsupported = sum(int(line.split("|")[-2]) for line in measured)
+        self.assertNotEqual(unsupported, sum(int(line.split("|")[-2]) for line in self.newest))
+        self.assertEqual(
+            self._read((*self.newest, "|".join(shipped), "|".join(arm))),
+            {"unsupported_claim_share": (round(unsupported / graded, 4),)},
+        )
 
     def test_incomplete_versions_cannot_fill_each_others_slices(self) -> None:
         for missing in range(len(self.newest)):

@@ -54,6 +54,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import ANY, Mock, patch
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from test_evaluation_baselines import OVERRIDE_REFUSALS
@@ -71,6 +72,7 @@ from test_research_qa_slice import (
     EXISTENCE,
     LOOKUP,
     PASSAGE,
+    POISONED_PREMISE,
     QUESTION,
     REFERENCE,
     REPORTED_SLICES,
@@ -97,10 +99,12 @@ from gideon.evaluation import (
     judge,
     keeping,
     kept_answers,
+    lastmile_slice,
     pool_coordinates,
     reference,
     research_qa_slice,
     results,
+    runlists,
     sampling,
     signoffs,
     smoke_slice,
@@ -115,8 +119,12 @@ from gideon.evaluation.extraction_slice import run_extraction
 from gideon.evaluation.results import CaseResult, RunContext, SliceResult
 from gideon.evaluation.slices import (
     BUILD_GATES_PARTS,
+    CONFIG_HASH_KEY,
+    PARTS_KEY,
+    REQUIRED_OVERRIDES_KEY,
     SLICE_RUNNERS,
     SMOKE_PARTS,
+    TURN_OVERRIDES_KEY,
     WIDTH_KEY,
     CallSurface,
     is_plain_run,
@@ -1808,7 +1816,7 @@ class Command(unittest.TestCase):
 def _invoke_engine_command(
     host: EvalHost,
     *,
-    slice_name: str = "smoke",
+    slice_name: str | None = "smoke",
     second_slice_name: str | None = None,
     stack_name: str = "ci",
     kind: str = "smoke",
@@ -1856,9 +1864,13 @@ def _invoke_engine_command(
         return command.engine.EngineTarget("fictitious-profile", "fictitious-model", 1)
 
     set_args = [] if set_root is None else ["--set", str(set_root)]
-    names = (slice_name,) if second_slice_name is None else (slice_name, second_slice_name)
+    selected = tuple(name for name in (slice_name, second_slice_name) if name is not None)
+    names = selected or {
+        command.CANDIDATE_KIND: runlists.CANDIDATE,
+        command.WEEKLY_KIND: runlists.WEEKLY_SHIPPED,
+    }.get(kind, ())
     args = [
-        "eval", "run", *(flag for name in names for flag in ("--slice", name)), "--stack", stack_name,
+        "eval", "run", *(flag for name in selected for flag in ("--slice", name)), "--stack", stack_name,
         "--kind", kind, *set_args, *flags,
     ]
     run_kwargs = _run_kwargs(host, checkout=checkout)
@@ -1949,6 +1961,60 @@ class ResearchReferences(unittest.TestCase):
                 _assert_comparison_lines(self, stdout, "current", "pass")
                 self.assertNotIn("reference reason:", stdout)
 
+    def assert_candidate_reports_prior_run(self, slice_name: str) -> None:
+        case_id = self.plant_reference(slice_name, generation_id=self.live["gen_id"])
+        sample = _sibling_row(self.checkout)
+        started = _nightly_start()
+        prior = command.record.PriorCandidate("22222222-3333-4444-8555-666666666666", started - timedelta(days=7))
+        failed = report.Problem("prior candidate read failed (exit 7)", "Inspect the record logs.")
+        passing = SliceResult(True, "Fictitious candidate results\n", (CaseResult(case_id, 1, "pass", {}),))
+        for read, expected in (
+            (prior, f"{prior.run_id}, started {prior.started_at.date().isoformat()}"),
+            (None, "none"),
+            (failed, f"unread ({failed.problem})"),
+        ):
+            with self.subTest(read=expected), patch.object(command.record, "read_prior_candidate", return_value=read) as reader:
+                host = EvalHost()
+                rendered_dir = self.checkout / "fictitious-production-rendered"
+                code, stdout, stderr, _ = _invoke_engine_command(
+                    host, slice_name=slice_name, stack_name=CI_STACK, kind=command.CANDIDATE_KIND,
+                    checkout=self.checkout, rendered_dir=rendered_dir, clock=lambda: started,
+                    on_run=lambda _context: passing,
+                )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                _assert_comparison_lines(self, stdout, "uncompared", "pass")
+                details = stdout.splitlines()
+                comparison = details.index("reference: uncompared")
+                self.assertTrue(details[comparison + 1].startswith("reference reason:"))
+                self.assertEqual(details[comparison + 2], f"prior candidate: {expected}")
+                self.assertIn("gate: ok", stdout)
+                self.assertNotIn(failed.fix, stdout)
+                reader.assert_called_once_with(
+                    host, rendered_dir, slice_name=slice_name, stack_name=CI_STACK,
+                    generation_id=sample["gen_id"], set_digest=self.loaded.digest, before=started,
+                )
+
+    def test_candidate_lookup_reports_prior_run_after_generation_mismatch(self) -> None:
+        self.assert_candidate_reports_prior_run(LOOKUP)
+
+    def test_candidate_judgments_reports_prior_run_after_generation_mismatch(self) -> None:
+        if absent_from_export(SET_ROOT / "slices" / "judgments", ROOT):
+            self.skipTest("in an export the judgments slice's lists and cases are absent")
+        self.assert_candidate_reports_prior_run("judgments")
+
+    def test_candidate_extraction_compares_without_a_prior_candidate_read(self) -> None:
+        case_id = self.plant_reference("extraction", generation_id=None)
+        passing = SliceResult(True, "Fictitious extraction results\n", (CaseResult(case_id, 1, "pass", {}),))
+        with patch.object(command.record, "read_prior_candidate") as reader:
+            code, stdout, stderr, _ = _invoke_engine_command(
+                EvalHost(), slice_name="extraction", kind=command.CANDIDATE_KIND, checkout=self.checkout,
+                on_run=lambda _context: passing,
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        _assert_comparison_lines(self, stdout, "current", "pass")
+        self.assertNotIn("prior candidate:", stdout)
+        reader.assert_not_called()
+
     def test_smoke_reference_regresses_across_generations(self) -> None:
         case_id = self.plant_reference("smoke", generation_id=self.live["gen_id"])
         sample = _sibling_row(self.checkout)
@@ -1962,6 +2028,29 @@ class ResearchReferences(unittest.TestCase):
         self.assertIn(f"regressed {case_id}", stdout.splitlines())
         self.assertIn("gate: refuse", stdout)
         self.assertNotIn("reference reason:", stdout)
+
+    def test_smoke_records_its_part_facts_and_compares_a_current_reference(self) -> None:
+        sample = _sibling_row(self.checkout)
+        case_id = self.plant_reference("smoke", generation_id=sample["gen_id"])
+        result = SliceResult(True, "Fictitious smoke results\n", (CaseResult(case_id, 1, "pass", {}),))
+        host = EvalHost()
+        code, stdout, stderr, observed = _invoke_engine_command(host, checkout=self.checkout, on_run=lambda _: result)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        _assert_comparison_lines(self, stdout, "current", "pass")
+
+        sql, = (payload for _argv, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+        binding, = (line for line in sql.splitlines() if line.startswith("\\set overrides "))
+        overrides = json.loads(read_psql_set(binding, "overrides"))
+        spec = SLICE_RUNNERS["smoke"]
+        context, = observed["contexts"]
+        self.assertEqual(overrides[WIDTH_KEY], 1)
+        part = context.part_facts[EXISTENCE]
+        required = spec.part_required_overrides[EXISTENCE]
+        self.assertEqual(overrides[spec.door_facts_key][PARTS_KEY], {EXISTENCE: {
+            CONFIG_HASH_KEY: part.expected_config_hash,
+            TURN_OVERRIDES_KEY: dict(required),
+            REQUIRED_OVERRIDES_KEY: sorted(required),
+        }})
 
     def test_arm_and_selection_skip_the_reference_read(self) -> None:
         self.plant_reference(LOOKUP, generation_id=self.live["gen_id"])
@@ -2099,8 +2188,8 @@ class KeepRefusals(unittest.TestCase):
             ((*synthesis, "--decision", "--against", RUN_ID), self.path, "--keep cannot be combined with --decision"),
             (("--challenger", "--stack", CI_STACK), self.path, "--keep cannot be combined with --challenger"),
             ((*synthesis, "--set", "<dir>"), self.path, "--keep cannot be combined with --set"),
-            ((*synthesis, "--kind", "smoke"), self.path, "--keep requires --kind manual"),
-            ((*synthesis, "--kind", "nightly"), self.path, "--keep requires --kind manual"),
+            ((*synthesis, "--kind", "smoke"), self.path, "--keep requires --kind manual or candidate"),
+            ((*synthesis, "--kind", "nightly"), self.path, "--keep requires --kind manual or candidate"),
             (synthesis, Path(self.path.name), "--keep requires an absolute path"),
         ):
             with self.subTest(flags=flags, problem=problem):
@@ -2118,6 +2207,35 @@ class KeepRefusals(unittest.TestCase):
                 self.assertNotIn(str(path), stderr)
                 self.assertNotIn(path.name, stderr)
                 self.assertEqual((host.calls, host.lock_records), ([], []))
+
+    def test_candidate_keeps_only_one_synthesis_slice_on_ci_with_an_absolute_path(self) -> None:
+        kept = runlists.CANDIDATE_KEPT
+        candidate = ("--kind", command.CANDIDATE_KIND)
+        sibling = ("--stack", CI_STACK)
+        synthesis = ("--slice", kept)
+        one_synthesis = f"--keep requires exactly one --slice {kept}"
+        for flags, path, problem in (
+            (synthesis, self.path, "--kind candidate requires --stack ci"),
+            (sibling, self.path, one_synthesis),
+            ((*sibling, "--slice", RETRIEVAL), self.path, one_synthesis),
+            ((*sibling, *synthesis, *synthesis), self.path, one_synthesis),
+            ((*sibling, *synthesis, "--slice", RETRIEVAL), self.path, one_synthesis),
+            ((*sibling, *synthesis), Path(self.path.name), "--keep requires an absolute path"),
+            ((*sibling, *synthesis, "--set", "<dir>"), self.path, "--keep cannot be combined with --set"),
+            ((*sibling, *synthesis, "--decision", "--against", RUN_ID), self.path, "--keep cannot be combined with --decision"),
+            ((*sibling, *synthesis, "--challenger"), self.path, "--keep cannot be combined with --challenger"),
+        ):
+            with self.subTest(flags=flags, problem=problem):
+                host = EvalHost()
+                code, stdout, stderr = _invoke(["eval", "run", *candidate, *flags, "--keep", str(path)], **_run_kwargs(host))
+                self.assertEqual((code, stdout), (1, ""))
+                detail, _, fix = stderr.partition(" Fix: ")
+                self.assertEqual(detail, f"gideon eval run: {problem}")
+                self.assertNotIn(self.path.name, stderr)
+                self.assertEqual((host.calls, host.lock_records), ([], []))
+                manual, retry = (build_parser().parse_args(argv) for argv in report.command_runs(fix))
+                self.assertEqual((manual.kind, manual.stack, manual.slice, manual.keep), ("manual", PRODUCTION_STACK, [kept], "<file>"))
+                self.assertEqual((retry.kind, retry.stack, retry.slice, retry.keep), (command.CANDIDATE_KIND, CI_STACK, [kept], "<file>"))
 
     def test_path_refusals_follow_root_and_site_checks_and_precede_the_window(self) -> None:
         self.path.write_bytes(b"Fictitious existing bytes.")
@@ -2198,7 +2316,7 @@ class KeptRuns(unittest.TestCase):
             digest=sha256(json.dumps(self.case, sort_keys=True).encode()).hexdigest(),
         )
 
-    def invoke_synthesis(self, host: KeptRunHost, *, keep: bool) -> tuple[int, str, str]:
+    def invoke_synthesis(self, host: KeptRunHost, *, keep: bool, kind: str = "manual") -> tuple[int, str, str]:
         research = ResearchQAHost()
         generation = research.generation
         _reference_files(
@@ -2219,6 +2337,10 @@ class KeptRuns(unittest.TestCase):
             research.production_dir = Path(context.production_dir)
             return SLICE_RUNNERS[SYNTHESIS].runner(self.loaded, SYNTHESIS, replace(context, host=research))
 
+        stack_name = CI_STACK if kind == command.CANDIDATE_KIND else PRODUCTION_STACK
+        flags: tuple[str, ...] = ("--force", "--keep", str(self.path)) if keep else ("--force",)
+        if stack_name == CI_STACK:
+            flags += ("--generation", generation.name)
         with (
             patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=self.loaded)),
             patch.object(command, "has_reranker", return_value=True),
@@ -2226,8 +2348,8 @@ class KeptRuns(unittest.TestCase):
             patch.object(pool_coordinates, "read_passage_facts", return_value={chunk: facts}),
         ):
             code, stdout, stderr, _ = _invoke_engine_command(
-                host, slice_name=SYNTHESIS, stack_name=PRODUCTION_STACK, kind="manual", checkout=self.checkout,
-                flags=("--force", "--keep", str(self.path)) if keep else ("--force",), on_run=run_synthesis,
+                host, slice_name=SYNTHESIS, stack_name=stack_name, kind=kind, checkout=self.checkout,
+                flags=flags, on_run=run_synthesis,
                 generation_reply=json.dumps({
                     "gen_id": generation.name, "corpus_lockfile": generation.corpus_lockfile, "state": generation.state,
                 }) + "\n",
@@ -2245,6 +2367,22 @@ class KeptRuns(unittest.TestCase):
         self.assertNotIn("\\set kept_lines ", sql)
         self.assertNotIn("\\set kept_sha256 ", sql)
         self.assertTrue(insert.endswith(", NULL, NULL);"), insert)
+
+    def test_candidate_synthesis_publishes_and_records_its_kept_pin(self) -> None:
+        host = KeptRunHost(self.checkout)
+        with patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer:
+            code, stdout, stderr = self.invoke_synthesis(host, keep=True, kind=command.CANDIDATE_KIND)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("keep: ok", stdout)
+        self.assertIn("gate: ok", stdout)
+        kept = kept_answers.read(self.path)
+        self.assertEqual(kept.findings, ())
+        assert kept.pin is not None and kept.header is not None
+        writer.assert_called_once()
+        row = writer.call_args.args[2]
+        self.assertEqual((row.kind, row.stack, row.slice), (command.CANDIDATE_KIND, CI_STACK, runlists.CANDIDATE_KEPT))
+        self.assertEqual((row.run_id, row.kept_lines, row.kept_sha256), (kept.header.run_id, kept.pin.lines, kept.pin.sha256))
+        self.assertTrue(is_plain_run(SLICE_RUNNERS[runlists.CANDIDATE_KEPT], row.overrides))
 
     def test_synthesis_publishes_and_records_the_same_pin_only_when_requested(self) -> None:
         for keep in (False, True):
@@ -3557,7 +3695,7 @@ class SliceRegistry(unittest.TestCase):
         self.assertIs(BUILD_GATES_PARTS["gold-drop"], spec)
 
     def test_smoke_research_parts_are_registered_entries_in_order(self) -> None:
-        research_parts = (LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT)
+        research_parts = (LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT, EXISTENCE)
         self.assertEqual(smoke_slice.RESEARCH_PART_ORDER, research_parts)
         self.assertEqual(tuple(SMOKE_PARTS), ("guardrails", "extraction", "gold-drop", *research_parts))
         for name in research_parts:
@@ -3667,6 +3805,8 @@ class SliceRegistry(unittest.TestCase):
                         self.assertIsNone(getattr(spec, field))
                 if name in (LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT):
                     self.assertIs(spec.turn_calls, research_qa_slice.turn_calls)
+                elif name == EXISTENCE:
+                    self.assertIs(spec.turn_calls, research_qa_slice.planned_turn_calls)
                 else:
                     self.assertIsNone(spec.turn_calls)
                     self.assertNotIn(name, SMOKE_PARTS)
@@ -3694,7 +3834,7 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_advance_both_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@9")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@10")
         self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@7")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
@@ -3844,7 +3984,7 @@ class SliceRegistry(unittest.TestCase):
     def test_turn_count_is_set_for_guardrails_pipe_last_mile_and_smoke_research_parts(self) -> None:
         self.assertEqual(
             {name for name, spec in SLICE_RUNNERS.items() if spec.turn_calls is not None},
-            {"guardrails", "pipe-last-mile", LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT},
+            {"guardrails", "pipe-last-mile", LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT, EXISTENCE},
         )
 
     def test_decision_slices_run_one_repeat_per_call(self) -> None:
@@ -4513,6 +4653,674 @@ class WidthFlags(unittest.TestCase):
                 self.assertEqual(vars(retry), {**vars(intended), "width": corrected_width})
 
 
+    def test_a_list_kind_judges_width_against_its_expanded_list(self) -> None:
+        host = ChallengerHost()
+        code, stdout, stderr = _invoke(
+            ["eval", "run", "--kind", command.WEEKLY_KIND, "--width", "0"], **_run_kwargs(host),
+        )
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn(f"--width must be an integer from 1 to {command.engine.CONCURRENT_SESSIONS_CEILING}", stderr)
+        self.assertNotIn("requires a wide slice", stderr)
+        self.assertEqual((host.calls, host.reads, host.lock_records), ([], [], []))
+        match = re.search(r"Fix: Run (?:sudo python3 -m )?gideon (eval run .+), then retry\.", stderr)
+        assert match is not None, stderr
+        retry = build_parser().parse_args(shlex.split(match[1]))
+        self.assertEqual((retry.kind, retry.slice, retry.width), (command.WEEKLY_KIND, None, command.engine.EVAL_WIDTH))
+
+
+class CandidateFlags(unittest.TestCase):
+    def test_incompatible_flags_refuse_before_rows_with_parseable_fixes(self) -> None:
+        cases = (
+            ((), "requires --stack ci"),
+            (("--stack", PRODUCTION_STACK), "requires --stack ci"),
+            (("--stack", CI_STACK, "--baseline", "off"), "--baseline cannot be combined"),
+            (("--stack", CI_STACK, "--override", "query_plan=on"), "--override cannot be combined"),
+            (("--stack", CI_STACK, "--set", "/fictitious/set"), "--set cannot be combined"),
+            (("--stack", CI_STACK, "--ranked", "/fictitious/ranked"), "--ranked cannot be combined"),
+            (("--stack", CI_STACK, "--assessed", "/fictitious/assessed"), "--assessed cannot be combined"),
+            (("--stack", CI_STACK, "--slice", "smoke"), "outside the candidate run list"),
+            (("--stack", CI_STACK, "--decision", "--against", RUN_ID), "--decision records its own kind"),
+            (("--stack", CI_STACK, "--slice", LOOKUP, "--unsigned"), "--unsigned requires --kind manual"),
+            (("--stack", CI_STACK, "--slice", LOOKUP, "--tuning"), "--tuning requires --kind manual"),
+            (("--stack", CI_STACK, "--slice", runlists.CANDIDATE_KEPT, "--thinking-budget", "off"),
+             "--thinking-budget requires --kind manual"),
+            (("--stack", CI_STACK, "--challenger"), "--challenger cannot use --kind candidate"),
+            (("--stack", CI_STACK, "--slice", "extraction", "--slice", "extraction"), "named more than once"),
+        )
+        parser = build_parser()
+        for flags, detail in cases:
+            with self.subTest(flags=flags):
+                host = ChallengerHost()
+                with patch.object(command.stacks.secrets, "select_directory") as select_directory:
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--kind", command.CANDIDATE_KIND, *flags], **_run_kwargs(host),
+                    )
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(detail, stderr)
+                self.assertNotIn("/fictitious/", stderr)
+                select_directory.assert_not_called()
+                self.assertEqual((host.calls, host.reads, host.lock_records), ([], [], []))
+                (retry_argv,) = report.command_runs(stderr.partition(" Fix: ")[2])
+                retry = parser.parse_args(retry_argv)
+                self.assertEqual(retry.command_path, "eval run")
+                self.assertEqual(retry.stack, CI_STACK)
+                if "--slice" in flags and "smoke" in flags:
+                    self.assertIn(", ".join((*runlists.CANDIDATE, runlists.CANDIDATE_KEPT)), stderr)
+                    self.assertIsNone(retry.slice)
+
+    def test_later_slices_flags_are_checked_before_admission(self) -> None:
+        host = EvalHost()
+        with patch.object(command.stacks.secrets, "select_directory"):
+            code, stdout, stderr = _invoke([
+                "eval", "run", "--kind", command.CANDIDATE_KIND, "--stack", CI_STACK,
+                "--slice", LOOKUP, "--slice", "guardrails", "--generation", "fictitious-generation",
+            ], **_run_kwargs(host))
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("--generation is not valid for slice 'guardrails'", stderr)
+        self.assertEqual((host.calls, host.lock_records), ([], []))
+        (retry_argv,) = report.command_runs(stderr.partition(" Fix: ")[2])
+        retry = build_parser().parse_args(retry_argv)
+        self.assertEqual(retry.slice, [LOOKUP, "guardrails"])
+        self.assertIsNone(retry.generation)
+
+
+class CandidateSuites(unittest.TestCase):
+    def setUp(self) -> None:
+        self.checkout = _reference_checkout(self.enterContext(tempfile.TemporaryDirectory()))
+        _copy_sibling_artifacts(self.checkout)
+        self.midday = datetime(2099, 1, 5, 12, tzinfo=_nightly_start().tzinfo)
+        self.night = self.midday.replace(hour=window.QUIET_WINDOW_START_HOUR)
+        self.end = (self.night + timedelta(days=1)).replace(hour=window.QUIET_WINDOW_END_HOUR)
+
+    def run_candidate(self, host: EvalHost, **kwargs: Any) -> tuple[int, str, str, dict[str, list[Any]]]:
+        return _invoke_engine_command(host, kind=command.CANDIDATE_KIND, checkout=self.checkout, **kwargs)
+
+    def test_unnamed_list_runs_in_order_and_skips_a_missing_slice(self) -> None:
+        loaded = load_set(self.checkout / SET_ROOT).loaded
+        assert loaded is not None
+        slices = dict(loaded.slices)
+        slices.pop("judgments", None)
+        without_judgments = replace(loaded, slices=slices)
+        host = EvalHost()
+        with (
+            patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=without_judgments)),
+            patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+        ):
+            # The full list holds pipe-last-mile, which reads the sibling's live generation.
+            live_sample = json.dumps({**_sibling_row(self.checkout), "state": "live"}) + "\n"
+            code, stdout, stderr, _ = self.run_candidate(
+                host, slice_name=None, clock=lambda: self.night, generation_reply=live_sample,
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertEqual([line for line in stdout.splitlines() if line.startswith("suite:")], [
+            f"suite: ok — {index} of {len(runlists.CANDIDATE)}: {name}, run {RUN_ID}"
+            for index, name in enumerate(runlists.CANDIDATE, 1)
+        ])
+        self.assertEqual([line for line in stdout.splitlines() if line.startswith("skip:")], [
+            "skip: ok — judgments: not in this eval set",
+        ])
+        rows = [call.args[2] for call in writer.call_args_list]
+        self.assertEqual([row.slice for row in rows], [name for name in runlists.CANDIDATE if name in slices])
+        self.assertEqual({(row.kind, row.stack) for row in rows}, {(command.CANDIDATE_KIND, CI_STACK)})
+        self.assertEqual(host.locks, {})
+
+        with patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=without_judgments)):
+            code, stdout, stderr, _ = self.run_candidate(EvalHost(), slice_name="judgments")
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("load: refuse — unknown slice 'judgments'", stdout)
+        self.assertNotIn("skip:", stdout)
+        self.assertNotIn("record:", stdout)
+
+    def test_narrowed_list_uses_its_order_and_remembers_an_earlier_failure(self) -> None:
+        code, stdout, stderr, _ = self.run_candidate(
+            EvalHost(), slice_name="general-smoke", second_slice_name="extraction", clock=lambda: self.night,
+            verdicts={"extraction": False, "general-smoke": True},
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertEqual([line for line in stdout.splitlines() if line.startswith("suite:")], [
+            f"suite: ok — 1 of 2: extraction, run {RUN_ID}",
+            f"suite: ok — 2 of 2: general-smoke, run {RUN_ID}",
+        ])
+        self.assertEqual([line.split()[1] for line in stdout.splitlines() if line.startswith("gate:")], ["refuse", "ok"])
+
+    def test_engine_list_admission_refuses_office_hours_or_nonroot_before_any_suite(self) -> None:
+        for uid, detail in ((0, "outside the quiet window"), (1000, "root privileges are required")):
+            with self.subTest(uid=uid):
+                host = EvalHost(effective_uid=uid)
+                code, stdout, stderr, _ = self.run_candidate(
+                    host, slice_name="general-smoke", second_slice_name="extraction", clock=lambda: self.midday,
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertTrue(stdout.startswith(f"admission: refuse — {detail}"), stdout)
+                self.assertEqual(len(stdout.splitlines()), 1)
+                self.assertEqual((host.calls, host.lock_records), ([], []))
+                (retry_argv,) = report.command_runs(stdout.split(" as root", 1)[0])
+                retry = build_parser().parse_args(retry_argv)
+                self.assertEqual((retry.kind, retry.stack, retry.slice), (
+                    command.CANDIDATE_KIND, CI_STACK, ["general-smoke", "extraction"],
+                ))
+                self.assertEqual(retry.force, uid == 0)
+
+    def test_engine_free_list_has_no_admission_and_refuses_force(self) -> None:
+        with patch.object(window, "window_judgement", wraps=window.window_judgement) as judge_window:
+            for forced in (False, True):
+                with self.subTest(forced=forced):
+                    host = EvalHost()
+                    code, stdout, stderr, _ = self.run_candidate(
+                        host, slice_name="extraction", clock=lambda: self.midday, flags=("--force",) if forced else (),
+                    )
+                    self.assertEqual(code, int(forced), stdout)
+                    self.assertNotIn("admission:", stdout)
+                    self.assertEqual(host.lock_records, [])
+                    if forced:
+                        self.assertEqual((stdout, host.calls), ("", []))
+                        self.assertIn("--force requires at least one suite that reaches the engine", stderr)
+                        (retry_argv,) = report.command_runs(stderr.partition(" Fix: ")[2])
+                        self.assertFalse(build_parser().parse_args(retry_argv).force)
+                    else:
+                        self.assertEqual(stderr, "")
+                        self.assertIn("gate: ok", stdout)
+        judge_window.assert_not_called()
+
+    def test_force_admits_mixed_list_and_checkpoints_each_pass(self) -> None:
+        for start, forced in ((self.midday, True), (self.night, False)):
+            with (
+                self.subTest(start=start),
+                patch.object(window, "window_judgement", wraps=window.window_judgement) as judge_window,
+                patch.object(window, "deadline_checkpoint", wraps=window.deadline_checkpoint) as checkpoint,
+                patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+            ):
+                code, stdout, stderr, _ = self.run_candidate(
+                    EvalHost(), slice_name="general-smoke", second_slice_name="extraction",
+                    clock=lambda start=start: start, flags=("--force",),
+                )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertTrue(stdout.startswith("admission: ok"), stdout)
+                self.assertIn(f"suite: ok — 1 of 2: extraction, run {RUN_ID}", stdout)
+                judge_window.assert_called_once_with(start, str(start.tzinfo))
+                self.assertEqual([call.args[1] for call in checkpoint.call_args_list], [self.end, self.end])
+                self.assertEqual([(call.args[2].slice, call.args[2].forced) for call in writer.call_args_list], [
+                    ("extraction", False), ("general-smoke", forced),
+                ])
+
+    def test_each_engine_pass_records_its_start_under_the_shared_deadline(self) -> None:
+        host = ChallengerHost()
+        now = self.night
+        minute = timedelta(minutes=1)
+        conditions = Mock(return_value=EngineConditions(None, None, "fictitious reading"))
+
+        def advance(_context: RunContext) -> SliceResult:
+            nonlocal now
+            now += minute
+            return SliceResult(True, "fictitious passing result\n", ())
+
+        with (
+            patch.object(window, "window_judgement", wraps=window.window_judgement) as judge_window,
+            patch.object(window, "deadline_checkpoint", wraps=window.deadline_checkpoint) as checkpoint,
+            patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+        ):
+            code, stdout, stderr, _ = self.run_candidate(
+                host, slice_name="guardrails", second_slice_name="general-smoke",
+                clock=lambda: now, on_run=advance, conditions=conditions,
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        judge_window.assert_called_once()
+        self.assertEqual([call.args[1] for call in checkpoint.call_args_list], [self.end, self.end])
+        self.assertEqual([(call.args[2].slice, call.args[2].started_at) for call in writer.call_args_list], [
+            ("general-smoke", self.night), ("guardrails", self.night + minute),
+        ])
+        self.assertEqual([call.args for call in conditions.call_args_list], [
+            (self.night, self.night + minute), (self.night + minute, self.night + 2 * minute),
+        ])
+        self.assertEqual((host.acquisitions, host.releases), (1, 1))
+
+    def test_engine_list_holds_the_lock_from_admission_through_its_engine_free_passes(self) -> None:
+        host = EvalHost()
+        held_at_pass: list[bool] = []
+        real_run_body = command._run_body
+
+        def observe(request: Any, seams: Any, pass_value: Any) -> Any:
+            held_at_pass.append(backuplock.ENGINE_LOCK.path in host.locks)
+            return real_run_body(request, seams, pass_value)
+
+        with patch.object(command, "_run_body", side_effect=observe):
+            code, stdout, stderr, _ = self.run_candidate(
+                host, slice_name="general-smoke", second_slice_name="extraction", clock=lambda: self.night,
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("engine lock taken", next(line for line in stdout.splitlines() if line.startswith("admission:")))
+        self.assertEqual(held_at_pass, [True, True])
+        self.assertEqual(host.locks, {})
+        record_path, holder = host.lock_records[0]
+        self.assertEqual(record_path, backuplock.ENGINE_LOCK.path)
+        self.assertEqual(json.loads(holder)["command"], "gideon eval run --kind candidate --stack ci")
+
+    def test_candidate_refuses_a_held_engine_lock_by_name_without_waiting(self) -> None:
+        host = ChallengerHost()
+        holder = backuplock.Record("fictitious engine holder", os.getpid() + 1, self.night)
+        host.locks[backuplock.ENGINE_LOCK.path] = holder.to_json()
+        sleep = Mock()
+        code, stdout, stderr, _ = self.run_candidate(
+            host, slice_name="general-smoke", clock=lambda: self.night, sleep=sleep,
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(f"the engine lock is held by {holder.command}", stdout)
+        self.assertNotIn("record:", stdout)
+        sleep.assert_not_called()
+        self.assertEqual((host.acquisitions, host.releases), (0, 0))
+
+    def test_deadline_between_suites_refuses_every_undispatched_pass(self) -> None:
+        now = self.night
+        write_rows = command.record.write_rows
+
+        def record_at_deadline(*args: Any) -> str | None:
+            nonlocal now
+            outcome = write_rows(*args)
+            now = self.end
+            return outcome
+
+        with (
+            patch.object(window, "window_judgement", wraps=window.window_judgement) as judge_window,
+            patch.object(command.record, "write_rows", side_effect=record_at_deadline) as writer,
+        ):
+            code, stdout, stderr, _ = self.run_candidate(EvalHost(), slice_name=None, clock=lambda: now)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        judge_window.assert_called_once()
+        writer.assert_called_once()
+        self.assertEqual(writer.call_args.args[2].slice, runlists.CANDIDATE[0])
+        self.assertEqual(stdout.count("gate: ok"), 1, stdout)
+        self.assertEqual([line.partition(" Fix: ")[0] for line in stdout.splitlines() if line.startswith("suite: refuse")], [
+            f"suite: refuse — {index} of {len(runlists.CANDIDATE)}: {name} did not start before the deadline {self.end.isoformat()}"
+            for index, name in enumerate(runlists.CANDIDATE[1:], 2)
+        ])
+        first_refused = next(line for line in stdout.splitlines() if line.startswith("suite: refuse"))
+        (retry_argv,) = report.command_runs(first_refused.partition(" Fix: ")[2])
+        retry = build_parser().parse_args(retry_argv)
+        self.assertEqual((retry.kind, retry.slice), (command.CANDIDATE_KIND, list(runlists.CANDIDATE[1:])))
+
+    def test_an_explicit_width_survives_the_admission_and_deadline_retries(self) -> None:
+        host = EvalHost()
+        code, stdout, stderr, _ = self.run_candidate(
+            host, slice_name="extraction", second_slice_name=LOOKUP, clock=lambda: self.midday, flags=("--width", "1"),
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertTrue(stdout.startswith("admission: refuse — outside the quiet window"), stdout)
+        (retry_argv,) = report.command_runs(stdout)
+        retry = build_parser().parse_args(retry_argv)
+        self.assertEqual((retry.slice, retry.width, retry.force), (["extraction", LOOKUP], 1, True))
+
+        now = self.night
+        write_rows = command.record.write_rows
+
+        def record_at_deadline(*args: Any) -> str | None:
+            nonlocal now
+            outcome = write_rows(*args)
+            now = self.end
+            return outcome
+
+        with patch.object(command.record, "write_rows", side_effect=record_at_deadline):
+            code, stdout, stderr, _ = self.run_candidate(
+                EvalHost(), slice_name="extraction", second_slice_name=LOOKUP, clock=lambda: now,
+                flags=("--width", "1"),
+            )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        refused = next(line for line in stdout.splitlines() if line.startswith("suite: refuse"))
+        (retry_argv,) = report.command_runs(refused.partition(" Fix: ")[2])
+        retry = build_parser().parse_args(retry_argv)
+        self.assertEqual((retry.kind, retry.slice, retry.width), (command.CANDIDATE_KIND, [LOOKUP], 1))
+
+    def test_the_pipe_suite_requires_the_candidates_own_sample_live(self) -> None:
+        sample = _sibling_row(self.checkout)
+        host = EvalHost()
+        code, stdout, stderr, _ = self.run_candidate(
+            host, slice_name=lastmile_slice.SLICE_NAME, clock=lambda: self.night,
+            generation_reply=json.dumps(sample) + "\n",
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        refusal = next(line for line in stdout.splitlines() if line.startswith("preconditions: refuse"))
+        self.assertIn(
+            f"generation {sample['gen_id']} is built on the {CI_STACK} stack "
+            f"and {lastmile_slice.SLICE_NAME} requires a live generation",
+            refusal,
+        )
+        self.assertNotIn("without --generation", refusal)
+        promote, retry_argv = report.command_runs(refusal.partition(" Fix: ")[2])
+        self.assertEqual(tuple(promote), ("index", "promote", sample["gen_id"]))
+        retry = build_parser().parse_args(retry_argv)
+        self.assertEqual(
+            (retry.kind, retry.slice, retry.generation), (command.CANDIDATE_KIND, [lastmile_slice.SLICE_NAME], None),
+        )
+        lookups = [text for _argv, text in host.calls if text is not None and "index_generations" in text]
+        self.assertTrue(lookups and all(sample["gen_id"] in text for text in lookups), lookups)
+
+
+class WeeklySuites(unittest.TestCase):
+    def setUp(self) -> None:
+        self.checkout = _reference_checkout(self.enterContext(tempfile.TemporaryDirectory()))
+        _copy_sibling_artifacts(self.checkout)
+        loaded = load_set(self.checkout / SET_ROOT).loaded
+        assert loaded is not None
+        self.loaded = loaded
+        self.day = _nightly_start().replace(hour=12)
+        self.end = self.day.replace(hour=window.NIGHTLY_START_HOUR)
+
+    def run_weekly(
+        self, host: EvalHost, slice_name: str | None = RETRIEVAL, *, reranker: bool = True,
+        stack_name: str = PRODUCTION_STACK, **kwargs: Any,
+    ) -> tuple[int, str, str, dict[str, list[Any]]]:
+        kwargs.setdefault("clock", lambda: self.day)
+        count = len(runlists.WEEKLY_SHIPPED) + len(runlists.WEEKLY_ARMS) * len(runlists.WEEKLY_ARM_SUITES)
+        ids = iter(str(UUID(int=index)) for index in range(1, count + 1))
+        with patch.object(command, "has_reranker", return_value=reranker):
+            return _invoke_engine_command(
+                host, slice_name=slice_name, stack_name=stack_name, kind=command.WEEKLY_KIND,
+                checkout=self.checkout, run_id_factory=ids.__next__, **kwargs,
+            )
+
+    def read_written_metrics(
+        self, writer: Mock, _host: Host, _directory: PathLike, run_id: str,
+    ) -> tuple[command.record.ComparandRun | None, report.Problem | None]:
+        (row, results), = (call.args[2:] for call in writer.call_args_list if call.args[2].run_id == run_id)
+        return command.record.ComparandRun(
+            run_id, row.slice, row.eval_set_version, row.set_digest, row.repeats, row.kind,
+            row.partial, row.generation_id, row.overrides, row.stack,
+            tuple((result.case_id, result.repeat, result.metrics) for result in results),
+        ), None
+
+    def test_unnamed_weekly_order_and_rows_and_named_narrowing_on_ci(self) -> None:
+        for names, stack_name in (((), PRODUCTION_STACK), ((TRAP, RETRIEVAL), CI_STACK)):
+            with self.subTest(names=names, stack=stack_name):
+                host = EvalHost()
+                with patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer:
+                    code, stdout, stderr, _ = self.run_weekly(
+                        host, names[0] if names else None, second_slice_name=names[1] if names else None,
+                        stack_name=stack_name,
+                    )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                expanded = runlists.weekly_passes(names)
+                assert isinstance(expanded, tuple)
+                ids = [str(UUID(int=index)) for index in range(1, len(expanded) + 1)]
+                self.assertEqual([line for line in stdout.splitlines() if line.startswith("suite:")], [
+                    f"suite: ok — {index} of {len(expanded)}: {entry.slice}"
+                    + (f", baseline {entry.arm}" if entry.arm else "") + f", run {run_id}"
+                    for index, (entry, run_id) in enumerate(zip(expanded, ids, strict=True), 1)
+                ])
+                shipped_ids = {entry.slice: run_id for entry, run_id in zip(expanded, ids, strict=True) if entry.arm is None}
+                expected = [
+                    (entry, run_id) for entry, run_id in zip(expanded, ids, strict=True)
+                    if entry.arm != "plan-off" and entry.slice in self.loaded.slices
+                ]
+                rows = [call.args[2] for call in writer.call_args_list]
+                self.assertEqual([row.run_id for row in rows], [run_id for _, run_id in expected])
+                for (entry, _), row in zip(expected, rows, strict=True):
+                    spec = SLICE_RUNNERS[entry.slice]
+                    self.assertEqual((row.slice, row.stack, row.kind), (entry.slice, stack_name, command.WEEKLY_KIND))
+                    self.assertEqual(is_plain_run(spec, row.overrides), entry.arm is None)
+                    facts = row.overrides[spec.door_facts_key]
+                    if entry.arm is None:
+                        self.assertNotIn("baseline", facts)
+                        self.assertNotIn("weekly", row.overrides)
+                    else:
+                        self.assertEqual(facts["baseline"], entry.arm)
+                        self.assertEqual(facts["turn_overrides"], command.baselines.BASELINES[entry.arm])
+                        self.assertEqual(row.overrides["weekly"], {"arm": entry.arm, "beside": shipped_ids[entry.slice]})
+                self.assertEqual(stdout.count("engine lock taken"), 1)
+                self.assertEqual(host.locks, {})
+
+    def test_equal_hash_skips_each_matching_arm_with_and_without_the_reranker(self) -> None:
+        for reranker, skipped in ((True, ("plan-off",)), (False, runlists.WEEKLY_ARMS)):
+            with self.subTest(reranker=reranker):
+                probe = Mock(return_value=None)
+                with patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer:
+                    code, stdout, stderr, observed = self.run_weekly(EvalHost(), reranker=reranker, research_probe=probe)
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertEqual([line for line in stdout.splitlines() if line.startswith("skip:")], [
+                    f"skip: ok — {RETRIEVAL}: {arm} equals the shipped configuration" for arm in skipped
+                ])
+                expected = 1 + len(runlists.WEEKLY_ARMS) - len(skipped)
+                self.assertEqual((writer.call_count, probe.call_count, len(observed["contexts"])), (expected,) * 3)
+
+    def test_judgments_reads_both_recorded_runs_and_reports_the_pair(self) -> None:
+        if absent_from_export(SET_ROOT / "slices" / "judgments", ROOT):
+            self.skipTest("in an export the judgments slice's lists and cases are absent")
+        name = "judgments"
+        case_id = select_cases(self.loaded, name).counted[0]
+        result = SliceResult(True, "Fictitious judgments result\n", (
+            CaseResult(case_id, 1, "pass", {"top_ten": [], "ndcg_at_10": 0.5}),
+        ))
+        write_rows = command.record.write_rows
+        with (
+            patch.object(command.record, "write_rows", wraps=write_rows) as writer,
+            patch.object(command.record, "read_run_metrics", side_effect=lambda *args: self.read_written_metrics(writer, *args)) as reader,
+        ):
+            code, stdout, stderr, _ = self.run_weekly(EvalHost(), name, on_run=Mock(return_value=result))
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        shipped, *arms = (call.args[2] for call in writer.call_args_list)
+        self.assertEqual([call.args[-1] for call in reader.call_args_list], [
+            run_id for arm in arms for run_id in (arm.run_id, shipped.run_id)
+        ])
+        self.assertEqual(len(arms), 2)
+        for arm in arms:
+            self.assertIn(f"beside: ok — judgments pair, tested run {arm.run_id}, comparand run {shipped.run_id}", stdout)
+        self.assertNotIn("admission:", stdout)
+
+    def test_decision_beside_reads_a_whole_shipped_run_even_after_a_red_gate(self) -> None:
+        case_id = select_cases(self.loaded, RETRIEVAL).counted[0]
+        pass_result = SliceResult(True, "Fictitious retrieval result\n", (
+            CaseResult(case_id, 1, "pass", {"held_gold_passages": 1, "met_in_evidence": 1, "end": "complete"}),
+        ))
+        for shipped_passed in (False, True):
+            with (
+                self.subTest(shipped_passed=shipped_passed),
+                patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+                patch.object(command.record, "read_run_metrics", side_effect=lambda *args: self.read_written_metrics(writer, *args)) as reader,
+                patch.object(command, "_paired_decision", wraps=command._paired_decision) as paired,
+            ):
+                failed = replace(pass_result, verdict=False)
+                outcomes = (pass_result, failed, failed) if shipped_passed else (failed, pass_result, pass_result)
+                code, stdout, stderr, _ = self.run_weekly(EvalHost(), on_run=Mock(side_effect=outcomes))
+                self.assertEqual((code, stderr), (int(not shipped_passed), ""), stdout)
+                self.assertEqual([line.startswith("gate: ok") for line in stdout.splitlines() if line.startswith("gate:")], [
+                    shipped_passed, not shipped_passed, not shipped_passed,
+                ])
+                shipped, *arms = (call.args[2] for call in writer.call_args_list)
+                self.assertEqual(len(arms), 2)
+                self.assertEqual([call.args[-1] for call in reader.call_args_list], [shipped.run_id] * 2)
+                self.assertEqual([call.kwargs for call in paired.call_args_list], [
+                    {"requested_repeats": 1, "completed_repeats": 1},
+                ] * 2)
+                self.assertEqual(stdout.count(f"beside: ok — in-evidence vs {shipped.run_id}:"), 2)
+
+    def test_partial_or_unrecorded_shipped_runs_leave_arm_unpaired(self) -> None:
+        passing = SliceResult(True, "Fictitious passing result\n", ())
+        for partial in (True, False):
+            with (
+                self.subTest(partial=partial),
+                patch.object(command.record, "write_rows", side_effect=(None if partial else "fictitious write failure", None, None)) as writer,
+                patch.object(command.record, "read_run_metrics") as reader,
+            ):
+                code, stdout, stderr, _ = self.run_weekly(EvalHost(), on_run=Mock(side_effect=(
+                    window.WindowOverrun(self.end) if partial else passing, passing, passing,
+                )))
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertEqual(stdout.count("beside: ok — unpaired, the shipped pass of this slice was not recorded whole"), 2)
+                reader.assert_not_called()
+                shipped, *arms = (call.args[2] for call in writer.call_args_list)
+                self.assertEqual(shipped.partial, partial)
+                self.assertEqual([row.overrides["weekly"]["beside"] for row in arms], [None, None])
+
+    def test_incomplete_arm_fails_the_weekly_but_read_refusal_does_not(self) -> None:
+        passing = SliceResult(True, "Fictitious passing result\n", ())
+        problem = report.Problem("fictitious metrics read failed", "Inspect the record logs.")
+        for partial, write_failed in ((True, False), (False, True), (False, False)):
+            with (
+                self.subTest(partial=partial, write_failed=write_failed),
+                patch.object(command.record, "write_rows", side_effect=(None, "fictitious write failure" if write_failed else None, None)),
+                patch.object(command.record, "read_run_metrics", return_value=(None, problem)),
+            ):
+                code, stdout, stderr, _ = self.run_weekly(EvalHost(), on_run=Mock(side_effect=(
+                    passing, window.WindowOverrun(self.end) if partial else passing, passing,
+                )))
+                self.assertEqual((code, stderr), (int(partial or write_failed), ""), stdout)
+                self.assertEqual(stdout.count(f"beside: ok — reading unavailable: {problem.problem}"), 1 if partial or write_failed else 2)
+                self.assertNotIn(problem.fix, stdout)
+
+    def test_outside_weekly_day_refuses_before_suites_or_forces_to_quiet_deadline(self) -> None:
+        weekday = self.day + timedelta(days=2)
+        quiet_end = window.window_judgement(weekday, str(weekday.tzinfo)).end
+        for force in (False, True):
+            with (
+                self.subTest(force=force),
+                patch.object(window, "weekly_judgement", wraps=window.weekly_judgement) as judge_window,
+                patch.object(window, "deadline_checkpoint", wraps=window.deadline_checkpoint) as checkpoint,
+                patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+            ):
+                code, stdout, stderr, _ = self.run_weekly(EvalHost(), clock=lambda: weekday, flags=("--force",) if force else ())
+                self.assertEqual((code, stderr), (0 if force else 1, ""), stdout)
+                judge_window.assert_called_once()
+                if force:
+                    self.assertIn(f"forced, deadline {quiet_end.isoformat()}", stdout)
+                    self.assertEqual([call.args[1] for call in checkpoint.call_args_list], [quiet_end] * 3)
+                    self.assertEqual([call.args[2].forced for call in writer.call_args_list], [True] * 3)
+                else:
+                    self.assertTrue(stdout.startswith("admission: refuse — outside the weekly window"), stdout)
+                    self.assertNotIn("suite:", stdout)
+                    writer.assert_not_called()
+
+    def test_wait_stops_at_weekly_deadline_and_each_undispatched_pass_names_its_own_retry(self) -> None:
+        now = self.end - timedelta(seconds=30)
+        host = ChallengerHost()
+        holder = backuplock.Record("fictitious holder", os.getpid() + 1, self.day)
+        host.locks[backuplock.ENGINE_LOCK.path] = holder.to_json()
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            nonlocal now
+            sleeps.append(seconds)
+            now += timedelta(seconds=seconds)
+
+        code, stdout, stderr, _ = self.run_weekly(host, clock=lambda: now, sleep=sleep, flags=("--force",))
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertEqual(sleeps, [30])
+        self.assertIn(f"weekly window ended at {self.end.isoformat()}", stdout)
+        self.assertIn("The next weekly fires Saturday at 07:00 office time", stdout)
+        self.assertEqual(stdout.count("suite: refuse"), len(runlists.WEEKLY_ARMS))
+        self.assertNotIn("record:", stdout)
+        refused = [line for line in stdout.splitlines() if line.startswith("suite: refuse")]
+        retries = []
+        for line in refused:
+            (argv,) = report.command_runs(line.partition(" Fix: ")[2])
+            retries.append(build_parser().parse_args(argv))
+        self.assertEqual([(retry.kind, retry.slice, retry.baseline) for retry in retries], [
+            ("manual", [RETRIEVAL], arm) for arm in runlists.WEEKLY_ARMS
+        ])
+        self.assertEqual(host.locks[backuplock.ENGINE_LOCK.path], holder.to_json())
+
+    def test_missing_judgments_skips_each_unnamed_pass_and_named_slice_refuses(self) -> None:
+        slices = {name: ids for name, ids in self.loaded.slices.items() if name != "judgments"}
+        without_judgments = replace(self.loaded, slices=slices)
+        loaded = evalset.EvalSetLoadResult(loaded=without_judgments)
+        with patch.object(command, "load_set_with_courts", return_value=loaded):
+            code, stdout, stderr, _ = self.run_weekly(EvalHost(), None)
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            self.assertEqual(stdout.count("skip: ok — judgments: not in this eval set"), 1 + len(runlists.WEEKLY_ARMS))
+            code, stdout, stderr, _ = self.run_weekly(EvalHost(), "judgments")
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("load: refuse — unknown slice 'judgments'", stdout)
+        self.assertNotIn("skip:", stdout)
+
+    def test_no_live_production_generation_skips_the_shipped_and_arm_passes(self) -> None:
+        code, stdout, stderr, _ = self.run_weekly(EvalHost(), generation_reply="")
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertEqual(stdout.count(f"skip: ok — {RETRIEVAL}: no live"), 1 + len(runlists.WEEKLY_ARMS))
+        self.assertNotIn("record:", stdout)
+
+    def test_conflicting_scheduled_arm_is_refused_before_admission(self) -> None:
+        registry = dict(SLICE_RUNNERS)
+        registry[RETRIEVAL] = replace(registry[RETRIEVAL], required_overrides={"query_plan": "on"})
+        with patch.object(command, "SLICE_RUNNERS", registry):
+            code, stdout, stderr, _ = self.run_weekly(EvalHost())
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("requires query_plan='on', but the arm sets 'off'", stderr)
+        (argv,) = report.command_runs(stderr.partition(" Fix: ")[2])
+        retry = build_parser().parse_args(argv)
+        self.assertEqual((retry.kind, retry.slice, retry.baseline), (command.WEEKLY_KIND, [RETRIEVAL], None))
+
+    def test_incompatible_weekly_flags_refuse_before_any_stage(self) -> None:
+        for flags, detail in (
+            (("--baseline", "plan-off"), "--baseline cannot be combined"),
+            (("--override", "query_plan=off"), "--override cannot be combined"),
+            (("--set", "/fictitious/set"), "--set cannot be combined"),
+            (("--ranked", "/fictitious/ranking"), "--ranked cannot be combined"),
+            (("--assessed", "/fictitious/assessments"), "--assessed cannot be combined"),
+            (("--slice", "extraction"), "outside the weekly run list"),
+            (("--decision", "--against", RUN_ID), "--decision records its own kind"),
+            (("--slice", RETRIEVAL, "--unsigned"), "--unsigned requires --kind manual"),
+            (("--slice", RETRIEVAL, "--tuning"), "--tuning requires --kind manual"),
+            (("--slice", SYNTHESIS, "--thinking-budget", "off"), "--thinking-budget requires --kind manual"),
+            (("--stack", CI_STACK, "--challenger"), "--challenger cannot use --kind weekly-off"),
+        ):
+            with self.subTest(flags=flags):
+                host = EvalHost()
+                code, stdout, stderr = _invoke(["eval", "run", "--kind", command.WEEKLY_KIND, *flags], **_run_kwargs(host))
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(detail, stderr)
+                self.assertEqual((host.calls, host.lock_records), ([], []))
+                (argv,) = report.command_runs(stderr.partition(" Fix: ")[2])
+                retry = build_parser().parse_args(argv)
+                if retry.kind == command.WEEKLY_KIND:
+                    self.assertEqual(retry.stack, PRODUCTION_STACK)
+                    self.assertIsNone(retry.baseline)
+
+
+class ListProofCommands(unittest.TestCase):
+    def test_proof_script_commands_reach_admission_or_refuse_with_the_stack_fix(self) -> None:
+        if absent_from_export(".scratch", ROOT):
+            self.skipTest("the box proof script is outside the public export")
+        script = ROOT / ".scratch/slice-4/assets/39-on-box.sh"
+        commands = tuple(
+            shlex.split(line)
+            for line in script.read_text(encoding="utf-8").splitlines()
+            if line.lstrip().startswith("proof_eval ")
+        )
+        self.assertEqual(len(commands), 5)
+        expected = (
+            (command.WEEKLY_KIND, PRODUCTION_STACK, ("judgments", POISONED_PREMISE), False, 1, "admission: refuse"),
+            (command.WEEKLY_KIND, PRODUCTION_STACK, ("judgments", POISONED_PREMISE), True, 0, "admission: ok"),
+            (command.CANDIDATE_KIND, CI_STACK, ("judgments", UNANSWERABLE), True, 0, "admission: ok"),
+            (command.CANDIDATE_KIND, CI_STACK, ("extraction", "judgments"), False, 0, "suite: ok"),
+            (command.CANDIDATE_KIND, PRODUCTION_STACK, ("judgments",), False, 1, ""),
+        )
+        parser = build_parser()
+        weekday = (_nightly_start() + timedelta(days=2)).replace(hour=12)
+        for words, (kind, stack_name, names, force, exit_code, first_row) in zip(commands, expected, strict=True):
+            with self.subTest(argv=words):
+                self.assertEqual(words[3:8], ["python3", "-B", "-m", "gideon", "eval"])
+                argv = words[7:]
+                args = parser.parse_args(argv)
+                self.assertEqual((args.kind, args.stack, args.slice, args.force), (kind, stack_name, list(names), force))
+                host = EvalHost()
+                with (
+                    patch.object(command.stacks.secrets, "select_directory"),
+                    patch.object(command, "_run_body", return_value=command._RunBodyOutcome(0, skipped=True)) as run_pass,
+                ):
+                    code, stdout, stderr = _invoke(argv, **{**_run_kwargs(host), "clock": lambda: weekday})
+                self.assertEqual(code, exit_code, stdout + stderr)
+                self.assertEqual(host.calls, [])
+                # A candidate holds the engine lock from its admission; the weekly takes it in its first engine pass.
+                self.assertEqual(bool(host.lock_records), kind == command.CANDIDATE_KIND and first_row == "admission: ok")
+                if first_row == "":
+                    self.assertEqual(stdout, "")
+                    self.assertIn("--kind candidate requires --stack ci", stderr)
+                    (retry_argv,) = report.command_runs(stderr.partition(" Fix: ")[2])
+                    retry = parser.parse_args(retry_argv)
+                    self.assertEqual((retry.kind, retry.stack, retry.slice), (kind, CI_STACK, list(names)))
+                else:
+                    self.assertEqual(stderr, "")
+                    self.assertTrue(stdout.startswith(first_row), stdout)
+                self.assertEqual(run_pass.called, exit_code == 0)
+
+
 class BaselineFlags(unittest.TestCase):
     def test_smoke_refuses_retrieval_arms_before_any_stage(self) -> None:
         for flag, value in (("--baseline", "plan-on"), ("--override", "query_plan=on")):
@@ -4621,6 +5429,26 @@ class OverrideFlags(unittest.TestCase):
                 line.startswith("preconditions: refuse — root privileges are required") for line in rows
             ), len(retry.slice), stdout)
         return retry
+
+    def test_arm_conflicting_with_a_composite_part_refuses_before_rows(self) -> None:
+        name = "fictitious-composite"
+        part = "fictitious-planned-part"
+        spec = replace(
+            SLICE_RUNNERS["smoke"], research_reference=True,
+            part_required_overrides={part: SLICE_RUNNERS[EXISTENCE].required_overrides},
+        )
+        with patch.dict(SLICE_RUNNERS, {name: spec}):
+            for flags in (("--baseline", "plan-off"), ("--override", "query_plan=off")):
+                with self.subTest(flags=flags):
+                    stderr = self.assert_refuses_before_rows("--slice", name, *flags, "--override", "collapse=off")
+                    problem, marker, fix = stderr.strip().partition(" Fix: Run ")
+                    self.assertIn(f"slice '{part}' requires query_plan='on', but the arm sets 'off'", problem)
+                    self.assertTrue(marker and fix.endswith(", then retry."), stderr)
+                    words = shlex.split(fix.removesuffix(", then retry."))
+                    retry = build_parser().parse_args(words[words.index("eval"):])
+                    self.assertEqual(retry.slice, [name])
+                    self.assertIsNone(retry.baseline)
+                    self.assertEqual(retry.override, [("collapse", "off")])
 
     def test_incompatible_flags_refuse_and_the_printed_retries_pass(self) -> None:
         ranked_path = "/tmp/fictitious-ranked-file"

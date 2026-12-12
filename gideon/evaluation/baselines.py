@@ -3,6 +3,9 @@
 The off baseline disables query planning, reranking, and the out-of-corpus
 scope abstention (``abstention.out_of_corpus_scope``) and sets the abstention
 floor to zero. The plan-off and plan-on baselines set query planning alone.
+The rerank-off baseline disables both rerank stages and states the zero floor
+that the turn requires with reranking off. The floor-0 baseline sets only the
+abstention floor to zero.
 A model-driven key added to the turn's whitelist adds its off value to the off
 baseline. ``read_override_value`` reads JSON or keeps the original text.
 ``merge_overrides`` combines a named baseline with explicit retrieval settings
@@ -36,6 +39,8 @@ BASELINES: Final[Mapping[str, Mapping[str, str | int]]] = MappingProxyType({
     }),
     "plan-off": MappingProxyType({"query_plan": "off"}),
     "plan-on": MappingProxyType({"query_plan": "on"}),
+    "rerank-off": MappingProxyType({"rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0}),
+    "floor-0": MappingProxyType({"abstention.floor": 0}),
 })
 
 

@@ -491,12 +491,14 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.emitted, [
             {"type": "source", "data": {
-                "source": {"name": name_a}, "document": [f"{cite_a}\n\n{doc_a}"],
-                "metadata": [meta_a | {"source": "fictitious-a"}],
+                "source": {"name": name_a},
+                "document": [f"**Citation**\n\n{cite_a}\n\n*Published*", f"**Passage**\n\n{doc_a}"],
+                "metadata": [{"source": "fictitious-a"}, meta_a | {"source": "fictitious-a"}],
             }},
             {"type": "source", "data": {
-                "source": {"name": name_b}, "document": [f"{cite_b}\n\n{doc_b}"],
-                "metadata": [meta_b | {"source": "fictitious-b"}],
+                "source": {"name": name_b},
+                "document": [f"**Citation**\n\n{cite_b}\n\n*Published*", f"**Passage**\n\n{doc_b}"],
+                "metadata": [{"source": "fictitious-b"}, meta_b | {"source": "fictitious-b"}],
             }},
             status(RETRIEVE_LINE), status("Writing a fictitious answer"),
             {"type": "message", "data": {"content": first}},
@@ -519,12 +521,15 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timeout["read"], PIPE._SILENCE_SECONDS)
         self.assertGreater(timeout["read"], UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS)
 
-    async def test_risk_fields_and_absent_or_null_panel_preserve_the_single_document_source(self) -> None:
+    async def test_absent_or_null_panel_gives_two_documents_with_treatment_in_the_notes(self) -> None:
         parenthetical = "(fictitious treatment)"
+        chunk_id = "fictitious-chunk"
+        metadata = {"section_type": "majority"}
         passage = {
-            "number": 1, "chunk_id": "fictitious-chunk", "pool_rank": 2,
+            "number": 1, "chunk_id": chunk_id, "pool_rank": 2,
             "name": "Fictitious Quay [1]", "citation": f"Fictitious Quay {parenthetical} [1]",
-            "document": "Fictitious court text.", "payload": {"section_type": "majority"},
+            "document": "Fictitious court text.", "payload": metadata,
+            "badges": [], "bare_citation": "Fictitious Quay",
         }
         answer = "Fictitious answer."
         terminal = events.answer(answer, "complete", {})
@@ -534,47 +539,110 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             {"risk_state": "negative", "risk_parenthetical": parenthetical},
             {"risk_state": "caution", "risk_parenthetical": parenthetical},
         )
-        expected = [{"type": "source", "data": {
-            "source": {"name": passage["name"]},
-            "document": [f"{passage['citation']}\n\n{passage['document']}"],
-            "metadata": [{"section_type": "majority", "source": passage["chunk_id"]}],
-        }}]
-        expected_bytes = json.dumps(expected, separators=(",", ":")).encode()
         for fields in risk_fields:
+            notes = f"Published. Treatment signal {parenthetical}." if fields.get("risk_parenthetical") else "Published"
             for panel_fields in ({}, {"treatment_panel": None}):
                 with self.subTest(fields=fields, panel_fields=panel_fields):
                     self.emitted.clear()
                     event = events.encode("passage", passage | fields | panel_fields)
                     self.assertEqual(await self.invoke(event, terminal), [answer])
-                    self.assertEqual(json.dumps(self.emitted, separators=(",", ":")).encode(), expected_bytes)
+                    self.assertEqual(self.emitted, [{"type": "source", "data": {
+                        "source": {"name": passage["name"]},
+                        "document": [
+                            f"**Citation**\n\n{passage['bare_citation']}\n\n*{notes}*",
+                            f"**Passage**\n\n{passage['document']}",
+                        ],
+                        "metadata": [{"source": chunk_id}, metadata | {"source": chunk_id}],
+                    }}])
 
     async def test_treatment_panel_adds_one_document_under_the_same_source(self) -> None:
         chunk_id = "fictitious-chunk"
         name = "Fictitious Quay [1]"
         citation = "Fictitious Opinion [1]"
         document = "Fictitious court text.\n "
-        metadata = {"section_type": "majority", "tokens": 5}
+        metadata = {**CARDS_PASSAGE["payload"], "tokens": 5}
         answer = "Fictitious answer."
         passage = events.passage(
             1, chunk_id, 2, name=name, citation=citation, document=document, payload=metadata,
             treatment_panel={
-                "heading": "Fictitious treatment", "paragraphs": ["Fictitious first paragraph.", "Fictitious second paragraph."],
+                "heading": "Treatment signals",
+                "paragraphs": ["Fictitious first paragraph.", "Fictitious second paragraph."],
             },
         )
-        self.assertEqual(await self.invoke(passage, events.answer(answer, "complete", {})), [answer])
-        self.assertEqual(self.emitted, [{"type": "source", "data": {
-            "source": {"name": name},
-            "document": [
-                f"{citation}\n\n{document}",
-                "**Fictitious treatment**\n\nFictitious first paragraph.\n\nFictitious second paragraph.",
-            ],
-            "metadata": [metadata | {"source": chunk_id}, {"source": chunk_id}],
-        }}])
+        for look in LOOKS:
+            with self.subTest(look=look):
+                self.emitted.clear()
+                result = await self.invoke(passage, events.answer(answer, "complete", {}), look=look)
+                self.assertIsInstance(result[0], str)
+                self.assertEqual(self.emitted, [{"type": "source", "data": {
+                    "source": {"name": name},
+                    "document": [
+                        f"**Citation**\n\n{citation}\n\n*Published*",
+                        f"**Passage**\n\n{document}",
+                        "**Treatment signals**\n\nFictitious first paragraph.\n\nFictitious second paragraph.",
+                    ],
+                    "metadata": [{"source": chunk_id}, metadata | {"source": chunk_id}, {"source": chunk_id}],
+                }}])
+
+    async def test_source_citation_is_a_paragraph_between_its_label_and_notes(self) -> None:
+        bare_citation = "Fictitious Quay, fictitious folio 3"
+        fallback = "Fictitious Quay [unpublished] [1]"
+        parenthetical = "(negative cite: Fictitious Orchard — check)"
+        cases = (
+            ("published", {"bare_citation": bare_citation, "badges": []}, bare_citation, "*Published*"),
+            ("unpublished persuasive", {"bare_citation": bare_citation, "badges": ["unpublished", "persuasive"]},
+             bare_citation, "*Unpublished, persuasive*"),
+            ("empty bare citation", {"bare_citation": "", "citation": fallback, "badges": ["unpublished"]},
+             fallback, "*Unpublished*"),
+            ("flagged", {
+                "bare_citation": bare_citation, "citation": f"{bare_citation} {parenthetical} [1]",
+                "badges": ["unknown", "persuasive"], "risk_state": "negative", "risk_parenthetical": parenthetical,
+            }, bare_citation, f"*Publication status unknown, persuasive. Treatment signal {parenthetical}.*"),
+        )
+        terminal = events.answer("Fictitious answer.", "complete", {})
+        for label, fields, citation, notes in cases:
+            for look in LOOKS:
+                with self.subTest(case=label, look=look):
+                    self.emitted.clear()
+                    frame = events.encode("passage", CARDS_PASSAGE | fields)
+                    await self.invoke(frame, terminal, look=look)
+                    source, = self.emitted
+                    citation_block, passage_block = source["data"]["document"]
+                    self.assertEqual(citation_block.split("\n\n"), ["**Citation**", citation, notes])
+                    self.assertEqual(passage_block, f"**Passage**\n\n{CARDS_PASSAGE['document']}")
+
+    async def test_source_citation_replaces_line_breaks_with_spaces(self) -> None:
+        citation = "Fictitious Quay,\r\nfictitious folio\u20283"
+        terminal = events.answer("Fictitious answer.", "complete", {})
+        for fields, expected in (
+            ({"bare_citation": citation}, "Fictitious Quay, fictitious folio 3"),
+            ({"bare_citation": "", "citation": f"{citation} [1]"}, "Fictitious Quay, fictitious folio 3 [1]"),
+        ):
+            for look in LOOKS:
+                with self.subTest(fields=fields, look=look):
+                    self.emitted.clear()
+                    frame = events.encode("passage", CARDS_PASSAGE | fields)
+                    await self.invoke(frame, terminal, look=look)
+                    source, = self.emitted
+                    self.assertEqual(
+                        source["data"]["document"][0], f"**Citation**\n\n{expected}\n\n*Published, persuasive*",
+                    )
+
+    async def test_both_source_citations_empty_fails_closed(self) -> None:
+        frame = events.encode("passage", CARDS_PASSAGE | {"citation": "", "bare_citation": ""})
+        for look in LOOKS:
+            with self.subTest(look=look):
+                self.assertEqual(await self.invoke(
+                    frame, AssertionError("An empty citation must stop the read."), look=look,
+                ), [error(PIPE._STREAM_ERROR)])
+                self.assertEqual(self.emitted, [])
+                self.assertTrue(self.stream.closed)
 
     async def test_malformed_treatment_panels_fail_closed(self) -> None:
         passage = {
             "number": 1, "chunk_id": "fictitious-chunk", "pool_rank": 2, "payload": {},
             "name": "Fictitious Quay [1]", "citation": "Fictitious Quay [1]", "document": "Fictitious court text.",
+            "badges": [], "bare_citation": "Fictitious Quay",
         }
         heading, paragraph = "Fictitious treatment", "Fictitious paragraph."
         bad_headings: tuple[object, ...] = (None, False, [], "")
@@ -597,6 +665,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         passage = {
             "number": 1, "chunk_id": "fictitious-chunk", "pool_rank": 2, "payload": {},
             "name": "Fictitious Quay [1]", "citation": "Fictitious Quay [1]", "document": "Fictitious court text.",
+            "badges": [], "bare_citation": "Fictitious Quay",
         }
         parenthetical = "(fictitious treatment)"
         cases = (
@@ -652,10 +721,12 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.emitted, [inline_source])
 
     async def test_malformed_cards_passage_fields_fail_closed(self) -> None:
-        top_level = malformed_fields(CARDS_PASSAGE, {
-            "number": (None, True, 0, -1, 1.0, "1"),
+        shared = malformed_fields(CARDS_PASSAGE, {
             "badges": (None, {}, "persuasive", [5]),
             "bare_citation": (None, False),
+        })
+        cards_only = malformed_fields(CARDS_PASSAGE, {
+            "number": (None, True, 0, -1, 1.0, "1"),
             "risk_state": (), "risk_parenthetical": (),
         })
         bad_metadata = malformed_fields(CARDS_PASSAGE["payload"], {
@@ -664,16 +735,21 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         metadata = ((label, CARDS_PASSAGE | {"payload": value}) for label, value in bad_metadata)
         answer = "Fictitious answer."
         terminal = events.answer(answer, "complete", {})
-        for label, passage in (*top_level, *metadata):
-            with self.subTest(case=label):
+        for cases, inline_fails in ((shared, True), (cards_only, False), (metadata, False)):
+            for label, passage in cases:
                 frame = events.encode("passage", passage)
-                self.assertEqual(await self.invoke(frame, terminal), [answer])
-                self.emitted.clear()
-                self.assertEqual(await self.invoke(
-                    frame, AssertionError("Malformed passage must stop the read."), look="cards",
-                ), [error(PIPE._STREAM_ERROR)])
-                self.assertEqual(self.emitted, [])
-                self.assertTrue(self.stream.closed)
+                for look in LOOKS:
+                    with self.subTest(case=label, look=look):
+                        self.emitted.clear()
+                        if look == "inline" and not inline_fails:
+                            self.assertEqual(await self.invoke(frame, terminal, look=look), [answer])
+                            self.assertEqual([item["type"] for item in self.emitted], ["source"])
+                        else:
+                            self.assertEqual(await self.invoke(
+                                frame, AssertionError("Malformed passage must stop the read."), look=look,
+                            ), [error(PIPE._STREAM_ERROR)])
+                            self.assertEqual(self.emitted, [])
+                        self.assertTrue(self.stream.closed)
 
     async def test_malformed_cards_source_event_fields_fail_closed(self) -> None:
         fields = malformed_fields(CARDS_PASSAGE, {

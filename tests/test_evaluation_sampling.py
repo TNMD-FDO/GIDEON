@@ -92,11 +92,15 @@ class SourceHomes(TestCase):
     def test_tools_do_not_write_the_no_gpu_fix(self) -> None:
         self.assertEqual(_literal_counts("on the GPU box", "tools"), {})
 
-    def test_quiet_window_judgement_has_three_callers(self) -> None:
+    def test_quiet_window_judgement_callers(self) -> None:
+        # The weekly judgement reuses it for a forced run's deadline outside its day.
         name = window.window_judgement.__name__
         self.assertEqual(
             {path.as_posix() for path, tree in _source_trees("gideon", "tools") if next(_named_calls(tree, name), None)},
-            {"gideon/evaluation/command.py", "gideon/evaluation/sampling.py", "tools/turns/cli.py"},
+            {
+                "gideon/evaluation/command.py", "gideon/evaluation/sampling.py",
+                "gideon/evaluation/window.py", "tools/turns/cli.py",
+            },
         )
 
     def test_quiet_window_refusal_phrases_have_one_literal_home(self) -> None:

@@ -17,6 +17,8 @@ _VERIFY_SERVICE_TEMPLATE = "systemd/gideon-backup-verify.service.tmpl"
 _VERIFY_TIMER_TEMPLATE = "systemd/gideon-backup-verify.timer.tmpl"
 _NIGHTLY_SERVICE_TEMPLATE = "systemd/gideon-eval-nightly.service.tmpl"
 _NIGHTLY_TIMER_TEMPLATE = "systemd/gideon-eval-nightly.timer.tmpl"
+_WEEKLY_SERVICE_TEMPLATE = "systemd/gideon-eval-weekly.service.tmpl"
+_WEEKLY_TIMER_TEMPLATE = "systemd/gideon-eval-weekly.timer.tmpl"
 _PROPOSALS_TALLY_SERVICE_TEMPLATE = "systemd/gideon-proposals-tally.service.tmpl"
 _PROPOSALS_TALLY_TIMER_TEMPLATE = "systemd/gideon-proposals-tally.timer.tmpl"
 _UPSTREAM_WATCH_SERVICE_TEMPLATE = "systemd/gideon-upstream-watch.service.tmpl"
@@ -42,6 +44,9 @@ VERIFY_ALL_CALENDAR: Final = "Sat *-01,04,07,10-8..14 04:00:00"
 # overrun. The 01:00 backup shares the disk and not the engine;
 # no hours are left before 06:00 for a hand run.
 NIGHTLY_CALENDAR: Final = "*-*-* 21:00:00"
+# E65's starting value. Leave room after the first-Saturday restore drill's
+# 04:00 start and its two-hour wait for the engine.
+WEEKLY_CALENDAR: Final = "Sat *-*-* 07:00:00"
 # After the quiet window's 06:00 close, so Monday's message reads that morning's count.
 PROPOSALS_TALLY_CALENDAR: Final = "*-*-* 07:00:00"
 # Before the 07:00 tally, so a dump seen Monday morning reaches that morning's nudge.
@@ -99,6 +104,9 @@ NIGHTLY_CHALLENGER_COMMAND: Final = "eval run --challenger --stack ci --kind nig
 # Ten hours, 21:00 to 06:00 plus the last judge readings and one turn's bound:
 # a backstop the command's own 06:00 deadline is meant to make unreachable.
 NIGHTLY_TIMEOUT_START_SECONDS: Final = 36000
+# exempt: fifteen hours from 07:00 to the nightly's start plus the last judge
+# readings and one turn's bound. The command's deadline should stop it first.
+WEEKLY_TIMEOUT_START_SECONDS: Final = 54000
 
 # exempt: allow the drill's 04:00 start to wait for the 06:00 quiet-window close.
 DRILL_ENGINE_WAIT_SECONDS: Final = 7200
@@ -302,6 +310,42 @@ class NightlyTimerArtifact(_SystemdArtifact):
     def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
         substitutions = dict(super()._substitutions(inputs))
         substitutions["calendar"] = _calendar_with_zone(NIGHTLY_CALENDAR, inputs)
+        return substitutions
+
+
+class WeeklyServiceArtifact(_SystemdArtifact):
+    """Render the weekly eval list as one command."""
+
+    name = "gideon-eval-weekly-service"
+    relative_path = "systemd/gideon-eval-weekly.service"
+    template_paths = (_WEEKLY_SERVICE_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        """The weekly eval list needs an engine."""
+
+        return not inputs.no_gpu
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(WEEKLY_TIMEOUT_START_SECONDS)
+        return substitutions
+
+
+class WeeklyTimerArtifact(_SystemdArtifact):
+    """Render the office-zoned Saturday timer for the weekly eval list."""
+
+    name = "gideon-eval-weekly-timer"
+    relative_path = "systemd/gideon-eval-weekly.timer"
+    template_paths = (_WEEKLY_TIMER_TEMPLATE,)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        """The timer needs the weekly eval service on a GPU host."""
+
+        return not inputs.no_gpu
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(WEEKLY_CALENDAR, inputs)
         return substitutions
 
 

@@ -1,4 +1,4 @@
-"""The ``pipe-last-mile@1`` comparison of the Research door and Legal's stored reply.
+"""The ``pipe-last-mile@2`` comparison of the Research door and Legal's stored reply.
 
 This docstring is the definition's home. A change to a released rule takes the next ``@N``.
 
@@ -9,16 +9,21 @@ when either answer ends with a fixed note because nothing was verified.
 
 Parts mode first requires known cards-look blocks. It checks stored sources
 in stored order for malformed entries and repeated chunk ids. An entry is
-malformed unless it has a name, a first document of citation, blank line, and
-passage text, and a chunk id of the digest's form. The door and the stored
-sources must share at least one chunk id. Shared
-chips are compared in door passage order by exact name and first document
-(citation, blank line, passage text), the passage marker closing the name and
-the citation read as the stored entry's own place. Rows count shared, door-only, and
-stored-only chunks and flag changes to the shared chips' relative order.
-A second document counts as a treatment panel. Card and prose blocks, table
-rows, removal marks, and treatment alerts are tallied. Their wording and
-tallies can vary across turns.
+malformed unless it has a name and two or three non-empty documents. The
+first is the Citation label, a citation paragraph, and a notes paragraph.
+The second is the Passage label and the passage body. An optional third
+counts as a treatment panel. Each document has metadata with the same
+digest-shaped chunk id. The door and stored sources must share at least one
+chunk id. Shared chips are compared in door passage order by exact name and
+Citation and Passage blocks. The Citation block uses the bare citation or
+falls back to the display citation. Its notes give publication status,
+persuasive authority when applicable, and any treatment signal. Line breaks
+in the citation and notes are replaced by spaces. A closing marker on the
+name or fallback citation is read as the stored entry's own place. Rows
+count shared, door-only, and stored-only chunks and flag changes to the
+shared chips' relative order.
+Card and prose blocks, table rows, removal marks, and treatment alerts are
+tallied. Their wording and tallies can vary across turns.
 
 Next come reach, thin support, and footer. A door footer marks checked text.
 A stored card or prose with a letter or digit outside removal marks also marks
@@ -47,7 +52,7 @@ and end words.
 import re
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import zip_longest
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, get_args
@@ -56,7 +61,7 @@ from gideon import guardrail
 from gideon.evaluation.evalset import SHA256_PATTERN
 from gideon.turn import events, notice
 
-DEFINITION_ID: Final = "pipe-last-mile@1"
+DEFINITION_ID: Final = "pipe-last-mile@2"
 
 type Mode = Literal["whole", "parts"]
 type Element = Literal["shape", "source", "notice", "reach", "thin-support", "footer", "removals"]
@@ -79,6 +84,16 @@ _PLURAL = r"(?:[2-9]|[1-9][0-9]+)"
 _POSITIVE = r"[1-9][0-9]*"
 _REMOVAL_MARK = re.compile(rf"\[(?:(1) sentence|({_PLURAL}) sentences) removed\]")
 _TREATMENT_SIGNAL = re.compile(r".+: treatment signal .+\.")
+
+_CITATION_LABEL = "**Citation**"
+_PASSAGE_LABEL = "**Passage**"
+_PUBLISHED = "Published"
+_UNPUBLISHED = "Unpublished"
+_UNKNOWN_PUBLICATION = "Publication status unknown"
+_PERSUASIVE_NOTE = ", persuasive"
+_SOURCE_TREATMENT_NOTE = "%s. Treatment signal %s."
+_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
 # A chunk id is a SHA-256 digest, copied from the staging module and held equal by test.
 
 _REACH = re.compile(notice.REACH_PATTERN)
@@ -134,6 +149,12 @@ class _PassageInput(Protocol):
     @property
     def citation(self) -> str: ...
     @property
+    def bare_citation(self) -> str: ...
+    @property
+    def badges(self) -> tuple[str, ...]: ...
+    @property
+    def risk_parenthetical(self) -> str | None: ...
+    @property
     def text(self) -> str: ...
 
 
@@ -169,8 +190,10 @@ class _ReplyInput(Protocol):
 @dataclass(frozen=True, slots=True)
 class _Chip:
     name: str = field(repr=False)
-    document: str = field(repr=False)
+    citation_block: str = field(repr=False)
+    passage_block: str = field(repr=False)
     chunk_id: str = field(repr=False)
+    uses_fallback_citation: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +291,27 @@ class Row:
         return asdict(self)
 
 
+def _door_chip(passage: _PassageInput) -> _Chip:
+    citation = _LINE_BREAK.sub(" ", passage.bare_citation or passage.citation)
+    if "unpublished" in passage.badges:
+        notes = _UNPUBLISHED
+    elif "unknown" in passage.badges:
+        notes = _UNKNOWN_PUBLICATION
+    else:
+        notes = _PUBLISHED
+    if "persuasive" in passage.badges:
+        notes += _PERSUASIVE_NOTE
+    if passage.risk_parenthetical is not None:
+        notes = _SOURCE_TREATMENT_NOTE % (notes, passage.risk_parenthetical)
+    return _Chip(
+        passage.name,
+        "\n\n".join((_CITATION_LABEL, citation, f"*{_LINE_BREAK.sub(' ', notes)}*")),
+        f"{_PASSAGE_LABEL}\n\n{passage.text}",
+        passage.chunk_id,
+        uses_fallback_citation=not passage.bare_citation,
+    )
+
+
 def read_door(reply: _ReplyInput) -> DoorReading:
     """Read an already validated terminal Research reply."""
 
@@ -277,10 +321,7 @@ def read_door(reply: _ReplyInput) -> DoorReading:
         end=reply.end,
         paragraphs=tuple(released.split("\n\n")) if released else (),
         parts=MappingProxyType({part.kind: part.text for part in reply.parts}),
-        chips=tuple(
-            _Chip(passage.name, f"{passage.citation}\n\n{passage.text}", passage.chunk_id)
-            for passage in sorted(reply.passages, key=lambda passage: passage.number)
-        ),
+        chips=tuple(_door_chip(passage) for passage in sorted(reply.passages, key=lambda passage: passage.number)),
         lockfiles=reply.retrieval.lockfiles,
         support_level=reply.retrieval.support_level,
     )
@@ -293,17 +334,22 @@ def _source(entry: object) -> _Source | None:
     name = source.get("name") if isinstance(source, dict) else None
     if (
         not isinstance(name, str) or not name
-        or not isinstance(documents, list) or len(documents) not in (1, 2)
-        or not all(isinstance(document, str) and document for document in documents)
-        or not isinstance(metadata, list) or not metadata or not isinstance(metadata[0], dict)
+        or not isinstance(documents, list) or len(documents) not in (2, 3)
+        or not all(isinstance(document, str) and document.strip() for document in documents)
+        or not isinstance(metadata, list) or len(metadata) != len(documents) or not isinstance(metadata[0], Mapping)
     ):
         return None
-    # The chip's document is its citation, a blank line, and the passage text, each present.
-    citation, separator, text = documents[0].partition("\n\n")
+    citation = documents[0].split("\n\n")
+    passage_label, _, text = documents[1].partition("\n\n")
     chunk_id = metadata[0].get("source")
-    if not citation or not separator or not text or not isinstance(chunk_id, str) or not SHA256_PATTERN.fullmatch(chunk_id):
+    if (
+        len(citation) != 3 or citation[0] != _CITATION_LABEL or not citation[1].strip() or not citation[2].strip()
+        or passage_label != _PASSAGE_LABEL or not text.strip()
+        or not isinstance(chunk_id, str) or not SHA256_PATTERN.fullmatch(chunk_id)
+        or any(not isinstance(item, Mapping) or item.get("source") != chunk_id for item in metadata[1:])
+    ):
         return None
-    return _Source(_Chip(name, documents[0], chunk_id), len(documents) == 2)
+    return _Source(_Chip(name, documents[0], documents[1], chunk_id), len(documents) == 3)
 
 
 def _alert_block(lines: Sequence[str]) -> _Block:
@@ -388,15 +434,18 @@ def read_stored(content: object, sources: object) -> StoredReading:
 
 
 def _renumbered(chip: _Chip, number: int, ordinal: int) -> _Chip:
-    """The door's chip as it reads in the stored place: its name and citation end in that place's marker."""
+    """Use the stored place's marker on the door's name and fallback citation."""
 
     if number == ordinal:
         return chip
     old, new = f" [{number}]", f" [{ordinal}]"
-    citation, separator, text = chip.document.partition("\n\n")
     name = chip.name.removesuffix(old) + new if chip.name.endswith(old) else chip.name
-    citation = citation.removesuffix(old) + new if citation.endswith(old) else citation
-    return _Chip(name, citation + separator + text, chip.chunk_id)
+    citation_block = chip.citation_block
+    if chip.uses_fallback_citation:
+        label, citation, notes = citation_block.split("\n\n")
+        if citation.endswith(old):
+            citation_block = "\n\n".join((label, citation.removesuffix(old) + new, notes))
+    return replace(chip, name=name, citation_block=citation_block)
 
 
 def _match_sources(door: DoorReading, stored: StoredReading) -> _SourceMatch:

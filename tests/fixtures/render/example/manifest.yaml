@@ -15,7 +15,7 @@ inputs:
   build_box: true
 files:
   compose.yaml:
-    sha256: "445086286784e9f934789cf5a0a9a05b755602a4b2936897c419509506cb55f5"
+    sha256: "c0c5a83cbd6ec00fb105879126f843bc07259d4d089ae42b5d5252cffd83783c"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -119,7 +119,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "c9bfa4eccb8bb48f27439c2abce8e87e6dbe1d8f626df6d0daf44d165ec45986"
+    sha256: "3c8b935e74796a696ecec6b1c1d054e0962324fafbfab90287f3fd4ded47cd67"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -234,6 +234,14 @@ files:
     sha256: "8effe56310ca6ff4b1b1bfe5a0492269aa9fd84c0133462ca3e727bc602cf9a6"
     mode: "0644"
     owners: []
+  "systemd/gideon-eval-weekly.service":
+    sha256: "3d0245bb008527ba0feb9039469bf331cc7c5250caaf1dc6016afa771d7d73bb"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-eval-weekly.timer":
+    sha256: "0b8dd0e4933e57f12bffc3126267e7f3efd3f2fb322dc6c1325ab82dc0c0a9d5"
+    mode: "0644"
+    owners: []
   "systemd/gideon-proposals-tally.service":
     sha256: "e19f1781e1adbec3e96e71092c9853ee02bb1fe3d95ca1439e3b0ef452bb9466"
     mode: "0644"
@@ -284,7 +292,7 @@ services:
   prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
   node-exporter: "089a95c114c26e4af94a3e3e9f794864a078c1dccfa0d69225447bac4aad1d48"
   grafana: "d960c1ceaa6a77defd2669c758bfc3e67f1be3b94a959adf04daaa72985c0cb2"
-  postgres: "22a8e8b30a6d9eaabbee5c36f326b8860b0a06ee3d5ee1d6c95d9aca13fb059f"
+  postgres: "5f3a4f1b0c8e3cb7f2f76aa0db41a9c5f2ed31ecfb6f3b71a9c0ab3e940f70a9"
   qdrant: "30030653744c6091cd90a6481d358924b2c1eb8e76f86d54f1f6c1d633b61b83"
   opensearch: "f8289290eadf7d85e98819a09d6bf39c4ae88538639c381f463ba1f212733a87"
   open-webui: "69ef1fc74d62a25b0af4e9ae91a9fc1a1cb66665564df4564e79c6b73ba193ae"

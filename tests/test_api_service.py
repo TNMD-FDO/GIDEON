@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ from gideon import guardrail
 from gideon.api import __main__ as api_main
 from gideon.api.app import create_app
 from gideon.api.priority import EVAL_PRIORITY
+from gideon.api.relay import UPSTREAM_ERROR
 from gideon.api.settings import RecordCoordinates, Settings, load_settings
 from gideon.api.upstream import UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS, EngineClient
 from gideon.turn import measures, objects
@@ -433,6 +435,61 @@ class ApiService(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
         self.assertNotIn("fixture timeout", response.text)
         self.assertEqual(response_body(response)["error"]["type"], "server_error")
+
+    def test_engine_transport_failures_log_only_the_call_and_exception_class(self) -> None:
+        detail = "Fictitious engine transport detail."
+        body_text = "Fictitious request body text."
+        headers = {"Authorization": f"Bearer {API_KEY}"}
+        cases = (
+            ("GET", "/v1/models", {"content": body_text}, "upstream model listing request failed"),
+            ("POST", "/v1/chat/completions", {"json": {
+                "model": MODEL_ID, "messages": [{"role": "user", "content": body_text}],
+            }}, "upstream completion request failed"),
+        )
+        for error_type in (httpx.ConnectError, httpx.ReadTimeout):
+            def engine(
+                request: httpx.Request, error: type[httpx.RequestError] = error_type,
+            ) -> httpx.Response:
+                raise error(detail, request=request)
+
+            transport = httpx.MockTransport(engine)
+            for method, path, body, warning in cases:
+                with self.subTest(method=method, path=path, error=error_type.__name__):
+                    with self.assertLogs("gideon.api.upstream", level="DEBUG") as captured:
+                        response = self.request(transport, method, path, headers=headers, **body)
+
+                    self.assertEqual(response.status_code, 502)
+                    self.assertEqual(response_body(response), UPSTREAM_ERROR)
+                    self.assertEqual(len(captured.records), 1)
+                    record = captured.records[0]
+                    self.assertEqual(record.name, "gideon.api.upstream")
+                    self.assertEqual(record.levelno, logging.WARNING)
+                    self.assertEqual(record.getMessage(), f"{warning}: {error_type.__name__}")
+                    self.assertIsNone(record.exc_info)
+                    for value in (detail, httpx.URL(ENGINE_URL).host, ENGINE_KEY, body_text):
+                        self.assertNotIn(value, repr(vars(record)))
+
+    def test_successful_engine_calls_do_not_log(self) -> None:
+        def engine(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": ENGINE_MODEL, "created": 42}]})
+            return httpx.Response(200, json={"choices": [{
+                "message": {"role": "assistant", "content": "Fictitious answer."},
+            }]})
+
+        transport = httpx.MockTransport(engine)
+        headers = {"Authorization": f"Bearer {API_KEY}"}
+        with self.assertNoLogs("gideon.api.upstream", level="DEBUG"):
+            listing = self.request(transport, "GET", "/v1/models", headers=headers)
+            completion = self.request(
+                transport, "POST", "/v1/chat/completions", headers=headers, json={
+                    "model": MODEL_ID,
+                    "messages": [{"role": "user", "content": "Fictitious question."}],
+                },
+            )
+
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(completion.status_code, 200)
 
     def test_missing_or_empty_key_file_refuses_without_the_value(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

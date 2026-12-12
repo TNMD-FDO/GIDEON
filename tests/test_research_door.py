@@ -5,7 +5,7 @@ import json
 import subprocess
 import unittest
 from collections.abc import Mapping, Sequence
-from dataclasses import fields
+from dataclasses import fields, replace
 from http import HTTPStatus
 from itertools import product
 from pathlib import Path
@@ -619,12 +619,15 @@ def stream_envelope(frames: Sequence[bytes], elapsed: float) -> subprocess.Compl
 
 def passage_frame(
     number: int, chunk_id: str, pool_rank: int, document: str, *, doc_id: str = PASSAGE_DOC_ID, attribution: str = "",
+    bare_citation: str = "", badges: Sequence[str] = (), risk_parenthetical: str | None = None,
 ) -> bytes:
     """Encode a passage fixture with fictitious chip content."""
 
     return events.passage(
         number, chunk_id, pool_rank, name=f"Fictitious party [{number}]",
         citation=f"Fictitious case [{number}]", document=document, attribution=attribution,
+        bare_citation=bare_citation, badges=badges, risk_parenthetical=risk_parenthetical,
+        risk_state="negative" if risk_parenthetical is not None else None,
         payload={
             "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
             "doc_id": doc_id, "section_type": "majority",
@@ -978,11 +981,20 @@ class FullResearchTurn(unittest.TestCase):
 
     def test_passages_keep_chip_facts_in_number_order_with_text_out_of_reprs(self) -> None:
         frames = tuple(
-            passage_frame(number, entry["chunk_id"], entry["pool_rank"], f"Fictitious source passage {number}.")
+            passage_frame(
+                number, entry["chunk_id"], entry["pool_rank"], f"Fictitious source passage {number}.",
+                bare_citation="Fictitious bare cite" if number == 1 else "",
+                badges=("persuasive", "fictitious badge") if number == 1 else (),
+                risk_parenthetical="(fictitious treatment)" if number == 1 else None,
+            )
             for number, entry in enumerate(self.selected, start=1)
         )
         expected = tuple(json.loads(frame.splitlines()[1].removeprefix(b"data: ")) for frame in frames)
-        sentinels = tuple(body[key] for body in expected for key in ("name", "citation", "document"))
+        sentinels = (
+            *(body[key] for body in expected for key in ("name", "citation", "document", "bare_citation", "risk_parenthetical")
+              if body[key]),
+            *(badge for body in expected for badge in body["badges"]),
+        )
 
         for terminal, reply_type in (
             (events.answer(self.answer, "complete", self.timings), research_door.FullReply),
@@ -994,14 +1006,21 @@ class FullResearchTurn(unittest.TestCase):
                 self.assertIsInstance(reply, reply_type)
                 if isinstance(reply, research_door.FullReply):
                     self.assertEqual(
-                        tuple((p.number, p.chunk_id, p.doc_id, p.text, p.name, p.citation) for p in reply.passages),
+                        tuple(
+                            (p.number, p.chunk_id, p.doc_id, p.text, p.name, p.citation,
+                             p.bare_citation, p.badges, p.risk_parenthetical)
+                            for p in reply.passages
+                        ),
                         tuple(
                             (body["number"], body["chunk_id"], body["payload"]["doc_id"],
-                             body["document"], body["name"], body["citation"])
+                             body["document"], body["name"], body["citation"],
+                             body["bare_citation"], tuple(body["badges"]), body["risk_parenthetical"])
                             for body in expected
                         ),
                     )
                     self.assertNotIn("passages=", repr(reply))
+                    first = reply.passages[0]
+                    self.assertEqual(first, replace(first, bare_citation="", badges=(), risk_parenthetical=None))
                 for sentinel in sentinels:
                     self.assertNotIn(sentinel, repr(reply))
                     for field in fields(reply):
@@ -1013,7 +1032,7 @@ class FullResearchTurn(unittest.TestCase):
         tail = (*remaining, self.retrieve, self.generate, events.answer(self.answer, "complete", self.timings))
         original = self.send(stream_envelope((first, *tail), self.elapsed))
         self.assertIsInstance(original, research_door.FullReply)
-        body.update(bare_citation=None, risk_state=True, unknown=self.delta)
+        body.update(risk_state=True, unknown=self.delta)
         body["payload"]["unknown"] = self.delta
         changed = self.send(stream_envelope((events.encode("passage", body), *tail), self.elapsed))
         self.assertEqual(changed, original)
@@ -1028,9 +1047,15 @@ class FullResearchTurn(unittest.TestCase):
             "malformed payload": {**body, "payload": self.delta},
         }
         malformed: tuple[object, ...] = (None, "", True, {})
-        for field in ("document", "name", "citation"):
+        bad_fields = {
+            "document": malformed, "name": malformed, "citation": malformed,
+            "bare_citation": (None, True, 1, {}, []),
+            "badges": (None, True, {}, "persuasive", ["persuasive", None], [1]),
+            "risk_parenthetical": (True, 1, {}, []),
+        }
+        for field, values in bad_fields.items():
             invalid[f"missing {field}"] = {key: value for key, value in body.items() if key != field}
-            for value in malformed:
+            for value in values:
                 invalid[f"{field} {value!r}"] = {**body, field: value}
         for value in malformed:
             invalid[f"doc_id {value!r}"] = {**body, "payload": {**body["payload"], "doc_id": value}}

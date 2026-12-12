@@ -13,9 +13,13 @@ Stage one turn by writing ``scripts/next.json`` with a unique ``name`` and
 ``history``. Give it either a list of SSE strings in ``groups`` or a ``refusal``
 with a ``status`` and JSON ``body``. A gate named ``<name>.<number>.gate`` in
 ``scripts`` releases each group, numbered from one. The stub writes the
-boolean request verdicts to ``verdicts/<name>.json`` before responding. The
-stream closes when its groups finish or a gate times out. Script selection
-uses the staged file, so an incorrect request id can be recorded.
+boolean request verdicts to ``verdicts/<name>.json`` before responding.
+Set ``chat_id`` to null when the frontend assigns the id. The stub then writes
+``received_chat_id`` in place of the ``chat_id`` verdict, with the list of chat
+header values in request order or an empty list if the header is absent. The
+values are chat ids only. The stream closes when its groups finish or a gate
+times out. Script selection uses the staged file, so an incorrect request id
+can be recorded.
 """
 
 import json
@@ -146,10 +150,14 @@ class StubHandler(BaseHTTPRequestHandler):
             expected = script["expect"]
             if not isinstance(name, str) or not name.isascii() or not name.replace("-", "").isalnum():
                 raise ValueError("Invalid turn name.")
-            verdicts = {
-                field: self.headers.get_all(header) == [expected[field]]
-                for field, header in _TURN_HEADERS.items()
-            }
+            verdicts: dict[str, bool | list[str]] = {}
+            for field, header in _TURN_HEADERS.items():
+                expected_value = expected[field]
+                received = self.headers.get_all(header)
+                if field == "chat_id" and expected_value is None:
+                    verdicts["received_chat_id"] = received or []
+                else:
+                    verdicts[field] = received == [expected_value]
             verdicts.update({field: body.get(field) == expected[field] for field in ("message_id", "history")})
             if "refusal" in script:
                 refusal = script["refusal"]

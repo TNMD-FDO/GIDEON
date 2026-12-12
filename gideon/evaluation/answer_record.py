@@ -4,6 +4,8 @@ import re
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
+from math import isfinite
 from typing import Final, TypeGuard, cast, get_args
 
 from gideon.evaluation import answer_gates, pool_coordinates, record, report_readings
@@ -12,6 +14,7 @@ from gideon.guardrail.writer import bounded_id
 from gideon.host.render.worker import GENERATION_PATTERN, SECTION_TYPES
 from gideon.host.report import Problem
 from gideon.host.staging import DIGEST_PATTERN
+from gideon.host.sysio import Host, PathLike
 from gideon.host.worker import bind
 from gideon.turn.events import EndWord
 
@@ -95,6 +98,13 @@ SELECT row_to_json(turn_row) FROM (
             FROM jsonb_array_elements(pincite_hits) WITH ORDINALITY AS hits(hit, ordinal)
         ) END AS displayed_hits
     FROM counts
+) AS turn_row;"""
+_FIRST_TEXT_SQL: Final = """SELECT row_to_json(turn_row) FROM (
+    SELECT message_id, timings_ms -> 'first_text' AS first_text
+    FROM public.turn_log
+    WHERE message_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+      AND source = 'eval' AND at >= :'v_started'::timestamptz
+    ORDER BY message_id
 ) AS turn_row;"""
 
 
@@ -299,3 +309,43 @@ def read_turn(
         if (remaining := deadline - monotonic()) > 0:
             wait(min(POLL_SECONDS, remaining))
     return None
+
+
+def _first_text_row(row: dict[str, object]) -> tuple[str, float | None] | None:
+    message_id = bounded_id(row.get("message_id"))
+    if message_id is None or row.keys() - {"message_id", "first_text"}:
+        return None
+    value = row.get("first_text")
+    if value is None:
+        return message_id, None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        milliseconds = float(value)
+    except OverflowError:
+        return None
+    return (message_id, milliseconds) if isfinite(milliseconds) and milliseconds >= 0 else None
+
+
+def read_first_text(
+    host: Host, rendered_dir: PathLike, message_ids: Iterable[str], started: datetime,
+) -> dict[str, float | None] | Problem:
+    """Read first-text milliseconds for finished eval turns at or after the run's start.
+
+    The stack's record is read in bounded batches without polling. Each
+    requested id appears once, with None for a missing row or measurement.
+    Duplicate or unrequested result ids and invalid measurements refuse the read.
+    """
+
+    if started.utcoffset() is None:
+        return Problem("first-text read requires a run start with a time zone", record.reader_logs_fix(rendered_dir))
+    ids = set(message_ids)
+    if any(bounded_id(message_id) is None for message_id in ids):
+        return Problem("first-text read has an invalid message id", record.reader_logs_fix(rendered_dir))
+    rows = record.read_keyed_rows(
+        host, rendered_dir, ids, label="first-text", statement=_FIRST_TEXT_SQL, parse=_first_text_row,
+        header=bind("v_started", started.isoformat()), batch_size=pool_coordinates.BATCH_SIZE,
+    )
+    if isinstance(rows, Problem):
+        return rows
+    return {message_id: rows.get(message_id) for message_id in sorted(ids)}

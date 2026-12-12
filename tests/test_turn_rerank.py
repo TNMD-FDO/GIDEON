@@ -147,7 +147,12 @@ class TurnRerank(TurnEndpointFixture):
             for rank, chunk_id in enumerate(expected_order, start=1)
         ])
         best_unpinned = sorted(unpinned[:depth], key=scores.__getitem__, reverse=True)[:final_k]
-        ordered_ids = sorted([*pinned, *best_unpinned], key=scores.__getitem__, reverse=True)
+        protected = "fixture-chunk-held"  # The cite's protected pin leads; the rest keep score order.
+        self.assertIn(protected, pinned)
+        ordered_ids = [protected, *sorted(
+            [chunk_id for chunk_id in [*pinned, *best_unpinned] if chunk_id != protected],
+            key=scores.__getitem__, reverse=True,
+        )]
         self.assertEqual([hit["chunk_id"] for hit in body["final_set"]], ordered_ids)
         self.assertEqual([hit["stage2_score"] for hit in body["final_set"]], [scores[chunk_id] for chunk_id in ordered_ids])
         self.assertEqual(body["provenance"]["rerank"], {

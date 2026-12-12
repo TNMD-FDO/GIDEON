@@ -1,4 +1,4 @@
-"""The paired judgments command through the CLI and a fictitious record reader."""
+"""Both paired readings through the CLI and a fictitious record reader."""
 
 import argparse
 import ast
@@ -14,9 +14,11 @@ import tempfile
 import unittest
 from collections.abc import Mapping
 from dataclasses import asdict, replace
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import test_evaluation_graded
 from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
 from test_evaluation_pairing import (
     COMPARAND_ID,
@@ -37,17 +39,19 @@ from gideon.cli import main
 from gideon.evaluation import (
     assessments,
     decision,
+    graded,
     pair_command,
     pairing,
     record,
+    research_qa_slice,
     studentt,
 )
-from gideon.evaluation.evalset import SET_ROOT, EvalSetLoadResult, load_set
+from gideon.evaluation.evalset import SET_ROOT, EvalSetLoadResult, LoadedSet, load_set
 from gideon.evaluation.judgments import coordinates
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE, Coordinates
 from gideon.evaluation.rankmetrics2 import DEFINITION_ID
-from gideon.host import report, stack
-from gideon.host.render.ci import CI_STACK
+from gideon.host import report, secrets, stack
+from gideon.host.render.ci import CI_ROOT, CI_STACK
 from gideon.host.sysio import Command, PathLike
 
 DIAGNOSTIC = "fictitious database diagnostic containing private row data"
@@ -72,13 +76,26 @@ def _reply(run: record.ComparandRun) -> tuple[int, str]:
     return 0, json.dumps(_document(run))
 
 
-class ReaderHost(FakeHost):
-    """Serve the court map by path and one wire document per bound run id."""
+def _grades_reply(run: record.GradedRun) -> tuple[int, str]:
+    identity = asdict(run)
+    del identity["results"]
+    identity["started_at"] = run.started_at.isoformat()
+    return 0, json.dumps({"run": identity, "results": [row._asdict() for row in run.results]})
 
-    def __init__(self, files: Mapping[Path, str], replies: Mapping[str, Reply]) -> None:
+
+class ReaderHost(FakeHost):
+    """Serve the court map by path and the wire document for each bound read."""
+
+    def __init__(
+        self, files: Mapping[Path, str], replies: Mapping[str, Reply], *,
+        grade_replies: Mapping[str, Reply] | None = None,
+        timing_replies: Mapping[str, Reply] | None = None,
+    ) -> None:
         super().__init__()
         self.files = files
         self.replies = replies
+        self.grade_replies = {} if grade_replies is None else grade_replies
+        self.timing_replies = {} if timing_replies is None else timing_replies
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         try:
@@ -99,11 +116,19 @@ class ReaderHost(FakeHost):
     ) -> subprocess.CompletedProcess[str]:
         del check, cwd, env, timeout, passthrough
         self.calls.append((tuple(argv), input))
-        if tuple(argv) != READER_PSQL or input is None:
+        if input is None:
             raise AssertionError(f"unexpected record command {argv!r}")
         binding, *_ = input.splitlines()
-        run_id = read_psql_set(binding, "run_id")
-        reply = self.replies.get(run_id, (0, json.dumps({"run": None, "results": []})))
+        if "FROM public.turn_log" in input:
+            if tuple(argv) not in (READER_PSQL, tuple(record.reader_argv(CI_ROOT))):
+                raise AssertionError(f"unexpected turn reader {argv!r}")
+            reply = self.timing_replies.get(read_psql_set(binding, "v_started"), (0, ""))
+        else:
+            if tuple(argv) != READER_PSQL:
+                raise AssertionError(f"unexpected record command {argv!r}")
+            run_id = read_psql_set(binding, "run_id")
+            replies = self.grade_replies if "result.judge IS NOT NULL" in input else self.replies
+            reply = replies.get(run_id, (0, json.dumps({"run": None, "results": []})))
         if isinstance(reply, OSError):
             raise reply
         returncode, stdout = reply
@@ -111,7 +136,8 @@ class ReaderHost(FakeHost):
 
 
 def _invoke(
-    host: ReaderHost, checkout: Path, *, tested_id: str = TESTED_ID, comparand_id: str = COMPARAND_ID,
+    host: ReaderHost, checkout: Path, *, tested_id: str | tuple[str, ...] = TESTED_ID,
+    comparand_id: str | tuple[str, ...] = COMPARAND_ID,
     assessed: Path | None = None,
 ) -> tuple[int, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
@@ -122,7 +148,10 @@ def _invoke(
             args, host=host, checkout_root=checkout, rendered_dir=RENDERED, court_path=checkout / "courts.yaml",
         )
 
-    argv = ["eval", "pair", "--run", tested_id, "--against", comparand_id]
+    argv = ["eval", "pair"]
+    for flag, ids in (("--run", tested_id), ("--against", comparand_id)):
+        for run_id in (ids,) if isinstance(ids, str) else ids:
+            argv.extend((flag, run_id))
     if assessed is not None:
         argv.extend(("--assessed", str(assessed)))
     with (
@@ -452,18 +481,266 @@ class PairCommand(unittest.TestCase):
         )
         self.assert_reads(host, TESTED_ID, COMPARAND_ID)
 
+    def test_judgments_refuses_a_second_id_in_either_arm_at_check(self) -> None:
+        extra = replace(self.tested, run_id="c3333333-4444-4555-8666-777777777777")
+        for tested, comparand in (
+            ((TESTED_ID, extra.run_id), (COMPARAND_ID,)),
+            ((TESTED_ID,), (COMPARAND_ID, extra.run_id)),
+        ):
+            with self.subTest(tested=tested, comparand=comparand):
+                host = ReaderHost(self.files, {
+                    TESTED_ID: _reply(self.tested), COMPARAND_ID: _reply(self.comparand), extra.run_id: _reply(extra),
+                })
+                result = _invoke(host, self.checkout, tested_id=tested, comparand_id=comparand)
+                self.assert_refusal(result, "check", "judgments reading takes one run per arm", "one --run and one --against")
+                self.assert_reads(host, *tested, *comparand)
+
+    def test_unsupported_tested_slice_is_refused_at_check(self) -> None:
+        host = self._host(replace(self.tested, slice="extraction"), self.comparand)
+        self.assert_refusal(
+            _invoke(host, self.checkout), "check", f"run {TESTED_ID} is outside the judgments slice and the {graded.SLICE} slice",
+            f"Pass the id of a recorded judgments run. To compare judge grades, pass recorded {graded.SLICE} runs for both arms.",
+        )
+        self.assert_reads(host, TESTED_ID, COMPARAND_ID)
+
+
+class GradedPairCommand(unittest.TestCase):
+    def setUp(self) -> None:
+        self.addCleanup(report.set_form_from_environment, os.environ.copy())
+        self.addCleanup(secrets.select_directory, secrets.current_directory())
+        self.checkout = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.loaded = test_evaluation_graded._loaded(*(
+            f"fictitious-cluster-{index}" for index in range(decision.CLUSTER_FLOOR)
+        ))
+        self.tested = self._run(0xA1, 2)
+        self.comparand = self._run(0xB1, 1)
+
+    def _run(self, number: int, score: int, *, thin: bool = False) -> graded.Run:
+        scores: list[int | None] = [score] * len(self.loaded.active_ids)
+        if thin:
+            scores[-1] = None
+        run = test_evaluation_graded._run(self.loaded, number, *scores)
+        grades = tuple(grade._replace(provenance_ref=f"fictitious-message-{number}-{index}") if index < 2 else grade
+                       for index, grade in enumerate(run.grades.results))
+        return replace(run, grades=replace(run.grades, started_at=run.grades.started_at + timedelta(seconds=number),
+                                           results=grades))
+
+    def _call(
+        self, host: ReaderHost, tested: tuple[str, ...], comparand: tuple[str, ...], *, assessed: Path | None = None,
+        loaded: LoadedSet | None = None,
+    ) -> tuple[int, str, str]:
+        result = EvalSetLoadResult(loaded=self.loaded if loaded is None else loaded)
+        with patch.object(pair_command, "load_set_with_courts", return_value=result):
+            return _invoke(host, self.checkout, tested_id=tested, comparand_id=comparand, assessed=assessed)
+
+    def _host(self, *runs: graded.Run, timing_replies: Mapping[str, Reply] | None = None) -> ReaderHost:
+        return ReaderHost(
+            {}, {run.metrics.run_id: _reply(run.metrics) for run in runs},
+            grade_replies={run.grades.run_id: _grades_reply(run.grades) for run in runs},
+            timing_replies=timing_replies,
+        )
+
+    def _read_calls(
+        self, host: ReaderHost, *, metrics: tuple[str, ...], grades: tuple[str, ...] = (),
+        first_text: tuple[graded.Run, ...] = (),
+    ) -> None:
+        expected = [(run_id, False) for run_id in metrics] + [(run_id, True) for run_id in grades]
+        self.assertEqual(len(host.calls), len(expected) + len(first_text))
+        for (argv, sql), (run_id, is_grade) in zip(host.calls[:len(expected)], expected, strict=True):
+            self.assertEqual(argv, READER_PSQL)
+            assert sql is not None
+            self.assertEqual(read_psql_set(sql.splitlines()[0], "run_id"), run_id)
+            self.assertEqual("result.judge IS NOT NULL" in sql, is_grade)
+            self.assertEqual("result.metrics" in sql, not is_grade)
+            self.assertNotIn("INSERT", sql)
+        for (argv, sql), run in zip(host.calls[len(expected):], first_text, strict=True):
+            directory = CI_ROOT if run.metrics.stack == CI_STACK else RENDERED
+            self.assertEqual(argv, tuple(record.reader_argv(directory)))
+            assert sql is not None
+            started, ids, *_ = sql.splitlines()
+            self.assertEqual(read_psql_set(started, "v_started"), run.grades.started_at.isoformat())
+            self.assertEqual(json.loads(read_psql_set(ids, "v_ids")), sorted(
+                row.provenance_ref for row in run.grades.results if row.provenance_ref is not None
+            ))
+            self.assertIn("FROM public.turn_log", sql)
+
+    def _refusal(
+        self, result: tuple[int, str, str], preceding: tuple[str, ...], stage: str, problem: str, fix: str,
+    ) -> None:
+        code, stdout, stderr = result
+        self.assertEqual(code, 1, stdout + stderr)
+        lines = stdout.splitlines()
+        self.assertEqual([line.partition(" — ")[0] for line in lines], [
+            *(f"{name}: ok" for name in preceding), f"{stage}: refuse",
+        ])
+        detail, separator, remedy = lines[-1].partition(" Fix: ")
+        self.assertTrue(separator, lines[-1])
+        self.assertIn(problem, detail)
+        self.assertIn(fix, remedy)
+        self.assertNotIn(DIAGNOSTIC, stdout + stderr)
+
+    def test_multiple_runs_use_the_graded_stages_and_all_verdicts_exit_zero(self) -> None:
+        for tested_score, against_score, thin, verdict in (
+            (3, 1, False, decision.WINS), (1, 3, False, decision.LOSES),
+            (2, 2, False, decision.UNDECIDED), (3, 1, True, decision.REFUSED),
+        ):
+            with self.subTest(verdict=verdict):
+                tested = tuple(self._run(number, tested_score, thin=thin) for number in (0xA1, 0xA2))
+                comparand = tuple(self._run(number, against_score, thin=thin) for number in (0xB1, 0xB2))
+                left = tuple(run.metrics.run_id for run in tested)
+                right = tuple(run.metrics.run_id for run in comparand)
+                host = self._host(*tested, *comparand)
+                code, stdout, stderr = self._call(host, left, right)
+                self.assertEqual((code, stderr), (0, ""), stdout + stderr)
+                self._read_calls(host, metrics=left + right, grades=left + right, first_text=tested + comparand)
+                lines = stdout.splitlines()
+                count = len(self.loaded.active_ids)
+                definition = research_qa_slice.DEFINITION_ID
+                self.assertEqual(lines[:5], [
+                    f"load: ok — {self.loaded.version}: {count} cases, digest {self.loaded.digest}",
+                    f"read: ok — tested 2 runs ({2 * count} result rows), comparand 2 runs ({2 * count} result rows)",
+                    f"grades: ok — grade facts for 4 runs ({4 * count} result rows)",
+                    f"check: ok — definition {definition}, eval set {self.loaded.version}",
+                    "first-text: ok — 0 of 8 turns with first text",
+                ])
+                self.assertIn(f"tested runs {', '.join(left)}", stdout)
+                self.assertIn(f"comparand runs {', '.join(right)}", stdout)
+                self.assertTrue(lines[-2].startswith("synthesis-grade vs "), stdout)
+                self.assertTrue(lines[-2].endswith(f": {verdict}"), stdout)
+                self.assertEqual(lines[-1], "The verdict rests on a judge model's grades and gates no run.")
+
+    def test_invalid_assessments_refuse_before_id_check_or_database_reads(self) -> None:
+        assessed = self.checkout / "fictitious-assessments.jsonl"
+        assessed.write_text("fictitious invalid assessment\n", encoding="utf-8")
+        host = ReaderHost({}, {})
+        tested_id = self.tested.metrics.run_id
+        result = self._call(host, (tested_id, tested_id), (self.comparand.metrics.run_id,), assessed=assessed)
+        self._refusal(result, ("load",), "assessed", "assessments file refused", assessments.ASSESSMENTS_FIX)
+        self.assertIn("line is not one JSON object with unique keys", result[2])
+        self.assertNotIn(assessed.name, result[1] + result[2])
+        self._read_calls(host, metrics=())
+
+    def test_valid_assessments_refuse_at_check_before_grades_and_retry_with_all_ids(self) -> None:
+        query_id = "judgments-001"
+        loaded = replace(
+            self.loaded, active_ids=(*self.loaded.active_ids, query_id),
+            cases_by_id={**self.loaded.cases_by_id, query_id: {"id": query_id}},
+            slices={**self.loaded.slices, "judgments": (query_id,)},
+        )
+        assessed, _ = _assessed_file(str(self.checkout), ((query_id, HOLE, RELEVANT_GRADE),))
+        extra = self._run(0xA2, 2)
+        tested = (self.tested.metrics.run_id, extra.metrics.run_id)
+        comparand = (self.comparand.metrics.run_id,)
+        host = self._host(self.tested, extra, self.comparand)
+        result = self._call(host, tested, comparand, assessed=assessed, loaded=loaded)
+        retry = report.command(f"eval pair --run {tested[0]} --run {tested[1]} --against {comparand[0]}")
+        self._refusal(result, ("load", "assessed", "read"), "check", "does not use an assessments file", f"Run {retry}.")
+        self.assertEqual(result[2], "")
+        self.assertNotIn(assessed.name, result[1])
+        self.assertNotIn("--assessed", result[1])
+        self._read_calls(host, metrics=tested + comparand)
+
+    def test_repeated_ids_refuse_before_any_record_reads(self) -> None:
+        tested = self.tested.metrics.run_id
+        comparand = self.comparand.metrics.run_id
+        for left, right in (((tested, tested.upper()), (comparand,)), ((tested,), (comparand, tested.upper()))):
+            with self.subTest(tested=left, comparand=right):
+                host = ReaderHost({}, {})
+                result = self._call(host, left, right)
+                self._refusal(result, ("load",), "read", "run id is repeated", "Pass each recorded run once, in one arm.")
+                self._read_calls(host, metrics=())
+
+    def test_read_and_grades_refusals_stop_at_the_first_failed_statement(self) -> None:
+        tested, comparand = self.tested.metrics.run_id, self.comparand.metrics.run_id
+        logs_fix = stack.logs_fix(RENDERED, record.POSTGRES_SERVICE)
+        host = ReaderHost({}, {tested: _reply(self.tested.metrics), comparand: (5, _reply(self.comparand.metrics)[1])})
+        self._refusal(self._call(host, (tested,), (comparand,)), ("load",), "read", "exit 5", logs_fix)
+        self._read_calls(host, metrics=(tested, comparand))
+
+        for reply, problem in (
+            ((7, _grades_reply(self.tested.grades)[1]), "exit 7"),
+            (OSError(DIAGNOSTIC), "command could not run"),
+            ((0, "fictitious invalid JSON"), "returned invalid JSON"),
+        ):
+            with self.subTest(problem=problem):
+                host = ReaderHost({}, {tested: _reply(self.tested.metrics), comparand: _reply(self.comparand.metrics)},
+                                  grade_replies={tested: reply})
+                result = self._call(host, (tested,), (comparand,))
+                self._refusal(result, ("load", "read"), "grades", problem, logs_fix)
+                self._read_calls(host, metrics=(tested, comparand), grades=(tested,))
+
+    def test_graded_checks_refuse_after_both_reader_passes(self) -> None:
+        tested, comparand = self.tested.metrics.run_id, self.comparand.metrics.run_id
+        extra = self._run(0xA2, 2)
+        for left, right, problem, fix in (
+            ((self.tested,), replace(self.comparand, metrics=replace(self.comparand.metrics, slice="judgments")),
+             f"run {comparand} is outside the", f"Pass a recorded {graded.SLICE} run."),
+            ((replace(self.tested, metrics=replace(self.tested.metrics, partial=True)),), self.comparand,
+             f"run {tested} is partial", f"eval run --slice {graded.SLICE}"),
+            ((self.tested, test_evaluation_graded._facts(extra, test_evaluation_graded.DOOR_KEY, config_hash="d" * 64)),
+             self.comparand, "tested arm has different config hashes", "Pass one arm's runs together"),
+            ((self.tested,), replace(self.comparand, grades=replace(self.comparand.grades, git_sha="e" * 40)),
+             "runs have different git trees", "Run the older arm again on the other's ground."),
+        ):
+            with self.subTest(problem=problem):
+                ids = tuple(run.metrics.run_id for run in left)
+                host = self._host(*left, right)
+                result = self._call(host, ids, (comparand,))
+                self._refusal(result, ("load", "read", "grades"), "check", problem, fix)
+                self.assertEqual(result[2], "")
+                self._read_calls(host, metrics=(*ids, comparand), grades=(*ids, comparand))
+
+    def test_first_text_uses_the_recorded_sibling_stack_and_reports_missing_turns(self) -> None:
+        tested = replace(self.tested, metrics=replace(self.tested.metrics, stack=CI_STACK))
+        against = replace(self.comparand, metrics=replace(self.comparand.metrics, stack=CI_STACK))
+        tested_id, against_id = tested.metrics.run_id, against.metrics.run_id
+        host = self._host(tested, against, timing_replies={
+            tested.grades.started_at.isoformat(): (0, json.dumps({
+                "message_id": tested.grades.results[0].provenance_ref, "first_text": 1250,
+            })),
+            against.grades.started_at.isoformat(): (0, "\n".join(json.dumps(row) for row in (
+                {"message_id": against.grades.results[0].provenance_ref, "first_text": 0},
+                {"message_id": against.grades.results[1].provenance_ref, "first_text": None},
+            ))),
+        })
+        code, stdout, stderr = self._call(host, (tested_id,), (against_id,))
+        self.assertEqual((code, stderr), (0, ""), stdout + stderr)
+        self._read_calls(host, metrics=(tested_id, against_id), grades=(tested_id, against_id), first_text=(tested, against))
+        self.assertIn("first-text: ok — 2 of 4 turns with first text", stdout)
+        self.assertIn("tested first text p50 1.2 s, p95 1.2 s, turns 2, without first text 1", stdout)
+        self.assertIn("comparand first text p50 0.0 s, p95 0.0 s, turns 2, without first text 1", stdout)
+        self.assertNotIn("fictitious-message", stdout)
+
+    def test_first_text_refusal_stops_later_reads_and_prints_the_stack_logs_fix(self) -> None:
+        tested, extra, against = (
+            replace(run, metrics=replace(run.metrics, stack=CI_STACK))
+            for run in (self.tested, self._run(0xA2, 2), self.comparand)
+        )
+        host = self._host(tested, extra, against, timing_replies={extra.grades.started_at.isoformat(): (9, DIAGNOSTIC)})
+        left = (tested.metrics.run_id, extra.metrics.run_id)
+        right = (against.metrics.run_id,)
+        result = self._call(host, left, right)
+        self._refusal(result, ("load", "read", "grades", "check"), "first-text", "first-text read failed (exit 9)",
+                      record.reader_logs_fix(CI_ROOT))
+        self.assertEqual(result[2], "")
+        self._read_calls(host, metrics=left + right, grades=left + right, first_text=(tested, extra))
+
 
 class Imports(unittest.TestCase):
     def test_command_imports_only_its_loader_reader_and_report_dependencies(self) -> None:
         tree = ast.parse(inspect.getsource(pair_command))
         allowed = {
+            "gideon.evaluation.answer_record",
             "gideon.evaluation.assessments",
+            "gideon.evaluation.graded",
             "gideon.evaluation.pairing",
             "gideon.evaluation.pooled",
             "gideon.evaluation.record",
+            "gideon.evaluation.stacks",
             "gideon.evaluation.command.active_slice_ids",
             "gideon.evaluation.command.load_set_with_courts",
             "gideon.evaluation.evalset.SET_ROOT",
+            "gideon.evaluation.evalset.LoadedSet",
             "gideon.evaluation.evalset.print_findings",
             "gideon.host.courts",
             "gideon.host.report.Problem",

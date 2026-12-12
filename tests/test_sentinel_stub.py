@@ -396,6 +396,41 @@ class TurnRouteTests(unittest.TestCase):
         self.assertTrue(handler.close_connection)
         self.assertEqual(body, partial)
 
+    def _assert_received_chat_ids(self, chat_ids: list[str]) -> None:
+        self.stage(expect={**self.expected, "chat_id": None}, groups=[])
+        handler = self.handler()
+        del handler.headers[API_CHAT_HEADER]
+        for chat_id in chat_ids:
+            handler.headers.add_header(API_CHAT_HEADER, chat_id)
+
+        headers, _body, _log = self.post(handler)
+        self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
+        self.assertEqual(json.loads(self.verdict.read_text()), {
+            "email": True,
+            "user_id": True,
+            "message_id": True,
+            "history": True,
+            "received_chat_id": chat_ids,
+        })
+
+    def test_null_chat_id_expectation_records_one_header_value(self) -> None:
+        self._assert_received_chat_ids(["fictitious-new-chat"])
+
+    def test_null_chat_id_expectation_records_no_values_for_an_absent_header(self) -> None:
+        self._assert_received_chat_ids([])
+
+    def test_null_chat_id_expectation_records_repeated_header_values_in_order(self) -> None:
+        self._assert_received_chat_ids(["fictitious-second-chat", "fictitious-first-chat"])
+
+    def test_missing_chat_id_expectation_refuses_without_a_verdict(self) -> None:
+        del self.expected["chat_id"]
+        self.stage(groups=[])
+
+        headers, body, _log = self.post(self.handler())
+        self.assertTrue(headers.startswith(b"HTTP/1.1 500 "))
+        self.assertEqual(body, b"unreadable turn script\n")
+        self.assertEqual(list(self.verdict.parent.iterdir()), [])
+
 
 class StandardLibraryOnly(unittest.TestCase):
     def test_stub_imports_only_the_declared_standard_library_modules(self) -> None:

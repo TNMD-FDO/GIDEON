@@ -16,15 +16,17 @@ import tempfile
 import unittest
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import date, datetime, time
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
 from regenerate_render_fixtures import fixture_lockfile_inputs
 
-from gideon.cli import main
-from gideon.evaluation import challenger, command
+from gideon.cli import build_parser, main
+from gideon.evaluation import challenger, command, runlists
 from gideon.evaluation.evalset import SET_ROOT, EvalSetLoadResult
 from gideon.host import gpus, nogpu, report, secrets, weights
 from gideon.host.corpus.lockfile import read_lockfile_directory
@@ -517,6 +519,8 @@ class Registry(unittest.TestCase):
                 "systemd/gideon-backup-verify.timer",
                 "systemd/gideon-eval-nightly.service",
                 "systemd/gideon-eval-nightly.timer",
+                "systemd/gideon-eval-weekly.service",
+                "systemd/gideon-eval-weekly.timer",
                 "systemd/gideon-proposals-tally.service",
                 "systemd/gideon-proposals-tally.timer",
                 "systemd/gideon-upstream-watch.service",
@@ -1591,7 +1595,8 @@ class Core(unittest.TestCase):
                 "grafana-gpu", "grafana-retrieval", "grafana-generation", "grafana-eval",
                 "api-instruction", "api-courts", "model-servers-route-guard",
                 "model-servers-score-template", "gideon-egress-env", "gideon-eval-nightly-service",
-                "gideon-eval-nightly-timer", "gideon-archive-push-service",
+                "gideon-eval-nightly-timer", "gideon-eval-weekly-service",
+                "gideon-eval-weekly-timer", "gideon-archive-push-service",
                 "gideon-archive-push-timer", "dcgm-counters",
             ],
         )
@@ -1763,6 +1768,69 @@ class Core(unittest.TestCase):
         self.assertEqual((suites_exit, challenger_exit), (1, 0), stdout.getvalue())
         self.assertEqual(load.call_count, len(systemd.NIGHTLY_SUITES), stdout.getvalue())
         self.assertIn("challenger: ok", stdout.getvalue())
+        self.assertEqual(host.calls, [])
+
+    def test_weekly_units_are_gpu_only_zoned_bounded_and_carry_no_secrets(self) -> None:
+        self.assertEqual(systemd.WEEKLY_CALENDAR, "Sat *-*-* 07:00:00")
+        self.assertEqual(systemd.WEEKLY_TIMEOUT_START_SECONDS, 15 * 60 * 60)
+        service_path = "systemd/gideon-eval-weekly.service"
+        timer_path = "systemd/gideon-eval-weekly.timer"
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box, checkout="/tmp/fictitious-checkout")
+                files = render_all(rendered_inputs).by_path
+                if no_gpu:
+                    self.assertNotIn(service_path, files)
+                    self.assertNotIn(timer_path, files)
+                    continue
+                service, timer = files[service_path], files[timer_path]
+                for unit in (service, timer):
+                    self.assertEqual((unit.owners, unit.mode, unit.secret), ((), 0o644, False))
+                self.assertEqual(service.content.split("[Service]\n", 1)[1].splitlines(), [
+                    "Type=oneshot",
+                    f"WorkingDirectory={rendered_inputs.checkout}",
+                    "ExecStart=/usr/bin/python3 -m gideon eval run --kind weekly-off",
+                    f"TimeoutStartSec={systemd.WEEKLY_TIMEOUT_START_SECONDS}",
+                    "StandardOutput=journal",
+                    "StandardError=journal",
+                ])
+                for dependency in ("Requires=docker.service", "After=docker.service network-online.target", "Wants=network-online.target"):
+                    self.assertIn(dependency, service.content.splitlines())
+                self.assertNotIn(str(secrets.current_directory()), service.content)
+                for secret in rendered_inputs.secrets.values():
+                    self.assertNotIn(secret, service.content)
+                self.assertEqual(timer.content.split("[Timer]\n", 1)[1].splitlines(), [
+                    f"OnCalendar={systemd.WEEKLY_CALENDAR} {rendered_inputs.site.office.timezone}",
+                    "Persistent=false",
+                    "",
+                    "[Install]",
+                    "WantedBy=timers.target",
+                ])
+
+    def test_rendered_weekly_execstart_passes_eval_run_flag_checks(self) -> None:
+        rendered_inputs = inputs(build_box=True)
+        service = systemd.WeeklyServiceArtifact().emit(rendered_inputs)
+        (exec_line,) = (line for line in service.splitlines() if line.startswith("ExecStart="))
+        argv = shlex.split(exec_line.removeprefix("ExecStart="))[3:]
+        args = build_parser().parse_args(argv)
+        self.assertEqual(args.kind, command.WEEKLY_KIND)
+        self.assertIsNone(args.slice)
+        host = FakeHost(files={str(EXAMPLE): EXAMPLE.read_text()})
+        firing_time = time.fromisoformat(systemd.WEEKLY_CALENDAR.split()[-1])
+        started = datetime.combine(date(2099, 1, 10), firing_time, ZoneInfo(rendered_inputs.site.office.timezone))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            mock.patch.object(command, "_run_body", return_value=command._RunBodyOutcome(0, skipped=True)) as run_pass,
+        ):
+            code = command.run_eval(args, host=host, checkout_root=ROOT, site_path=EXAMPLE, clock=lambda: started)
+        self.assertEqual((code, stderr.getvalue()), (0, ""), stdout.getvalue())
+        self.assertIn("admission: ok", stdout.getvalue())
+        passes = runlists.weekly_passes(())
+        assert isinstance(passes, tuple)
+        self.assertEqual([(call.args[0].slice_name, call.args[0].baseline) for call in run_pass.call_args_list], [
+            (entry.slice, entry.arm) for entry in passes
+        ])
         self.assertEqual(host.calls, [])
 
     def test_nightly_unit_and_rules_use_the_same_shipped_suites(self) -> None:
@@ -2039,6 +2107,8 @@ class Core(unittest.TestCase):
                 "systemd/gideon-backup-verify.timer",
                 "systemd/gideon-eval-nightly.service",
                 "systemd/gideon-eval-nightly.timer",
+                "systemd/gideon-eval-weekly.service",
+                "systemd/gideon-eval-weekly.timer",
                 "systemd/gideon-proposals-tally.service",
                 "systemd/gideon-proposals-tally.timer",
                 "systemd/gideon-upstream-watch.service",
@@ -3228,11 +3298,9 @@ class ByteStableFixtures(unittest.TestCase):
                     if path.is_file()
                 }
                 self.assertEqual(fixture_paths, set(rendered.by_path) | {"manifest.yaml"})
-                nightly_paths = {
-                    "systemd/gideon-eval-nightly.service",
-                    "systemd/gideon-eval-nightly.timer",
-                }
-                self.assertEqual(nightly_paths <= fixture_paths, not no_gpu)
+                for eval_kind in ("nightly", "weekly"):
+                    for suffix in ("service", "timer"):
+                        self.assertEqual(f"systemd/gideon-eval-{eval_kind}.{suffix}" in fixture_paths, not no_gpu)
                 for rendered_file in rendered.files:
                     expected = (expected_dir / rendered_file.relative_path).read_text()
                     self.assertEqual(rendered_file.content, expected, f"{name}/{rendered_file.relative_path} drifted; run {self.REGENERATE}")

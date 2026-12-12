@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -87,8 +87,9 @@ from gideon.evaluation.generation import (
     resolve_generation,
 )
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE
-from gideon.evaluation.results import RunContext, SliceResult
+from gideon.evaluation.results import JSONValue, PartRunFacts, RunContext, SliceResult
 from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec, is_plain_run
+from gideon.evaluation.smoke_slice import Composite
 from gideon.host import backuplock, models, report, secrets, stack, weights
 from gideon.host.corpus.lockfile import (
     read_lockfile_directory,
@@ -100,7 +101,7 @@ from gideon.host.render.engine import GENERATOR, RERANK
 from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.sysio import Host, ReadBytesHost
 from gideon.turn import config as turn_config
-from gideon.turn.research import THINKING_BUDGET, turn_hash
+from gideon.turn.research import THINKING_BUDGET, ThinkingArm, turn_hash
 
 _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.STORES})
 
@@ -200,6 +201,40 @@ class SliceSurfaces(unittest.TestCase):
         spec = SLICE_RUNNERS[EXISTENCE]
         with self.assertRaisesRegex(ValueError, "requiring query_plan=on must name the engine surface"):
             replace(spec, surfaces=spec.surfaces - {CallSurface.ENGINE})
+
+    def test_part_requirements_without_research_are_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "part requirements must name the Research surface"):
+            replace(
+                SLICE_RUNNERS["extraction"],
+                part_required_overrides={"fictitious-part": {"query_plan": "on"}},
+            )
+
+    def test_empty_part_requirement_is_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "part 'fictitious-part' must require at least one override"):
+            replace(SLICE_RUNNERS["smoke"], part_required_overrides={"fictitious-part": {}})
+
+    def test_part_requiring_query_plan_without_engine_is_refused_at_construction(self) -> None:
+        spec = SLICE_RUNNERS["smoke"]
+        with self.assertRaisesRegex(
+            ValueError, f"part '{EXISTENCE}' requiring query_plan=on must name the engine surface",
+        ):
+            replace(spec, surfaces=spec.surfaces - {CallSurface.ENGINE, CallSurface.TURNS})
+
+    def test_part_and_slice_requirements_are_refused_together_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "part requirements cannot require its own overrides"):
+            replace(SLICE_RUNNERS["smoke"], required_overrides={"query_plan": "off"})
+
+    def test_part_requirements_with_thinking_budget_are_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "part requirements cannot accept --thinking-budget"):
+            replace(SLICE_RUNNERS["smoke"], accepts_thinking_budget=True)
+
+    def test_smoke_registers_its_composite_part_requirements(self) -> None:
+        spec = SLICE_RUNNERS["smoke"]
+        assert inspect.ismethod(spec.runner)
+        composite = spec.runner.__self__
+        assert isinstance(composite, Composite)
+        self.assertEqual(spec.part_required_overrides, composite.part_required_overrides)
+        self.assertEqual(spec.part_required_overrides, {EXISTENCE: {"query_plan": "on"}})
 
     def test_reporting_regressions_requires_a_reference_at_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "must compare a reference"):
@@ -1710,11 +1745,131 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(_binding(sql, "generation_id"), sample["gen_id"])
                 facts = json.loads(_binding(sql, "overrides"))
                 spec = SLICE_RUNNERS[slice_name]
-                door_facts = {slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: expected_hash}
+                door_facts: dict[str, object] = {slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: expected_hash}
+                if spec.part_required_overrides:
+                    door_facts[slices.PARTS_KEY] = {
+                        name: {
+                            slices.CONFIG_HASH_KEY: baselines.expected_config_hash(
+                                required, reranker=self.production_reranker,
+                            ),
+                            slices.TURN_OVERRIDES_KEY: dict(required),
+                            slices.REQUIRED_OVERRIDES_KEY: sorted(required),
+                        }
+                        for name, required in spec.part_required_overrides.items()
+                    }
                 self.assertEqual(facts[spec.door_facts_key], door_facts)
                 self.assertTrue(is_plain_run(spec, facts))
                 if slice_name == "smoke":
                     self.assertEqual(facts, {spec.door_facts_key: door_facts, slices.WIDTH_KEY: context.width})
+
+    def test_smoke_prepares_the_standalone_part_configuration(self) -> None:
+        _copy_sibling_artifacts(self.checkout)
+        contexts: dict[str, RunContext] = {}
+        smoke_host = EvalHost()
+        case = _case(1, category="existence")
+        for name, host in (("smoke", smoke_host), (EXISTENCE, EvalHost())):
+            loaded = _set(case, slice_name=name)
+            with patch.object(command, "load_set_with_courts", return_value=EvalSetLoadResult(loaded=loaded)):
+                code, stdout, stderr, observed = _invoke_engine_command(
+                    host, slice_name=name, stack_name=CI_STACK, kind="manual", checkout=self.checkout,
+                )
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            contexts[name], = observed["contexts"]
+            if name == "smoke":
+                preconditions = _summary_line(stdout, "preconditions: ok")
+
+        smoke, standalone = contexts["smoke"], contexts[EXISTENCE]
+        self.assertEqual(smoke.generation, standalone.generation)
+        part_hash = standalone.expected_config_hash
+        assert part_hash is not None
+        required = SLICE_RUNNERS[EXISTENCE].required_overrides
+        self.assertEqual(smoke.part_facts, {EXISTENCE: PartRunFacts(required, part_hash, tuple(sorted(required)))})
+        self.assertEqual(smoke.part_facts[EXISTENCE].turn_overrides, {"query_plan": "on"})
+        self.assertNotEqual(smoke.expected_config_hash, part_hash)
+        self.assertIn(f"part {EXISTENCE} overrides query_plan, config hash {part_hash}", preconditions)
+
+        spec = SLICE_RUNNERS["smoke"]
+        facts = json.loads(_binding(_write_sql(smoke_host), "overrides"))
+        self.assertEqual(facts[spec.door_facts_key][slices.PARTS_KEY], {EXISTENCE: {
+            slices.CONFIG_HASH_KEY: part_hash,
+            slices.TURN_OVERRIDES_KEY: dict(required),
+            slices.REQUIRED_OVERRIDES_KEY: sorted(required),
+        }})
+
+    def test_smoke_plain_run_requires_exact_recorded_part_facts(self) -> None:
+        _copy_sibling_artifacts(self.checkout)
+        host = EvalHost()
+        loaded = _set(_case(1, category="lookup"), slice_name="smoke")
+        with patch.object(command, "load_set_with_courts", return_value=EvalSetLoadResult(loaded=loaded)):
+            code, stdout, stderr, _ = _invoke_engine_command(host, checkout=self.checkout)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        spec = SLICE_RUNNERS["smoke"]
+        key = spec.door_facts_key
+        assert key is not None
+        facts = json.loads(_binding(_write_sql(host), "overrides"))
+        self.assertTrue(is_plain_run(spec, facts))
+        door = facts[key]
+        parts = door[slices.PARTS_KEY]
+        part = parts[EXISTENCE]
+        without_parts = {name: value for name, value in door.items() if name != slices.PARTS_KEY}
+        self.assertFalse(is_plain_run(spec, {**facts, key: without_parts}))
+        for defect, altered_parts in (
+            ("foreign part", {**parts, "fictitious-part": part}),
+            ("missing part", {}),
+            ("extra fact", {EXISTENCE: {**part, "fictitious-fact": True}}),
+            ("different override", {EXISTENCE: {**part, slices.TURN_OVERRIDES_KEY: {"query_plan": "off"}}}),
+            ("non-string hash", {EXISTENCE: {**part, slices.CONFIG_HASH_KEY: 1}}),
+            ("different required keys", {EXISTENCE: {**part, slices.REQUIRED_OVERRIDES_KEY: []}}),
+        ):
+            with self.subTest(defect=defect):
+                self.assertFalse(is_plain_run(spec, {**facts, key: {**door, slices.PARTS_KEY: altered_parts}}))
+        ordinary = SLICE_RUNNERS[LOOKUP]
+        ordinary_key = ordinary.door_facts_key
+        assert ordinary_key is not None
+        self.assertTrue(is_plain_run(ordinary, {ordinary_key: without_parts}))
+        self.assertFalse(is_plain_run(ordinary, {ordinary_key: door}))
+
+    def test_refused_part_merge_or_hash_stops_before_the_research_probe(self) -> None:
+        _copy_sibling_artifacts(self.checkout)
+        loaded = _set(_case(1, category="lookup"), slice_name="smoke")
+        required = SLICE_RUNNERS[EXISTENCE].required_overrides
+        merge = baselines.merge_required_overrides
+        config_hash = baselines.expected_config_hash
+        merge_refusal = report.Problem("Fictitious part merge refused", "Repair the fictitious part overrides.")
+        hash_refusal = report.Problem("Fictitious part hash refused", "Repair the fictitious part configuration.")
+
+        def refuse_part_merge(
+            name: str, arm: Mapping[str, JSONValue] | None, requirements: Mapping[str, JSONValue], *,
+            retry_without: Callable[[str], str] | None = None,
+        ) -> Mapping[str, JSONValue] | None | report.Problem:
+            if name == EXISTENCE and retry_without is None:
+                return merge_refusal
+            return merge(name, arm, requirements, retry_without=retry_without)
+
+        def refuse_part_hash(
+            overrides: Mapping[str, object] | None, *, reranker: bool, thinking_budget: ThinkingArm = None,
+        ) -> str | report.Problem:
+            if overrides == required:
+                return hash_refusal
+            return config_hash(overrides, reranker=reranker, thinking_budget=thinking_budget)
+
+        for function, replacement, refusal in (
+            ("merge_required_overrides", refuse_part_merge, merge_refusal),
+            ("expected_config_hash", refuse_part_hash, hash_refusal),
+        ):
+            with (
+                self.subTest(function=function),
+                patch.object(command, "load_set_with_courts", return_value=EvalSetLoadResult(loaded=loaded)),
+                patch.object(baselines, function, side_effect=replacement),
+            ):
+                probe = Mock()
+                code, stdout, stderr, observed = _invoke_engine_command(
+                    EvalHost(), checkout=self.checkout, research_probe=probe,
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn(f"preconditions: refuse — {refusal.problem} Fix: {refusal.fix}", stdout.splitlines())
+                self.assertEqual(observed["contexts"], [])
+                probe.assert_not_called()
 
     def site_without_reranker(self) -> Path:
         profile = next(profile for profile in self.profiles if profile.model(RERANK.role) is None)
@@ -1812,10 +1967,7 @@ class ResearchPreparation(unittest.TestCase):
         host.generation_output = json.dumps(_generation_row()) + "\n"
         refused = baselines.expected_config_hash({"fictitious-override": True}, reranker=self.production_reranker)
         assert isinstance(refused, command.Problem)
-        plan_off_words = ("off", "plan-off")
-        self.assertEqual(
-            len(plan_off_words), sum(overrides["query_plan"] == "off" for overrides in baselines.BASELINES.values()),
-        )
+        plan_off_words = tuple(name for name, overrides in baselines.BASELINES.items() if not baselines.query_plan_on(overrides))
         for baseline in (None, *plan_off_words):
             with (
                 self.subTest(baseline=baseline),

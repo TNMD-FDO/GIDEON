@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the weekly GIDEON eval suites and Off baselines
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/gideon
+ExecStart=/usr/bin/python3 -m gideon eval run --kind weekly-off
+TimeoutStartSec=54000
+StandardOutput=journal
+StandardError=journal

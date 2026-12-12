@@ -177,6 +177,9 @@ SYSTEMCTL_ACTIVE_VERIFY = ("systemctl", "is-active", "gideon-backup-verify.timer
 SYSTEMCTL_LINK_NIGHTLY = ("systemctl", "link", f"{RENDERED}/systemd/gideon-eval-nightly.service")
 SYSTEMCTL_ENABLE_NIGHTLY = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-eval-nightly.timer")
 SYSTEMCTL_ACTIVE_NIGHTLY = ("systemctl", "is-active", "gideon-eval-nightly.timer")
+SYSTEMCTL_LINK_WEEKLY = ("systemctl", "link", f"{RENDERED}/systemd/gideon-eval-weekly.service")
+SYSTEMCTL_ENABLE_WEEKLY = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-eval-weekly.timer")
+SYSTEMCTL_ACTIVE_WEEKLY = ("systemctl", "is-active", "gideon-eval-weekly.timer")
 SYSTEMCTL_LINK_PROPOSALS = ("systemctl", "link", f"{RENDERED}/systemd/gideon-proposals-tally.service")
 SYSTEMCTL_ENABLE_PROPOSALS = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-proposals-tally.timer")
 SYSTEMCTL_ACTIVE_PROPOSALS = ("systemctl", "is-active", "gideon-proposals-tally.timer")
@@ -195,6 +198,7 @@ TIMER_STARTS = (
     (SYSTEMCTL_ENABLE_DRILL, SYSTEMCTL_ACTIVE_DRILL),
     (SYSTEMCTL_ENABLE_VERIFY, SYSTEMCTL_ACTIVE_VERIFY),
     (SYSTEMCTL_ENABLE_NIGHTLY, SYSTEMCTL_ACTIVE_NIGHTLY),
+    (SYSTEMCTL_ENABLE_WEEKLY, SYSTEMCTL_ACTIVE_WEEKLY),
     (SYSTEMCTL_ENABLE_PROPOSALS, SYSTEMCTL_ACTIVE_PROPOSALS),
     (SYSTEMCTL_ENABLE_UPSTREAM_WATCH, SYSTEMCTL_ACTIVE_UPSTREAM_WATCH),
     (SYSTEMCTL_ENABLE_RETENTION_SWEEP, SYSTEMCTL_ACTIVE_RETENTION_SWEEP),
@@ -661,6 +665,9 @@ def healthy_commands(
         SYSTEMCTL_LINK_NIGHTLY: done(SYSTEMCTL_LINK_NIGHTLY),
         SYSTEMCTL_ENABLE_NIGHTLY: done(SYSTEMCTL_ENABLE_NIGHTLY),
         SYSTEMCTL_ACTIVE_NIGHTLY: done(SYSTEMCTL_ACTIVE_NIGHTLY, stdout="active\n"),
+        SYSTEMCTL_LINK_WEEKLY: done(SYSTEMCTL_LINK_WEEKLY),
+        SYSTEMCTL_ENABLE_WEEKLY: done(SYSTEMCTL_ENABLE_WEEKLY),
+        SYSTEMCTL_ACTIVE_WEEKLY: done(SYSTEMCTL_ACTIVE_WEEKLY, stdout="active\n"),
         SYSTEMCTL_LINK_PROPOSALS: done(SYSTEMCTL_LINK_PROPOSALS),
         SYSTEMCTL_ENABLE_PROPOSALS: done(SYSTEMCTL_ENABLE_PROPOSALS),
         SYSTEMCTL_ACTIVE_PROPOSALS: done(SYSTEMCTL_ACTIVE_PROPOSALS, stdout="active\n"),
@@ -2354,18 +2361,20 @@ class NoGpuModeSwitch(unittest.TestCase):
             PS,
             stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True)),
         )
-        nightly_disables = (
+        eval_disables = (
             ("systemctl", "disable", "--now", "gideon-eval-nightly.timer"),
             ("systemctl", "disable", "--now", "gideon-eval-nightly.service"),
+            ("systemctl", "disable", "--now", "gideon-eval-weekly.timer"),
+            ("systemctl", "disable", "--now", "gideon-eval-weekly.service"),
         )
-        for argv in nightly_disables:
+        for argv in eval_disables:
             host.commands[argv] = done(argv)
         host.calls.clear()
 
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
-        # The suites refuse without an engine, so the nightly's units leave with it.
-        for argv in nightly_disables:
+        # The eval units need an engine, so both pairs leave with it.
+        for argv in eval_disables:
             self.assertIn(argv, argv_calls(host))
         self.assertNotIn(f"{RENDERED}/grafana/dashboards/gpu.json", host.files)
         self.assertNotIn("dcgm-exporter", yaml.safe_load(host.files[f"{RENDERED}/compose.yaml"])["services"])
@@ -2735,7 +2744,7 @@ class NewStages(unittest.TestCase):
 
     def _restored_onto_a_no_gpu_host(self, disable_stderr: str, load_state: str) -> ApplyHost:
         # A set restored from a GPU host carries an applied record naming the
-        # nightly's units, which this host's render omits and never linked.
+        # eval units, which this host's render omits and never linked.
         host = ApplyHost(healthy_commands(), base_files())
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
@@ -2743,7 +2752,10 @@ class NewStages(unittest.TestCase):
         host.commands[PS] = done(
             PS, stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True))
         )
-        for unit in ("gideon-eval-nightly.timer", "gideon-eval-nightly.service"):
+        for unit in (
+            "gideon-eval-nightly.timer", "gideon-eval-nightly.service",
+            "gideon-eval-weekly.timer", "gideon-eval-weekly.service",
+        ):
             disable = ("systemctl", "disable", "--now", unit)
             host.commands[disable] = done(disable, 1, stderr=disable_stderr.format(unit=unit))
             show = ("systemctl", "show", "--property=LoadState", "--value", unit)
@@ -2846,6 +2858,7 @@ class NewStages(unittest.TestCase):
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
         calls = argv_calls(host)
+        self.assertLess(calls.index(SYSTEMCTL_LINK_WEEKLY), calls.index(timer_show(SYSTEMCTL_ACTIVE_WEEKLY[-1])))
         for enabled, active in TIMER_STARTS:
             self.assertLess(calls.index(timer_show(active[-1])), calls.index(enabled))
             self.assertLess(calls.index(enabled), calls.index(active))

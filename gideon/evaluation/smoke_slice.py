@@ -5,9 +5,10 @@ the sample generation, or a case that passed in the committed reference failing
 now. The command's comparison decides regressions from the sub-runners' case
 verdicts. Zero-tolerance failures are a positive not blocked, a leak on any row,
 a turn that errored, a frontend sample case disagreeing with its door turn,
-an extraction row whose image leg never ran, or a Research part failing its
-category gate or an answer row. Controls replaced or declined and the
-extraction bounds are printed and never gated.
+an extraction row whose image leg never ran, or a Research part whose required
+override facts were not prepared or whose category gate or answer row failed.
+Controls replaced or declined and the extraction bounds are printed and
+never gated.
 The verdict here is code over the runners' content-free metrics, and nothing
 here prints or stores text. A failed extraction bound is a figure; a failed
 image leg is a measurement that never completed.
@@ -22,17 +23,20 @@ from typing import TYPE_CHECKING, Final, cast
 
 from gideon.evaluation import bound, extraction_slice, guardrails_slice
 from gideon.evaluation.evalset import LoadedSet, select_cases
-from gideon.evaluation.results import CaseResult, RunContext, SliceResult
+from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 
 if TYPE_CHECKING:
     from gideon.evaluation.slices import SliceSpec
 
 
+UNROUTED_SUITE: Final[str] = "unrouted-suite"
+PART_FACTS_UNPREPARED: Final[str] = "part-facts-unprepared"
 RESEARCH_PART_ORDER: Final[tuple[str, ...]] = (
     "research-qa-lookup",
     "research-qa-unanswerable",
     "research-qa-section-attribution",
     "research-qa-treatment",
+    "research-qa-existence",
 )
 
 
@@ -190,6 +194,9 @@ class Composite:
     """Route counted cases to parts and sum their engine call bounds.
 
     A part runs when it receives a counted case or its name is in ``listless``.
+    A part whose entry requires overrides runs under its own prepared facts
+    from the context's ``part_facts``; without them its cases fail closed and
+    no turn is sent, since the run's own facts would send the wrong setting.
     """
 
     parts: Mapping[str, SliceSpec]
@@ -214,6 +221,16 @@ class Composite:
                 category_parts[category] = name
         object.__setattr__(self, "_category_parts", MappingProxyType(category_parts))
 
+    @property
+    def part_required_overrides(self) -> Mapping[str, Mapping[str, JSONValue]]:
+        """Expose the requirements of the parts that force turn overrides."""
+
+        return MappingProxyType({
+            name: spec.required_overrides
+            for name, spec in self.parts.items()
+            if spec.required_overrides
+        })
+
     def _group_cases(
         self, eval_set: LoadedSet, slice_name: str
     ) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
@@ -236,12 +253,37 @@ class Composite:
         sub_results: dict[str, SliceResult] = {}
         for name, spec in self.parts.items():
             case_ids = parts[name]
-            if case_ids or name in self.listless:
-                narrowed = _narrowed_set(eval_set, slice_name, case_ids)
-                sub_results[name] = spec.runner(narrowed, slice_name, context)
+            if not case_ids and name not in self.listless:
+                continue
+            part_context = context
+            required = spec.required_overrides
+            if required:
+                facts = context.part_facts.get(name)
+                if facts is None or any(
+                    key not in facts.turn_overrides or facts.turn_overrides[key] != value
+                    for key, value in required.items()
+                ):
+                    sub_results[name] = SliceResult(
+                        False,
+                        f"{name} required override facts were not prepared.\n",
+                        tuple(
+                            CaseResult(case_id, 1, "fail", {"problem": PART_FACTS_UNPREPARED})
+                            for case_id in case_ids
+                        ),
+                    )
+                    continue
+                part_context = replace(
+                    context,
+                    turn_overrides=facts.turn_overrides,
+                    expected_config_hash=facts.expected_config_hash,
+                    override_keys=facts.override_keys,
+                    part_facts={},
+                )
+            narrowed = _narrowed_set(eval_set, slice_name, case_ids)
+            sub_results[name] = spec.runner(narrowed, slice_name, part_context)
 
         unrouted_results = tuple(
-            CaseResult(case_id, 1, "fail", {"problem": "unrouted-suite"})
+            CaseResult(case_id, 1, "fail", {"problem": UNROUTED_SUITE})
             for case_id in unrouted
         )
         results = tuple(

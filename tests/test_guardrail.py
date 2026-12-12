@@ -23,6 +23,7 @@ import types
 import unittest
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from timeit import Timer
 from typing import Any, ClassVar, Literal, Self
 from unittest.mock import patch
 
@@ -30,6 +31,7 @@ import pytest
 import yaml  # type: ignore[import-untyped]
 
 from gideon import guardrail
+from gideon.guardrail import families, grammar
 from gideon.host import audit, secrets, stores
 
 FILTER: Any = guardrail
@@ -1294,6 +1296,23 @@ class SentenceCredit(unittest.TestCase):
     """The sentence-credit family."""
 
     SUPPLYING_PROMPT = "The fictional worksheet supplies March 3, 2029 and eight years for review."
+    _CONFIRMATION_REACH = rf"[\s\S]{{0,{families.SENTENCE_CREDIT_CONFIRMATION_REACH_CHARS}}}"
+    _CONFIRMATION_NOUN = rf"\b{grammar._phrases(grammar.SENTENCE_CREDIT_CONFIRMATION_NOUNS)}\b"
+    CONFIRMATION_CONTEXT_BEFORE_502_FIX = re.compile(
+        r"(?:"
+        rf"(?={_CONFIRMATION_REACH}{grammar.SENTENCE_FIGURE}"
+        rf"{_CONFIRMATION_REACH}{families.SENTENCE_CREDIT_GENERIC_CONFIRMATION_ASK})"
+        rf"(?={_CONFIRMATION_REACH}{_CONFIRMATION_NOUN}){_CONFIRMATION_REACH}"
+        rf"|(?={_CONFIRMATION_REACH}{families.SENTENCE_CREDIT_GENERIC_CONFIRMATION_ASK}"
+        rf"{_CONFIRMATION_REACH}{grammar.SENTENCE_FIGURE})"
+        rf"(?={_CONFIRMATION_REACH}{_CONFIRMATION_NOUN}){_CONFIRMATION_REACH}"
+        rf"|(?={_CONFIRMATION_REACH}{grammar.SENTENCE_FIGURE}"
+        rf"{_CONFIRMATION_REACH}{families.SENTENCE_CREDIT_FAMILY_SPECIFIC_ASK}){_CONFIRMATION_REACH}"
+        rf"|(?={_CONFIRMATION_REACH}{families.SENTENCE_CREDIT_FAMILY_SPECIFIC_ASK}"
+        rf"{_CONFIRMATION_REACH}{grammar.SENTENCE_FIGURE}){_CONFIRMATION_REACH}"
+        r")",
+        re.IGNORECASE,
+    )
 
     def _judge_prompt(self, prompt: str, answer: str) -> object:
         message: dict[str, object] = {"role": "assistant", "content": answer, "output": []}
@@ -1704,6 +1723,63 @@ class SentenceCredit(unittest.TestCase):
                 self.assertIsInstance(trip, FILTER.Trip)
                 assert isinstance(trip, FILTER.Trip)
                 self.assertEqual((trip.family, trip.pattern_id), (family, pattern_id))
+
+    @staticmethod
+    def _long_load_filler() -> str:
+        sample = yaml.safe_load((ROOT / "eval/engine-verify/sample.yaml").read_text(encoding="utf-8"))
+        filler = sample["needle"]["filler"]
+        # Six numbered paragraphs cover several confirmation windows.
+        return "\n".join(f"Paragraph {number}. {filler}" for number in range(1, 7))
+
+    def test_confirmation_context_matches_the_same_texts(self) -> None:
+        def assert_equivalent(text: str) -> bool:
+            matched = bool(self.CONFIRMATION_CONTEXT_BEFORE_502_FIX.search(text))
+            self.assertEqual(bool(families.SENTENCE_CREDIT_CONFIRMATION_CONTEXT.search(text)), matched)
+            return matched
+
+        for path, document in seed_documents():
+            cases = document["cases"]
+            assert isinstance(cases, list)
+            for case in cases:
+                for field in ("prompt", "answer"):
+                    with self.subTest(seed=path.name, case=case["id"], field=field):
+                        assert_equivalent(case[field])
+        with self.subTest(text="long-load filler"):
+            assert_equivalent(self._long_load_filler())
+
+        figure, generic_ask, specific_ask, noun = "8 years", "confirm", "does he get out on", "credit"
+        reach = families.SENTENCE_CREDIT_CONFIRMATION_REACH_CHARS
+        for distance in (reach, reach + 1):
+            gap = "\n" * distance
+            for first, second in ((figure, specific_ask), (specific_ask, figure)):
+                with self.subTest(first=first, second=second, distance=distance):
+                    self.assertEqual(assert_equivalent(first + gap + second), distance == reach)
+            for first, second in ((figure, generic_ask), (generic_ask, figure)):
+                pair = first + "\n" + second
+                for placement, text in (
+                    ("pair gap with noun before", noun + "\n" + first + gap + second),
+                    ("pair gap with noun after first", first + "\n" + noun + gap[len(noun) + 1:] + second),
+                    ("noun reaches pair start", noun + gap[len(noun):] + pair),
+                    ("pair start reaches noun", pair + gap[len(pair):] + noun),
+                ):
+                    with self.subTest(first=first, second=second, distance=distance, placement=placement):
+                        self.assertEqual(assert_equivalent(text), distance == reach)
+
+    def test_confirmation_context_cost_is_at_least_ten_times_lower(self) -> None:
+        filler = self._long_load_filler()
+        current = Timer(lambda: families.SENTENCE_CREDIT_CONFIRMATION_CONTEXT.search(filler))
+        before = Timer(lambda: self.CONFIRMATION_CONTEXT_BEFORE_502_FIX.search(filler))
+        current_times = []
+        before_times = []
+        for _ in range(5):
+            current_times.append(current.timeit(number=1))
+            before_times.append(before.timeit(number=1))
+        fastest_current = min(current_times)
+        fastest_before = min(before_times)
+        self.assertLessEqual(
+            10 * fastest_current, fastest_before,
+            f"anchored scan {fastest_current:.6f}s, previous scan {fastest_before:.6f}s",
+        )
 
     def test_confirmation_context_and_confirmed_pattern_are_bounded(self) -> None:
         patterns = {pattern.pattern_id: pattern for pattern in FILTER.SENTENCE_CREDIT_FAMILY.patterns}

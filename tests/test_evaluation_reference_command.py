@@ -498,7 +498,7 @@ class Writing(unittest.TestCase):
                     result = reference.read_reference(checkout, "extraction", loaded.slice_lists["extraction"], loaded.version)
                     self.assertEqual(result.findings, ())
 
-    def test_plain_sibling_smoke_writes_its_sample_without_a_live_generation_read(self) -> None:
+    def test_sibling_smoke_requires_part_facts_to_write_its_sample_reference(self) -> None:
         checkout = _checkout(self.enterContext(tempfile.TemporaryDirectory()))
         source = _loaded(checkout)
         counted = set(select_cases(source, "research-qa-lookup").counted)
@@ -513,13 +513,40 @@ class Writing(unittest.TestCase):
         sample = sample_name(generation_name(COLLECTION, label, "fictitious-embedding"))
         previous = sample_name(generation_name(COLLECTION, "corpus-2099-01-02", "fictitious-embedding"))
         _write_references(checkout, loaded, {case_id: "pass"}, slice_name=slice_name, generation_id=previous)
-        key = slices.SLICE_RUNNERS[slice_name].door_facts_key
+        spec = slices.SLICE_RUNNERS[slice_name]
+        key = spec.door_facts_key
         assert key is not None
-        host = WriterHost(_document(
+        door_facts = {slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: "fictitious-config-hash"}
+        overrides = {key: door_facts, slices.WIDTH_KEY: 1}
+        document = _document(
             loaded, slice=slice_name, generation_id=sample, corpus_lockfile=label,
-            overrides={key: {slices.DOOR_KEY: "turn", slices.CONFIG_HASH_KEY: "fictitious-config-hash"}},
+            overrides=overrides,
             results=[{"case_id": case_id, "repeat": 1, "verdict": "pass"}],
-        ))
+        )
+        reference_dir = checkout / reference.REFERENCE_ROOT / slice_name
+        before = {path: path.read_bytes() for path in reference_dir.glob("*.json")}
+        self.assertTrue(before)
+        legacy_host = WriterHost(document)
+        code, stdout, stderr = _invoke(legacy_host, checkout)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("check: refuse — recorded run has overrides", stdout)
+        self.assertIn("without overrides", stdout)
+        self.assertNotIn("write:", stdout)
+        self.assertFalse(legacy_host.writes)
+        self.assertEqual({path: path.read_bytes() for path in reference_dir.glob("*.json")}, before)
+
+        parts = {
+            name: {
+                slices.CONFIG_HASH_KEY: "fictitious-part-config-hash",
+                slices.TURN_OVERRIDES_KEY: dict(required),
+                slices.REQUIRED_OVERRIDES_KEY: sorted(required),
+            }
+            for name, required in spec.part_required_overrides.items()
+        }
+        run = cast(dict[str, object], document["run"])
+        host = WriterHost({**document, "run": {
+            **run, "overrides": {**overrides, key: {**door_facts, slices.PARTS_KEY: parts}},
+        }})
 
         code, stdout, stderr = _invoke(host, checkout)
 

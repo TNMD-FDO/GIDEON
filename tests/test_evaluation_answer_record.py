@@ -460,3 +460,67 @@ class BatchedReportReads(unittest.TestCase):
             with patch.object(self.host, "run", side_effect=FileNotFoundError(SENTINEL)) as run:
                 self.assert_problem(read(), f"{label} read could not run", directory)
                 run.assert_called_once()
+
+
+class FirstTextRead(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = FakeHost()
+        self.started = datetime(2099, 1, 2, 3, 4, 5, tzinfo=UTC)
+        self.message_id = "fictitious-message"
+
+    def test_binds_both_bounds_and_all_id_batches_in_one_read(self) -> None:
+        size = pool_coordinates.BATCH_SIZE
+        ids = sorted(f"fictitious-message-{index}" for index in range(size + 2))
+        with patch.object(self.host, "run", return_value=completed(
+            {"message_id": ids[0], "first_text": 0},
+            {"message_id": ids[1]},
+            {"message_id": ids[-2], "first_text": None},
+            {"message_id": ids[-1], "first_text": 130.5},
+        )) as run:
+            result = answer_record.read_first_text(self.host, SIBLING, (*reversed(ids), ids[-1]), self.started)
+        self.assertEqual(result, {**dict.fromkeys(ids), ids[0]: 0.0, ids[-1]: 130.5})
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], record.reader_argv(SIBLING))
+        self.assertNotIn("timeout", run.call_args.kwargs)
+        header, *body = run.call_args.kwargs["input"].splitlines()
+        self.assertEqual(read_psql_set(header, "v_started"), self.started.isoformat())
+        bindings = [json.loads(read_psql_set(line, "v_ids")) for line in body if line.startswith("\\set v_ids ")]
+        self.assertEqual(bindings, [ids[offset:offset + size] for offset in range(0, len(ids), size)])
+        query = " ".join(line for line in body if not line.startswith("\\set"))
+        for fragment in (
+            "SELECT message_id, timings_ms -> 'first_text' AS first_text",
+            "FROM public.turn_log", "message_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))",
+            "source = 'eval' AND at >= :'v_started'::timestamptz",
+        ):
+            self.assertEqual(query.count(fragment), len(bindings))
+        for text in (ids[0], self.started.isoformat(), "gate_report", "outcome"):
+            self.assertNotIn(text, query)
+
+    def test_empty_reads_and_invalid_bindings_use_no_record_statement(self) -> None:
+        with patch.object(self.host, "run") as run:
+            self.assertEqual(answer_record.read_first_text(self.host, SIBLING, (), self.started), {})
+            for ids, started, expected in (
+                ((self.message_id,), self.started.replace(tzinfo=None), "run start with a time zone"),
+                ((SENTINEL,), self.started, "invalid message id"),
+            ):
+                result = answer_record.read_first_text(self.host, SIBLING, ids, started)
+                assert isinstance(result, Problem)
+                self.assertIn(expected, result.problem)
+                self.assertEqual(result.fix, record.reader_logs_fix(SIBLING))
+                self.assertNotIn(SENTINEL, repr(result))
+        run.assert_not_called()
+
+    def test_invalid_duplicate_unrequested_and_failed_rows_refuse_with_the_logs_fix(self) -> None:
+        row = {"message_id": self.message_id, "first_text": 1.25}
+        invalid_ms: tuple[object, ...] = (-1, True, "2", [], float("inf"), float("nan"), 10**400)
+        for reply, expected in (
+            (completed(row, row), "first-text row is invalid"),
+            (completed({**row, "message_id": "fictitious-unrequested"}), "first-text row is invalid"),
+            (completed(row, returncode=23), "first-text read failed (exit 23)"),
+            *((completed({**row, "first_text": invalid}), "first-text row is invalid")
+              for invalid in invalid_ms),
+        ):
+            with self.subTest(reply=reply.stdout), patch.object(self.host, "run", return_value=reply) as run:
+                result = answer_record.read_first_text(self.host, SIBLING, (self.message_id,), self.started)
+                self.assertEqual(result, Problem(expected, record.reader_logs_fix(SIBLING)))
+                run.assert_called_once()

@@ -39,6 +39,7 @@ from test_evaluation_run import (
 from test_evaluation_set import _judgment
 from test_guardrails_slice import JudgingDoorHost, _fixture_turns
 from test_research_qa_slice import (
+    EXISTENCE,
     LOOKUP,
     SECTION_ATTRIBUTION,
     TREATMENT,
@@ -50,6 +51,7 @@ from test_research_qa_slice import (
 
 import gideon
 from gideon.evaluation import (
+    baselines,
     command,
     extraction_slice,
     golddrop_slice,
@@ -73,12 +75,23 @@ from gideon.evaluation.results import (
     CaseResult,
     ImageAccess,
     JSONValue,
+    PartRunFacts,
     RunContext,
     SliceResult,
 )
-from gideon.evaluation.slices import SLICE_RUNNERS, SMOKE_PARTS
+from gideon.evaluation.slices import (
+    CONFIG_HASH_KEY,
+    PARTS_KEY,
+    REQUIRED_OVERRIDES_KEY,
+    SLICE_RUNNERS,
+    SMOKE_PARTS,
+    TURN_OVERRIDES_KEY,
+    WIDTH_KEY,
+    SliceSpec,
+)
 from gideon.evaluation.turns import run as turn_run
-from gideon.host import worker
+from gideon.host import models, site, worker
+from gideon.host.render.services.model_server import has_reranker
 from gideon.host.sysio import PathLike
 from tools.exportboundary import absent_from_export
 
@@ -290,6 +303,74 @@ class SmokeRunner(unittest.TestCase):
         self.assertIsNone(row.support)
         self.assertEqual(host.judge_requests, [])
         self.assertIn("span grounding: not yet measurable", result.report.splitlines())
+
+    def test_smoke_hands_the_existence_part_its_own_prepared_facts(self) -> None:
+        cases: list[Case] = []
+        for name, part in SMOKE_PARTS.items():
+            if part.categories:
+                suite, category = min(part.categories)
+                cases.append({"id": f"fictitious-{name}", "suite": suite, "category": category})
+        loaded = _set(*cases, slice_name="smoke")
+        required = SMOKE_PARTS[EXISTENCE].required_overrides
+        facts = PartRunFacts(required, "fictitious-part-hash", tuple(sorted(required)))
+        context = replace(
+            ResearchQAHost().context(),
+            turn_overrides={"query_plan": "off"},
+            expected_config_hash="fictitious-run-hash",
+            override_keys=(),
+            part_facts={EXISTENCE: facts},
+        )
+        runners = {
+            name: Mock(return_value=SliceResult(True, "Fictitious part passed.\n", ()))
+            for name in SMOKE_PARTS
+        }
+        composite = smoke_slice.Composite(
+            {name: replace(part, runner=runners[name]) for name, part in SMOKE_PARTS.items()},
+            report=smoke_slice.smoke_report,
+            listless=frozenset({"gold-drop"}),
+        )
+
+        result = composite.run(loaded, "smoke", context)
+
+        self.assertTrue(result.verdict, result.report)
+        for name, runner in runners.items():
+            with self.subTest(part=name):
+                runner.assert_called_once()
+                narrowed, slice_name, part_context = runner.call_args.args
+                if name == EXISTENCE:
+                    self.assertEqual(select_cases(narrowed, slice_name).counted, (f"fictitious-{name}",))
+                    self.assertEqual(part_context.turn_overrides, facts.turn_overrides)
+                    self.assertEqual(part_context.expected_config_hash, facts.expected_config_hash)
+                    self.assertEqual(part_context.override_keys, facts.override_keys)
+                    self.assertEqual(part_context.part_facts, {})
+                else:
+                    self.assertIs(part_context, context)
+
+    def test_smoke_fails_existence_cases_without_matching_prepared_facts(self) -> None:
+        first, second = (_case(index, category="existence") for index in (1, 2))
+        loaded = _set(first, second, slice_name="smoke")
+        host = ResearchQAHost()
+        context = host.context()
+        conflicting = PartRunFacts({"query_plan": "off"}, "fictitious-part-hash", ("query_plan",))
+        for scenario, part_facts in (("missing", {}), ("conflicting", {EXISTENCE: conflicting})):
+            with self.subTest(scenario=scenario):
+                runner = Mock(side_effect=AssertionError("the existence runner was called"))
+                composite = smoke_slice.Composite(
+                    {EXISTENCE: replace(SMOKE_PARTS[EXISTENCE], runner=runner)},
+                    report=smoke_slice.smoke_report,
+                )
+
+                result = composite.run(loaded, "smoke", replace(context, part_facts=part_facts))
+
+                runner.assert_not_called()
+                self.assertFalse(result.verdict)
+                self.assertEqual(
+                    [(row.case_id, row.verdict, row.metrics["problem"]) for row in result.results],
+                    [(case["id"], "fail", smoke_slice.PART_FACTS_UNPREPARED) for case in (first, second)],
+                )
+                self.assertIn(f"{EXISTENCE} required override facts were not prepared.", result.report)
+                self.assertIn(f"  {EXISTENCE} gate fail\n", result.report)
+                self.assertIn("0 through /turn", result.report)
 
     def test_image_leg_timeout_exit_and_empty_reply_block_smoke(self) -> None:
         for failure in ("timeout", "exit", "empty"):
@@ -806,6 +887,7 @@ class SmokeStores(test_golddrop_slice.GoldDropFixture):
                 f"  {UNANSWERABLE} gate fail",
                 f"  {SECTION_ATTRIBUTION} gate not run",
                 f"  {TREATMENT} gate pass",
+                f"  {EXISTENCE} gate not run",
             ],
         )
         self.assertIn("zero-tolerance: fail; 3 cases, failed", result.report)
@@ -824,6 +906,20 @@ class SmokeStores(test_golddrop_slice.GoldDropFixture):
 
 class SmokeSet(unittest.TestCase):
     """The registered composite follows the committed slice files."""
+
+    def test_planned_existence_case_adds_one_legal_turn_to_smoke_estimate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            set_root, loaded = _temporary_smoke_set(Path(directory))
+            case_id = select_cases(loaded, EXISTENCE).counted[0]
+            engine_calls = SLICE_RUNNERS["smoke"].engine_calls
+            assert engine_calls is not None
+            previous = engine_calls(loaded, "smoke")
+            category = cast(str, loaded.cases_by_id[case_id]["category"])
+            (set_root / _SMOKE_LIST / f"{category}.ids").write_text(f"{case_id}\n", encoding="utf-8")
+            planted = _load(set_root)
+
+        self.assertIn(case_id, select_cases(planted, "smoke").counted)
+        self.assertEqual(engine_calls(planted, "smoke") - previous, turn_run.LEGAL_ENGINE_CALLS_PER_TURN)
 
     def test_tier_two_case_adds_two_calls_to_smoke_estimate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -923,6 +1019,14 @@ class SmokeSet(unittest.TestCase):
                 continue
             self.assertEqual(smoke_path.read_bytes(), extraction_path.read_bytes())
         self.assertEqual(engine_calls(loaded, "smoke"), turn_run.SMOKE_TURNS)
+
+    def test_committed_smoke_reports_the_unlisted_existence_part(self) -> None:
+        loaded = _load(ROOT / SET_ROOT)
+        _host, context = _context(loaded)
+        result = SLICE_RUNNERS["smoke"].runner(loaded, "smoke", replace(context, image=_IMAGE_ACCESS))
+
+        self.assertIn(f"  {EXISTENCE} gate not run\n", result.report)
+        self.assertNotIn(f"{EXISTENCE} report", result.report)
 
     def test_runner_selection_excludes_unsigned_cases_and_records_real_metric_shape(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1087,6 +1191,102 @@ class SmokeCommand(unittest.TestCase):
         self.assertIn("extraction bounds fail (reported, not gated)", stdout)
         self.assertIn("gold-drop gate pass", stdout)
         _assert_comparison_lines(self, stdout, word="pass")
+
+    def test_supplied_set_sends_existence_under_its_standalone_configuration(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        checkout = root / "checkout"
+        checkout.mkdir()
+        _copy_sibling_artifacts(checkout)
+        set_root = root / SET_ROOT.name
+        shutil.copytree(ROOT / SET_ROOT, set_root)
+        source = _load(set_root)
+        smoke_counted = set(select_cases(source, "smoke").counted)
+        cases: dict[str, Case] = {}
+        for name in (LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, EXISTENCE):
+            category = name.removeprefix("research-qa-")
+            if name == EXISTENCE:
+                case_id = select_cases(source, name).counted[0]
+            else:
+                case_id = next(case_id for case_id in source.slice_lists["smoke"][category] if case_id in smoke_counted)
+            cases[name] = source.cases_by_id[case_id]
+        for path in (set_root / _SMOKE_LIST).glob("*.ids"):
+            path.unlink()
+        for case in cases.values():
+            (set_root / _SMOKE_LIST / f"{case['category']}.ids").write_text(f"{case['id']}\n", encoding="utf-8")
+        loaded = _load(set_root)
+
+        host = test_golddrop_slice.GoldDropHost()
+        host.manifest = test_golddrop_slice._manifest(loaded)
+        row = _sibling_row(checkout)
+        host.generation_output = json.dumps(row) + "\n"
+        kwargs = _run_kwargs(host, checkout=checkout)
+        config = site.load_site(kwargs["site_path"]).config
+        model_lock = models.load_models_lock(checkout / "models.lock").lock
+        assert config is not None and model_lock is not None
+        profile = model_lock.profile(config.hardware_profile)
+        assert profile is not None
+        reranker = has_reranker(profile, no_gpu=False)
+        required = SLICE_RUNNERS[EXISTENCE].required_overrides
+        shipped_hash = baselines.expected_config_hash(None, reranker=reranker)
+        planned_hash = baselines.expected_config_hash(required, reranker=reranker)
+        assert isinstance(shipped_hash, str) and isinstance(planned_hash, str)
+        self.assertNotEqual(shipped_hash, planned_hash)
+
+        research = ResearchQAHost()
+        research.config_hash = shipped_hash
+        research.generation = GenerationAccess(row["gen_id"], row["corpus_lockfile"], row["state"])
+        research.queue_gold_turn(cases[LOOKUP])
+        research.queue_gold_turn(cases[UNANSWERABLE], end="abstained")
+        research.queue_report_turn(cases[SECTION_ATTRIBUTION])
+        research.queue_turn((), exemption="existence", route="existence", config_hash=planned_hash)
+
+        def with_research_host(part: SliceSpec) -> SliceSpec:
+            def run(loaded: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
+                research.turns_dir = Path(context.turns_dir)
+                research.production_dir = Path(context.production_dir)
+                return part.runner(loaded, slice_name, replace(context, host=research))
+
+            return replace(part, runner=run)
+
+        composite = smoke_slice.Composite(
+            {name: with_research_host(part) if name in cases else part for name, part in SMOKE_PARTS.items()},
+            report=smoke_slice.smoke_report, listless=frozenset({"gold-drop"}),
+        )
+        spec = SLICE_RUNNERS["smoke"]
+        with (
+            patch.dict(SLICE_RUNNERS, {"smoke": replace(spec, runner=composite.run)}),
+            patch.object(command.engine, "resolve_engine_target", return_value=command.engine.EngineTarget(
+                "fictitious-profile", "fictitious-model", 1,
+            )),
+            patch.object(command.access, "read_eval_password", return_value="fictitious-password"),
+            patch.object(command.access, "make_client_factory"),
+            patch.object(command.door, "probe", return_value=command.door.ProbeResult(True, "door ready", None)),
+            patch.object(command.research_door, "probe", return_value=None),
+            patch.object(command.stacks.secrets, "select_directory"),
+            patch.object(command, "_compare_reference", wraps=command._compare_reference) as compare,
+        ):
+            code, stdout, stderr = _invoke(
+                ["eval", "run", "--slice", "smoke", "--stack", stacks.CI_STACK, "--set", str(set_root)],
+                **kwargs,
+            )
+
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertEqual(research.turn_questions(), [case["question"] for case in cases.values()])
+        bodies = [cast(Mapping[str, object], request["body"]) for request in research.requests]
+        for body in bodies[:-1]:
+            self.assertNotIn("overrides", body)
+        self.assertEqual(bodies[-1]["overrides"], {"query_plan": "on"})
+        self.assertIn(f"  {EXISTENCE} gate pass", stdout.splitlines())
+        self.assertFalse(research.responses)
+        compare.assert_called_once()
+        overrides = compare.call_args.kwargs["prepared"].overrides
+        self.assertEqual(overrides.keys(), {WIDTH_KEY, spec.door_facts_key})
+        self.assertEqual(overrides[WIDTH_KEY], 1)
+        self.assertEqual(overrides[spec.door_facts_key][PARTS_KEY], {EXISTENCE: {
+            CONFIG_HASH_KEY: planned_hash,
+            TURN_OVERRIDES_KEY: dict(required),
+            REQUIRED_OVERRIDES_KEY: sorted(required),
+        }})
 
     def test_reference_regression_blocks_through_eval_run(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

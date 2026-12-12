@@ -54,6 +54,9 @@ _NO_PINCITE_NOTE = ", no pincite"
 _SINGLE_REMOVAL_MARK = "[1 sentence removed]"
 _MULTIPLE_REMOVALS_MARK = "[%d sentences removed]"
 _TREATMENT_SIGNAL = "%s: treatment signal %s."
+_CITATION_LABEL = "**Citation**"
+_PASSAGE_LABEL = "**Passage**"
+_SOURCE_TREATMENT_NOTE = "%s. Treatment signal %s."
 
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _PARAGRAPH_BREAK = re.compile(r"\n[^\S\n]*\n")
@@ -770,19 +773,33 @@ def _cards_answer(
 def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any], _Passage | None]:
     metadata = payload.get("payload")
     risk_state, risk_parenthetical = payload.get("risk_state"), payload.get("risk_parenthetical")
+    badges = payload.get("badges")
     if (
         not isinstance(metadata, dict)
         or risk_state not in ("negative", "caution", None)
         or (risk_parenthetical is not None and not isinstance(risk_parenthetical, str))
         or (risk_state is None) != (risk_parenthetical is None)
+        or not isinstance(badges, list) or any(not isinstance(badge, str) for badge in badges)
     ):
         raise _PipeError(_STREAM_ERROR)
     name = _text_field(payload, "name")
     citation = _text_field(payload, "citation")
+    bare_citation = _text_field(payload, "bare_citation")
+    citation_paragraph = bare_citation or citation
+    if not citation_paragraph:
+        raise _PipeError(_STREAM_ERROR)
     document = _text_field(payload, "document")
     chunk_id = _text_field(payload, "chunk_id")
-    documents = [f"{citation}\n\n{document}"]
-    entries = [{**metadata, "source": chunk_id}]
+    badge_keys = tuple(badge for badge in badges if badge in ("persuasive", "unpublished", "unknown"))
+    notes = _source_notes(badge_keys, no_pincite=False)
+    if risk_parenthetical is not None:
+        notes = _SOURCE_TREATMENT_NOTE % (notes, risk_parenthetical)
+    # Each paragraph stays one line, as a table cell does, so a triple-click copies it whole.
+    documents = [
+        "\n\n".join((_CITATION_LABEL, _LINE_BREAK.sub(" ", citation_paragraph), f"*{_LINE_BREAK.sub(' ', notes)}*")),
+        f"{_PASSAGE_LABEL}\n\n{document}",
+    ]
+    entries = [{"source": chunk_id}, {**metadata, "source": chunk_id}]
     panel = payload.get("treatment_panel")
     if panel is not None:
         if not isinstance(panel, dict):
@@ -803,16 +820,13 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
     if not keep:
         return source, None
 
-    number, badges = payload.get("number"), payload.get("badges")
+    number = payload.get("number")
     doc_id, section_type = _text_field(metadata, "doc_id"), _text_field(metadata, "section_type")
     if (
         type(number) is not int or number < 1 or not doc_id or not section_type
         or "risk_state" not in payload or "risk_parenthetical" not in payload
-        or not isinstance(badges, list) or any(not isinstance(badge, str) for badge in badges)
     ):
         raise _PipeError(_STREAM_ERROR)
-    bare_citation = _text_field(payload, "bare_citation")
-    badge_keys = tuple(badge for badge in badges if badge in ("persuasive", "unpublished", "unknown"))
     return source, _Passage(
         number, doc_id, section_type, name, citation, risk_state, risk_parenthetical, badge_keys, bare_citation,
     )

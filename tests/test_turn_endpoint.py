@@ -375,7 +375,7 @@ class TurnEndpointFixture(unittest.TestCase):
         self.treatment_findings: Sequence[tuple[object, ...]] = ()
         self.treatment_opinions: dict[str, tuple[str, str | None, str, date, bool]] = {}
         self.generator_listing = turn_fixture("generator-listing.json")
-        self.capture = (FIXTURES / "generator-stream.sse").read_bytes()
+        self.capture = (FIXTURES / "generator-thinking-off.sse").read_bytes()
         self.generator_stream = FixtureStream(self.capture)
         self.listing_reply: object = self.generator_listing
         self.default_plan_reply = turn_fixture("plan-completion.json")
@@ -5291,7 +5291,7 @@ class TurnEndpoint(TurnEndpointFixture):
         private_values = (self.opinion_name, PASSAGE_SENTINEL)
         retrieval = self.request(private_values=private_values)
         final_set = retrieval.json()["final_set"]
-        usage = {"prompt_tokens": 48, "completion_tokens": 23, "completion_tokens_details": {"reasoning_tokens": 5}}
+        usage: dict[str, object] = {"prompt_tokens": 48, "completion_tokens": 23}
         self.generator_stream = FixtureStream(with_finishing_delta(self.capture, suffix=" [SRC:1]", usage=usage))
         self.completions = [completion(self.generator_stream, content_type="text/event-stream; charset=utf-8")]
         clock_after_answer: list[int] = []
@@ -5346,8 +5346,7 @@ class TurnEndpoint(TurnEndpointFixture):
             JSONResponse(expected_retrieval).body,
         )
 
-        payloads = [line.removeprefix(b"data: ").decode() for line in self.capture.splitlines() if line.startswith(b"data: ")]
-        expected, finish_reason = recorded_answer(payloads)
+        expected, finish_reason = recorded_answer(EventReassembler().feed(self.capture))
         self.assertEqual(finish_reason, "stop")
         attribution = f"{self.opinion_name}, {preferred_cite} (11th Cir. {self.opinion_date.year})"
         chip_citation = f"{attribution} [1]"
@@ -5391,20 +5390,14 @@ class TurnEndpoint(TurnEndpointFixture):
         shown_hits = [{**hit, "authority_tier": "circuit_published"} for hit in final_set]
         self.assertEqual(json.loads(row["evidence"]), shown_hits)
         self.assertEqual(row["retrieval_config_hash"], baselines.expected_config_hash(None, reranker=False))
+        self.assertEqual(row["source"], "eval")
         self.assertIsNone(row["overrides"])
         self.assertEqual(row["generator_repository"], self.generator_listing["data"][0]["root"])
         self.assertEqual(json.loads(row["engine_counters"]), [{
-            "call": "answer", "thinking": True, "thinking_budget": RESEARCH_CONFIG["thinking_budget"], "finish_reason": finish_reason,
-            "prompt_tokens": 48, "completion_tokens": 23, "reasoning_tokens": 5, "reasoning_end_marks": 0,
+            "call": "answer", "thinking": False, "thinking_budget": None, "finish_reason": finish_reason,
+            **usage, "reasoning_tokens": None, "reasoning_end_marks": 0,
         }])
 
-        hidden = "".join(
-            choice["delta"].get(key) or ""
-            for item in payloads if item != DONE_EVENT
-            for choice in json.loads(item)["choices"] for key in REASONING_KEYS
-        )
-        self.assertTrue(hidden)
-        self.assertNotIn(json.dumps(hidden)[1:-1].encode(), response.content)
         for key in REASONING_KEYS:
             self.assertNotIn(f'"{key}":'.encode(), response.content)
         self.assertTrue(self.generator_stream.closed)
@@ -5434,7 +5427,7 @@ class TurnEndpoint(TurnEndpointFixture):
             **sampling.fields,
             "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
-            "thinking_token_budget": RESEARCH_CONFIG["thinking_budget"],
+            "chat_template_kwargs": {"enable_thinking": False},
             "priority": EVAL_PRIORITY,
         })
 
@@ -5704,10 +5697,10 @@ class TurnEndpoint(TurnEndpointFixture):
         """Send and record the first attempt's thinking controls in its request and its row."""
         budget = 23
         off: Literal["off"] = "off"
-        thinking_off_capture = (FIXTURES / "generator-thinking-off.sse").read_bytes()
+        budget_capture = (FIXTURES / "generator-stream.sse").read_bytes()
         for arm, capture, controls, thinking, sent_budget in (
-            (budget, self.capture, {"thinking_token_budget": budget}, True, budget),
-            (off, thinking_off_capture, {"chat_template_kwargs": {"enable_thinking": False}}, False, None),
+            (budget, budget_capture, {"thinking_token_budget": budget}, True, budget),
+            (off, self.capture, {"chat_template_kwargs": {"enable_thinking": False}}, False, None),
         ):
             with self.subTest(arm=arm):
                 stream = FixtureStream(capture)
@@ -5730,6 +5723,36 @@ class TurnEndpoint(TurnEndpointFixture):
                 attempt, = json.loads(row["engine_counters"])
                 self.assertEqual((attempt["thinking"], attempt["thinking_budget"]), (thinking, sent_budget))
                 self.assertEqual(attempt["reasoning_end_marks"], 0)
+                hidden = "".join(
+                    choice["delta"].get(key) or ""
+                    for item in EventReassembler().feed(capture) if item != DONE_EVENT
+                    for choice in json.loads(item)["choices"] for key in REASONING_KEYS
+                )
+                self.assertEqual(bool(hidden), thinking)
+                if hidden:
+                    self.assertNotIn(json.dumps(hidden)[1:-1].encode(), response.content)
+                for key in REASONING_KEYS:
+                    self.assertNotIn(f'"{key}":'.encode(), response.content)
+
+    def test_user_claim_sends_the_release_thinking_off_switch(self) -> None:
+        """Send a user's Legal answer with thinking off and no budget at the release config."""
+
+        token = "fixture.session.thinking-off"
+        self.frontend_replies[SESSION_ROUTE] = session_reply(token)
+        emitted = self.read_events(self.request(
+            payload={**FULL_TURN, "session_token": token}, eval_caller=False, private_values=(token,),
+        ))
+
+        self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
+        body = json.loads(self.engine_requests[-1].content)
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("thinking_token_budget", body)
+        row = self.assert_answer_row(emitted, "complete")
+        self.assertEqual(row["source"], "user")
+        self.assertIsNone(row["overrides"])
+        attempt, = json.loads(row["engine_counters"])
+        self.assertIs(attempt["thinking"], False)
+        self.assertIsNone(attempt["thinking_budget"])
 
     def test_user_claim_cannot_override_repair_thinking(self) -> None:
         """Only the eval identity may submit overrides."""
@@ -6263,7 +6286,8 @@ class TurnEndpoint(TurnEndpointFixture):
         _, answer_request, repair_request = self.engine_requests
         answer_body = json.loads(answer_request.content)
         repair_body = json.loads(repair_request.content)
-        self.assertEqual(answer_body["thinking_token_budget"], RESEARCH_CONFIG["thinking_budget"])
+        self.assertEqual(answer_body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("thinking_token_budget", answer_body)
         self.assertEqual((repair_body["stream"], repair_body["thinking_token_budget"]), (False, budget))
         self.assertEqual(repair_body["max_tokens"], repair.REPAIR_MAX_TOKENS + budget)
         self.assertNotIn("chat_template_kwargs", repair_body)
@@ -7181,7 +7205,7 @@ class TurnEndpoint(TurnEndpointFixture):
             patch("gideon.turn.answer.ParagraphHold", wraps=ParagraphHold) as hold_factory,
         ):
             emitted = self.read_events(self.request(
-                payload={"message": question, "history": _user_history((prior,))},
+                payload={"message": question, "history": _user_history((prior,)), "overrides": {"thinking_budget": 73}},
                 answer_values=(duration, amount, reporter, tagged_user_figure),
             ))
 
@@ -7408,30 +7432,35 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(self.trips, [])
 
     def test_length_without_text_with_thinking_off_fails_without_retry(self) -> None:
-        stream = FixtureStream(sse(payload({}, finish_reason="length")))
-        self.completions = [completion(stream)]
         overrides = {"thinking_budget": "off"}
+        for turn in (FULL_TURN, {**FULL_TURN, "overrides": overrides}):
+            with self.subTest(overrides=turn.get("overrides")):
+                stream = FixtureStream(sse(payload({}, finish_reason="length")))
+                self.completions = [completion(stream)]
 
-        emitted = self.read_events(self.request(payload={**FULL_TURN, "overrides": overrides}))
+                emitted = self.read_events(self.request(payload=turn))
 
-        row = self.assert_stream_failure(emitted, "generation_empty")
-        self.assertTrue(stream.closed)
-        self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
-        self.assertEqual([body["attempt"] for kind, body in emitted if kind == "phase" and body["stage"] == "generate"], [1])
-        self.assertEqual(json.loads(row["overrides"]), overrides)
-        self.assertEqual(json.loads(row["engine_counters"]), [{
-            "call": "answer", "thinking": False, "thinking_budget": None, "finish_reason": "length",
-            "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None, "reasoning_end_marks": 0,
-        }])
+                row = self.assert_stream_failure(emitted, "generation_empty")
+                self.assertTrue(stream.closed)
+                self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
+                phases = [body["attempt"] for kind, body in emitted if kind == "phase" and body["stage"] == "generate"]
+                self.assertEqual(phases, [1])
+                recorded = row["overrides"]
+                self.assertEqual(json.loads(recorded) if recorded is not None else None, turn.get("overrides"))
+                self.assertEqual(json.loads(row["engine_counters"]), [{
+                    "call": "answer", "thinking": False, "thinking_budget": None, "finish_reason": "length",
+                    "prompt_tokens": None, "completion_tokens": None, "reasoning_tokens": None, "reasoning_end_marks": 0,
+                }])
 
     def test_empty_stop_fails_on_either_attempt(self) -> None:
         truncated = (FIXTURES / "generator-truncated.sse").read_bytes()
         empty_stop = sse(payload({}, finish_reason="stop"))
+        turn = {**FULL_TURN, "overrides": {"thinking_budget": 73}}
         for attempts, bodies in ((1, (empty_stop,)), (2, (truncated, empty_stop))):
             with self.subTest(attempts=attempts):
                 streams = [FixtureStream(body) for body in bodies]
                 self.completions = [completion(stream) for stream in streams]
-                emitted = self.read_events(self.request(payload=FULL_TURN, scrape=True))
+                emitted = self.read_events(self.request(payload=turn, scrape=True))
                 row = self.assert_stream_failure(emitted, "generation_empty")
                 self.assertNotIn("text", [kind for kind, _ in emitted])
                 self.assertEqual(self.engine_paths(), [MODELS_ROUTE, *([COMPLETIONS_ROUTE] * attempts)])
@@ -7806,7 +7835,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assert_first_hit_report(row)
                 self.assert_research_audit(row, sent_count=sent_count)
                 self.assertEqual(json.loads(row["engine_counters"]), [{
-                    "call": "answer", "thinking": True, "thinking_budget": RESEARCH_CONFIG["thinking_budget"], "finish_reason": None,
+                    "call": "answer", "thinking": False, "thinking_budget": None, "finish_reason": None,
                     "prompt_tokens": 48, "completion_tokens": 16, "reasoning_tokens": None, "reasoning_end_marks": 0,
                 }])
                 timings = json.loads(row["timings_ms"])
@@ -7856,8 +7885,7 @@ def _recorded_tag_alone_before_trip(_: TurnEndpoint) -> tuple[bytes, str]:
 
 
 def _recorded_truncation(_: TurnEndpoint) -> tuple[bytes, str]:
-    capture = (FIXTURES / "generator-truncated.sse").read_bytes()
-    return with_finishing_delta(capture, suffix=f"{REPAIR_SUPPORTED} [SRC:1]. [SRC:"), MESSAGE
+    return sse(payload({"content": f"{REPAIR_SUPPORTED} [SRC:1]. [SRC:"}, finish_reason="length")), MESSAGE
 
 
 def _recorded_astral(_: TurnEndpoint) -> tuple[bytes, str]:

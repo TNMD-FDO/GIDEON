@@ -44,7 +44,7 @@ from gideon.host.render.services.api import ApiService, api_service
 from gideon.host.render.services.model_server import has_reranker
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService, opensearch_service
-from gideon.host.render.services.postgres import PostgresService
+from gideon.host.render.services.postgres import PostgresService, postgres_argv
 from gideon.host.render.services.qdrant import QdrantService
 
 DRILL_PROJECT: Final = "gideon-drill"
@@ -135,7 +135,7 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         f"/etc/gideon/rendered/postgres/pgbackrest.conf:{PG_BACKREST_CONF_PATH}:ro",
     ]
     postgres["networks"] = [NETWORK_NAME]
-    del postgres["command"]
+    postgres["command"] = postgres_argv(archive=False)
 
     open_webui = dict(OpenWebuiService().block(inputs, target))
     open_webui["environment"] = owui_environment(

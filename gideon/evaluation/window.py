@@ -12,6 +12,9 @@ QUIET_WINDOW_START_HOUR: Final[int] = 19
 QUIET_WINDOW_END_HOUR: Final[int] = 6
 """The quiet window ends at 06:00 office time."""
 
+NIGHTLY_START_HOUR: Final[int] = 21
+"""The nightly timer's start in office time, set by E62."""
+
 WEEKEND_DAYS: Final[frozenset[int]] = frozenset({5, 6})
 """Saturday and Sunday are quiet-window days."""
 
@@ -170,6 +173,29 @@ def nightly_judgement(clock: datetime, timezone_name: str) -> WindowJudgement:
         end_date += timedelta(days=1)
     end = datetime.combine(end_date, time(QUIET_WINDOW_END_HOUR), tzinfo=local.tzinfo)
     label = "inside the night" if inside else "outside the night"
+    description = f"{label} ({local.strftime('%A %H:%M')} {timezone_name})"
+    return WindowJudgement(inside, description, local if inside else opening, end)
+
+
+def weekly_judgement(clock: datetime, timezone_name: str) -> WindowJudgement:
+    """Admit a weekend day from 06:00 and end it at the nightly's start.
+
+    A weekly run holding the engine lock past that hour would make the nightly
+    wait into a night it cannot finish. Outside its day a forced run takes the
+    quiet window's deadline, as any forced run does.
+    """
+
+    local = _local_clock(clock, timezone_name)
+    inside = local.weekday() in WEEKEND_DAYS and QUIET_WINDOW_END_HOUR <= local.hour < NIGHTLY_START_HOUR
+    saturday = local.date() + timedelta(days=(min(WEEKEND_DAYS) - local.weekday()) % 7)
+    opening = datetime.combine(saturday, time(QUIET_WINDOW_END_HOUR), tzinfo=local.tzinfo)
+    if opening < local:
+        opening += timedelta(days=7)
+    end = (
+        datetime.combine(local.date(), time(NIGHTLY_START_HOUR), tzinfo=local.tzinfo)
+        if inside else window_judgement(local, timezone_name).end
+    )
+    label = "inside the weekly window" if inside else "outside the weekly window"
     description = f"{label} ({local.strftime('%A %H:%M')} {timezone_name})"
     return WindowJudgement(inside, description, local if inside else opening, end)
 

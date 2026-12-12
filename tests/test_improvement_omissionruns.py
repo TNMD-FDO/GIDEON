@@ -117,7 +117,7 @@ class OmissionReader(unittest.TestCase):
         cutoff = (NOW - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
         for clause in (
             "WHERE run.stack = 'production' AND NOT run.partial",
-            "AND run.kind IN ('manual', 'nightly')",
+            "AND run.kind IN ('manual', 'nightly', 'weekly-off')",
             "AND run.git_dirty IS FALSE AND run.git_sha IS NOT NULL",
             "AND generation.promoted_at <= run.started_at",
             "AND (generation.retired_at IS NULL OR generation.retired_at >= run.started_at)",
@@ -134,6 +134,22 @@ class OmissionReader(unittest.TestCase):
 
     def test_reader_and_writer_use_the_same_omission_definition(self) -> None:
         self.assertEqual(omissionruns.DEFINITION_ID, omission.DEFINITION_ID)
+
+    def test_weekly_shipped_run_supplies_figures_and_arm_is_dropped(self) -> None:
+        # The query admits weekly rows and leaves candidate rows in the CI record.
+        shipped = self.newest[0].split("|")
+        shipped[0] = "00000000-0000-4000-8000-0000000000fd"
+        shipped[1] = "2099-01-22T09:00:00Z"
+        shipped[9] = "8"
+        arm = shipped.copy()
+        arm[0] = "00000000-0000-4000-8000-0000000000fe"
+        arm[1] = "2099-01-23T09:00:00Z"
+        arm[6] = '{"judgments":{"baseline":"floor-0"}}'
+        arm[9] = "12"
+        host = self._host((*self.newest, "|".join(shipped), "|".join(arm)))
+        self.assertEqual(omissionruns.read(reader_context(host)), {
+            **BASELINE_FIGURES, "judgments_gold_beyond_depth": (int(shipped[9]),),
+        })
 
     def test_malformed_lines_are_counted_without_quoting_input(self) -> None:
         line = self.newest[0]

@@ -15,7 +15,7 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "46689b1dac4c9da089f371b615d32cf74404f939a0f6b5a9f94af4954772a5db"
+    sha256: "477bb27579a81018aa07217da5f622b4a666f4b7f8fcac5a37afcf6b6f8abe71"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -221,7 +221,7 @@ services:
   prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
   node-exporter: "450596a086b8768e5e975d6588d003e4c72e6f73ea84bb0943dd9f09a5eff5f1"
   grafana: "d960c1ceaa6a77defd2669c758bfc3e67f1be3b94a959adf04daaa72985c0cb2"
-  postgres: "22a8e8b30a6d9eaabbee5c36f326b8860b0a06ee3d5ee1d6c95d9aca13fb059f"
+  postgres: "5f3a4f1b0c8e3cb7f2f76aa0db41a9c5f2ed31ecfb6f3b71a9c0ab3e940f70a9"
   qdrant: "30030653744c6091cd90a6481d358924b2c1eb8e76f86d54f1f6c1d633b61b83"
   opensearch: "ec0827622f9565fe852377e113528dd05aec1d23412703070fca3a55c321d4f0"
   open-webui: "22aa006960b37cdf5e2fd9d3aa64bff2d6cfc3abd11550844876698ec3f6802e"

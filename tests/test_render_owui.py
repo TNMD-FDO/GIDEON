@@ -104,6 +104,7 @@ from gideon.host.render.searxng import searxng_query_url
 from gideon.host.render.services import declared_sources
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import (
+    POSTGRES_SERVER_SETTINGS,
     POSTGRES_SHM_SIZE_BYTES,
     PostgresService,
 )
@@ -1170,6 +1171,11 @@ class ComposeShape(unittest.TestCase):
                 "archive_command=pgbackrest --stanza=gideon archive-push %p",
                 "-c",
                 "archive_timeout=300",
+                *(
+                    arg
+                    for name, value in POSTGRES_SERVER_SETTINGS.items()
+                    for arg in ("-c", f"{name}={value}")
+                ),
             ],
         )
         self.assertIn(
@@ -1267,7 +1273,6 @@ class ComposeShape(unittest.TestCase):
             ],
         )
         self.assertEqual(postgres["networks"], [NETWORK_NAME])
-        self.assertNotIn("command", postgres)
         self.assertEqual(postgres["shm_size"], POSTGRES_SHM_SIZE_BYTES)
 
         frontend = cast(Mapping[str, object], services[OpenWebuiService.name])
@@ -1331,7 +1336,19 @@ class ComposeShape(unittest.TestCase):
         postgres_volumes = cast(list[str], postgres["volumes"])
         frontend_volumes = cast(list[str], frontend["volumes"])
         frontend_environment = cast(Mapping[str, str], frontend["environment"])
-        self.assertNotIn("command", postgres)
+        rendered = render_all(rendered_inputs)
+        production = yaml.safe_load(rendered.by_path["compose.yaml"].content)
+        production_command: list[str] = production["services"]["postgres"]["command"]
+        drill_command = cast(list[str], postgres["command"])
+        self.assertEqual(drill_command[0], "postgres")
+        self.assertEqual(drill_command[1::2], ["-c"] * len(POSTGRES_SERVER_SETTINGS))
+        self.assertEqual(
+            drill_command[2::2],
+            [f"{name}={value}" for name, value in POSTGRES_SERVER_SETTINGS.items()],
+        )
+        production_settings = dict(arg.split("=", 1) for arg in production_command[2::2])
+        drill_settings = dict(arg.split("=", 1) for arg in drill_command[2::2])
+        self.assertEqual(drill_settings["max_connections"], production_settings["max_connections"])
         self.assertIn(f"{DRILL_ROOT}/postgres:/var/lib/postgresql", postgres_volumes)
         self.assertIn("/data/backup-staging/pgbackrest:/data/backup-staging/pgbackrest:ro", postgres_volumes)
         self.assertIn("/etc/gideon/rendered/postgres/pgbackrest.conf:/etc/pgbackrest.conf:ro", postgres_volumes)

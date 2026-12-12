@@ -1319,7 +1319,7 @@ class DrillContracts(unittest.TestCase):
             self.assertEqual(run(host), 0)
         document = yaml.safe_load(host.files[os.path.join(DRILL_ROOT, "compose.yaml")])
         self.assertEqual(document["name"], "gideon-drill")
-        self.assertNotIn("command", document["services"]["postgres"])
+        self.assertIn("command", document["services"]["postgres"])
         self.assertEqual(document["services"]["postgres"]["shm_size"], POSTGRES_SHM_SIZE_BYTES)
         self.assertTrue(
             any(

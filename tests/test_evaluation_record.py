@@ -2,8 +2,10 @@
 
 The binding's round trip runs through a test-side model of ``psql``'s
 single-quote substitution, byte for byte. The id-taking reads bind the run id
-as the reader role. The metrics and support statements never name ``judge``.
-The newest-run read's statement is restricted. None selects the engine columns.
+as the reader role. The metrics and support statements never name ``judge``,
+and the grades read projects only the judge facts it needs. The newest-run
+read's statement is restricted to status fields. Only the grades read selects
+the engine columns.
 """
 
 import json
@@ -735,6 +737,90 @@ class ReadRunSupport(unittest.TestCase):
                 self.assertNotIn("diagnostic with row values", refused.problem)
 
 
+class ReadRunGrades(unittest.TestCase):
+    def test_reader_uses_metrics_role_and_projects_grade_facts(self) -> None:
+        run_id = run_row().run_id
+        run = {
+            "run_id": run_id,
+            "started_at": NOW.isoformat(),
+            "git_sha": "a" * 40,
+            "git_dirty": True,
+            "engine_in_flight_max": None,
+            "engine_preemptions": 0,
+        }
+        results = [
+            {
+                "case_id": "fictitious-graded-case", "repeat": 1, "has_judge": True,
+                "prompt": "fictitious-prompt", "score": 2, "failed": None,
+                "provenance_ref": "fictitious-message-id",
+            },
+            {
+                "case_id": "fictitious-graded-case", "repeat": 2, "has_judge": True,
+                "prompt": "fictitious-prompt", "score": None, "failed": "fictitious-failure",
+                "provenance_ref": None,
+            },
+            {
+                "case_id": "fictitious-ungraded-case", "repeat": 1, "has_judge": False,
+                "prompt": None, "score": None, "failed": None, "provenance_ref": None,
+            },
+        ]
+        host = FakeHost(stdout=json.dumps({"run": run, "results": results}))
+
+        loaded, problem = record.read_run_grades(host, RENDERED, run_id)
+
+        self.assertIsNone(problem)
+        assert loaded is not None
+        self.assertEqual(loaded.run_id, run_id)
+        self.assertEqual(loaded.started_at, NOW)
+        for field in ("git_sha", "git_dirty", "engine_in_flight_max", "engine_preemptions"):
+            self.assertEqual(getattr(loaded, field), run[field])
+        self.assertEqual(loaded.results, tuple(tuple(row.values()) for row in results))
+
+        (argv, sql), = host.calls
+        self.assertEqual(argv, READER_PSQL)
+        assert sql is not None
+        self.assertIn(f"\\set run_id '{run_id}'", sql)
+        self.assertIn("WHERE run_id = :'run_id'::uuid", sql)
+        self.assertEqual(sql.count(run_id), 1)
+        self.assertIn("ORDER BY started_at DESC\n    LIMIT 1", sql)
+        self.assertIn("AND run.started_at = result.run_started_at", sql)
+        self.assertIn("'provenance_ref', result.provenance_ref", sql)
+        for expression in (
+            "result.judge IS NOT NULL",
+            "result.judge ->> 'prompt'",
+            "result.judge -> 'score'",
+            "result.judge ->> 'failed'",
+            "jsonb_typeof(result.judge -> 'failed') NOT IN ('string', 'null')",
+        ):
+            self.assertIn(expression, sql)
+            sql = sql.replace(expression, "")
+        self.assertNotRegex(sql, r"\b(?:judge|reason|detail|metrics|verdict)\b")
+
+    def test_decoder_refuses_invalid_grade_facts_with_the_logs_fix(self) -> None:
+        run_id = run_row().run_id
+        aware_start = NOW.isoformat()
+        row = {"case_id": "fictitious-case", "repeat": 1, "has_judge": True}
+        for started_at, grade, expected in (
+            (NOW.replace(tzinfo=None).isoformat(), {}, "invalid started at"),
+            (aware_start, {"score": 1.0}, "invalid judge score"),
+            (aware_start, {"score": "1"}, "invalid judge score"),
+            (aware_start, {"score": True}, "invalid judge score"),
+            (aware_start, {"failed": False}, "invalid judge failure code"),
+            (aware_start, {"score": 0, "failed": "fictitious-failure"}, "both a judge score and a failure code"),
+        ):
+            with self.subTest(started_at=started_at, grade=grade):
+                document = {
+                    "run": {"run_id": run_id, "started_at": started_at},
+                    "results": [{**row, **grade}],
+                }
+                host = FakeHost(stdout=json.dumps(document))
+                loaded, problem = record.read_run_grades(host, RENDERED, run_id)
+                self.assertIsNone(loaded)
+                assert problem is not None
+                self.assertIn(expected, problem.problem)
+                self.assertEqual(problem.fix, stack.logs_fix(RENDERED, record.POSTGRES_SERVICE))
+
+
 class ReadNewestRun(unittest.TestCase):
     def test_reader_uses_metrics_role_and_selects_only_status_fields(self) -> None:
         host = FakeHost(stdout="null")
@@ -836,6 +922,60 @@ class ReadNewestRun(unittest.TestCase):
                 assert problem is not None
                 self.assertIn(expected, problem.problem)
                 self.assertEqual(problem.fix, stack.logs_fix(RENDERED, record.POSTGRES_SERVICE))
+
+
+class ReadPriorCandidate(unittest.TestCase):
+    def test_empty_read_uses_metrics_role_and_binds_all_lookup_values(self) -> None:
+        host = FakeHost()
+        slice_name = "fictitious-slice"
+        generation_id = "fictitious-generation"
+        set_digest = "d" * 64
+
+        self.assertIsNone(record.read_prior_candidate(
+            host, RENDERED, slice_name=slice_name, stack_name="ci",
+            generation_id=generation_id, set_digest=set_digest, before=NOW,
+        ))
+
+        (argv, sql), = host.calls
+        self.assertEqual(argv, READER_PSQL)
+        assert sql is not None
+        bindings, statement = sql.split("SELECT ", 1)
+        values = {
+            "kind": "candidate", "slice": slice_name, "stack": "ci",
+            "generation_id": generation_id, "set_digest": set_digest, "before": NOW.isoformat(),
+        }
+        self.assertEqual(len(bindings.splitlines()), len(values))
+        for line in bindings.splitlines():
+            name = line.split()[1]
+            self.assertEqual(read_psql_set(line, name), values.pop(name))
+        self.assertEqual(values, {})
+        projection, query = statement.split("\nFROM eval_runs\n", 1)
+        self.assertEqual(projection, "json_build_object('run_id', run_id::text, 'started_at', started_at)")
+        self.assertEqual(query.splitlines(), [
+            "WHERE kind = :'kind'",
+            "  AND slice = :'slice'",
+            "  AND stack = :'stack'",
+            "  AND generation_id = :'generation_id'",
+            "  AND set_digest = :'set_digest'",
+            "  AND NOT partial",
+            "  AND started_at < :'before'::timestamptz",
+            "ORDER BY started_at DESC, run_id DESC",
+            "LIMIT 1;",
+        ])
+
+    def test_found_row_decodes_only_the_id_and_start(self) -> None:
+        run_id = run_row().run_id
+        row = {"run_id": run_id, "started_at": "2099-01-02T07:00:00-05:00"}
+        host = FakeHost(stdout=json.dumps(row) + "\n")
+
+        self.assertEqual(
+            record.read_prior_candidate(
+                host, RENDERED, slice_name="fictitious-slice", stack_name="ci",
+                generation_id="fictitious-generation", set_digest="d" * 64,
+                before=datetime(2099, 1, 3, tzinfo=UTC),
+            ),
+            record.PriorCandidate(run_id, datetime(2099, 1, 2, 12, tzinfo=UTC)),
+        )
 
 
 if __name__ == "__main__":

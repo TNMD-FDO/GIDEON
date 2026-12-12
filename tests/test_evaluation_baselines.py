@@ -68,13 +68,17 @@ class Baselines(unittest.TestCase):
     """The named retrieval arms and their labels, each a retrieval configuration a recorded run can name."""
 
     def test_every_named_baseline_is_accepted_and_hashed_by_the_turn(self) -> None:
-        self.assertEqual(tuple(baselines.BASELINES), ("off", "plan-off", "plan-on"))
+        self.assertEqual(tuple(baselines.BASELINES), ("off", "plan-off", "plan-on", "rerank-off", "floor-0"))
         self.assertEqual(baselines.BASELINES["off"], {
             "query_plan": "off", "rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0,
             "abstention.out_of_corpus_scope": "off",
         })
         self.assertEqual(baselines.BASELINES["plan-off"], {"query_plan": "off"})
         self.assertEqual(baselines.BASELINES["plan-on"], {"query_plan": "on"})
+        self.assertEqual(baselines.BASELINES["rerank-off"], {
+            "rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0,
+        })
+        self.assertEqual(baselines.BASELINES["floor-0"], {"abstention.floor": 0})
         for name, overrides in baselines.BASELINES.items():
             for reranker in (True, False):
                 with self.subTest(name=name, reranker=reranker):
@@ -87,6 +91,14 @@ class Baselines(unittest.TestCase):
                     expected_hash = baselines.expected_config_hash(overrides, reranker=reranker)
                     self.assertEqual(expected_hash, turn_hash(effective))
                     self.assertEqual(expected_hash != turn_hash(shipped), effective != shipped)
+
+    def test_rerank_off_floor_matches_the_turns_forced_floor(self) -> None:
+        rerank_off = baselines.BASELINES["rerank-off"]
+        stages_only = {key: value for key, value in rerank_off.items() if key != "abstention.floor"}
+        effective = effective_config(stages_only, reranker=True)
+        assert not isinstance(effective, OverrideRefusal)
+        self.assertEqual(effective["abstention.floor"], rerank_off["abstention.floor"])
+        self.assertEqual(baselines.expected_config_hash(rerank_off, reranker=True), turn_hash(effective))
 
     def test_plan_on_hash_differs_from_shipped(self) -> None:
         for reranker in (True, False):
@@ -218,7 +230,7 @@ class Baselines(unittest.TestCase):
         self.assertEqual(baselines.query_plan_on(None), RETRIEVAL_CONFIG["query_plan"] == "on")
         for name, overrides in baselines.BASELINES.items():
             with self.subTest(baseline=name):
-                self.assertEqual(baselines.query_plan_on(overrides), overrides["query_plan"] == "on")
+                self.assertEqual(baselines.query_plan_on(overrides), overrides.get("query_plan", RETRIEVAL_CONFIG["query_plan"]) == "on")
 
     def test_query_plan_accepts_reranker_overrides_and_reads_refused_sets_as_off(self) -> None:
         plan_on = {"query_plan": "on"}

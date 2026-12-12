@@ -1,5 +1,6 @@
 """The bounded HTTP client for the upstream serving engine."""
 
+import logging
 from copy import copy
 from dataclasses import dataclass
 from typing import Final
@@ -10,6 +11,8 @@ from gideon import guardrail
 
 from .priority import apply_priority
 from .settings import Settings
+
+_UPSTREAM_LOG = logging.getLogger("gideon.api.upstream")
 
 # exempt: upstream connection bound from the HTTP stack research note and the plan.
 UPSTREAM_CONNECT_TIMEOUT_SECONDS: Final[float] = 2.0
@@ -70,7 +73,8 @@ class EngineClient:
 
         try:
             response = await self._client.get(f"{self._engine_url}/models")
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
+            _UPSTREAM_LOG.warning("upstream model listing request failed: %s", type(exc).__name__)
             return None
         return UpstreamResponse(
             status_code=response.status_code,
@@ -91,7 +95,8 @@ class EngineClient:
         )
         try:
             return await self._client.send(request, stream=True)
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
+            _UPSTREAM_LOG.warning("upstream completion request failed: %s", type(exc).__name__)
             return None
 
     async def aclose(self) -> None:

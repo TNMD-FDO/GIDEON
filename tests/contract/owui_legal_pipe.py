@@ -6,6 +6,8 @@ lifecycle holds the contract lock through teardown. The stub replays events
 under gates while the test reads each checkpoint from the stored chat.
 The answer fixtures exercise both looks and history across a Valve change.
 The evaluation identity also runs a turn through its service-group grant.
+It sends the managed turn's new-chat form, and the stub records the chat id
+the frontend assigns.
 """
 
 import json
@@ -49,9 +51,14 @@ _ANALYSIS = "That may explain the delay."
 _DETAIL = "blue hat"
 _FACT = f"The log mentioned a {_DETAIL}."
 _RISK_PARENTHETICAL = "(overruled by Fictitious Quay, 2099)"
+_TREATMENT_NOTES = f"Published, persuasive. Treatment signal {_RISK_PARENTHETICAL}."
+_BARE_CITATION_A = "Fictitious Opinion A"
+_BARE_CITATION_B = "Fictitious Opinion B"
 _PASSAGES = (
-    ("fictitious-chunk-a", "Fictitious Source [1]", f"Fictitious Opinion A {_RISK_PARENTHETICAL} [1]", "A blue hat appeared in the log."),
-    ("fictitious-chunk-b", "Fictitious Source [2]", "Fictitious Opinion B [2]", "The filing was delayed."),
+    ("fictitious-chunk-a", "Fictitious Source [1]", f"{_BARE_CITATION_A} {_RISK_PARENTHETICAL} [1]",
+     "A blue hat appeared in the log.", _BARE_CITATION_A, ("persuasive",)),
+    ("fictitious-chunk-b", "Fictitious Source [2]", f"{_BARE_CITATION_B} [2]",
+     "The filing was delayed.", _BARE_CITATION_B, ("unpublished",)),
 )
 _PASSAGE_PAYLOAD = {"section_type": "opinion"}
 _PREVIEW = f"{_ANALYSIS} {notice.VERIFYING_PLACEHOLDER}\n\n"
@@ -197,19 +204,12 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             time.sleep(_POLL_INTERVAL)
         self.fail(f"Stored assistant message did not reach the {field} checkpoint.")
 
-    def _play(
-        self, *groups: _Group, prompt: str = _PROMPT, parent_id: str | None = None,
-        history: Sequence[Mapping[str, str]] = (), system: str | None = None,
-        refusal: TurnFailure | None = None, streamed: bool = True,
-    ) -> _Turn:
-        chat_id, ids_before = self.chat
-        user_id, assistant_id = str(uuid4()), str(uuid4())
+    def _stage_script(
+        self, groups: Sequence[_Group], expected: Mapping[str, object], *,
+        refusal: TurnFailure | None = None,
+    ) -> tuple[str, list[Path]]:
         name = uuid4().hex
-        expected = {
-            "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
-            "message_id": assistant_id, "history": list(history),
-        }
-        script: dict[str, object] = {"name": name, "expect": expected}
+        script: dict[str, object] = {"name": name, "expect": dict(expected)}
         if refusal is None:
             script["groups"] = [group.data.decode() for group in groups]
         else:
@@ -218,6 +218,21 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         staged = scripts / f"{name}.tmp"
         staged.write_text(json.dumps(script), encoding="utf-8")
         staged.replace(scripts / "next.json")
+        gates = [scripts / f"{name}.{number}.gate" for number in range(1, len(groups) + 1)]
+        return name, gates
+
+    def _play(
+        self, *groups: _Group, prompt: str = _PROMPT, parent_id: str | None = None,
+        history: Sequence[Mapping[str, str]] = (), system: str | None = None,
+        refusal: TurnFailure | None = None, streamed: bool = True,
+    ) -> _Turn:
+        chat_id, ids_before = self.chat
+        user_id, assistant_id = str(uuid4()), str(uuid4())
+        expected = {
+            "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
+            "message_id": assistant_id, "history": list(history),
+        }
+        name, gates = self._stage_script(groups, expected, refusal=refusal)
 
         messages = [{"role": "user", "content": prompt}]
         if system is not None:
@@ -230,7 +245,6 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 "childrenIds": [assistant_id], "timestamp": int(time.time()), "models": [LEGAL_PIPE_ID],
             },
         }
-        gates = [scripts / f"{name}.{number}.gate" for number in range(1, len(groups) + 1)]
         checkpoints = []
         # Without a socket session the managed request waits for the Pipe.
         with ThreadPoolExecutor(max_workers=1) as worker:
@@ -264,13 +278,15 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertEqual(verdicts, dict.fromkeys(expected, True))
         return _Turn(assistant_id, stored.assistant, stored.problem, tuple(checkpoints), verdicts, response)
 
-    def _research_turn(self) -> _Turn:
+    @staticmethod
+    def _research_groups() -> tuple[_Group, _Group, _Group]:
         passages = b"".join(
             events.passage(
                 number, chunk, number, name=name, citation=citation, document=document, payload=_PASSAGE_PAYLOAD,
+                bare_citation=bare_citation, badges=badges,
                 risk_state="negative" if number == 1 else None, risk_parenthetical=_RISK_PARENTHETICAL if number == 1 else None,
             )
-            for number, (chunk, name, citation, document) in enumerate(_PASSAGES, 1)
+            for number, (chunk, name, citation, document, bare_citation, badges) in enumerate(_PASSAGES, 1)
         )
         analysis: events.SentencePayload = {
             "start": 0, "end": len(_ANALYSIS), "kind": "analysis", "shown": "sentence", "details": (),
@@ -287,7 +303,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             "kind": "source_claim", "shown": "sentence", "details": (),
             "citations": [{
                 "offset": citation_offset, "passage": 1, "before": " ", "text": _PASSAGES[0][2],
-                "form": "full", "bare_text": "Fictitious Opinion A", "unpinciteable_line": None,
+                "form": "full", "bare_text": _BARE_CITATION_A, "unpinciteable_line": None,
             }],
             "quotations": [], "reason": None,
         }
@@ -310,17 +326,23 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 {"kind": "footer", "text": _FOOTER},
             ),
         )
-        return self._play(
+        return (
             _Group(passages + events.phase("retrieve", {}, line=_RETRIEVE), "statusHistory"),
             _Group(events.phase("generate", 1, line=_GENERATE) + events.text(_PREVIEW, [analysis, placeholder]), "content"),
             _Group(events.phase("repair", 1, line=_REPAIR) + terminal),
         )
 
+    def _research_turn(self) -> _Turn:
+        return self._play(*self._research_groups())
+
     def _assert_answer(self, turn: _Turn, text: str) -> None:
         self.assertIsNone(turn.problem)
-        self.assertIs(turn.assistant.get("done"), True)
-        self.assertEqual(turn.assistant.get("content"), text)
-        output = turn.assistant.get("output")
+        self._assert_stored_answer(turn.assistant, text)
+
+    def _assert_stored_answer(self, assistant: Mapping[str, object], text: str) -> None:
+        self.assertIs(assistant.get("done"), True)
+        self.assertEqual(assistant.get("content"), text)
+        output = assistant.get("output")
         assert isinstance(output, list)
         item, = output
         assert isinstance(item, dict)
@@ -342,25 +364,32 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertEqual(turn.assistant.get("output"), [])
 
     def test_sources_are_stored_before_text(self) -> None:
-        chips, _ = self._research_turn().checkpoints
+        turn = self._research_turn()
+        chips, _ = turn.checkpoints
         self.assertEqual(chips.get("content"), "")
         self.assertFalse(chips.get("output"))
-        self.assertEqual(chips.get("sources"), [
+        expected_sources = [
             {
-                "source": {"name": name}, "document": [f"{citation}\n\n{document}"],
-                "metadata": [{**_PASSAGE_PAYLOAD, "source": chunk}],
+                "source": {"name": name},
+                "document": [f"**Citation**\n\n{bare_citation}\n\n*{notes}*", f"**Passage**\n\n{document}"],
+                "metadata": [{"source": chunk}, {**_PASSAGE_PAYLOAD, "source": chunk}],
             }
-            for chunk, name, citation, document in _PASSAGES
-        ])
+            for (chunk, name, _, document, bare_citation, _), notes in zip(
+                _PASSAGES, (_TREATMENT_NOTES, "Unpublished"), strict=True,
+            )
+        ]
+        self.assertEqual(chips.get("sources"), expected_sources)
+        self.assertEqual(turn.assistant.get("sources"), expected_sources)
 
-    def test_treatment_panel_stores_two_documents_in_one_source_with_its_citation(self) -> None:
-        chunk, name, citation, document = _PASSAGES[0]
+    def test_treatment_panel_stores_three_documents_under_one_source(self) -> None:
+        chunk, name, citation, document, bare_citation, badges = _PASSAGES[0]
         panel: events.TreatmentPanelPayload = {
             "heading": "Fictitious treatment signals",
             "paragraphs": ["Fictitious citing opinion count.", "Fictitious treatment finding."],
         }
         passage = events.passage(
             1, chunk, 1, name=name, citation=citation, document=document, payload=_PASSAGE_PAYLOAD,
+            bare_citation=bare_citation, badges=badges,
             risk_state="negative", risk_parenthetical=_RISK_PARENTHETICAL, treatment_panel=panel,
         )
         text = _SUPPORTED + "."
@@ -368,7 +397,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
             "citations": [{
                 "offset": len(_SUPPORTED), "passage": 1, "before": " ", "text": citation,
-                "form": "full", "bare_text": "Fictitious Opinion A", "unpinciteable_line": None,
+                "form": "full", "bare_text": bare_citation, "unpinciteable_line": None,
             }],
             "quotations": [], "reason": None,
         }
@@ -382,10 +411,11 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         expected_sources = [{
             "source": {"name": name},
             "document": [
-                f"{citation}\n\n{document}",
+                f"**Citation**\n\n{bare_citation}\n\n*{_TREATMENT_NOTES}*",
+                f"**Passage**\n\n{document}",
                 "**Fictitious treatment signals**\n\nFictitious citing opinion count.\n\nFictitious treatment finding.",
             ],
-            "metadata": [{**_PASSAGE_PAYLOAD, "source": chunk}, {"source": chunk}],
+            "metadata": [{"source": chunk}, {**_PASSAGE_PAYLOAD, "source": chunk}, {"source": chunk}],
         }]
         self.assertEqual(chips.get("sources"), expected_sources)
         self.assertEqual(turn.assistant.get("sources"), expected_sources)
@@ -418,7 +448,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         turn = self._research_turn()
         self.assertEqual(turn.verdicts, dict.fromkeys(("email", "user_id", "chat_id", "message_id", "history"), True))
 
-    def test_evaluation_identity_runs_legal_through_its_service_group_grant(self) -> None:
+    def _use_eval_identity(self) -> None:
         account, = (user for user in self.client.users_all() if user.email == EVAL_IDENTITY.email)
         self.assertEqual(account.role, "user")
         group, = (group for group in self.client.groups() if group.name == SERVICE_GROUP)
@@ -429,9 +459,73 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.client = manifest_contract.client_factory(token=token)
         self.account = account
 
+    def test_evaluation_identity_runs_legal_through_its_service_group_grant(self) -> None:
+        self._use_eval_identity()
         answer = "Fictitious answer for the evaluation identity."
         turn = self._play(_Group(events.answer(answer, "complete", {})))
         self._assert_answer(turn, answer)
+
+    def test_evaluation_identity_runs_legal_in_a_managed_new_chat(self) -> None:
+        self._use_eval_identity()
+        reference = self._research_turn().assistant
+        sources = reference.get("sources")
+        status_history = reference.get("statusHistory")
+        self.assertTrue(sources)
+        self.assertTrue(status_history)
+
+        ids_before = owuiturn.chat_ids(self.client)
+        self.assertIn(self.chat[0], ids_before)
+        listed_model = owuiturn.require_listed_model(
+            self.client, LEGAL_PIPE_ID, rendered_dir=self.stack.directory,
+        )
+        if isinstance(listed_model, Problem):
+            self.fail(f"{listed_model.problem} {listed_model.fix}")
+
+        user_id, assistant_id = str(uuid4()), str(uuid4())
+        expected: dict[str, object] = {
+            "email": self.account.email, "user_id": self.account.id, "chat_id": None,
+            "message_id": assistant_id, "history": [],
+        }
+        name, gates = self._stage_script(self._research_groups(), expected)
+        for gate in gates:
+            gate.touch()
+        send_problem = owuiturn.managed_turn(
+            self.client, listed_model=listed_model, prompt=_PROMPT, user_id=user_id,
+            assistant_id=assistant_id, timestamp=int(time.time()),
+        )
+        found = owuiturn.find_turn_chat(
+            self.client, ids_before=ids_before, user_id=user_id, assistant_id=assistant_id,
+        )
+        chat_id = found.chat_id
+        if chat_id is None:
+            refusal = found.refusal()
+            detail = f"{refusal.problem} {refusal.fix}"
+            if send_problem is not None:
+                detail += f"\n{send_problem.problem} {send_problem.fix}"
+            self.fail(detail)
+
+        try:
+            self.assertIsNone(send_problem)
+            self.assertIsNone(found.problem)
+            self.assertEqual(found.candidates, 1)
+            stored = found.stored
+            assert stored is not None
+            assert stored.assistant is not None and stored.user is not None, stored.problem
+            self.assertEqual(stored.user.get("content"), _PROMPT)
+            self.assertEqual(stored.assistant.get("model"), LEGAL_PIPE_ID)
+            self.assertIsNone(stored.problem)
+            self._assert_stored_answer(stored.assistant, _MARKED_FINAL)
+            self.assertEqual(stored.assistant.get("sources"), sources)
+            self.assertEqual(stored.assistant.get("statusHistory"), status_history)
+            verdict = self.stack.turn_verdicts / f"{name}.json"
+            self.assertTrue(verdict.is_file(), "The stub did not write a verdict for this turn.")
+            self.assertEqual(json.loads(verdict.read_text(encoding="utf-8")), {
+                "email": True, "user_id": True, "message_id": True, "history": True,
+                "received_chat_id": [chat_id],
+            })
+        finally:
+            self.assertIsNone(owuiturn.delete_chat(self.client, chat_id), "Legal contract chat cleanup failed")
+        self.assertEqual(owuiturn.chat_ids(self.client), ids_before)
 
     def test_failure_and_http_refusal_store_errors_and_stay_out_of_history(self) -> None:
         failure = TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")

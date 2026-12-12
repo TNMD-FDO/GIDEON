@@ -84,6 +84,9 @@ class Passage:
     # Chip display metadata leaves the existing evidence value comparison intact.
     name: str = field(default="", repr=False, compare=False)
     citation: str = field(default="", repr=False, compare=False)
+    bare_citation: str = field(default="", repr=False, compare=False)
+    badges: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    risk_parenthetical: str | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,6 +483,8 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                 number, rank, chunk_id = data.get("number"), data.get("pool_rank"), data.get("chunk_id")
                 document, payload = data.get("document"), data.get("payload")
                 name, citation = data.get("name"), data.get("citation")
+                bare_citation, badges = data.get("bare_citation"), data.get("badges")
+                risk_parenthetical = data.get("risk_parenthetical")
                 doc_id = payload.get("doc_id") if isinstance(payload, dict) else None
                 if (
                     type(number) is not int or number != len(passages) + 1
@@ -488,13 +493,18 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                     or not isinstance(doc_id, str) or not doc_id
                     or not isinstance(name, str) or not name
                     or not isinstance(citation, str) or not citation
+                    or not isinstance(bare_citation, str)
+                    or not isinstance(badges, list) or any(not isinstance(badge, str) for badge in badges)
+                    or "risk_parenthetical" not in data
+                    or (risk_parenthetical is not None and not isinstance(risk_parenthetical, str))
                 ):
                     return Failure("turn-reply-invalid")
                 attribution = data.get("attribution")
                 passages.append((rank, Passage(
                     number, chunk_id, doc_id, document,
                     attribution=attribution if isinstance(attribution, str) and attribution else None,
-                    name=name, citation=citation,
+                    name=name, citation=citation, bare_citation=bare_citation,
+                    badges=tuple(badges), risk_parenthetical=risk_parenthetical,
                 )))
             case "phase" if stage == "retrieve" and retrieval is None:
                 body = data.get("retrieval")

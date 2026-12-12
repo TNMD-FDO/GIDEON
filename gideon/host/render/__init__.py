@@ -240,6 +240,8 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         UpstreamWatchTimerArtifact,
         VerifyServiceArtifact,
         VerifyTimerArtifact,
+        WeeklyServiceArtifact,
+        WeeklyTimerArtifact,
     )
 
     return (
@@ -290,6 +292,8 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         VerifyTimerArtifact(),
         NightlyServiceArtifact(),
         NightlyTimerArtifact(),
+        WeeklyServiceArtifact(),
+        WeeklyTimerArtifact(),
         ProposalsTallyServiceArtifact(),
         ProposalsTallyTimerArtifact(),
         UpstreamWatchServiceArtifact(),

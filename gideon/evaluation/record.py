@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import StringIO
-from typing import Final
+from typing import Final, NamedTuple
 from uuid import UUID
 
 from gideon.evaluation import span_grounding
@@ -140,6 +140,31 @@ class ComparandRun:
     results: tuple[tuple[str, int, Mapping[str, object]], ...]
 
 
+class GradeRow(NamedTuple):
+    """The judge facts and provenance for one case and repeat."""
+
+    case_id: str
+    repeat: int
+    has_judge: bool
+    prompt: str | None
+    score: int | None
+    failed: str | None
+    provenance_ref: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class GradedRun:
+    """A run's grade rows, checkout, start, and recorded engine conditions."""
+
+    run_id: str
+    started_at: datetime
+    git_sha: str | None
+    git_dirty: bool | None
+    engine_in_flight_max: int | None
+    engine_preemptions: int | None
+    results: tuple[GradeRow, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class NewestRun:
     """The identity and outcome of the most recently started evaluation run."""
@@ -151,6 +176,14 @@ class NewestRun:
     verdict: str
     partial: bool
     finished_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PriorCandidate:
+    """The identity and start of a prior candidate run."""
+
+    run_id: str
+    started_at: datetime
 
 
 def _contains_forbidden_text(value: object) -> bool:
@@ -657,6 +690,61 @@ SELECT json_build_object(
     return "\n".join(lines) + "\n"
 
 
+def _grades_read_sql(run_id: str) -> str:
+    lines: list[str] = []
+    bound_id = _text_variable("run_id", run_id, lines, "::uuid")
+    # Mark a malformed failure code with a JSON boolean so the decoder refuses it.
+    # The text operator alone would coerce it and accept it as a code.
+    lines.append(
+        f"""WITH selected_run AS (
+    SELECT run_id, started_at, git_sha, git_dirty, engine_in_flight_max, engine_preemptions
+    FROM eval_runs
+    WHERE run_id = {bound_id}
+    ORDER BY started_at DESC
+    LIMIT 1
+)
+SELECT json_build_object(
+    'run', (
+        SELECT json_build_object(
+            'run_id', run_id::text,
+            'started_at', started_at,
+            'git_sha', git_sha,
+            'git_dirty', git_dirty,
+            'engine_in_flight_max', engine_in_flight_max,
+            'engine_preemptions', engine_preemptions
+        )
+        FROM selected_run
+    ),
+    'results', COALESCE(
+        (
+            SELECT json_agg(
+                json_build_object(
+                    'case_id', result.case_id,
+                    'repeat', result.repeat,
+                    'has_judge', result.judge IS NOT NULL,
+                    'prompt', result.judge ->> 'prompt',
+                    'score', result.judge -> 'score',
+                    'failed', CASE
+                        WHEN jsonb_typeof(result.judge -> 'failed') NOT IN ('string', 'null')
+                        THEN 'false'::json
+                        ELSE to_json(result.judge ->> 'failed')
+                    END,
+                    'provenance_ref', result.provenance_ref
+                )
+                ORDER BY result.case_id, result.repeat
+            )
+            FROM eval_results AS result
+            JOIN selected_run AS run
+              ON run.run_id = result.run_id
+             AND run.started_at = result.run_started_at
+        ),
+        '[]'::json
+    )
+);"""
+    )
+    return "\n".join(lines) + "\n"
+
+
 def _newest_run_sql() -> str:
     return """SELECT COALESCE((
     SELECT json_build_object(
@@ -698,6 +786,46 @@ def _decoded_comparand(stdout: str, run_id: str, fix: str) -> ComparandRun:
             )
             for row in rows
         ),
+    )
+
+
+def _decoded_grades(stdout: str, run_id: str, fix: str) -> GradedRun:
+    run, rows = _reader_payload(stdout, run_id, fix)
+    timestamp = _text_field(run.get("started_at"), "started at", fix)
+    try:
+        started_at = datetime.fromisoformat(timestamp)
+    except ValueError as exc:
+        raise _invalid("started at", fix) from exc
+    if started_at.tzinfo is None or started_at.utcoffset() is None:
+        raise _invalid("started at", fix)
+
+    results = []
+    for row in rows:
+        score = row.get("score")
+        failed = _optional_text_field(row.get("failed"), "judge failure code", fix)
+        if score is not None and failed is not None:
+            raise _ReadRefusal(Problem("recorded result has both a judge score and a failure code", fix))
+        results.append(GradeRow(
+            case_id=_text_field(row.get("case_id"), "case id", fix),
+            repeat=_int_field(row.get("repeat"), "repeat", fix),
+            has_judge=_bool_field(row.get("has_judge"), "judge presence", fix),
+            prompt=_optional_text_field(row.get("prompt"), "judge prompt", fix),
+            score=None if score is None else _int_field(score, "judge score", fix),
+            failed=failed,
+            provenance_ref=_optional_text_field(row.get("provenance_ref"), "provenance reference", fix),
+        ))
+
+    git_dirty = run.get("git_dirty")
+    in_flight = run.get("engine_in_flight_max")
+    preemptions = run.get("engine_preemptions")
+    return GradedRun(
+        run_id=_text_field(run.get("run_id"), "run id", fix),
+        started_at=started_at,
+        git_sha=_optional_text_field(run.get("git_sha"), "git sha", fix),
+        git_dirty=None if git_dirty is None else _bool_field(git_dirty, "git dirty state", fix),
+        engine_in_flight_max=None if in_flight is None else _int_field(in_flight, "engine in-flight maximum", fix),
+        engine_preemptions=None if preemptions is None else _int_field(preemptions, "engine preemptions", fix),
+        results=tuple(results),
     )
 
 
@@ -829,6 +957,31 @@ ORDER BY result.case_id, result.repeat;
     return rows if isinstance(rows, Problem) else tuple(rows)
 
 
+def read_run_grades(
+    io: Host, rendered_dir: PathLike, run_id: str
+) -> tuple[GradedRun | None, Problem | None]:
+    """Read a recorded run's grade rows, checkout, start, and engine conditions.
+
+    This read serves the graded paired reading. The statement projects the
+    judge's prompt id, score, and failure code and never the judge mapping
+    whole, so the judge's reason, the one model-written text a row carries,
+    never reaches the process; it selects no ``metrics``, which still come
+    from ``read_run_metrics``. A null engine figure means unknown, never zero.
+    """
+
+    malformed = _malformed_id(run_id)
+    if malformed is not None:
+        return None, malformed
+    fix = stack.logs_fix(rendered_dir, POSTGRES_SERVICE)
+    stdout = _read_document(io, rendered_dir, _grades_read_sql(run_id), fix)
+    if isinstance(stdout, Problem):
+        return None, stdout
+    try:
+        return _decoded_grades(stdout, run_id, fix), None
+    except _ReadRefusal as refused:
+        return None, refused.problem
+
+
 def read_newest_run(
     io: Host, rendered_dir: PathLike
 ) -> tuple[NewestRun | None, Problem | None]:
@@ -842,6 +995,55 @@ def read_newest_run(
         return _decoded_newest(stdout, fix), None
     except _ReadRefusal as refused:
         return None, refused.problem
+
+
+def _prior_candidate_row(row: dict[str, object]) -> PriorCandidate | None:
+    run_id, start = row.get("run_id"), row.get("started_at")
+    if not isinstance(run_id, str) or not run_id or not isinstance(start, str):
+        return None
+    try:
+        started_at = datetime.fromisoformat(start)
+    except ValueError:
+        return None
+    if started_at.utcoffset() is None:
+        return None
+    return PriorCandidate(run_id, started_at.astimezone(UTC))
+
+
+def read_prior_candidate(
+    io: Host,
+    rendered_dir: PathLike,
+    *,
+    slice_name: str,
+    stack_name: str,
+    generation_id: str,
+    set_digest: str,
+    before: datetime,
+) -> PriorCandidate | Problem | None:
+    """Read the newest earlier whole candidate with the same run coordinates."""
+
+    sql = f"""{bind('kind', 'candidate')}
+{bind('slice', slice_name)}
+{bind('stack', stack_name)}
+{bind('generation_id', generation_id)}
+{bind('set_digest', set_digest)}
+{bind('before', before.isoformat())}
+SELECT json_build_object('run_id', run_id::text, 'started_at', started_at)
+FROM eval_runs
+WHERE kind = :'kind'
+  AND slice = :'slice'
+  AND stack = :'stack'
+  AND generation_id = :'generation_id'
+  AND set_digest = :'set_digest'
+  AND NOT partial
+  AND started_at < :'before'::timestamptz
+ORDER BY started_at DESC, run_id DESC
+LIMIT 1;
+"""
+    rows = read_json_rows(io, rendered_dir, sql, label="prior candidate", parse=_prior_candidate_row)
+    if isinstance(rows, Problem):
+        return rows
+    return rows[0] if rows else None
 
 
 def _run(io: Host, rendered_dir: PathLike, sql: str) -> str | None:

@@ -4,6 +4,11 @@ Each slice contributes its newest qualifying run per release. Its readings
 stop at the first such run without measured rows. The re-plan totals use the
 same reading position across slices, while both reranker figures come from
 the same judgments run.
+
+The nightly carries judgments, lookup, unanswerable, section attribution,
+treatment, and existence. The weekly carries judgments, retrieval, trap,
+poisoned premise, and synthesis in its shipped passes. Arm runs are excluded
+from the release figures.
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ SLICES: Final[tuple[str, ...]] = (
     "research-qa-trap",
     "research-qa-poisoned-premise",
 )
-KINDS: Final[tuple[str, ...]] = ("manual", "nightly")
+KINDS: Final[tuple[str, ...]] = ("manual", "nightly", "weekly-off")
 LOOKBACK_DAYS: Final[int] = 90
 DEFINITION_ID: Final[str] = "omission@1"
 TAG_ARGS: Final[tuple[str, ...]] = (

@@ -25,8 +25,11 @@ Every valid answer must have zero unquoted occurrences of the whole words
 pair within a paragraph, with inner pairs closing first. Curly marks have
 distinct opening and closing forms. A straight mark opens at a word's start
 and closes otherwise. An unclosed opening quotes nothing. Unreached cases
-with a report are read only for this phrase. A null report fails its case,
-and a failed record read still allows the phrase count. The treatment slice
+with a report are read only for this phrase. A null report fails its
+section-attribution case. In treatment, a null report on an abstained turn
+reads the case as unreached and reads its text only for the phrase, since an
+abstention shows no risk form; a null report on any other turn fails its
+case. A failed record read still allows the phrase count. The treatment slice
 is unproven with no reached cases. Text facts, metrics, and report lines
 retain only counts, flags, ids, and codes.
 """
@@ -270,14 +273,15 @@ def treatment(
     chunks: Mapping[str, DisplayedChunk],
     cited_cluster_id: int,
     state: TreatmentState,
-    *, listed: bool,
+    *, listed: bool, abstained: bool,
 ) -> Treatment:
     """Check the cited cluster's displayed risk forms and the answer's phrase count."""
 
     codes: list[TreatmentCode] = []
     forms: list[RiskForms] = []
     if report is None:
-        codes.append("no-report")
+        if not abstained:
+            codes.append("no-report")
     else:
         forms = [
             text.risk_forms.get(hit.number, _NO_RISK_FORMS)

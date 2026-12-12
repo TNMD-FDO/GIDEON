@@ -127,22 +127,25 @@ class Rules(TestCase):
         chunks = {
             hit.chunk_id: readings.DisplayedChunk(None, "majority", CLUSTER) for hit in report.displayed_hits
         }
-        cases: tuple[tuple[str, readings.ReportFacts | None, int, readings.TreatmentState, bool, bool, tuple[str, ...]], ...] = (
-            ("(overruled by Fictitious) [1]; Id. [2].", report, CLUSTER, "negative", True, True, ()),
-            ("(overruled) [1]; Id. [2].", report, CLUSTER, "negative", True, True, ("by-form-missing",)),
-            ("(negative cite — check) [1].", report, CLUSTER, "caution", False, True, ()),
-            ("(overruled) [1]; (negative cite — check) [2].", report, CLUSTER, "negative", False, True, ("state-differs",)),
-            ("(overruled) [8].", report, CLUSTER, "negative", False, True, ("state-differs",)),
-            ("[1].", report, CLUSTER, "none", False, True, ()),
-            ("(negative cite — check) [1].", report, CLUSTER, "none", False, True, ("state-differs",)),
-            ("[1].", report, CLUSTER + 1, "negative", True, False, ()),
-            ("Good law.", report, CLUSTER + 1, "negative", True, False, ("good-law-unquoted",)),
-            ("Good law.", None, CLUSTER, "none", False, False, ("no-report", "good-law-unquoted")),
+        cases: tuple[tuple[str, readings.ReportFacts | None, int, readings.TreatmentState, bool, bool, bool, tuple[str, ...]], ...] = (
+            ("(overruled by Fictitious) [1]; Id. [2].", report, CLUSTER, "negative", True, False, True, ()),
+            ("(overruled) [1]; Id. [2].", report, CLUSTER, "negative", True, False, True, ("by-form-missing",)),
+            ("(negative cite — check) [1].", report, CLUSTER, "caution", False, False, True, ()),
+            ("(overruled) [1]; (negative cite — check) [2].", report, CLUSTER, "negative", False, False, True, ("state-differs",)),
+            ("(overruled) [8].", report, CLUSTER, "negative", False, False, True, ("state-differs",)),
+            ("[1].", report, CLUSTER, "none", False, False, True, ()),
+            ("(negative cite — check) [1].", report, CLUSTER, "none", False, False, True, ("state-differs",)),
+            ("[1].", report, CLUSTER + 1, "negative", True, False, False, ()),
+            ("Good law.", report, CLUSTER + 1, "negative", True, False, False, ("good-law-unquoted",)),
+            ("Good law.", None, CLUSTER, "none", False, False, False, ("no-report", "good-law-unquoted")),
+            ("(overruled) [1].", None, CLUSTER, "negative", True, False, False, ("no-report",)),
+            ("(overruled) [1].", None, CLUSTER, "negative", True, True, False, ()),
+            ("Good law.", None, CLUSTER, "caution", False, True, False, ("good-law-unquoted",)),
         )
-        for suffix, recorded, cluster, state, listed, reached, codes in cases:
-            with self.subTest(suffix=suffix, state=state, reached=reached, codes=codes):
+        for suffix, recorded, cluster, state, listed, abstained, reached, codes in cases:
+            with self.subTest(suffix=suffix, state=state, abstained=abstained, reached=reached, codes=codes):
                 text = readings.read_text(f"{SENTINEL} {suffix}")
-                result = readings.treatment(text, recorded, chunks, cluster, state, listed=listed)
+                result = readings.treatment(text, recorded, chunks, cluster, state, listed=listed, abstained=abstained)
                 self.assertEqual((result.reached, result.passed, result.codes), (reached, not codes, codes))
                 self.assertEqual(result.metrics["reached"], reached)
                 self.assertEqual(result.metrics["good_law_count"], int("good-law-unquoted" in codes))
