@@ -41,6 +41,8 @@ class FieldSpec:
     value with the leaf's site-key placeholder.
     ``enum_floor`` pairs the shortest allowed interval with the rejected values
     that receive a floor-specific refusal.
+    ``enum_unbuilt`` pairs designed enum values with the features they would
+    enable, so the validator can explain why this release refuses them.
     """
 
     path: str
@@ -54,6 +56,7 @@ class FieldSpec:
     minimum: int | None = None
     office_value: bool = False
     enum_floor: tuple[str, tuple[str, ...]] | None = None
+    enum_unbuilt: tuple[tuple[str, str], ...] = ()
 
 
 def _field(
@@ -69,6 +72,7 @@ def _field(
     minimum: int | None = None,
     office_value: bool = False,
     enum_floor: tuple[str, tuple[str, ...]] | None = None,
+    enum_unbuilt: tuple[tuple[str, str], ...] = (),
 ) -> FieldSpec:
     return FieldSpec(
         path=path,
@@ -82,6 +86,7 @@ def _field(
         minimum=minimum,
         office_value=office_value,
         enum_floor=enum_floor,
+        enum_unbuilt=enum_unbuilt,
     )
 
 
@@ -89,7 +94,7 @@ _SHORT_RETENTION_INTERVALS: Final = ("1d", "7d", "30d")
 _KEPT_TURN_INTERVALS: Final = ("60d", "90d", "180d", "1y")
 _RETENTION_VALUES: Final = (*_SHORT_RETENTION_INTERVALS, *_KEPT_TURN_INTERVALS)
 _DRILL_INTERVAL_VALUES: Final = ("1w", "2w", "1m", "3m", "6m", "1y")
-_PROMPT_LOGGING_VALUES: Final = ("metadata_only", "full")
+_PROMPT_LOGGING_VALUES: Final = ("metadata_only",)
 _WEB_SEARCH_VALUES: Final = ("on", "off")
 # The default engines are bing, wikipedia, and mojeek.
 # Each allowed name is the ``name:`` of a default engine in the pinned SearXNG
@@ -397,7 +402,11 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         kind="enum",
         default="metadata_only",
         allowed_values=_PROMPT_LOGGING_VALUES,
-        description="Whether prompt logging stores metadata only or full prompts.",
+        enum_unbuilt=(("full", "the full-text prompt log"),),
+        description=(
+            "Prompt logging keeps metadata only. The full-text prompt log is not "
+            "built in this release."
+        ),
     ),
 )
 
@@ -928,6 +937,19 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
                     fix=(
                         f"Set {spec.path} to {spec.default!r} or an interval of at least "
                         f"{floor} in /etc/gideon/site.yaml; consult config/site.example.yaml."
+                    ),
+                )
+        for unbuilt_value, feature in spec.enum_unbuilt:
+            if value == unbuilt_value:
+                return SiteError(
+                    key_path=spec.path,
+                    problem=(
+                        f"Invalid value for '{spec.path}': expected {spec.default!r} "
+                        f"because {feature} is not built in this release (got {value!r})."
+                    ),
+                    fix=(
+                        f"Remove {spec.path} from /etc/gideon/site.yaml or set it to "
+                        f"{spec.default!r}; consult config/site.example.yaml."
                     ),
                 )
         allowed = ", ".join(spec.allowed_values)

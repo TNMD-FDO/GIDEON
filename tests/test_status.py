@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from test_grafana import canned_grafana_connection
 from test_improvement_feedback import FakeClient, _rated_item, _response
+from test_improvement_shape import KEPT_SITE_TEXT, shape_reply_line
 from test_improvement_upstream import watch_state_row
 
 import gideon
@@ -44,7 +45,7 @@ from gideon.host.render.owui import LEGAL_PIPE_ID
 from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
-from gideon.improvement import keptfeedback, owuifeedback
+from gideon.improvement import keptfeedback, owuifeedback, triggers
 from gideon.improvement.feedback import SectionRatings
 from gideon.improvement.sections import (
     FEEDBACK_WINDOW_DAYS,
@@ -55,6 +56,7 @@ from gideon.improvement.sections import (
     SectionReport,
     demand,
     read_fix,
+    shape,
     upstream,
 )
 from gideon.improvement.sections.feedback import FEEDBACK_SECTION
@@ -62,6 +64,9 @@ from gideon.improvement.sections.guardrail import GUARDRAIL_SECTION
 from gideon.status import attention, command, glance
 
 ROOT = Path(__file__).resolve().parent.parent
+REGISTRY_LINE = (
+    "could not check — trigger registry could not be loaded Fix: " + triggers.REGISTRY_FIX
+)
 SITE_PATH = Path("/tmp/gideon-status/site.yaml")
 BAD_SITE_PATH = Path("/tmp/gideon-status/invalid-site.yaml")
 RENDERED = Path("/tmp/gideon-status/rendered")
@@ -71,6 +76,7 @@ STAGING = Path("/tmp/gideon-status/staging")
 NOW = datetime(2099, 1, 3, 12, tzinfo=UTC)
 DEMAND_SQL = demand.statement(NOW.timestamp())
 KEPT_FEEDBACK_SQL = keptfeedback.statement(NOW.timestamp())
+SHAPE_SQL = shape.statement({"fictional-message"})
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nFICTITIOUS\n-----END CERTIFICATE-----\n"
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text(encoding="utf-8")
 _SITE_CONFIG = site.load_site_text(SITE_TEXT).config
@@ -189,6 +195,8 @@ class ReadOnlyHost:
         guardrail_rc: int = 0,
         guardrail_stdout: str = "",
         kept_feedback_stdout: str = "",
+        shape_rc: int = 0,
+        shape_stdout: str = "",
         upstream_stdout: str = "",
         demand_rc: int = 0,
         demand_stdout: str = "",
@@ -230,6 +238,8 @@ class ReadOnlyHost:
         self.guardrail_rc = guardrail_rc
         self.guardrail_stdout = guardrail_stdout
         self.kept_feedback_stdout = kept_feedback_stdout
+        self.shape_rc = shape_rc
+        self.shape_stdout = shape_stdout
         self.upstream_stdout = upstream_stdout
         self.demand_rc = demand_rc
         self.demand_stdout = demand_stdout
@@ -278,6 +288,10 @@ class ReadOnlyHost:
                     )
                 if input == KEPT_FEEDBACK_SQL:
                     return self._completed(command_argv, self.psql_rc, self.kept_feedback_stdout)
+                if input == SHAPE_SQL:
+                    return self._completed(command_argv, self.shape_rc, self.shape_stdout)
+                if input is not None and "FROM public.turn_log" in input:
+                    return self._completed(command_argv, self.psql_rc, "")
                 if input == upstream.STATEMENT:
                     return self._completed(command_argv, self.psql_rc, self.upstream_stdout)
                 if input == DEMAND_SQL:
@@ -970,7 +984,7 @@ class Status(unittest.TestCase):
 
         self.assertEqual((code, stderr), (0, ""))
         waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
-        self.assertTrue(waiting.startswith("could not check — trigger registry could not be loaded Fix:"))
+        self.assertEqual(waiting, REGISTRY_LINE)
         self.assertEqual(_developer_lines(stdout)[-1], waiting)
         self.assertEqual(stdout.count(waiting), 2)
         self.assertEqual(product.calls, 0)
@@ -1399,13 +1413,14 @@ class Status(unittest.TestCase):
                 self.assertEqual(waiting, expected)
                 self.assertEqual(sum(sql == upstream.STATEMENT for _argv, sql in host.calls), 1)
 
-    def test_office_sections_share_feedback_and_guardrail_rows_do_not_wait(self) -> None:
+    def test_office_sections_share_feedback_and_rated_and_counted_rows_do_not_wait(self) -> None:
         stamp = int(NOW.timestamp()) - 10
         for kept in (False, True):
             with self.subTest(kept=kept):
                 host = self.make_host(
                     guardrail_stdout="fictional-family|fictional-pattern|fictional-chat|1\n",
                     kept_feedback_stdout=f"down|fictional-chat|fictional-message|{LEGAL_PIPE_ID}|{stamp}|\n",
+                    shape_stdout=shape_reply_line("fictional-message", "fictional-chat"),
                 )
                 if not kept:
                     host.files[os.fspath(secrets.secret_path(owuifeedback.ADMIN_KEY_SECRET))] = "fictional-admin-key"
@@ -1419,7 +1434,8 @@ class Status(unittest.TestCase):
                     patch.object(command.fired, "lines", wraps=command.fired.lines) as fired_lines,
                 ):
                     code, stdout, stderr, _ = self.run_status(
-                        host, FakeGrafana(), sections=(FEEDBACK_SECTION, GUARDRAIL_SECTION), owui_factory=factory,
+                        host, FakeGrafana(), sections=(FEEDBACK_SECTION, GUARDRAIL_SECTION, shape.SHAPE_SECTION),
+                        owui_factory=factory,
                     )
 
                 context = fired_lines.call_args.args[0]
@@ -1428,7 +1444,10 @@ class Status(unittest.TestCase):
                 self.assertEqual((code, stderr), (0, ""))
                 self.assertEqual(waiting, "none")
                 self.assertEqual(sum(sql == KEPT_FEEDBACK_SQL for _, sql in host.calls), int(kept))
+                self.assertEqual(sum("FROM public.turn_log" in (sql or "") and sql != SHAPE_SQL for _, sql in host.calls), 1)
                 self.assertEqual(sum("FROM guardrail_trips" in (sql or "") for _, sql in host.calls), 1)
+                self.assertEqual(sum(sql == SHAPE_SQL for _, sql in host.calls), 1)
+                self.assertNotIn("route/lookup", stdout)
                 if kept:
                     factory.assert_not_called()
                     self.assertEqual(client.calls, [])
@@ -1476,6 +1495,19 @@ class Status(unittest.TestCase):
         waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
         self.assertEqual((code, stderr), (0, ""))
         self.assertEqual(waiting, f"demand: metrics reader failed with exit code 1 Fix: {read_fix()}")
+
+    def test_refused_shape_read_is_one_waiting_line_with_its_fix(self) -> None:
+        stamp = int(NOW.timestamp()) - 10
+        host = self.make_host(
+            kept_feedback_stdout=f"down|fictional-chat|fictional-message|{LEGAL_PIPE_ID}|{stamp}|\n",
+            shape_rc=1,
+        )
+        host.files[os.fspath(SITE_PATH)] = KEPT_SITE_TEXT
+        code, stdout, stderr, _ = self.run_status(host, FakeGrafana(), sections=(shape.SHAPE_SECTION,))
+
+        waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(waiting, f"shape: metrics reader failed with exit code 1 Fix: {read_fix()}")
 
     def test_feedback_context_fields_and_owui_factory_reach_read(self) -> None:
         host = self.make_host()
@@ -1533,7 +1565,8 @@ class Status(unittest.TestCase):
         self.assertEqual(
             waiting,
             "feedback: Open WebUI request failed. Fix: Check Open WebUI availability, then retry.\n"
-            "guardrail: Open WebUI request failed. Fix: Check Open WebUI availability, then retry.\n",
+            "guardrail: Open WebUI request failed. Fix: Check Open WebUI availability, then retry.\n"
+            "shape: Open WebUI request failed. Fix: Check Open WebUI availability, then retry.\n",
         )
         self.assertEqual(factory_calls, 1)
 
@@ -1552,7 +1585,18 @@ class Status(unittest.TestCase):
         broken.files[os.fspath(TRIGGERS_PATH)] = "version: [not valid\n"
         code, stdout, stderr, _ = self.run_status(broken, FakeGrafana())
         self.assertEqual((code, stderr), (0, ""))
-        self.assertIn("waiting on you\ncould not check — trigger registry could not be loaded Fix:", stdout)
+        self.assertIn(f"waiting on you\n{REGISTRY_LINE}\n", stdout)
+
+        missing = self.make_host()
+        del missing.files[os.fspath(TRIGGERS_PATH)]
+        code, stdout, stderr, _ = self.run_status(missing, FakeGrafana())
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn(f"waiting on you\n{REGISTRY_LINE}\n", stdout)
+
+    def test_the_module_holds_no_registry_fix_of_its_own(self) -> None:
+        source = Path(command.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("config/triggers.yaml from", source)
+        self.assertNotIn("_REGISTRY_FIX", source)
 
     def test_glance_readers_report_none_yet_for_backup_and_audit_rows(self) -> None:
         host = self.make_host(set_names=(), psql_stdout="")

@@ -1676,6 +1676,7 @@ class Core(unittest.TestCase):
         expected_suites = (
             "general-smoke",
             "guardrails",
+            "pipe-last-mile",
             "research-qa-lookup",
             "research-qa-unanswerable",
             "research-qa-section-attribution",
@@ -1772,7 +1773,7 @@ class Core(unittest.TestCase):
         argv = shlex.split(exec_line.removeprefix("ExecStart="))
         suites = [value for flag, value in zip(argv, argv[1:], strict=False) if flag == "--slice"]
         self.assertEqual(suites, list(systemd.NIGHTLY_SUITES[:-1]))
-        self.assertEqual(len(suites), 7)
+        self.assertEqual(len(suites), 8)
         self.assertEqual(argv[-3:], ["research-qa-existence", "--kind", "nightly"])
 
         rules = yaml.safe_load(rendered.by_path[GrafanaRulesArtifact.relative_path].content)

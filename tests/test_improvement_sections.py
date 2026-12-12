@@ -134,7 +134,7 @@ class SectionPackage(unittest.TestCase):
                         )
 
     def test_sections_have_matching_names_and_register_in_report_order(self) -> None:
-        names = ("triggers", "feedback", "guardrail", "upstream", "demand", "challenger")
+        names = ("triggers", "feedback", "guardrail", "shape", "upstream", "demand", "challenger")
         self.assertEqual(len(proposals.SECTIONS), len(names))
         for name, registered in zip(names, proposals.SECTIONS, strict=True):
             with self.subTest(section=name):

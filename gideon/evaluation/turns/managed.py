@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Final
 
 from gideon import guardrail
-from gideon.evaluation.turns import access, cases, run
-from gideon.host.render.owui import EVAL_IDENTITY
+from gideon.evaluation.turns import access, cases, run, session
+from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
 from gideon.host.sysio import PathLike
 
 PROBLEMS: Final[frozenset[str]] = frozenset(
@@ -63,10 +63,11 @@ class ManagedTurns:
         cases: Path,
         repeat: int,
         stream: bool,
+        model: str = GENERAL_MODEL_ID,
         rendered_dir: PathLike = run.PRODUCTION_RENDERED_DIR,
     ) -> None:
         self._driver = run.ApiTurnDriver(
-            turn_access.client_factory, turn_access.password, rendered_dir=rendered_dir
+            turn_access.client_factory, turn_access.password, model=model, rendered_dir=rendered_dir
         )
         self._spec = run.RunSpec(
             cases=cases,
@@ -76,6 +77,7 @@ class ManagedTurns:
             force=False,
             dry_run=False,
             sentinel=turn_access.sentinel,
+            model=model,
         )
 
     def signin(self) -> str:
@@ -89,7 +91,12 @@ class ManagedTurns:
 
         return self._driver.client
 
-    def turn(self, case: cases.Case, *, row_name: str) -> run.TurnRow:
+    def prompt_text(self, case: cases.Case) -> str:
+        """Return the tagged prompt the harness sends for this case."""
+
+        return session.prompt_text(case.id, self._spec.sentinel, case.prompt)
+
+    def turn(self, case: cases.Case, *, row_name: str, prompt: str | None = None) -> run.TurnRow:
         """Make one frontend turn with the harness's fixed suite arguments."""
 
         return run.frontend_turn(
@@ -102,4 +109,5 @@ class ManagedTurns:
             row_name=row_name,
             now=lambda: datetime.now(UTC),
             monotonic=time.monotonic,
+            prompt=prompt,
         )

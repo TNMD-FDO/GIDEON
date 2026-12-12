@@ -342,6 +342,7 @@ class Validation(unittest.TestCase):
         self.assertEqual(len(lines), len(errors))
         for line, error in zip(lines, errors, strict=True):
             self.assertTrue(line.endswith(error.fix))
+            self.assertEqual(error.fix, triggers.REGISTRY_FIX)
 
     def assert_document_errors(
         self, document: dict[str, object], *expected_paths: str
@@ -609,6 +610,7 @@ class Loading(unittest.TestCase):
         self.assertEqual(len(lines), len(errors))
         for line, error in zip(lines, errors, strict=True):
             self.assertTrue(line.endswith(error.fix))
+            self.assertEqual(error.fix, triggers.REGISTRY_FIX)
 
     def assert_read_failure(
         self, error: BaseException | None, text: str | None
@@ -622,6 +624,15 @@ class Loading(unittest.TestCase):
         self.assertEqual(len(result.errors), 1)
         self.assertIsNone(result.errors[0].key_path)
         self.assert_errors(list(result.errors))
+
+    def test_the_fix_restores_from_the_tag_and_points_at_the_registry_section(self) -> None:
+        self.assertIn("Restore config/triggers.yaml from the installed release tag", triggers.REGISTRY_FIX)
+        self.assertIn("a change to it is a pull request", triggers.REGISTRY_FIX)
+        self.assertNotIn("Edit", triggers.REGISTRY_FIX)
+        pointer = "docs/runbooks/release-files.md §7"
+        self.assertTrue(triggers.REGISTRY_FIX.endswith(f"consult {pointer}."))
+        runbook = (ROOT / "docs/runbooks/release-files.md").read_text(encoding="utf-8")
+        self.assertIn("\n## 7. `config/triggers.yaml`\n", runbook)
 
     def test_read_failures_are_each_reported_once(self) -> None:
         cases = (

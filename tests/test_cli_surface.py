@@ -8,11 +8,13 @@ or prints the start screen. Every stub names where it lands.
 import argparse
 import contextlib
 import io
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from gideon.cli import (
+    _ROTATION_CLASS_PHRASES,
     BASELINE_CHOICES,
     _label_stub_groups,
     _stub,
@@ -22,6 +24,7 @@ from gideon.cli import (
 from gideon.evaluation import self_agreement
 from gideon.evaluation.baselines import BASELINES
 from gideon.host.index.generations import COLLECTIONS
+from gideon.host.secrets import ROTATABLE_CLASSES, SECRET_REGISTRY, SUPPLIED_NAMES
 from gideon.host.startscreen import SITUATIONS, start_screen
 from gideon.host.steps import STEPS
 from gideon.host.tree import START_HERE_CARD
@@ -131,6 +134,39 @@ class Start(unittest.TestCase):
 
 
 class Help(unittest.TestCase):
+    def test_secrets_rotate_help_lists_only_the_rotatable_names_by_class(self) -> None:
+        self.assertEqual(set(_ROTATION_CLASS_PHRASES), set(ROTATABLE_CLASSES))
+        out = io.StringIO()
+        with (
+            patch.dict("os.environ", {"COLUMNS": "64"}),
+            contextlib.redirect_stdout(out),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            main(["secrets", "rotate", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+
+        # Argparse can wrap a hyphenated word across lines.
+        text = collapsed(re.sub(r"(?<=\w)-\n[ \t]+(?=\w)", "-", out.getvalue()))
+        _, prefix, remaining = text.partition("the secret to rotate: ")
+        self.assertTrue(prefix)
+        for rotation in ROTATABLE_CLASSES:
+            with self.subTest(rotation=rotation):
+                names, phrase, remaining = remaining.partition(_ROTATION_CLASS_PHRASES[rotation])
+                self.assertTrue(phrase)
+                self.assertEqual(
+                    tuple(names.strip().removeprefix(", ").split(", ")),
+                    tuple(secret.name for secret in SECRET_REGISTRY if secret.rotation == rotation),
+                )
+        self.assertTrue(remaining.startswith(
+            "; every other registry name refuses before any change, naming the office's path"
+        ))
+        words = set(re.findall(r"[\w-]+", text))
+        self.assertIn("gideon_api_key", words)
+        excluded = SUPPLIED_NAMES | {
+            secret.name for secret in SECRET_REGISTRY if secret.rotation not in ROTATABLE_CLASSES
+        }
+        self.assertEqual(words & excluded, set())
+
     def test_logs_help_names_its_flags_root_requirement_and_grep_rule(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:

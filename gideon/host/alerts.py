@@ -7,8 +7,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-import yaml  # type: ignore[import-untyped]
-
 from gideon.host import audit as audit_module
 from gideon.host import grafana, report, site, stack
 from gideon.host.report import Problem, StageResult, print_stage
@@ -31,19 +29,6 @@ def _apply_fix() -> str:
 
 def _failed(name: str, detail: str, fix: str) -> StageResult:
     return StageResult(name, False, detail, fix)
-
-
-def _rendered_has_grafana(io: Host, rendered_dir: PathLike) -> bool | str:
-    compose_path = Path(rendered_dir) / "compose.yaml"
-    try:
-        document = yaml.safe_load(io.read_text(compose_path))
-    except (FileNotFoundError, OSError, UnicodeDecodeError) as exc:
-        return f"rendered Compose file is unavailable: {exc}."
-    except yaml.YAMLError:
-        return "rendered Compose file is invalid."
-    if not isinstance(document, dict) or not isinstance(document.get("services"), dict):
-        return "rendered Compose file has no services map."
-    return "grafana" in document["services"]
 
 
 def _ready_failure(result: grafana.ReadyResult) -> StageResult:
@@ -107,10 +92,12 @@ def run_alerts_test(
         return 1
     config = site_result.config
 
-    rendered = _rendered_has_grafana(io, rendered_dir)
-    if rendered is not True:
-        detail = rendered if isinstance(rendered, str) else "rendered Compose has no grafana service."
-        print_stage(_failed("preconditions", detail, _apply_fix()))
+    services = stack.declared_services(io, rendered_dir)
+    if isinstance(services, Problem):
+        print_stage(_failed("preconditions", services.problem, services.fix))
+        return 1
+    if "grafana" not in services:
+        print_stage(_failed("preconditions", "rendered Compose has no grafana service.", _apply_fix()))
         return 1
 
     admin = grafana.administrator(io, config.hostname, client_factory=client_factory)

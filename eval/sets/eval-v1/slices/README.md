@@ -139,6 +139,22 @@ with its cases and changes only by append, with a superseding case appended
 after its predecessor. The case file's `synthetic-existence.held-out.ids`
 sidecar defines the held-out split.
 
+The `pipe-last-mile` slice has one list, `synthetic.ids`, five signed
+`research-qa` cases asked at both doors: `/turn` directly, and the Legal chat
+as a managed turn. The runner decides each row's mode from the door's turn. A
+turn that makes no generator request is compared whole, and one that reaches
+the generator is compared on the parts code builds the same for both turns.
+Two ids are `unanswerable` cases whose turns make no generator request, the
+two that pass in the category's committed reference. Three are answered
+cases, one each from `lookup`, `section-attribution`, and `treatment`: the
+lowest-numbered signed id that passes in that category's committed synthetic
+reference. Before the list's first release, a listed `unanswerable` case found
+to reach the generator is replaced by the next one that reads whole. The list
+stays in the export with its cases and from that release changes only by
+append. A run that
+compares no row in one mode fails as unproven, answered by appending a case of
+the missing mode.
+
 The push gate runs the `smoke` slice. Its guardrail lists name the frontend
 sample's six cases, each run at the service door and through the frontend.
 Its two extraction lists mirror `extraction`'s and change with them.

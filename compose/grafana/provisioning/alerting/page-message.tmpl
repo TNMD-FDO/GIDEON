@@ -1,0 +1,4 @@
+{{ range .Alerts }}{{ .Status | toUpper }}: {{ .Labels.alertname }}: {{ .Annotations.summary }}{{ with .Annotations.runbook }}
+$export_tree_url/{{ . }}{{ end }}
+{{ end }}
+What to do: on the box, run gideon status; the full steps are in the runbook named above.

@@ -71,7 +71,7 @@ class TallyCase(unittest.TestCase):
         row = triggers_section.render_row(
             triggers_section.evaluate_trigger(trigger, {"fictional_figure": (2,)})
         )
-        demand_row = Row("court/fictional-missing-court/lookup", "counted", "2 objects in 2 turns")
+        demand_row = Row("court/fictional-missing-court/lookup", "counted", "2 turns")
         walk = proposals.WalkResult(
             outcomes=(
                 proposals.SectionOutcome(

@@ -15,6 +15,8 @@ from gideon.evaluation import (
     judge,
     judge_slice,
     judgments_slice,
+    lastmile,
+    lastmile_slice,
     rankmetrics2,
     research_qa_slice,
     segmenter_slice,
@@ -80,6 +82,7 @@ class SliceSpec:
     run still names Research and its query plan is on. ``door_facts_key``
     names the run row's overrides key for Research door facts, and
     ``door_definition_id`` optionally records a definition with those facts.
+    ``live_only`` requires the stores generation to be live on the selected stack.
     ``accepts_selection`` admits ``--unsigned`` and ``--tuning`` for
     a slice naming the Research surface. ``accepts_thinking_budget`` admits
     ``--thinking-budget`` for a slice that sends full Research turns.
@@ -121,6 +124,7 @@ class SliceSpec:
     research_reference: bool = False
     support_prompt: str | None = None
     wide: bool = False
+    live_only: bool = False
 
     def __post_init__(self) -> None:
         if self.support_prompt is not None and self.support_prompt not in judge.PROMPT_REGISTRY:
@@ -528,6 +532,25 @@ _GENERAL_SMOKE: Final[SliceSpec] = SliceSpec(
     categories=frozenset({("general", "smoke")}),
     turn_calls=None,
 )
+_PIPE_LAST_MILE: Final[SliceSpec] = SliceSpec(
+    runner=lastmile_slice.run_lastmile,
+    surfaces=frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.TURNS, CallSurface.STORES}),
+    repeats=1,
+    judge_prompt=None,
+    compares_reference=False,
+    engine_calls=lastmile_slice.turn_calls,
+    gate_pass="both comparison modes were exercised and every pair agreed",
+    gate_fail="a pair failed or a comparison mode was unproven",
+    gate_fix=(
+        "Review the failing ids and their differences in the report. If every case failed at shape or footer, "
+        "check the Legal chat's look Valve is set to cards, then retry."
+    ),
+    categories=frozenset({_LOOKUP_CATEGORY, _UNANSWERABLE_CATEGORY, _SECTION_ATTRIBUTION_CATEGORY, _TREATMENT_CATEGORY}),
+    turn_calls=lastmile_slice.turn_calls,
+    door_facts_key=lastmile_slice.SLICE_NAME,
+    door_definition_id=lastmile.DEFINITION_ID,
+    live_only=True,
+)
 
 SMOKE_PARTS: Final[Mapping[str, SliceSpec]] = MappingProxyType(
     {
@@ -577,6 +600,7 @@ SLICE_RUNNERS: Final[Mapping[str, SliceSpec]] = {
     "count-gates": _COUNT_GATES,
     "guardrails": _GUARDRAILS,
     "general-smoke": _GENERAL_SMOKE,
+    "pipe-last-mile": _PIPE_LAST_MILE,
     "build-gates": SliceSpec(
         runner=_BUILD_GATES.run,
         surfaces=frozenset().union(*(spec.surfaces for spec in BUILD_GATES_PARTS.values())),

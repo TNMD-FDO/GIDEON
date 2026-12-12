@@ -49,6 +49,7 @@ from test_judgments_slice import (
     _summary_line,
     _write_sql,
 )
+from test_lastmile_slice import write_set
 from test_research_qa_slice import (
     EXISTENCE,
     LOOKUP,
@@ -66,6 +67,8 @@ from gideon.evaluation import (
     baselines,
     challenger,
     command,
+    lastmile,
+    lastmile_slice,
     rankmetrics2,
     research_qa_slice,
     sampling,
@@ -94,6 +97,7 @@ from gideon.host.corpus.lockfile import (
 )
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import GENERATOR, RERANK
+from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.sysio import Host, ReadBytesHost
 from gideon.turn import config as turn_config
 from gideon.turn.research import THINKING_BUDGET, turn_hash
@@ -122,6 +126,25 @@ class SliceSurfaces(unittest.TestCase):
                 self.assertEqual(spec.support_prompt, span_grounding.PROMPT_ID if name.startswith("research-qa-") else None)
         with self.assertRaisesRegex(ValueError, "support prompt must be a registered judge prompt"):
             replace(SLICE_RUNNERS[RETRIEVAL], support_prompt="fictitious-support@1")
+
+    def test_pipe_last_mile_registers_both_turn_doors_and_the_live_only_rule(self) -> None:
+        name = lastmile_slice.SLICE_NAME
+        spec = SLICE_RUNNERS[name]
+        self.assertEqual(spec.surfaces, _ENGINE_RESEARCH_SURFACES | {CallSurface.TURNS})
+        self.assertEqual(spec.repeats, 1)
+        self.assertIsNone(spec.judge_prompt)
+        self.assertIsNone(spec.support_prompt)
+        self.assertFalse(spec.compares_reference or spec.research_reference)
+        self.assertFalse(spec.accepts_ranked or spec.accepts_selection or spec.accepts_thinking_budget)
+        # The eval identity is one account, so its managed turns never overlap.
+        self.assertFalse(spec.wide)
+        self.assertEqual(spec.required_overrides, {})
+        self.assertEqual(spec.categories, frozenset(
+            ("research-qa", category) for category in ("lookup", "unanswerable", "section-attribution", "treatment")
+        ))
+        self.assertEqual((spec.door_facts_key, spec.door_definition_id), (name, lastmile.DEFINITION_ID))
+        self.assertIs(spec.runner, lastmile_slice.run_lastmile)
+        self.assertEqual({key for key, registered in SLICE_RUNNERS.items() if registered.live_only}, {name})
 
     def test_every_entry_names_an_on_box_surface(self) -> None:
         on_box = {surface for surface in CallSurface if surface.on_box}
@@ -1970,6 +1993,132 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertFalse(any(argv[0] == "git" or sql == "SELECT 1;\n" for argv, sql in host.calls))
                 self.assertEqual([key for key, _ in host.lock_records], [backuplock.ENGINE_LOCK.path])
                 self.assertEqual(host.locks, {})
+
+
+class LastMilePreparation(unittest.TestCase):
+    """The registered sample prepares both doors against one live generation."""
+
+    def setUp(self) -> None:
+        self.checkout = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_set(self.checkout)
+        self.name = lastmile_slice.SLICE_NAME
+        self.host = EvalHost()
+        self.runner = Mock(return_value=SliceResult(True, "Fictitious comparison passed\n", ()))
+        self.target = command.engine.EngineTarget("fictitious-profile", "fictitious-engine", 1)
+        self.spec = SLICE_RUNNERS[self.name]
+        self.enterContext(patch.dict(SLICE_RUNNERS, {self.name: replace(self.spec, runner=self.runner)}))
+        self.engine = self.enterContext(patch.object(command.engine, "resolve_engine_target", return_value=self.target))
+        self.password = self.enterContext(patch.object(
+            command.access, "read_eval_password", return_value="fictitious-frontend-password",
+        ))
+        self.factory = self.enterContext(patch.object(command.access, "make_client_factory"))
+        self.general = self.enterContext(patch.object(
+            command.door, "probe", return_value=command.door.ProbeResult(True, "ready", None),
+        ))
+        self.research = self.enterContext(patch.object(command.research_door, "probe", return_value=None))
+        self.sibling_default = self.enterContext(patch.object(
+            command.generation, "sibling_default", wraps=command.generation.sibling_default,
+        ))
+        self.enterContext(patch.object(command.stacks.secrets, "select_directory"))
+
+    def invoke(self, *flags: str, started: datetime = NOW) -> tuple[int, str, str]:
+        kwargs = _run_kwargs(self.host, checkout=self.checkout)
+        kwargs.update(models_path=ROOT / "models.lock", clock=lambda: started)
+        return _invoke(["eval", "run", "--slice", self.name, *flags], **kwargs)
+
+    def test_engine_research_turns_and_stores_prepare_together_on_both_stacks(self) -> None:
+        for stack_name in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=stack_name):
+                self.host = EvalHost()
+                for seam in (self.runner, self.engine, self.password, self.factory, self.general, self.research):
+                    seam.reset_mock()
+                generation = _generation_row()
+                self.host.generation_output = json.dumps(generation) + "\n"
+                code, stdout, stderr = self.invoke("--stack", stack_name)
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertIn("eval password read, door probed", stdout)
+                self.engine.assert_called_once()
+                self.password.assert_called_once_with(self.host)
+                self.factory.assert_called_once()
+                self.runner.assert_called_once()
+                context = cast(RunContext, self.runner.call_args.args[2])
+                self.general.assert_called_once_with(
+                    self.host, context.turns_dir, model=GENERAL_MODEL_ID, max_time=command.run.TURN_TIMEOUT_SECONDS,
+                )
+                self.research.assert_called_once_with(self.host, context.turns_dir, sibling=stack_name == CI_STACK)
+                self.sibling_default.assert_not_called()
+                assert context.generation is not None and context.turns is not None
+                self.assertEqual(context.served_model_name, self.target.served_model_name)
+                self.assertIs(context.turns.client_factory, self.factory.return_value)
+                self.assertEqual(context.generation.name, generation["gen_id"])
+                self.assertEqual(context.generation.state, "live")
+                generation_sql, = (
+                    sql for _argv, sql in self.host.calls if sql is not None and "FROM public.index_generations" in sql
+                )
+                self.assertIn("state = 'live'", generation_sql)
+                self.assertIsNone(context.turn_overrides)
+                self.assertIsNotNone(context.expected_config_hash)
+                facts = json.loads(_binding(_write_sql(self.host), "overrides"))
+                # An engine-reaching run records its width; a slice that is not wide runs one case at a time.
+                self.assertEqual(facts, {
+                    self.name: {
+                        slices.DEFINITION_KEY: lastmile.DEFINITION_ID,
+                        slices.DOOR_KEY: "turn",
+                        slices.CONFIG_HASH_KEY: context.expected_config_hash,
+                    },
+                    slices.WIDTH_KEY: 1,
+                })
+                self.assertTrue(is_plain_run(self.spec, facts))
+
+    def test_named_built_generation_refuses_before_the_research_probe_on_both_stacks(self) -> None:
+        for stack_name in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=stack_name):
+                self.host = EvalHost()
+                generation = _generation_row(state="built")
+                name = generation["gen_id"]
+                self.host.generation_output = json.dumps(generation) + "\n"
+                code, stdout, stderr = self.invoke("--stack", stack_name, "--generation", name)
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                line = _summary_line(stdout, "preconditions: refuse")
+                self.assertIn(f"generation {name} is built on the {stack_name} stack", line)
+                self.assertIn("requires a live generation", line)
+                self.assertIn("without --generation", stdout)
+                self.assertIn(report.command(f"index promote {name}"), stdout)
+                self.research.assert_not_called()
+                self.runner.assert_not_called()
+                self.assertEqual(self.host.locks, {})
+
+    def test_a_manual_run_with_no_live_generation_names_promotion_on_both_stacks(self) -> None:
+        sample = _generation_row()["gen_id"] + "__sample"
+        self.sibling_default.side_effect = None
+        self.sibling_default.return_value = sample
+        for stack_name in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=stack_name):
+                self.host = EvalHost()
+                self.host.generation_output = ""
+                code, stdout, stderr = self.invoke("--stack", stack_name)
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                line = _summary_line(stdout, "preconditions: refuse")
+                self.assertIn(f"no live {COLLECTION} generation on the {stack_name} stack", line)
+                if stack_name == PRODUCTION_STACK:
+                    self.assertIn(report.command("index promote <generation>"), stdout)
+                    self.assertIn(report.command("index report"), stdout)
+                else:
+                    # The sibling's own sample is named, never a production generation from the report.
+                    self.assertIn(report.command(f"index promote {sample}"), stdout)
+                    self.assertNotIn(report.command("index report"), stdout)
+                # The resolver's own fix names a built generation, which this slice refuses.
+                self.assertNotIn("--generation <name>", stdout)
+                self.research.assert_not_called()
+                self.runner.assert_not_called()
+
+    def test_nightly_keeps_the_named_skip_for_no_live_generation(self) -> None:
+        code, stdout, stderr = self.invoke("--kind", "nightly", started=_nightly_start())
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn(f"skip: ok — {self.name}: no live {COLLECTION} generation", stdout)
+        self.assertNotIn("preconditions: refuse", stdout)
+        self.research.assert_not_called()
+        self.runner.assert_not_called()
 
 
 class PreparationBoundaries(unittest.TestCase):

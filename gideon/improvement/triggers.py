@@ -144,7 +144,7 @@ TriggerLoader.add_constructor(
 )
 
 
-_FIX: Final = "Edit config/triggers.yaml; consult docs/runbooks/release-files.md §7."
+REGISTRY_FIX: Final = "Restore config/triggers.yaml from the installed release tag; a change to it is a pull request; consult docs/runbooks/release-files.md §7."
 _ROOT_KEYS: Final = ("version", "triggers")
 _ENTRY_KEYS: Final = (
     "id",
@@ -195,7 +195,7 @@ def _unknown(path: str, valid: Sequence[str]) -> TriggerError:
         problem=(
             f"Unknown key '{path}'; nearest valid key is '{_nearest(path, valid)}'."
         ),
-        fix=_FIX,
+        fix=REGISTRY_FIX,
     )
 
 
@@ -226,7 +226,7 @@ def _error(path: str, detail: str) -> TriggerError:
     return TriggerError(
         key_path=path,
         problem=f"Invalid value for '{path}': {detail}.",
-        fix=_FIX,
+        fix=REGISTRY_FIX,
     )
 
 
@@ -561,7 +561,7 @@ def read_trigger_registry(
         text = io.read_text(path)
     except FileNotFoundError:
         return TriggerRegistryLoadResult(
-            errors=(TriggerError(None, f"trigger registry is missing: {path}", _FIX),)
+            errors=(TriggerError(None, f"trigger registry is missing: {path}", REGISTRY_FIX),)
         )
     except PermissionError:
         return TriggerRegistryLoadResult(
@@ -569,7 +569,7 @@ def read_trigger_registry(
                 TriggerError(
                     None,
                     f"trigger registry is unreadable due to permissions: {path}",
-                    _FIX,
+                    REGISTRY_FIX,
                 ),
             )
         )
@@ -577,7 +577,7 @@ def read_trigger_registry(
         return TriggerRegistryLoadResult(
             errors=(
                 TriggerError(
-                    None, f"trigger registry is not valid UTF-8: {path}", _FIX
+                    None, f"trigger registry is not valid UTF-8: {path}", REGISTRY_FIX
                 ),
             )
         )
@@ -585,7 +585,7 @@ def read_trigger_registry(
         return TriggerRegistryLoadResult(
             errors=(
                 TriggerError(
-                    None, f"trigger registry is unreadable: {path} ({exc})", _FIX
+                    None, f"trigger registry is unreadable: {path} ({exc})", REGISTRY_FIX
                 ),
             )
         )
@@ -594,7 +594,7 @@ def read_trigger_registry(
         document = yaml.load(text, Loader=TriggerLoader)
     except _DuplicateKeyError as exc:
         return TriggerRegistryLoadResult(
-            errors=(TriggerError(None, f"trigger registry has a {exc}", _FIX),)
+            errors=(TriggerError(None, f"trigger registry has a {exc}", REGISTRY_FIX),)
         )
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
@@ -605,18 +605,18 @@ def read_trigger_registry(
                 TriggerError(
                     None,
                     f"trigger registry has a YAML parse error{location}: {exc}",
-                    _FIX,
+                    REGISTRY_FIX,
                 ),
             )
         )
     if document is None:
         return TriggerRegistryLoadResult(
-            errors=(TriggerError(None, "trigger registry is empty", _FIX),)
+            errors=(TriggerError(None, "trigger registry is empty", REGISTRY_FIX),)
         )
     if not isinstance(document, Mapping):
         return TriggerRegistryLoadResult(
             errors=(
-                TriggerError(None, "trigger registry root must be a mapping", _FIX),
+                TriggerError(None, "trigger registry root must be a mapping", REGISTRY_FIX),
             )
         )
     return TriggerRegistryLoadResult(document=cast(Mapping[str, object], document))

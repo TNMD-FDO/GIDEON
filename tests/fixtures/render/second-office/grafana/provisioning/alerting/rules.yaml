@@ -243,7 +243,7 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
                 live_generation AS (
                     SELECT EXISTS (
                         SELECT 1 FROM index_generations
@@ -296,7 +296,7 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
                 live_generation AS (
                     SELECT EXISTS (
                         SELECT 1 FROM index_generations
@@ -349,7 +349,7 @@ groups:
               format: table
               rawQuery: true
               rawSql: |
-                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
+                WITH suites(slice, requires_generation) AS (VALUES ('general-smoke', false), ('guardrails', false), ('pipe-last-mile', true), ('research-qa-lookup', true), ('research-qa-unanswerable', true), ('research-qa-section-attribution', true), ('research-qa-treatment', true), ('research-qa-existence', true), ('judgments', true)),
                 live_generation AS (
                     SELECT EXISTS (
                         SELECT 1 FROM index_generations

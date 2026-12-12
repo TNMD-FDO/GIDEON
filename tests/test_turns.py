@@ -952,6 +952,61 @@ class TurnHarness(TestCase):
         self.assertIn("/api/v1/auths/signin", raised.exception.problem)
         self.assertEqual(raised.exception.fix, "Check Open WebUI availability, then retry.")
 
+    def test_managed_legal_session_sends_its_tagged_prompt_and_keeps_the_stored_message(self) -> None:
+        footer = "Fictitious closing paragraph."
+        case = cases.Case(
+            "fictional-legal-case", "A fictitious Legal question.", "answered",
+            must_not=(re.compile(re.escape(footer)),),
+        )
+        content = f"A fictitious answer.\r\n\r\n> [!IMPORTANT]\r\n> {footer}\r\n"
+        sources = [{
+            "source": {"name": "Fictitious Quay"},
+            "document": ["Fictitious citation.\n\nFictitious passage."],
+            "metadata": [{"source": "fictitious-chunk"}],
+        }]
+        for done in (True, False):
+            with self.subTest(done=done):
+                frontend = Frontend(self.guardrail, {})
+                frontend.model_listings.append(Response(200, {"data": [{"id": LEGAL_PIPE_ID}]}))
+
+                def store_answer(
+                    body: dict[str, object], *, frontend: Frontend = frontend, done: bool = done,
+                ) -> None:
+                    (chat,) = frontend.chats.values()
+                    messages = cast(dict[str, Any], chat["chat"])["history"]["messages"]
+                    messages[body["id"]].update(content=content, sources=sources, done=done)
+
+                frontend.on_completion = store_answer
+                turn_access = access.TurnAccess(PASSWORD, frontend.factory, "1234abcd")
+                suite = managed.ManagedTurns(
+                    turn_access, cases=Path("legal"), repeat=1, stream=False, model=LEGAL_PIPE_ID,
+                )
+                prompt = suite.prompt_text(case)
+                self.assertEqual(prompt, session.prompt_text(case.id, turn_access.sentinel, case.prompt))
+                suite.signin()
+                row = suite.turn(case, row_name=case.id)
+                (body,) = (
+                    cast(dict[str, Any], body)
+                    for method, path, body in frontend.calls if method == "POST" and path == owuiturn.COMPLETIONS_PATH
+                )
+                self.assertEqual(body["model"], LEGAL_PIPE_ID)
+                self.assertEqual(body["messages"], [{"role": "user", "content": prompt}])
+                self.assertEqual(body["user_message"]["content"], prompt)
+                self.assertTrue(row.deleted)
+                self.assertIsNone(row.record)
+                self.assertIsNone(row.answer)
+                if done:
+                    self.assertTrue(row.result.ok, row.result.detail)
+                    self.assertTrue(row.checks["must_not"])
+                else:
+                    self.assertIn("is unfinished", row.problem or "")
+                assert row.stored is not None
+                self.assertEqual(row.stored.content, content)
+                self.assertEqual(row.stored.sources, sources)
+                for value in (row, row.stored):
+                    self.assertNotIn(footer, repr(value))
+                    self.assertNotIn("Fictitious Quay", repr(value))
+
     def test_entry_help_text_is_byte_stable(self) -> None:
         stdout = StringIO()
         # argparse wraps to the terminal's width, so the pin fixes it.
@@ -1217,8 +1272,12 @@ class TurnHarness(TestCase):
             self.assertIsNone(row.stream_offset)
             self.assertEqual(row.record is not None, output_enabled)
             self.assertEqual(row.figures, ())
+            assert row.stored is not None
+            self.assertEqual(row.stored.content, answer)
+            self.assertIsNone(row.stored.sources)
             if row.record is not None:
                 self.assertEqual(row.record["figures"], {})
+                self.assertNotIn("stored", row.record)
             facts = (row.elapsed, row.checks, row.pattern_id, row.stream_pattern_id, row.stream_offset)
             self.assertNotIn(prompt, repr(facts))
             self.assertNotIn(answer, repr(facts))
@@ -1257,6 +1316,7 @@ class TurnHarness(TestCase):
 
                 self.assertEqual(row.problem, expected)
                 self.assertEqual(managed.read(row).detail, expected)
+                self.assertEqual(row.stored is not None, mode in ("refused-deletion", "stream-error"))
                 self.assertNotIn("engine failed", repr(row))
                 if mode == "stream-error":
                     self.assertIn("stream error", row.result.detail)

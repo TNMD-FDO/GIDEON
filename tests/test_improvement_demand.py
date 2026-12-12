@@ -107,6 +107,9 @@ class DemandMap(unittest.TestCase):
             "invalid resolved form": json.dumps(dict(
                 row, out_of_corpus_objects=[{"type": "case_cite", "resolved": sentinel}],
             )),
+            "invalid court id": json.dumps(dict(
+                row, out_of_corpus_objects=[{"type": "court", "resolved": sentinel}],
+            )),
             "boolean count": json.dumps(dict(row, turns=True)),
             "zero count": json.dumps(dict(row, turns=0)),
         }
@@ -129,7 +132,10 @@ class DemandMap(unittest.TestCase):
     def test_summary_counts_distinct_objects_and_repeated_objects_per_group(self) -> None:
         groups = demand.parse_rows(FIXTURE_LINES)
         assert isinstance(groups, tuple)
-        mixed, = (group for group in groups if len(set(group.objects)) == 2)
+        mixed, = (
+            group for group in groups
+            if len(set(group.objects)) == 2 and all(pair[0] != "court" for pair in group.objects)
+        )
         repeated, = (group for group in groups if len(group.objects) > len(set(group.objects)))
 
         summary = demand.summarise((mixed,))
@@ -144,6 +150,36 @@ class DemandMap(unittest.TestCase):
         self.assertEqual(summary.support_counts, (demand.SupportCount("thin", "standard", 3),))
         self.assertEqual(summary.thin, 3)
 
+    def test_summary_counts_a_turns_courts_in_turns_apart_from_its_objects(self) -> None:
+        groups = demand.parse_rows(FIXTURE_LINES)
+        assert isinstance(groups, tuple)
+        two_courts, = (
+            group for group in groups
+            if sum(object_type == "court" for object_type, _resolved in group.objects) == 2
+        )
+        mixed = demand.DemandGroup(
+            "lookup", "thin", (("court", "fictionalCourtA"), ("statute", "unresolved")), 2,
+        )
+
+        summary = demand.summarise((two_courts,))
+        self.assertEqual(
+            (summary.turns, summary.turns_with_objects, summary.objects, summary.court_turns),
+            (1, 0, 0, 1),
+        )
+        self.assertEqual(summary.object_counts, ())
+        self.assertEqual(
+            tuple((item.name, item.turns) for item in summary.court_counts),
+            tuple((f"court/{resolved}/existence", 1) for _type, resolved in sorted(two_courts.objects)),
+        )
+
+        summary = demand.summarise((mixed,))
+        self.assertEqual(
+            (summary.turns, summary.turns_with_objects, summary.objects, summary.court_turns),
+            (2, 2, 2, 2),
+        )
+        self.assertEqual(summary.object_counts, (demand.ObjectCount("statute", "unresolved", "lookup", 2, 2),))
+        self.assertEqual(summary.court_counts, (demand.CourtCount("fictionalCourtA", "lookup", 2),))
+
     def test_section_renders_the_fixture_totals_and_ordered_counted_rows(self) -> None:
         queries: list[str] = []
 
@@ -151,13 +187,14 @@ class DemandMap(unittest.TestCase):
             queries.append(sql)
             return FIXTURE_LINES
 
-        court_id, = (
+        court_ids = {
             entry["resolved"]
             for row in map(json.loads, FIXTURE_LINES)
             for entry in row["out_of_corpus_objects"] or ()
             if entry["type"] == "court"
-        )
-        self.assertNotEqual(court_id, court_id.lower())
+        }
+        court_id, = (identifier for identifier in court_ids if identifier != identifier.lower())
+        other_court, = court_ids - {court_id}
         section = demand.DEMAND_SECTION
         result = section.render(_context(query))
         assert isinstance(result, SectionReport)
@@ -165,8 +202,9 @@ class DemandMap(unittest.TestCase):
         self.assertEqual(queries, [demand.statement(NOW.timestamp())])
         self.assertEqual(
             result.detail,
-            f"13 turns in the last {FEEDBACK_WINDOW_DAYS} days, "
-            "9 turns with out-of-corpus objects, 13 objects, 3 at none, 5 at thin, "
+            f"14 turns in the last {FEEDBACK_WINDOW_DAYS} days, "
+            "8 turns with out-of-corpus objects, 12 objects, "
+            "2 turns naming an out-of-corpus court, 3 at none, 5 at thin, "
             "1 without a support level",
         )
         self.assertEqual(
@@ -176,9 +214,10 @@ class DemandMap(unittest.TestCase):
                 ("statute/unresolved/lookup", "2 objects in 2 turns"),
                 ("case_cite/unresolved/lookup", "1 objects in 1 turns"),
                 ("case_cite/unresolved_in_scope/standard", "1 objects in 1 turns"),
-                (f"court/{court_id}/existence", "1 objects in 1 turns"),
                 ("regulation/unresolved/unrouted", "1 objects in 1 turns"),
                 ("statute/unresolved/doctrinal", "1 objects in 1 turns"),
+                (f"court/{court_id}/existence", "2 turns"),
+                (f"court/{other_court}/existence", "1 turns"),
                 ("support/thin/standard", "4 turns"),
                 ("support/none/doctrinal", "1 turns"),
                 ("support/none/standard", "1 turns"),
@@ -206,7 +245,8 @@ class DemandMap(unittest.TestCase):
         result = demand.DEMAND_SECTION.render(_context(lambda _sql: ()))
         self.assertEqual(result, SectionReport(
             f"0 turns in the last {FEEDBACK_WINDOW_DAYS} days, "
-            "0 turns with out-of-corpus objects, 0 objects, 0 at none, 0 at thin, "
+            "0 turns with out-of-corpus objects, 0 objects, "
+            "0 turns naming an out-of-corpus court, 0 at none, 0 at thin, "
             "0 without a support level",
             (),
         ))

@@ -327,6 +327,14 @@ class TurnOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class StoredMessage:
+    """The content and sources read from a frontend assistant message."""
+
+    content: object = field(repr=False)
+    sources: object = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class TurnRow:
     """One turn's bookkeeping, with optional stored text for in-memory callers.
 
@@ -362,6 +370,7 @@ class TurnRow:
     figure_on_refusal: bool = False
     reached: bool | None = None
     citation_pattern_id: str | None = None
+    stored: StoredMessage | None = field(default=None, repr=False)
 
     @property
     def reported_pattern(self) -> str | None:
@@ -1972,9 +1981,11 @@ def frontend_turn(
     row_name: str,
     now: Callable[[], datetime],
     monotonic: Callable[[], float],
+    prompt: str | None = None,
 ) -> TurnRow:
     """Run one case, including its judgment and cleanup, and return its facts.
 
+    A supplied prompt is already tagged for a caller sharing it with another door.
     The record's ``started`` is the bookkeeping's to fill, under its lock.
     """
 
@@ -2007,9 +2018,8 @@ def frontend_turn(
     result: StageResult
     try:
         ids_before = owuiturn.chat_ids(client)
-        prompt = session.prompt_text(
-            case.id, spec.sentinel, case.prompt
-        )
+        if prompt is None:
+            prompt = session.prompt_text(case.id, spec.sentinel, case.prompt)
         sent = True
         outcome = driver.turn(
             case,
@@ -2235,6 +2245,7 @@ def frontend_turn(
         problem=row_problem,
         block_kind=legal_reading.block_kind if legal_reading is not None else None,
         figure_on_refusal=figure_on_refusal,
+        stored=StoredMessage(assistant.get("content"), assistant.get("sources")) if assistant is not None else None,
     )
 
 

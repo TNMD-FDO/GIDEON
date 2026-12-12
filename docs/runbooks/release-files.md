@@ -104,7 +104,7 @@ This file lists improvement triggers, each with a condition and one of three sta
 
 A condition is one clause, `all:` with a list of clauses that must all hold, or `any:` with a list of clauses of which one is enough. A condition names one of the two words, and a clause inside the list never names either.
 
-`gideon proposals` reads the registry and reports which watching triggers meet their conditions and which remain unmeasurable. A refusal naming the file is fixed by restoring it from the installed release tag, then running `gideon proposals` again.
+`gideon proposals` reads the registry and reports which watching triggers meet their conditions and which remain unmeasurable. A refusal naming the file, from `gideon proposals` or `gideon status`, is fixed by restoring it from the installed release tag, then running the command again. The person changing the file in a pull request corrects the named key so the entry keeps the states and the condition grammar above, then runs `gideon proposals` again.
 
 ## 8. `config/challenger.yaml`
 

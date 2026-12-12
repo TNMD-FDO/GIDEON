@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from textwrap import indent
 from typing import Any, Final
 
 from gideon.host import tree
@@ -43,6 +44,9 @@ GENERATION_TEMPLATE: Final = "grafana/dashboards/generation.json"
 EVAL_TEMPLATE: Final = "grafana/dashboards/evaluation.json"
 CORPUS_TEMPLATE: Final = "grafana/dashboards/corpus.json"
 CONTACT_POINTS_TEMPLATE: Final = "grafana/provisioning/alerting/contact-points.yaml.tmpl"
+PAGE_MESSAGE_TEMPLATE: Final = "grafana/provisioning/alerting/page-message.tmpl"
+# Content indentation under the contact-points template's `message: |` keys.
+_PAGE_MESSAGE_INDENT: Final = " " * 12
 POLICIES_TEMPLATE: Final = "grafana/provisioning/alerting/policies.yaml.tmpl"
 TIME_INTERVALS_TEMPLATE: Final = "grafana/provisioning/alerting/time-intervals.yaml.tmpl"
 RULES_TEMPLATE: Final = "grafana/provisioning/alerting/rules.yaml.tmpl"
@@ -300,13 +304,21 @@ class GrafanaDashboardsProviderArtifact(Artifact):
         return substitute_template(inputs, DASHBOARDS_TEMPLATE, {"dashboards_mount": DASHBOARDS_MOUNT})
 
 
+def _render_page_message(inputs: RenderInputs) -> str:
+    body = substitute_template(
+        inputs, PAGE_MESSAGE_TEMPLATE, {"export_tree_url": export_tree_url(inputs.release)},
+    )
+    # The placeholder's own line ending closes the block.
+    return indent(body.removesuffix("\n"), _PAGE_MESSAGE_INDENT)
+
+
 class GrafanaContactPointsArtifact(Artifact):
-    """Provision the page, nudge, upstream, incident, and heartbeat email contact points."""
+    """Provision email contact points with one body shared by page, upstream, and incident."""
 
     name = "grafana-contact-points"
     relative_path = "grafana/provisioning/alerting/contact-points.yaml"
     owners = ("grafana",)
-    template_paths = (CONTACT_POINTS_TEMPLATE,)
+    template_paths = (CONTACT_POINTS_TEMPLATE, PAGE_MESSAGE_TEMPLATE)
 
     def emit(self, inputs: RenderInputs) -> str:
         return substitute_template(
@@ -315,7 +327,7 @@ class GrafanaContactPointsArtifact(Artifact):
             {
                 "recipients": ";".join(inputs.site.alerts.recipients),
                 "short_name": inputs.site.office.short_name,
-                "export_tree_url": export_tree_url(inputs.release),
+                "page_message": _render_page_message(inputs),
             },
         )
 

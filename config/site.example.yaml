@@ -73,7 +73,7 @@ alerts:
 #   chats: 90d                     from last activity; uploads expire with the chat: 1d | 7d | 30d | 60d | 90d | 180d | 1y
 #   kept_turns: off                rated Legal turns kept from the rating's last update; off = none kept,
 #                                  every copy dropped nightly; 60d the floor: off | 60d | 90d | 180d | 1y
-# prompt_logging: metadata_only    metadata_only | full
+# prompt_logging: metadata_only    the one value; the full-text prompt log is not built in this release
 
 # Every edit to this file, including comments, changes the recorded site digest
 # in the example and no-gpu render fixture manifests. Maintainers should run

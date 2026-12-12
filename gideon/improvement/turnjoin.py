@@ -1,4 +1,8 @@
-"""Read the IDs and outcome that join a rating to its logged turn."""
+"""Read the IDs and outcome that join a rating to its logged turn.
+
+The refusal reading lives here so every reader of a rated turn's record, the
+feedback section and the review among them, decides a refusal the same way.
+"""
 
 import json
 from collections.abc import Iterable, Mapping
@@ -13,6 +17,9 @@ from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 from gideon.host.worker import bind
 from gideon.improvement.sections import parse_lines, read_rows
+
+TRIPPED_OUTCOME: Final = "tripped"
+UNNAMED_FAMILY: Final = "unnamed"
 
 _STATEMENT: Final = """WITH newest AS (
     SELECT DISTINCT ON (message_id) message_id, chat_id, outcome, trip_family, evidence
@@ -42,6 +49,14 @@ class TurnRecord:
     outcome: str
     trip_family: str | None
     chunk_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RefusalReading:
+    """Whether a turn joined and the refusal family when it tripped."""
+
+    joined: bool
+    family: str | None
 
 
 def _word(value: object) -> str | None:
@@ -126,3 +141,14 @@ def match_record(
     if record is not None and chat_id is not None and record.chat_id is not None and chat_id != record.chat_id:
         return None
     return record
+
+
+def read_refusal(record: TurnRecord | None) -> RefusalReading:
+    """Read a matched turn's refusal from its outcome and family."""
+
+    if record is None:
+        return RefusalReading(False, None)
+    if record.outcome == TRIPPED_OUTCOME:
+        family = UNNAMED_FAMILY if record.trip_family is None else record.trip_family
+        return RefusalReading(True, family)
+    return RefusalReading(True, None)

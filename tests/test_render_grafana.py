@@ -52,6 +52,7 @@ from gideon.host.render.grafana import (
     BACKUP_TEMPLATE,
     CERTIFICATE_DAYS_LEFT_TITLE,
     CONFLICTS_WALL_DENIAL_KIND,
+    CONTACT_POINTS_TEMPLATE,
     CONTAINER_MEMORY_TITLE,
     CONTAINER_SHARE_TITLE,
     DASHBOARDS_MOUNT,
@@ -70,6 +71,7 @@ from gideon.host.render.grafana import (
     NIGHTLY_OVERDUE_SECONDS,
     NOTIFICATION_LOG_RETENTION,
     OVERVIEW_TEMPLATE,
+    PAGE_MESSAGE_TEMPLATE,
     PASSING_DRILL_AGE_TITLE,
     PLUGINS_TEMPLATE,
     PUBLIC_REPOSITORY_URL,
@@ -1097,6 +1099,17 @@ class Alerting(unittest.TestCase):
                     self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
                     self.assertEqual(rule["for"], "0s")
 
+    def test_page_message_body_lives_in_its_own_template(self) -> None:
+        site_inputs = inputs()
+        body = site_inputs.templates[PAGE_MESSAGE_TEMPLATE]
+        contact_points = site_inputs.templates[CONTACT_POINTS_TEMPLATE]
+        rendered = yaml.safe_load(GrafanaContactPointsArtifact().emit(site_inputs))
+        page_message = rendered["contactPoints"][0]["receivers"][0]["settings"]["message"]
+        self.assertEqual(body, page_message.replace(export_tree_url(site_inputs.release), "$export_tree_url"))
+        self.assertEqual(contact_points.count("$page_message"), 3)
+        contact_lines = {line.strip() for line in contact_points.splitlines()}
+        self.assertEqual(contact_lines.intersection(body.splitlines()), set())
+
     def test_contact_point_uses_each_sites_recipients_and_subject(self) -> None:
         for site_path, no_gpu in (
             (EXAMPLE, False), (SECOND, False), (EXAMPLE, True), (SECOND, True)
@@ -1735,6 +1748,8 @@ class Alerting(unittest.TestCase):
         }
         generation_suites = {suite for suite in NIGHTLY_SUITES if CallSurface.STORES in SLICE_RUNNERS[suite].surfaces}
         self.assertEqual(NIGHTLY_GENERATION_SUITES, generation_suites)
+        suite_marks = [(suite, suite in generation_suites) for suite in NIGHTLY_SUITES]
+        self.assertEqual(suite_marks[2], ("pipe-last-mile", True))
         collection = generations.COLLECTIONS[0].name
         self.assertEqual(NIGHTLY_LIVE_STATE, "live")
         self.assertIn(NIGHTLY_LIVE_STATE, GENERATION_STATES)
@@ -1772,7 +1787,7 @@ class Alerting(unittest.TestCase):
                     sql = query["model"]["rawSql"]
                     self.assertEqual(
                         [(suite, mark == "true") for suite, mark in re.findall(r"\('([^']+)', (true|false)\)", sql)],
-                        [(suite, suite in generation_suites) for suite in NIGHTLY_SUITES],
+                        suite_marks,
                     )
                     self.assertIn("SELECT suites.slice AS slice,", sql)
                     self.assertIn("AS value", sql)

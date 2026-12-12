@@ -263,10 +263,9 @@
     },
     "prompt_logging": {
       "default": "metadata_only",
-      "description": "Whether prompt logging stores metadata only or full prompts.",
+      "description": "Prompt logging keeps metadata only. The full-text prompt log is not built in this release.",
       "enum": [
-        "metadata_only",
-        "full"
+        "metadata_only"
       ],
       "type": "string"
     },

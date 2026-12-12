@@ -81,6 +81,9 @@ class Passage:
     doc_id: str
     text: str = field(repr=False)
     attribution: str | None = field(default=None, repr=False)
+    # Chip display metadata leaves the existing evidence value comparison intact.
+    name: str = field(default="", repr=False, compare=False)
+    citation: str = field(default="", repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +104,14 @@ class SentenceSpan:
     shown: events.SentenceShown | None
     passages: tuple[int, ...] | None
     citations: tuple[PlacedCitation, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClosingPart:
+    """A terminal answer's closing paragraph and its wire kind."""
+
+    kind: str
+    text: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +137,7 @@ class FullReply:
     streamed_displayed: str = field(default="", repr=False)
     refusal: str | None = field(default=None, repr=False)
     sentences: tuple[SentenceSpan, ...] = ()
+    parts: tuple[ClosingPart, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,23 +432,25 @@ def _parse_answer(
         if value is not None and type(value) is not int and type(value) is not float:
             return Failure("turn-reply-invalid")
 
-    parts = data.get("parts", [])
+    raw_parts = data.get("parts", [])
     sentences = data.get("sentences", [])
     try:
-        composed = events.compose_reply(released, sentences, parts)
+        composed = events.compose_reply(released, sentences, raw_parts)
         displayed = events.compose_inline(released, sentences)
     except ValueError:
         return Failure("turn-reply-invalid")
-    closing_parts = cast(Sequence[events.ClosingPartPayload], parts)
-    refusals = [part["text"] for part in closing_parts if part["kind"] == "refusal"]
+    parts = tuple(
+        ClosingPart(part["kind"], part["text"]) for part in cast(Sequence[events.ClosingPartPayload], raw_parts)
+    )
+    refusals = [part.text for part in parts if part.kind == "refusal"]
     if len(refusals) > 1 or bool(refusals) != (end == "tripped"):
         return Failure("turn-reply-invalid")
     if retrieval.exemption == "existence":
         scope_line = notice.EXISTENCE_SCOPE in released
     else:
         scope_line = any(
-            part["kind"] == "reach" and notice.EXISTENCE_SCOPE in part["text"]
-            for part in closing_parts
+            part.kind == "reach" and notice.EXISTENCE_SCOPE in part.text
+            for part in parts
         )
     return FullReply(
         retrieval, tuple(passage.chunk_id for passage in passages), passages, composed, cast(events.EndWord, end),
@@ -445,6 +459,7 @@ def _parse_answer(
         released=released, displayed=displayed, streamed=streamed, streamed_displayed=streamed_displayed,
         refusal=refusals[0] if refusals else None,
         sentences=tuple(_read_sentence_span(span) for span in cast(list[dict[str, object]], sentences)),
+        parts=parts,
     )
 
 
@@ -464,18 +479,22 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
             case "passage" if retrieval is None:
                 number, rank, chunk_id = data.get("number"), data.get("pool_rank"), data.get("chunk_id")
                 document, payload = data.get("document"), data.get("payload")
+                name, citation = data.get("name"), data.get("citation")
                 doc_id = payload.get("doc_id") if isinstance(payload, dict) else None
                 if (
                     type(number) is not int or number != len(passages) + 1
                     or type(rank) is not int or rank < 1 or not isinstance(chunk_id, str)
                     or not isinstance(document, str) or not document
                     or not isinstance(doc_id, str) or not doc_id
+                    or not isinstance(name, str) or not name
+                    or not isinstance(citation, str) or not citation
                 ):
                     return Failure("turn-reply-invalid")
                 attribution = data.get("attribution")
                 passages.append((rank, Passage(
                     number, chunk_id, doc_id, document,
                     attribution=attribution if isinstance(attribution, str) and attribution else None,
+                    name=name, citation=citation,
                 )))
             case "phase" if stage == "retrieve" and retrieval is None:
                 body = data.get("retrieval")

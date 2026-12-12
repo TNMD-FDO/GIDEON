@@ -3816,7 +3816,7 @@ class SliceRegistry(unittest.TestCase):
             with self.subTest(slice_name=slice_name):
                 self.assertEqual(
                     CallSurface.TURNS in spec.surfaces,
-                    slice_name in {"guardrails", "general-smoke", "smoke"},
+                    slice_name in {"guardrails", "general-smoke", "pipe-last-mile", "smoke"},
                 )
 
     def test_stack_resolver_selects_the_ci_secrets_directory_once(self) -> None:
@@ -3835,16 +3835,16 @@ class SliceRegistry(unittest.TestCase):
             self.assertEqual(ci.flag_fragment, " --stack ci")
             self.assertEqual(production.flag_fragment, "")
 
-    def test_engine_call_estimate_is_set_only_for_smoke(self) -> None:
+    def test_engine_call_estimate_is_set_for_smoke_and_pipe_last_mile(self) -> None:
         self.assertEqual(
             {name for name, spec in SLICE_RUNNERS.items() if spec.engine_calls is not None},
-            {"smoke"},
+            {"smoke", "pipe-last-mile"},
         )
 
-    def test_turn_count_is_set_only_for_guardrails_and_the_four_smoke_research_parts(self) -> None:
+    def test_turn_count_is_set_for_guardrails_pipe_last_mile_and_smoke_research_parts(self) -> None:
         self.assertEqual(
             {name for name, spec in SLICE_RUNNERS.items() if spec.turn_calls is not None},
-            {"guardrails", LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT},
+            {"guardrails", "pipe-last-mile", LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT},
         )
 
     def test_decision_slices_run_one_repeat_per_call(self) -> None:
@@ -3873,7 +3873,7 @@ class RunnerReportContract(unittest.TestCase):
                 )
 
     def test_turn_driving_runners_read_managed_rows(self) -> None:
-        for slice_name in ("general-smoke", "guardrails"):
+        for slice_name in ("general-smoke", "guardrails", "pipe-last-mile"):
             with self.subTest(slice_name=slice_name):
                 path = Path(inspect.getfile(SLICE_RUNNERS[slice_name].runner))
                 tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -4202,7 +4202,7 @@ class NightlySuites(unittest.TestCase):
                 self.assertEqual(read_psql_set(slice_line, "slice"), other)
 
     def test_one_nightly_slice_skips_with_or_without_an_engine_surface(self) -> None:
-        for name in (LOOKUP, "judgments"):
+        for name in ("pipe-last-mile", LOOKUP, "judgments"):
             with self.subTest(name=name):
                 if absent_from_export(SET_ROOT / "slices" / name, ROOT):
                     self.skipTest(f"in an export the {name} slice's lists and cases are absent")

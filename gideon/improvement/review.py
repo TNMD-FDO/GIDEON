@@ -87,6 +87,13 @@ class _Sitting:
             f"Turn {position} of {total} | {turn.thumb} | down reason {reason} | {rated_at} | {turn.rating_id}",
             file=self.stdout,
         )
+        no_record = "No turn record for this rating."
+        if turn.thumb == "down":
+            refusal = turnjoin.read_refusal(record)
+            if not refusal.joined:
+                print(no_record, file=self.stdout)
+            elif refusal.family is not None:
+                print(f"The turn record shows a guardrail refusal, family {refusal.family}.", file=self.stdout)
         if turn.review is not None and turn.reviewed_at is not None:
             print(f"Previous review {turn.review} on {turn.reviewed_at[:10]} UTC.", file=self.stdout)
         if turn.wait_reason is keptreview.WaitReason.MISSING_BLOCK:
@@ -97,7 +104,7 @@ class _Sitting:
             )
         if turn.thumb == "up":
             if record is None:
-                print("No turn record for this rating.", file=self.stdout)
+                print(no_record, file=self.stdout)
             elif not record.chunk_ids:
                 print("The turn record holds no evidence.", file=self.stdout)
             else:

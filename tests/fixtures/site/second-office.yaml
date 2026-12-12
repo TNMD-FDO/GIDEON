@@ -45,4 +45,3 @@ web:
 
 retention:
   chats: 30d
-prompt_logging: full

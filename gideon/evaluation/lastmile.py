@@ -1,0 +1,597 @@
+"""The ``pipe-last-mile@1`` comparison of the Research door and Legal's stored reply.
+
+This docstring is the definition's home. A change to a released rule takes the next ``@N``.
+
+A door turn with no generator attempt uses whole mode. The stored answer
+must be one exact note alert over the door's released paragraphs and reach
+line, with no stored sources. A generated door turn uses parts mode even
+when either answer ends with a fixed note because nothing was verified.
+
+Parts mode first requires known cards-look blocks. It checks stored sources
+in stored order for malformed entries and repeated chunk ids. An entry is
+malformed unless it has a name, a first document of citation, blank line, and
+passage text, and a chunk id of the digest's form. The door and the stored
+sources must share at least one chunk id. Shared
+chips are compared in door passage order by exact name and first document
+(citation, blank line, passage text), the passage marker closing the name and
+the citation read as the stored entry's own place. Rows count shared, door-only, and
+stored-only chunks and flag changes to the shared chips' relative order.
+A second document counts as a treatment panel. Card and prose blocks, table
+rows, removal marks, and treatment alerts are tallied. Their wording and
+tallies can vary across turns.
+
+Next come reach, thin support, and footer. A door footer marks checked text.
+A stored card or prose with a letter or digit outside removal marks also marks
+checked text. Checked stored replies require a checked-only reach ending and
+the exact footer, plus the exact thin-support warning when support is thin.
+The reference texts come from the checked door reply or, for an unchecked door
+reply, the notice builder with that reply's support level and lockfiles.
+Unchecked stored replies carry none of those checked-only elements. Reach
+lines must agree. If only one reply is checked, they agree after removing its
+checked-only ending and the row records a reach-only comparison.
+
+A stored removal notice is required exactly when the body has removal marks.
+The notice precedes the reach line, follows the service's one-reason or mixed
+form, and states the sum of the marked removals. Each door's removal count
+stands on its own. In a note-only stored reply, paragraphs outside the reach
+line must be fixed service text, and at least one such paragraph must stand.
+
+The first difference records a closed kind and one-based position. Shape
+uses the block ordinal and notice uses the paragraph ordinal. A source
+difference uses the stored ordinal for malformed or repeated entries, the
+door passage number for a shared chip mismatch, and 1 for no overlap. Each
+singleton element uses 1. Rows and reports carry kinds, positions, counts,
+and end words.
+"""
+
+import re
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from itertools import zip_longest
+from types import MappingProxyType
+from typing import Final, Literal, Protocol, get_args
+
+from gideon import guardrail
+from gideon.evaluation.evalset import SHA256_PATTERN
+from gideon.turn import events, notice
+
+DEFINITION_ID: Final = "pipe-last-mile@1"
+
+type Mode = Literal["whole", "parts"]
+type Element = Literal["shape", "source", "notice", "reach", "thin-support", "footer", "removals"]
+type BlockKind = Literal[
+    "note", "thin-support", "footer", "treatment", "refusal", "cut-short",
+    "card", "sources-table", "prose", "removal-mark", "unknown",
+]
+
+# The cards look's wire words. The round-trip tests read them from the Pipe's output.
+_NOTE = "> [!NOTE]"
+_WARNING = "> [!WARNING]"
+_CAUTION = "> [!CAUTION]"
+_IMPORTANT = "> [!IMPORTANT]"
+_CARD_OPEN = re.compile(r':::source\{subject="[^"\r\n]*"\}')
+_CARD_CLOSE = ":::"
+_TABLE_HEADER = "| Source | Citation | Notes |"
+_TABLE_DIVIDER = "| --- | --- | --- |"
+_SOURCE_ROW = re.compile(r"\| \[[1-9][0-9]*\] \| (?:\\\||[^|])* \| [^|]* \|")
+_PLURAL = r"(?:[2-9]|[1-9][0-9]+)"
+_POSITIVE = r"[1-9][0-9]*"
+_REMOVAL_MARK = re.compile(rf"\[(?:(1) sentence|({_PLURAL}) sentences) removed\]")
+_TREATMENT_SIGNAL = re.compile(r".+: treatment signal .+\.")
+# A chunk id is a SHA-256 digest, copied from the staging module and held equal by test.
+
+_REACH = re.compile(notice.REACH_PATTERN)
+_THIN_SUPPORT = re.compile(notice.THIN_SUPPORT_PATTERN)
+_FOOTER = re.compile(notice.FOOTER_PATTERN)
+_FIXED_PARAGRAPH = re.compile(notice.FIXED_PARAGRAPH_PATTERN)
+
+
+class _EmptyCorpus:
+    court_names: tuple[str, ...] = ()
+    case_law_date = ""
+
+
+_EMPTY_CORPUS = _EmptyCorpus()
+
+
+def _notice_parts(
+    *, checked: bool = False, closing_sentence: Literal["scope", "every_instance"] | None = None,
+    truncated: bool = False, reasons: Sequence[notice.RemovalReason] = (),
+) -> dict[str, str]:
+    return {
+        part.kind: part.text for part in notice.closing_parts(
+            _EMPTY_CORPUS, (), support_level="ok", checked_text=checked,
+            closing_sentence=closing_sentence, truncated=truncated, removal_reasons=reasons,
+        )
+    }
+
+
+_REACH_ENDINGS = tuple(_notice_parts(checked=True, closing_sentence=ending)["reach"] for ending in (
+    None, "scope", "every_instance",
+))
+_CUT_SHORT = _notice_parts(truncated=True)["cut_short"]
+_REMOVAL_LEAD = "Legal removed "
+_REMOVAL_ONE_PREFIX = _REMOVAL_LEAD + "one of its own sentences because it "
+_REASON_PHRASES = {
+    _notice_parts(reasons=(reason,))["removals"].removeprefix(_REMOVAL_ONE_PREFIX).removesuffix("."): index
+    for index, reason in enumerate(get_args(notice.RemovalReason))
+}
+_REASON_PATTERN = "(?:" + "|".join(map(re.escape, _REASON_PHRASES)) + ")"
+_REMOVAL_ONE = re.compile(rf"{_REMOVAL_ONE_PREFIX}{_REASON_PATTERN}\.")
+_REMOVAL_MANY = re.compile(rf"{_REMOVAL_LEAD}({_PLURAL}) of its own sentences because each {_REASON_PATTERN}\.")
+_REMOVAL_MIXED = re.compile(rf"{_REMOVAL_LEAD}({_PLURAL}) of its own sentences: (.+)\.")
+_REASON_COUNT = re.compile(rf"({_POSITIVE}) ({_REASON_PATTERN})")
+
+
+class _PassageInput(Protocol):
+    @property
+    def number(self) -> int: ...
+    @property
+    def chunk_id(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def citation(self) -> str: ...
+    @property
+    def text(self) -> str: ...
+
+
+class _PartInput(Protocol):
+    @property
+    def kind(self) -> str: ...
+    @property
+    def text(self) -> str: ...
+
+
+class _RetrievalInput(Protocol):
+    @property
+    def support_level(self) -> str: ...
+    @property
+    def lockfiles(self) -> tuple[str, ...]: ...
+
+
+class _ReplyInput(Protocol):
+    @property
+    def retrieval(self) -> _RetrievalInput: ...
+    @property
+    def end(self) -> events.EndWord: ...
+    @property
+    def attempts(self) -> int: ...
+    @property
+    def released(self) -> str: ...
+    @property
+    def passages(self) -> Sequence[_PassageInput]: ...
+    @property
+    def parts(self) -> Sequence[_PartInput]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Chip:
+    name: str = field(repr=False)
+    document: str = field(repr=False)
+    chunk_id: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _Source:
+    chip: _Chip
+    treatment_panel: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Block:
+    kind: BlockKind
+    paragraphs: tuple[str, ...] = field(default=(), repr=False)
+    marks: tuple[int, ...] = ()
+    table_rows: int = 0
+    checked: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DoorReading:
+    """The terminal Research reply's passages, released paragraphs, and close."""
+
+    mode: Mode
+    end: events.EndWord
+    paragraphs: tuple[str, ...] = field(repr=False)
+    parts: Mapping[str, str] = field(repr=False)
+    chips: tuple[_Chip, ...] = field(repr=False)
+    lockfiles: tuple[str, ...] = field(repr=False)
+    support_level: str
+
+    @property
+    def checked(self) -> bool:
+        return "footer" in self.parts
+
+
+@dataclass(frozen=True, slots=True)
+class StoredReading:
+    """The actual stored content, its blocks, and its ordered sources."""
+
+    content: object = field(repr=False)
+    blocks: tuple[_Block, ...]
+    sources: tuple[_Source | None, ...]
+
+    @property
+    def checked(self) -> bool:
+        return any(block.checked for block in self.blocks)
+
+    @property
+    def removed_sentences(self) -> int:
+        return sum(sum(block.marks) for block in self.blocks)
+
+
+@dataclass(frozen=True, slots=True)
+class Difference:
+    """The first differing element and its one-based position."""
+
+    kind: Element
+    position: int
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceMatch:
+    position: int | None
+    shared: int
+    door_only: int
+    stored_only: int
+    reordered: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Row:
+    """The comparison's content-free record and shape counts."""
+
+    mode: Mode
+    end: events.EndWord
+    shape: tuple[BlockKind, ...]
+    compared: tuple[Element, ...]
+    difference: Difference | None
+    reach_only: bool
+    door_removals: int
+    stored_removals: int
+    cards: int
+    prose: int
+    removal_marks: int
+    table_rows: int
+    treatment_alerts: int
+    treatment_panels: int
+    shared: int
+    door_only: int
+    stored_only: int
+    reordered: bool
+
+    def metrics(self) -> dict[str, object]:
+        """Return the content-free case metrics."""
+
+        return asdict(self)
+
+
+def read_door(reply: _ReplyInput) -> DoorReading:
+    """Read an already validated terminal Research reply."""
+
+    released = reply.released.strip()
+    return DoorReading(
+        mode="parts" if reply.attempts else "whole",
+        end=reply.end,
+        paragraphs=tuple(released.split("\n\n")) if released else (),
+        parts=MappingProxyType({part.kind: part.text for part in reply.parts}),
+        chips=tuple(
+            _Chip(passage.name, f"{passage.citation}\n\n{passage.text}", passage.chunk_id)
+            for passage in sorted(reply.passages, key=lambda passage: passage.number)
+        ),
+        lockfiles=reply.retrieval.lockfiles,
+        support_level=reply.retrieval.support_level,
+    )
+
+
+def _source(entry: object) -> _Source | None:
+    if not isinstance(entry, dict):
+        return None
+    source, documents, metadata = entry.get("source"), entry.get("document"), entry.get("metadata")
+    name = source.get("name") if isinstance(source, dict) else None
+    if (
+        not isinstance(name, str) or not name
+        or not isinstance(documents, list) or len(documents) not in (1, 2)
+        or not all(isinstance(document, str) and document for document in documents)
+        or not isinstance(metadata, list) or not metadata or not isinstance(metadata[0], dict)
+    ):
+        return None
+    # The chip's document is its citation, a blank line, and the passage text, each present.
+    citation, separator, text = documents[0].partition("\n\n")
+    chunk_id = metadata[0].get("source")
+    if not citation or not separator or not text or not isinstance(chunk_id, str) or not SHA256_PATTERN.fullmatch(chunk_id):
+        return None
+    return _Source(_Chip(name, documents[0], chunk_id), len(documents) == 2)
+
+
+def _alert_block(lines: Sequence[str]) -> _Block:
+    header, *body = lines
+    if not body or any(line != ">" and not line.startswith("> ") for line in body):
+        return _Block("unknown")
+    paragraphs = tuple("\n".join(line[2:] for line in body).split("\n\n"))
+    paragraph, *more = paragraphs
+    if header == _NOTE:
+        return _Block("note", paragraphs)
+    if not more:
+        if header == _WARNING and _THIN_SUPPORT.fullmatch(paragraph):
+            return _Block("thin-support", paragraphs)
+        if header == _IMPORTANT and _FOOTER.fullmatch(paragraph):
+            return _Block("footer", paragraphs)
+        if header == _CAUTION and paragraph in guardrail.REFUSALS:
+            return _Block("refusal", paragraphs)
+        if header == _WARNING and paragraph == _CUT_SHORT:
+            return _Block("cut-short", paragraphs)
+    if header in (_WARNING, _CAUTION) and all(_TREATMENT_SIGNAL.fullmatch(text) for text in paragraphs):
+        return _Block("treatment", paragraphs)
+    return _Block("unknown")
+
+
+def _paragraph_block(lines: Sequence[str]) -> _Block:
+    first = lines[0]
+    if first.startswith("> [!"):
+        return _alert_block(lines)
+    if first == _TABLE_HEADER:
+        if len(lines) > 2 and lines[1] == _TABLE_DIVIDER and all(_SOURCE_ROW.fullmatch(line) for line in lines[2:]):
+            return _Block("sources-table", table_rows=len(lines) - 2)
+        return _Block("unknown")
+
+    text = "\n".join(lines)
+    # A renderer fence or unboxed closing paragraph exposes the inline look.
+    if (
+        first.startswith(":::") or _FIXED_PARAGRAPH.fullmatch(text) or text in guardrail.REFUSALS or text == _CUT_SHORT
+    ):
+        return _Block("unknown")
+    try:
+        marks = tuple(int(mark[1] or mark[2]) for mark in _REMOVAL_MARK.finditer(text))
+    except ValueError:
+        return _Block("unknown")
+    prose = _REMOVAL_MARK.sub("", text)
+    checked = any(char.isalpha() or char.isdigit() for char in prose)
+    return _Block("removal-mark" if marks and not checked else "prose", marks=marks, checked=checked)
+
+
+def _blocks(content: object) -> Iterator[_Block]:
+    if not isinstance(content, str) or not content.strip():
+        yield _Block("unknown")
+        return
+    lines = content.splitlines()
+    index = 0
+    while index < len(lines):
+        first = index
+        index += 1
+        if not lines[first].strip():
+            continue
+        if _CARD_OPEN.fullmatch(lines[first]):
+            try:
+                index = lines.index(_CARD_CLOSE, index) + 1
+            except ValueError:
+                yield _Block("unknown")
+                return
+            yield _Block("card", checked=True)
+        else:
+            while index < len(lines) and lines[index].strip():
+                index += 1
+            yield _paragraph_block(lines[first:index])
+
+
+def read_stored(content: object, sources: object) -> StoredReading:
+    """Read the stored cards look and Open WebUI's source records."""
+
+    chips: tuple[_Source | None, ...] = ()
+    if isinstance(sources, list):
+        chips = tuple(map(_source, sources))
+    elif sources is not None:
+        chips = (None,)
+    return StoredReading(content, tuple(_blocks(content)), chips)
+
+
+def _renumbered(chip: _Chip, number: int, ordinal: int) -> _Chip:
+    """The door's chip as it reads in the stored place: its name and citation end in that place's marker."""
+
+    if number == ordinal:
+        return chip
+    old, new = f" [{number}]", f" [{ordinal}]"
+    citation, separator, text = chip.document.partition("\n\n")
+    name = chip.name.removesuffix(old) + new if chip.name.endswith(old) else chip.name
+    citation = citation.removesuffix(old) + new if citation.endswith(old) else citation
+    return _Chip(name, citation + separator + text, chip.chunk_id)
+
+
+def _match_sources(door: DoorReading, stored: StoredReading) -> _SourceMatch:
+    stored_chips: dict[str, tuple[int, _Chip]] = {}
+    position = None
+    for ordinal, source in enumerate(stored.sources, 1):
+        if source is None or source.chip.chunk_id in stored_chips:
+            if position is None:
+                position = ordinal
+        else:
+            stored_chips[source.chip.chunk_id] = (ordinal, source.chip)
+
+    door_ids = dict.fromkeys(chip.chunk_id for chip in door.chips)
+    door_shared = tuple(chunk_id for chunk_id in door_ids if chunk_id in stored_chips)
+    stored_shared = tuple(chunk_id for chunk_id in stored_chips if chunk_id in door_ids)
+    shared = len(door_shared)
+    if position is None:
+        if not shared:
+            position = 1
+        else:
+            # The door validates passage numbers as consecutive from one.
+            for number, chip in enumerate(door.chips, 1):
+                match = stored_chips.get(chip.chunk_id)
+                if match is not None and _renumbered(chip, number, match[0]) != match[1]:
+                    position = number
+                    break
+    return _SourceMatch(position, shared, len(door_ids) - shared, len(stored_chips) - shared, door_shared != stored_shared)
+
+
+def _whole_checks(door: DoorReading, stored: StoredReading) -> Iterator[tuple[Element, int | None]]:
+    if not stored.blocks or stored.blocks[0].kind != "note":
+        yield "shape", 1
+        return
+    if len(stored.blocks) != 1:
+        yield "shape", 2
+        return
+    yield "shape", None
+    paragraphs = (*door.paragraphs, door.parts["reach"]) if door.parts.get("reach") else door.paragraphs
+    lines = "\n\n".join(paragraphs).splitlines()
+    expected = "\n".join((_NOTE, *(f"> {line}" if line else ">" for line in lines)))
+    if stored.content != expected:
+        quoted = "\n".join(lines).split("\n\n")
+        position = next((
+            index for index, (wanted, found) in enumerate(zip_longest(quoted, stored.blocks[0].paragraphs), 1)
+            if wanted != found
+        ), len(quoted))
+        yield "notice", position
+        return
+    yield "notice", None
+    yield "source", 1 if stored.sources else None
+
+
+def _reach_prefix(reach: str) -> str | None:
+    for ending in _REACH_ENDINGS:
+        if reach == ending:
+            return ""
+        if reach.endswith(" " + ending):
+            return reach[: -len(ending) - 1]
+    return None
+
+
+def _reach_agrees(door: DoorReading, stored_reach: tuple[str, ...], *, checked: bool) -> bool:
+    if len(stored_reach) > 1:
+        return False
+    reach = stored_reach[0] if stored_reach else ""
+    door_reach = door.parts.get("reach", "")
+    if reach and not _REACH.fullmatch(reach):
+        return False
+    prefix = _reach_prefix(reach)
+    if checked != (prefix is not None):
+        return False
+    if checked == door.checked:
+        return reach == door_reach
+    return prefix == door_reach if checked else reach == _reach_prefix(door_reach)
+
+
+def _removal_total(text: str) -> int | None:
+    if _REMOVAL_ONE.fullmatch(text):
+        return 1
+    try:
+        if match := _REMOVAL_MANY.fullmatch(text):
+            return int(match[1])
+        if not (match := _REMOVAL_MIXED.fullmatch(text)):
+            return None
+        total = int(match[1])
+        reasons: list[int] = []
+        counted = 0
+        for clause in match[2].split("; "):
+            if not (entry := _REASON_COUNT.fullmatch(clause)):
+                return None
+            counted += int(entry[1])
+            reasons.append(_REASON_PHRASES[entry[2]])
+        if len(reasons) >= 2 and reasons == sorted(set(reasons)) and total == counted:
+            return total
+    except ValueError:
+        return None
+    return None
+
+
+def _removals_agree(paragraphs: tuple[str, ...], marked: int) -> bool:
+    removals = tuple(index for index, text in enumerate(paragraphs) if text.startswith(_REMOVAL_LEAD))
+    if not marked:
+        return not removals
+    return removals == (0,) and _removal_total(paragraphs[0]) == marked
+
+
+def _checked_parts(door: DoorReading) -> Mapping[str, str]:
+    if door.checked:
+        return door.parts
+    return {
+        part.kind: part.text
+        for part in notice.closing_parts(_EMPTY_CORPUS, door.lockfiles, checked_text=True, support_level=door.support_level)
+    }
+
+
+def _parts_checks(door: DoorReading, stored: StoredReading, source_position: int | None) -> Iterator[tuple[Element, int | None]]:
+    shape = next((index for index, block in enumerate(stored.blocks, 1) if block.kind == "unknown"), None)
+    yield "shape", shape
+    yield "source", source_position
+
+    notes = tuple(text for block in stored.blocks if block.kind == "note" for text in block.paragraphs)
+    checked = stored.checked
+    reach = tuple(
+        text for text in notes
+        if _REACH.fullmatch(text) or (checked and not text.startswith(_REMOVAL_LEAD))
+    )
+    yield "reach", None if _reach_agrees(door, reach, checked=checked) else 1
+
+    expected = _checked_parts(door) if checked else {}
+    closing_checks: tuple[tuple[Literal["thin-support", "footer"], str, re.Pattern[str], bool], ...] = (
+        ("thin-support", "thin_support", _THIN_SUPPORT, checked and door.support_level == "thin"),
+        ("footer", "footer", _FOOTER, checked),
+    )
+    for kind, key, pattern, required in closing_checks:
+        found = tuple(text for block in stored.blocks if block.kind == kind for text in block.paragraphs)
+        in_note = any(pattern.fullmatch(text) for text in notes)
+        target = (expected.get(key),) if required else ()
+        yield kind, None if not in_note and found == target else 1
+
+    yield "removals", None if _removals_agree(notes, stored.removed_sentences) else 1
+    if not checked and notes:
+        position = next((
+            index for index, text in enumerate(notes, 1)
+            if not text.startswith(_REMOVAL_LEAD) and not _FIXED_PARAGRAPH.fullmatch(text)
+        ), None)
+        # A note-only reply keeps the fixed notice that says why nothing is shown.
+        note_only = all(block.kind == "note" for block in stored.blocks)
+        if position is None and note_only and all(_REACH.fullmatch(text) for text in notes):
+            position = 1
+        yield "notice", position
+
+
+def compare(door: DoorReading, stored: StoredReading) -> Row:
+    """Compare one pair and return its counts and first difference, if any."""
+
+    compared: list[Element] = []
+    difference = None
+    sources = _match_sources(door, stored)
+    checks = _whole_checks(door, stored) if door.mode == "whole" else _parts_checks(door, stored, sources.position)
+    for kind, position in checks:
+        compared.append(kind)
+        if position is not None:
+            difference = Difference(kind, position)
+            break
+    shape = tuple(block.kind for block in stored.blocks)
+    counts = Counter(shape)
+    return Row(
+        mode=door.mode, end=door.end, shape=shape, compared=tuple(compared), difference=difference,
+        reach_only="reach" in compared and (difference is None or difference.kind != "reach") and door.checked != stored.checked,
+        door_removals=_removal_total(door.parts.get("removals", "")) or 0,
+        stored_removals=stored.removed_sentences,
+        cards=counts["card"], prose=counts["prose"], removal_marks=sum(len(block.marks) for block in stored.blocks),
+        table_rows=sum(block.table_rows for block in stored.blocks), treatment_alerts=counts["treatment"],
+        treatment_panels=sum(source.treatment_panel for source in stored.sources if source is not None),
+        shared=sources.shared, door_only=sources.door_only, stored_only=sources.stored_only, reordered=sources.reordered,
+    )
+
+
+def report_lines(rows: Mapping[str, Row]) -> tuple[str, ...]:
+    """Report paired modes, differences by id, source counts, and reach-only comparisons."""
+
+    counts = Counter(row.mode for row in rows.values())
+    ordered = sorted(rows.items())
+    lines = [f"whole {counts['whole']}, parts {counts['parts']}"]
+    lines.extend(
+        f"{case_id}: {row.difference.kind} at position {row.difference.position}"
+        for case_id, row in ordered if row.difference is not None
+    )
+    source_changes = [
+        f"{case_id} (shared {row.shared}, door-only {row.door_only}, stored-only {row.stored_only}, reordered {int(row.reordered)})"
+        for case_id, row in ordered if row.door_only or row.stored_only or row.reordered
+    ]
+    if source_changes:
+        lines.append("source sets differed: " + " ".join(source_changes))
+    reach_only = " ".join(case_id for case_id, row in ordered if row.reach_only)
+    if reach_only:
+        lines.append(f"reach-only: {reach_only}")
+    return tuple(lines)

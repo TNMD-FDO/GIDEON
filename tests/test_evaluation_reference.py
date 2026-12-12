@@ -496,8 +496,9 @@ class Reader(unittest.TestCase):
 class CommittedReferences(unittest.TestCase):
     """Check the headers, coverage, and bytes of committed reference files.
 
-    A reference with files must cover every list. In the export tree the
-    harvest reference leaves with its id list and the cases it names.
+    A reference with files must cover every list. In the export tree a
+    reference file leaves with its id list and the cases it names. When a
+    slice's entire set of lists leaves, its reference directory leaves whole.
     """
 
     def _loaded(self) -> LoadedSet:
@@ -515,14 +516,12 @@ class CommittedReferences(unittest.TestCase):
                 continue
             with self.subTest(slice=directory.name):
                 if directory.name not in loaded.slice_lists:
-                    # An export tree keeps the empty directory of a reference
-                    # whose files leave with the slice's id lists (.gitattributes).
-                    self.assertTrue(
-                        absent_from_export(SET_ROOT / "slices" / directory.name, ROOT),
-                        directory.name,
+                    relative = directory.relative_to(ROOT).as_posix()
+                    self.fail(
+                        f"Reference directory {relative!r} has no slice in the loaded set. "
+                        f"Omit {relative + '/'!r} whole in .gitattributes and tools/exportboundary.py "
+                        "with its id lists."
                     )
-                    self.assertEqual(tuple(directory.iterdir()), (), directory.name)
-                    continue
                 result = reference.read_reference(
                     ROOT, directory.name, loaded.slice_lists[directory.name], loaded.version,
                 )

@@ -1,7 +1,7 @@
 # Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 release: "fixture"
 inputs:
-  site_sha256: "e4b7a08787dee9c84f617626b339a69392d2fb6d6505a28168d122a89f889c77"
+  site_sha256: "aeef87d847e58ccc7b1baf98afa714601d5d9bcb5c0b7f482f2d263068806e03"
   host_lock_sha256: "41515bb221a7a5bb8afd27e55eaa124c827010dffe83c5baeed5b0570ac7f449"
   models_lock_sha256: "9579dcddec1e1d0755c7e921a7ee1aea8aa0f4713b996df25fbfb0e68c4f73d8"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"

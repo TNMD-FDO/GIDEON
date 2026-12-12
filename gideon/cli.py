@@ -29,6 +29,7 @@ from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, STACKS
 from gideon.host.render.drill import DRILL_STACK
+from gideon.host.secrets import RotationClass, rotatable_names_by_class
 
 # The eval run's named baselines, held equal to the evaluation registry by the CLI
 # surface test, so the parser stays free of evaluation imports.
@@ -38,6 +39,26 @@ _LANDING: Final = {
     "host gpu": "the escape hatch, pulled only on eval evidence of reranker latency during bulk embedding",
     "registry gc": "in the recorded command surface, no slice scheduled",
 }
+
+_ROTATION_CLASS_PHRASES: Final[Mapping[RotationClass, str]] = {
+    "rewrite": "(a new value written to the file)",
+    "remint": "(the file removed and re-minted)",
+    "seeded": (
+        "(Grafana's stored password reset through its CLI, then the file rewritten "
+        "with nothing recreated)"
+    ),
+}
+
+
+def _rotation_name_help() -> str:
+    groups = ", ".join(
+        f"{', '.join(names)} {_ROTATION_CLASS_PHRASES[rotation]}"
+        for rotation, names in rotatable_names_by_class()
+    )
+    return (
+        f"the secret to rotate: {groups}; every other registry name refuses before any "
+        "change, naming the office's path"
+    )
 
 
 def _start(_args: argparse.Namespace, *, parser: argparse.ArgumentParser) -> int:
@@ -279,18 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     rotate.add_argument(
         "name",
         metavar="<name>",
-        help=(
-            "the secret to rotate: engine_api_key, embed_api_key, rerank_2_api_key, "
-            "webui_secret_key, searxng_secret_key, "
-            "qdrant_api_key, qdrant_read_only_api_key, opensearch_password, "
-            "opensearch_transport_key, opensearch_transport_cert, "
-            "opensearch_metrics_password, opensearch_turn_password "
-            "(a new value written to the file), gideon_admin_api_key, gideon_eval_api_key "
-            "(the file removed and re-minted), grafana_admin_password "
-            "(Grafana's stored password reset through its CLI, then the file rewritten "
-            "with nothing recreated); every other registry name refuses before any "
-            "change, naming the office's path"
-        ),
+        help=_rotation_name_help(),
     )
     rotate.set_defaults(handler=host_cli.run_secrets_rotate, command_path="secrets rotate")
 

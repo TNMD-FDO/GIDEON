@@ -11,6 +11,7 @@ import yaml  # type: ignore[import-untyped]
 
 from gideon.host.site import (
     _EXAMPLE_LINES,
+    FIELD_REGISTRY,
     derive_search_base,
     load_site,
     load_site_text,
@@ -146,7 +147,7 @@ class SiteValidation(unittest.TestCase):
             ),
             "bad-prompt-logging.yaml": (
                 "prompt_logging",
-                "metadata_only, full",
+                "metadata_only",
                 "bad",
             ),
             "bad-retention.yaml": (
@@ -164,6 +165,37 @@ class SiteValidation(unittest.TestCase):
                     f"Invalid value for '{path}': expected one of: {allowed} "
                     f"(got '{value}'). {GENERAL_FIX}",
                 )
+
+    def test_full_prompt_logging_has_a_specific_refusal_and_fix(self) -> None:
+        contents = (FIXTURES / "bad-prompt-logging.yaml").read_text(encoding="utf-8")
+        fixture_value = yaml.safe_load(contents)["prompt_logging"]
+        result = load_site_text(contents.replace(
+            f"prompt_logging: {fixture_value}", "prompt_logging: full"
+        ))
+        self.assertEqual([error.key_path for error in result.errors], ["prompt_logging"])
+        self.assertEqual(
+            render_errors(result.errors),
+            "Invalid value for 'prompt_logging': expected 'metadata_only' because the "
+            "full-text prompt log is not built in this release (got 'full'). "
+            "Fix: Remove prompt_logging from /etc/gideon/site.yaml or set it to "
+            "'metadata_only'; consult config/site.example.yaml.",
+        )
+
+    def test_prompt_logging_accepts_explicit_metadata_only(self) -> None:
+        contents = EXAMPLE.read_text(encoding="utf-8")
+        value = "metadata_only"
+        result = load_site_text(contents + f"\nprompt_logging: {value}\n")
+        self.assertTrue(result.ok, render_errors(result.errors))
+        assert result.config is not None
+        self.assertEqual(result.config.prompt_logging, value)
+
+    def test_unbuilt_values_are_only_on_enum_leaves_and_are_disallowed(self) -> None:
+        self.assertTrue(any(spec.enum_unbuilt for spec in FIELD_REGISTRY))
+        for spec in FIELD_REGISTRY:
+            for value, _ in spec.enum_unbuilt:
+                with self.subTest(path=spec.path, value=value):
+                    self.assertEqual(spec.kind, "enum")
+                    self.assertNotIn(value, spec.allowed_values)
 
     def test_kept_turns_enum_accepts_off_and_the_allowed_intervals(self) -> None:
         contents = EXAMPLE.read_text(encoding="utf-8")

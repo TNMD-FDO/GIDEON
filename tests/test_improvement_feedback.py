@@ -2,6 +2,8 @@
 
 import ast
 import json
+import re
+import subprocess
 import unittest
 from dataclasses import FrozenInstanceError, asdict, fields, replace
 from datetime import UTC, datetime
@@ -9,12 +11,13 @@ from pathlib import Path
 from typing import cast, get_args
 from unittest.mock import Mock
 
+from gideon.evaluation.record import METRICS_ROLE, reader_logs_fix
 from gideon.host import owui, owuifeedbackshapes, retention, secrets
 from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
 from gideon.host.render.owui import ALLOWED_ENDPOINTS, GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem
-from gideon.host.sysio import Host, PathLike
-from gideon.improvement import owuifeedback, ratings
+from gideon.host.sysio import Command, Host, PathLike
+from gideon.improvement import owuifeedback, ratings, turnjoin
 from gideon.improvement.feedback import (
     DOWN_REASONS,
     NO_REASON,
@@ -31,6 +34,7 @@ from gideon.improvement.sections import (
     feedback,
     guardrail,
     once,
+    read_rows,
 )
 from gideon.improvement.triggers import TriggerRegistry
 
@@ -42,7 +46,7 @@ SENTINEL = "FICTIONAL_FEEDBACK_SENTINEL_7Q"
 
 
 class FakeHost:
-    """A dict-backed host that records reads and can refuse a secret read."""
+    """A dict-backed host for feedback files and metrics-role reads."""
 
     def __init__(self, *, include_site: bool = True, secret: str | None = "fictional-key") -> None:
         self.files = {}
@@ -52,6 +56,10 @@ class FakeHost:
             self.files[str(secrets.secret_path(owuifeedback.ADMIN_KEY_SECRET))] = secret
         self.unreadable: set[str] = set()
         self.reads: list[str] = []
+        self.run_calls: list[tuple[tuple[str, ...], str]] = []
+        self.kept_stdout = ""
+        self.turn_log_stdout = ""
+        self.turn_log_returncode = 0
         self.euid = 0
 
     def geteuid(self) -> int:
@@ -66,6 +74,14 @@ class FakeHost:
         if key not in self.files:
             raise FileNotFoundError(key)
         return self.files[key]
+
+    def run(self, argv: Command, *, input: str) -> subprocess.CompletedProcess[str]:
+        self.run_calls.append((tuple(argv), input))
+        if "FROM public.turn_log" in input:
+            return subprocess.CompletedProcess(argv, self.turn_log_returncode, self.turn_log_stdout, SENTINEL)
+        if "FROM kept_turns" in input:
+            return subprocess.CompletedProcess(argv, 0, self.kept_stdout, "")
+        raise AssertionError(f"unexpected command: {argv}")
 
 
 class FakeClient:
@@ -481,7 +497,9 @@ class FeedbackSectionCase(unittest.TestCase):
         self.assertEqual(report.detail, f"3 ratings in the last {FEEDBACK_WINDOW_DAYS} days from kept turns, 5 read, 1 unreadable")
         self.assertEqual(tuple(row.name for row in report.rows), (LEGAL_PIPE_ID,))
         self.assertEqual(report.rows[0].state, "rated")
-        self.assertEqual(report.rows[0].detail, "up 2, down 1 [none 1], newest 1970-02-19T23:59:58Z")
+        self.assertEqual(
+            report.rows[0].detail, "up 2, down 1 [none 1; refused 0, unjoined 1], newest 1970-02-19T23:59:58Z",
+        )
 
     def test_down_reasons_are_counted_and_rendered_in_frontend_order(self) -> None:
         page = owuifeedback.decode_page(_page())
@@ -494,7 +512,7 @@ class FeedbackSectionCase(unittest.TestCase):
             if record.model_id == repeated.model_id
         )
         reading = SectionRatings(records, page.skipped, len(records) + page.skipped, "listed", FEEDBACK_WINDOW_DAYS)
-        summary = feedback.summarise(reading, now)[LEGAL_PIPE_ID]
+        summary = feedback.summarise(reading, {}, now)[LEGAL_PIPE_ID]
 
         counts = dict.fromkeys((*DOWN_REASONS, NO_REASON), 1)
         counts[DOWN_REASONS[0]] = 2
@@ -508,8 +526,132 @@ class FeedbackSectionCase(unittest.TestCase):
         reason_detail = ", ".join(f"{reason} {count}" for reason, count in counts.items())
         newest = max(record.created_at for record in records)
         stamp = datetime.fromtimestamp(newest, UTC).strftime(TIME_FORMAT)
-        self.assertEqual(row.detail, f"up 0, down {sum(counts.values())} [{reason_detail}], newest {stamp}")
+        self.assertEqual(
+            row.detail, f"up 0, down {summary.down} [{reason_detail}; refused 0, unjoined {summary.down}], newest {stamp}",
+        )
         self.assertNotIn(SENTINEL, repr(report))
+
+    def test_refusals_join_down_ratings_from_both_sources_using_only_logged_fields(self) -> None:
+        now = 2_000_000_000
+        base = FeedbackRecord("down", "fictional-chat", "message-z", LEGAL_PIPE_ID, now, "other")
+        down_records = (base, *(
+            replace(base, message_id=f"message-{name}") for name in ("a", "absent", "mismatch", "no-family", "complete")
+        ))
+        up = replace(base, rating="up", message_id="message-up", reason=None)
+        old = replace(base, message_id="message-old", created_at=now - (FEEDBACK_WINDOW_DAYS + 1) * 86_400)
+        tripped = turnjoin.TRIPPED_OUTCOME
+        turn_records = {
+            message_id: turnjoin.TurnRecord(message_id, chat_id, outcome, family, ())
+            for message_id, chat_id, outcome, family in (
+                ("message-z", base.chat_id, tripped, "z-fictional"),
+                ("message-a", base.chat_id, tripped, "a-fictional"),
+                ("message-mismatch", "fictional-other-chat", tripped, "z-fictional"),
+                ("message-no-family", base.chat_id, tripped, None),
+                ("message-complete", base.chat_id, "complete", "z-fictional"),
+                (up.message_id, base.chat_id, tripped, "z-fictional"),
+                (old.message_id, base.chat_id, tripped, "z-fictional"),
+            )
+        }
+        for kept in (False, True):
+            with self.subTest(kept=kept):
+                host = FakeHost()
+                records = (*down_records, up, old)
+                if not kept:
+                    records = (*records, replace(base, message_id="message.1"))
+                else:
+                    host.files[str(SITE_PATH)] = f"{SITE_TEXT.rstrip()}\nretention:\n  kept_turns: 1y\n"
+                host.kept_stdout = "\n".join(
+                    f"{r.rating}|{r.chat_id}|{r.message_id}|{r.model_id}|{r.created_at}|{r.reason or ''}"
+                    for r in records
+                )
+                host.turn_log_stdout = "\n".join(
+                    json.dumps({**asdict(turn_records[r.message_id]), "answer": SENTINEL})
+                    for r in down_records if r.message_id in turn_records
+                )
+                items = [
+                    {
+                        "id": f"fictional-rating-{index}", "type": owuifeedbackshapes.RATING_TYPE,
+                        "data": {"rating": 1 if r.rating == "up" else -1, "model_id": r.model_id, "reason": r.reason},
+                        "meta": {"chat_id": r.chat_id, "message_id": r.message_id, "question": SENTINEL},
+                        "created_at": r.created_at,
+                    }
+                    for index, r in enumerate(records)
+                ]
+                client = FakeClient([_response({"items": items, "total": len(items)})])
+                context = _context(SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS), now, host)
+                source = ratings.source(
+                    context.host, SITE_PATH, context.query, context.now,
+                    Mock(return_value=cast(owui.Client, client)),
+                )
+                read = once(source.read)
+                reading = read()
+                assert not isinstance(reading, Problem)
+                self.assertEqual(reading.source, "kept" if kept else "listed")
+                report = feedback.FEEDBACK_SECTION.render(replace(context, feedback=read))
+                assert not isinstance(report, Problem)
+                summary = feedback.summarise(reading, turn_records, now)[LEGAL_PIPE_ID]
+                downs, unjoined = (6, 2) if kept else (7, 3)
+                self.assertEqual((summary.up, summary.down, summary.unjoined), (1, downs, unjoined))
+                self.assertEqual(summary.refused_by_family, (("a-fictional", 1), ("z-fictional", 1), ("unnamed", 1)))
+                (row,) = report.rows
+                self.assertEqual(
+                    row.detail,
+                    f"up 1, down {downs} [other {downs}; refused 3 (a-fictional 1, z-fictional 1, unnamed 1), "
+                    f"unjoined {unjoined}], newest 2033-05-18T03:33:20Z",
+                )
+                self.assertEqual(len(host.run_calls), 2 if kept else 1)
+                for argv, sql in host.run_calls:
+                    self.assertEqual(argv[argv.index("-U") + 1], METRICS_ROLE)
+                    self.assertNotRegex(sql, r"\b(question|answer)\b")
+                script = host.run_calls[-1][1]
+                self.assertIn("FROM public.turn_log", script)
+                (bound_ids,) = re.findall(r"(?m)^\\set v_ids '([^']+)'$", script)
+                self.assertEqual(json.loads(bound_ids), sorted(r.message_id for r in down_records))
+                if kept:
+                    kept_sql = host.run_calls[0][1]
+                    keywords = {"select", "from", "where", "or", "is", "null", "order", "by", "kept_turns"}
+                    columns = set(re.findall(r"\b[a-z_]+\b", kept_sql.lower())) - keywords
+                    migration = (ROOT / "migrations/0052_kept_turns_metrics_columns.sql").read_text(encoding="utf-8")
+                    grant = re.search(rf"GRANT SELECT \(([^)]+)\)\s+ON TABLE kept_turns TO {METRICS_ROLE};", migration)
+                    assert grant is not None
+                    self.assertLessEqual(columns, {column.strip() for column in grant[1].split(",")})
+                for value in (reading, turn_records, summary, report):
+                    self.assertNotIn(SENTINEL, repr(value))
+
+    def test_zero_refused_and_unjoined_counts_include_a_joined_non_refusal(self) -> None:
+        host = FakeHost()
+        host.turn_log_stdout = json.dumps(asdict(turnjoin.TurnRecord("fictional-message", None, "complete", None, ())))
+        record = FeedbackRecord("down", "fictional-chat", "fictional-message", LEGAL_PIPE_ID, 7)
+        reading = SectionRatings((record,), 0, 1, "listed", FEEDBACK_WINDOW_DAYS)
+        report = feedback.FEEDBACK_SECTION.render(_context(reading, 7, host))
+        assert not isinstance(report, Problem)
+        self.assertEqual(
+            report.rows[0].detail, "up 0, down 1 [none 1; refused 0, unjoined 0], newest 1970-01-01T00:00:07Z",
+        )
+
+    def test_up_only_window_has_no_down_detail_or_join_read(self) -> None:
+        host = FakeHost()
+        up = FeedbackRecord("up", "fictional-chat", "fictional-up", LEGAL_PIPE_ID, 7)
+        old = replace(up, rating="down", message_id="fictional-old", created_at=-FEEDBACK_WINDOW_DAYS * 86_400)
+        reading = SectionRatings((up, old), 0, 2, "listed", FEEDBACK_WINDOW_DAYS)
+        report = feedback.FEEDBACK_SECTION.render(_context(reading, 7, host))
+        assert not isinstance(report, Problem)
+        self.assertEqual(report.rows[0].detail, "up 1, down 0, newest 1970-01-01T00:00:07Z")
+        self.assertEqual(host.run_calls, [])
+
+    def test_failed_or_unreadable_join_is_the_section_refusal(self) -> None:
+        record = FeedbackRecord("down", "fictional-chat", "fictional-message", LEGAL_PIPE_ID, 7)
+        reading = SectionRatings((record,), 0, 1, "listed", FEEDBACK_WINDOW_DAYS)
+        for code, message in ((7, "metrics reader failed with exit code 7"), (0, "metrics reader returned 1 unreadable turn record rows")):
+            with self.subTest(code=code):
+                host = FakeHost()
+                host.turn_log_returncode = code
+                host.turn_log_stdout = SENTINEL
+                context = _context(reading, 7, host)
+                result = feedback.FEEDBACK_SECTION.render(context)
+                self.assertEqual(result, Problem(message, reader_logs_fix(context.rendered_dir)))
+                self.assertNotIn(SENTINEL, repr(result))
+                self.assertEqual(len(host.run_calls), 1)
 
     def test_empty_reading_and_problem_passthrough(self) -> None:
         reading = SectionRatings((), 0, 0, "listed", FEEDBACK_WINDOW_DAYS)
@@ -544,7 +686,7 @@ class FeedbackSectionCase(unittest.TestCase):
                     host, SITE_PATH, query, lambda: now,
                     Mock(return_value=cast(owui.Client, client)),
                 ).read()
-                context = replace(_context(reading, now), host=host, query=query)
+                context = replace(_context(reading, now, fake_host), query=query)
                 feedback_report = feedback.FEEDBACK_SECTION.render(context)
                 guardrail_report = guardrail.GUARDRAIL_SECTION.render(context)
                 assert not isinstance(feedback_report, Problem)
@@ -560,14 +702,16 @@ class FeedbackSectionCase(unittest.TestCase):
                 self.assertEqual(tuple(row.name for row in guardrail_report.rows), ("fictional-pattern",) + ("fictional-chat",) * count)
 
 
-def _context(reading: SectionRatings | Problem, now: float) -> Context:
+def _context(reading: SectionRatings | Problem, now: float, host: FakeHost | None = None) -> Context:
+    seam = cast(Host, FakeHost() if host is None else host)
+    rendered_dir = Path("/tmp/fictional-rendered")
     return Context(
-        host=cast(Host, FakeHost()),
+        host=seam,
         checkout_root=ROOT,
-        rendered_dir=Path("/tmp/fictional-rendered"),
+        rendered_dir=rendered_dir,
         registry=cast(TriggerRegistry, None),
         build_box=False,
-        query=lambda _sql: (),
+        query=lambda sql: read_rows(seam, rendered_dir, sql),
         feedback=lambda: reading,
         now=lambda: now,
     )

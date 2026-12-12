@@ -24,6 +24,7 @@ from gideon.improvement.sections.challenger import CHALLENGER_SECTION
 from gideon.improvement.sections.demand import DEMAND_SECTION
 from gideon.improvement.sections.feedback import FEEDBACK_SECTION
 from gideon.improvement.sections.guardrail import GUARDRAIL_SECTION
+from gideon.improvement.sections.shape import SHAPE_SECTION
 from gideon.improvement.sections.triggers import TRIGGERS_SECTION
 from gideon.improvement.sections.upstream import UPSTREAM_SECTION
 
@@ -31,13 +32,13 @@ SECTIONS: Final[tuple[Section, ...]] = (
     TRIGGERS_SECTION,
     FEEDBACK_SECTION,
     GUARDRAIL_SECTION,
+    SHAPE_SECTION,
     UPSTREAM_SECTION,
     DEMAND_SECTION,
     CHALLENGER_SECTION,
 )
 SECTION_HEADER: Final[str] = "section {name} ({scope}): {detail}"
 CLOSING_LINE: Final[str] = "proposals: {fired} fired, {sections} sections, {skipped} skipped"
-_REGISTRY_FIX: Final[str] = "Restore config/triggers.yaml from the release checkout, then retry."
 RECORDED_LINE: Final[str] = "proposals: recorded {fired} fired"
 
 
@@ -120,10 +121,10 @@ def _print_section(section: Section, detail: str, rows: Sequence[Row] = ()) -> N
 def _registry_refusal(errors: Sequence[triggers.TriggerError]) -> int:
     if errors:
         print(triggers.render_errors(errors), file=sys.stderr)
-        fix = errors[0].fix
-    else:
-        fix = _REGISTRY_FIX
-    print(refusal("proposals", "trigger registry could not be loaded", fix), file=sys.stderr)
+    print(
+        refusal("proposals", "trigger registry could not be loaded", triggers.REGISTRY_FIX),
+        file=sys.stderr,
+    )
     return 1
 
 

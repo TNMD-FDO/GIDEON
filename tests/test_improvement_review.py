@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, cast, get_args
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -21,6 +21,7 @@ from test_backuplock import LockFake
 
 from gideon.cli import main
 from gideon.evaluation.pool_coordinates import BATCH_SIZE
+from gideon.guardrail import REFUSAL_BY_FAMILY
 from gideon.guardrail.writer import EVAL_SOURCE, USER_SOURCE
 from gideon.host import (
     agentsession,
@@ -34,6 +35,7 @@ from gideon.host import (
 from gideon.host.steps.command import INSTALL_HOME
 from gideon.host.sysio import Command, CompletedText, PathLike
 from gideon.improvement import candidatesfile, keptreview, review, sections, turnjoin
+from gideon.turn.turnlog import Outcome
 
 ROOT = Path(__file__).resolve().parent.parent
 SITE_PATH = Path("/etc/gideon/site.yaml")
@@ -830,7 +832,43 @@ class ReviewCases(unittest.TestCase):
         _, output = self.adopt()
         self.assertNotIn("# sources", self.host.files[str(CANDIDATES)])
         self.assertNotIn("The turn record holds", output)
+        self.assertNotIn("guardrail refusal", output)
+        self.assertNotIn("No turn record for this rating.", output)
         self.assertIn("keepers without sources (0 no turn record, 0 no evidence)", output)
+
+    def test_down_rating_displays_refusal_family_under_the_header_and_keeps_it_out_of_the_file(self) -> None:
+        family = next(iter(REFUSAL_BY_FAMILY))
+        self.host.turn_log.append(dict(logged_turn(OLDEST, None), outcome=turnjoin.TRIPPED_OUTCOME, trip_family=family))
+        previous_review = stamp(NOW - timedelta(days=1))
+        self.host.rows[RATING].update(review="rejected", reviewed_at=previous_review, reviewed_content_at=previous_review)
+
+        _, output = self.adopt()
+        header, label, previous, *_ = output.splitlines()
+        self.assertTrue(header.startswith("Turn 1 of 1 | down |"))
+        self.assertEqual(label, f"The turn record shows a guardrail refusal, family {family}.")
+        self.assertTrue(previous.startswith("Previous review rejected on "))
+        self.assertEqual(output.count(family), 1)
+        self.assertNotIn(family, self.host.files[str(CANDIDATES)])
+
+    def test_down_rating_without_a_joined_record_displays_the_missing_record_line(self) -> None:
+        output = self.success("q\n")
+        self.assertIn("No turn record for this rating.", output)
+        self.assertNotIn("guardrail refusal", output)
+        self.assertIn("keepers without sources (0 no turn record, 0 no evidence)", output)
+
+    def test_up_rating_with_a_tripped_record_displays_sources_without_the_refusal_line(self) -> None:
+        self.host = ReviewFake(MIDDLE)
+        family = next(iter(REFUSAL_BY_FAMILY))
+        chunk_id = "fictitious-up-source"
+        self.host.turn_log.append(dict(
+            logged_turn(MIDDLE, [{"chunk_id": chunk_id}]), outcome=turnjoin.TRIPPED_OUTCOME, trip_family=family,
+        ))
+
+        output = self.success(f"e\n{ADOPTED_QUESTION}\n\n")
+        self.assertIn("The turn record holds 1 source IDs.", output)
+        self.assertNotIn("guardrail refusal", output)
+        self.assertNotIn(family, output)
+        self.assertIn(f"# sources {chunk_id}\n", self.host.files[str(CANDIDATES)])
 
     def test_mismatched_chat_does_not_supply_sources_from_an_older_record(self) -> None:
         self.host = ReviewFake(MIDDLE)
@@ -886,6 +924,23 @@ class ReviewCases(unittest.TestCase):
 
 
 class TurnJoinCases(unittest.TestCase):
+    def test_refusal_reading_distinguishes_missing_named_and_unnamed_records(self) -> None:
+        outcomes = get_args(Outcome)
+        self.assertIn(turnjoin.TRIPPED_OUTCOME, outcomes)
+        self.assertNotIn(turnjoin.UNNAMED_FAMILY, REFUSAL_BY_FAMILY)
+        self.assertEqual(turnjoin.read_refusal(None), turnjoin.RefusalReading(False, None))
+
+        message, chat = OLDEST["message_id"], OLDEST["chat_id"]
+        family = next(iter(REFUSAL_BY_FAMILY))
+        for outcome in outcomes:
+            with self.subTest(outcome=outcome):
+                record = turnjoin.TurnRecord(message, chat, outcome, family, ())
+                expected = family if outcome == "tripped" else None
+                self.assertEqual(turnjoin.read_refusal(record), turnjoin.RefusalReading(True, expected))
+
+        no_family = turnjoin.TurnRecord(message, chat, turnjoin.TRIPPED_OUTCOME, None, ())
+        self.assertEqual(turnjoin.read_refusal(no_family), turnjoin.RefusalReading(True, "unnamed"))
+
     def test_batches_ids_in_one_call_and_retains_tripped_outcome_and_family(self) -> None:
         host = ReviewFake()
         ids = [f"fictitious-batched-message-{number:04}" for number in range(BATCH_SIZE + 1)]

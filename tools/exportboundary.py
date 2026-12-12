@@ -8,6 +8,7 @@ holds the two equal; the tests also import ``is_file_prefix``,
 Python file's imports to the modules the list does not omit. A whole test that reads an excluded path skips in an
 exported tree by ``in_export_tree``; a single read uses ``absent_from_export``.
 A kept path's absence is never tolerated.
+A directory whose every file leaves is omitted whole so the archive keeps no empty directory.
 Release-note patterns have matching ``export-ignore`` and ``-export-ignore``
 lines in ``.gitattributes``. A kept pattern re-includes notes an omitted
 pattern names.
@@ -98,7 +99,7 @@ EXCLUDED_PREFIXES = (
     "eval/sets/eval-v1/slices/research-qa-lookup/harvest.ids",  # leave with the excluded research questions
     "eval/reference/extraction/harvest.json",  # the harvest reference must leave with its id list
     "eval/reference/smoke/harvest.json",  # the smoke harvest reference must leave with its id list
-    "eval/reference/judgments/queries.json",  # the judgments reference leaves with its excluded query list
+    "eval/reference/judgments",  # the judgments reference directory leaves whole with its excluded query list
     "eval/reference/research-qa-retrieval/harvest.json",  # the retrieval reference leaves with its excluded harvest list
     "eval/reference/research-qa-synthesis/harvest.json",  # the synthesis reference leaves with its excluded harvest list
     "eval/reference/research-qa-lookup/harvest.json",  # the lookup reference leaves with its excluded harvest list

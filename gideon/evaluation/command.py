@@ -1341,7 +1341,9 @@ def _prepare_generation(
         else request.command_flags.removesuffix(f" --generation {name}")
     )
     retry = request.retry_command(slice_spec=slice_spec, flags=flags)
-    if request.paths.name == CI_STACK and name is None:
+    # The Pipe follows the live generation, including when the sibling's
+    # derived sample is built but a different generation is serving.
+    if request.paths.name == CI_STACK and name is None and not slice_spec.live_only:
         selected = generation.sibling_default(
             seams.host, seams.checkout, seams.site_path,
             command_path=retry,
@@ -1361,8 +1363,30 @@ def _prepare_generation(
         and name is None
     ):
         return _Skipped(resolved.problem)
+    if isinstance(resolved, generation.NoLiveGeneration) and slice_spec.live_only:
+        # A named built generation is refused below, so the resolver's fix would loop.
+        target = "<generation>"
+        listing = f"a built generation ({report.command('index report')} lists them)"
+        if request.paths.name == CI_STACK:
+            sample = generation.sibling_default(seams.host, seams.checkout, seams.site_path, command_path=retry)
+            target = sample if isinstance(sample, str) else "<production name>__sample"
+            listing = "the sibling's sample generation"
+        return StageResult(
+            "preconditions", False, resolved.problem,
+            f"Run {report.command(f'index promote {target}')}, promoting {listing}, "
+            f"then run {report.command(retry)} again.",
+        )
     if isinstance(resolved, Problem):
         return StageResult("preconditions", False, resolved.problem, resolved.fix)
+    if slice_spec.live_only and resolved.state != "live":
+        promote = report.command(f"index promote {resolved.name}")
+        use_live = f"Run {promote}, then retry, or run {report.command(retry)} without --generation."
+        return StageResult(
+            "preconditions", False,
+            f"generation {resolved.name} is {resolved.state} on the {request.paths.name} stack"
+            f" and {request.slice_name} requires a live generation",
+            use_live,
+        )
     return resolved
 
 

@@ -431,7 +431,8 @@ class SyntheticSetContract(TestCase):
             elif category in {"section-attribution", "treatment"}:
                 self.assertEqual(allowed.read_bytes(), "".join(f"{case['id']}\n" for case in cases).encode("utf-8"))
             for path in paths:
-                if path in {allowed, slices / "smoke" / f"{category}.ids"}:
+                # The last-mile sample draws its frozen cases from these lists.
+                if path in {allowed, slices / "smoke" / f"{category}.ids", slices / "pipe-last-mile" / "synthetic.ids"}:
                     continue
                 with self.subTest(category=category, path=path.relative_to(ROOT)):
                     listed = set(path.read_text(encoding="utf-8").splitlines())

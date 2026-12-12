@@ -1,7 +1,7 @@
 # Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 release: "fixture"
 inputs:
-  site_sha256: "3032cbc05ff6133992600e2f7b9f12e8488f068b2a747e88a45159753d250cb1"
+  site_sha256: "ffa82b3c041885718f3eada311581804d8cb8fe28b88c26202952414955ba3d0"
   host_lock_sha256: "41515bb221a7a5bb8afd27e55eaa124c827010dffe83c5baeed5b0570ac7f449"
   models_lock_sha256: "9579dcddec1e1d0755c7e921a7ee1aea8aa0f4713b996df25fbfb0e68c4f73d8"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
@@ -59,7 +59,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "fa4fd7e642b68eb6299f3b50c75a1923f003b61f15f8c984eb82cdde0f8934bf"
+    sha256: "1be72c1b8f1babf6ddb5d261fdb8351c3a8f4b12f3a6906fbc36ddfc34292967"
     mode: "0644"
     owners:
       - "grafana"
@@ -217,7 +217,7 @@ files:
     mode: "0644"
     owners: []
   "systemd/gideon-eval-nightly.service":
-    sha256: "7184ff6457be0ea90bb06510d653bce936de420bca3f8d1fd3c66764ff713f2d"
+    sha256: "15ff09333b37c6c1d3e5bbf121b324d8652ef8bf2d50588ee7e87fb3199ceca2"
     mode: "0644"
     owners: []
   "systemd/gideon-eval-nightly.timer":

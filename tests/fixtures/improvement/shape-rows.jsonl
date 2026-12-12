@@ -1,0 +1,23 @@
+{"message_id":"shape-fixture-lookup","chat_id":"shape-fixture-chat-lookup","outcome":"complete","route":"lookup","support_level":"thin","scope":false,"has_report":true,"removed":2,"full":1,"short":3}
+{"message_id":"shape-fixture-scope","chat_id":"shape-fixture-chat-scope","outcome":"abstained","route":"doctrinal","support_level":"none","scope":true,"has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-floor","chat_id":"shape-fixture-chat-floor","outcome":"abstained","route":"standard","support_level":"none","scope":null,"has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-existence","chat_id":"shape-fixture-chat-existence","outcome":"complete","route":"existence","support_level":"none","scope":false,"has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-pre-count","chat_id":"shape-fixture-chat-pre-count","outcome":"complete","route":"doctrinal","support_level":"ok","scope":null,"has_report":true,"removed":null,"full":2,"short":1}
+{"message_id":"shape-fixture-no-cites","chat_id":"shape-fixture-chat-no-cites","outcome":"complete","route":"standard","support_level":"ok","scope":false,"has_report":true,"removed":0,"full":0,"short":0}
+{"message_id":"shape-fixture-cites-only","chat_id":"shape-fixture-chat-cites-only","outcome":"complete","route":"doctrinal","support_level":"ok","scope":false,"has_report":true,"removed":0,"full":0,"short":2}
+{"message_id":"shape-fixture-reply","chat_id":null,"outcome":"reply","route":null,"support_level":null,"scope":null,"has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-chat-mismatch","chat_id":"shape-fixture-other-chat","outcome":"complete","route":"lookup","support_level":"thin","scope":false,"has_report":true,"removed":0,"full":2,"short":0}
+{"message_id":"shape-fixture-duplicate","chat_id":"shape-fixture-chat-duplicate","outcome":"complete","route":"lookup","support_level":"thin","scope":false,"has_report":true,"removed":0,"full":1,"short":0}
+{"message_id":"shape-fixture-duplicate","chat_id":"shape-fixture-chat-duplicate-other","outcome":"disconnected","route":null,"support_level":null,"scope":null,"has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-unasked","chat_id":"shape-fixture-unasked-chat","outcome":"complete","route":"lookup","support_level":"ok","scope":false,"has_report":true,"removed":0,"full":1,"short":0}
+{"message_id":"fictional message id with spaces","chat_id":null,"outcome":"reply","route":null,"support_level":null,"scope":null,"has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-bad-chat","chat_id":"fictional chat id with spaces","outcome":"reply","route":null,"support_level":null,"scope":null,"has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-bad-outcome","chat_id":null,"outcome":"fictional outcome sentinel","route":null,"support_level":null,"scope":null,"has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-bad-route","chat_id":null,"outcome":"complete","route":"fictional route sentinel","support_level":"thin","scope":false,"has_report":true,"removed":0,"full":0,"short":0}
+{"message_id":"shape-fixture-bad-support","chat_id":null,"outcome":"complete","route":"lookup","support_level":"fictional support sentinel","scope":false,"has_report":true,"removed":0,"full":0,"short":0}
+{"message_id":"shape-fixture-bad-scope","chat_id":null,"outcome":"abstained","route":"doctrinal","support_level":"none","scope":"fictional scope sentinel","has_report":false,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-null-report","chat_id":null,"outcome":"reply","route":null,"support_level":null,"scope":null,"has_report":null,"removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-bad-report","chat_id":null,"outcome":"reply","route":null,"support_level":null,"scope":null,"has_report":"fictional report sentinel","removed":null,"full":null,"short":null}
+{"message_id":"shape-fixture-bad-removed","chat_id":null,"outcome":"complete","route":"lookup","support_level":"ok","scope":false,"has_report":true,"removed":-1,"full":0,"short":0}
+{"message_id":"shape-fixture-bad-full","chat_id":null,"outcome":"complete","route":"lookup","support_level":"ok","scope":false,"has_report":true,"removed":0,"full":true,"short":0}
+{"message_id":"shape-fixture-bad-short","chat_id":null,"outcome":"complete","route":"lookup","support_level":"ok","scope":false,"has_report":true,"removed":0,"full":0,"short":0.5}

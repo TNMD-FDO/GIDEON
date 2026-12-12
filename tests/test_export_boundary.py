@@ -1,7 +1,17 @@
-"""Contract checks for the filtered export boundary and its text exemptions.
+"""Contract checks for the filtered export boundary.
 
+Each boundary prefix and note pattern must have a matching attribute entry.
+Extra entries and kept note patterns ordered before omitted ones are findings.
+The Git archive must carry the kept release notes, omit excluded paths, and
+have a file beneath every directory it keeps.
+
+The boundary list and the pin watch's paths module may name excluded paths.
 The research-note citation allowlist exempts only named source files, and each
 file leaves it when its comments no longer cite excluded research notes.
+Kept Markdown links must stay within the boundary. Python import checks derive
+omitted module names from the prefixes and inspect nested and relative imports.
+They have no allowlist and report files that cannot be parsed.
+Seeded trees exercise each rule.
 """
 
 from __future__ import annotations
@@ -15,7 +25,7 @@ import tempfile
 import unittest
 from dataclasses import dataclass
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
@@ -188,7 +198,7 @@ def rule_attributes(root: Path) -> list[Finding]:
 
 
 def rule_archive(root: Path) -> list[Finding]:
-    """Find excluded archive members and kept release notes missing from it."""
+    """Find excluded archive members, empty directories, and release-note mismatches."""
 
     outputs: list[bytes] = []
     for arguments in (
@@ -224,8 +234,16 @@ def rule_archive(root: Path) -> list[Finding]:
 
     findings: list[Finding] = []
     archived_notes: set[str] = set()
+    archived_directories: set[str] = set()
+    directories_with_files: set[str] = set()
     with tarfile.open(fileobj=BytesIO(archive_bytes), mode="r:") as archive:
         for member in archive:
+            if member.isdir():
+                archived_directories.add(member.name)
+            else:
+                directories_with_files.update(
+                    str(parent) for parent in PurePosixPath(member.name).parents
+                )
             if is_excluded(member.name):
                 findings.append(
                     _finding(
@@ -249,6 +267,16 @@ def rule_archive(root: Path) -> list[Finding]:
             problem = f"archived release note {name!r} is absent from the HEAD listing"
             fix = "Check that the archive and tree listing both describe the same HEAD."
         findings.append(_finding(root, root / name, 0, problem, fix))
+    for name in sorted(archived_directories - directories_with_files):
+        findings.append(
+            _finding(
+                root,
+                root / name,
+                0,
+                f"directory {name!r} is kept in the Git archive with no file beneath it",
+                f"Omit {name + '/'!r} whole in .gitattributes and tools/exportboundary.py, or keep a file in it.",
+            )
+        )
     return findings
 
 
@@ -602,7 +630,7 @@ class CommittedTree(unittest.TestCase):
         self.assertFalse(is_excluded(synthetic.as_posix()))
         self.assertTrue((ROOT / synthetic).is_file())
 
-    def test_synthetic_only_slices_export_the_cases_slice_and_held_out_list(self) -> None:
+    def test_synthetic_only_slices_export_their_lists_and_cases(self) -> None:
         for category in ("unanswerable", "trap", "poisoned-premise"):
             case_file = evalset.SET_ROOT / "research-qa" / f"synthetic-{category}.jsonl"
             id_list = evalset.SET_ROOT / "slices" / f"research-qa-{category}" / "synthetic.ids"
@@ -610,6 +638,9 @@ class CommittedTree(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertFalse(is_excluded(path.as_posix()))
                     self.assertTrue((ROOT / path).is_file())
+        last_mile = evalset.SET_ROOT / "slices" / "pipe-last-mile" / "synthetic.ids"
+        self.assertFalse(is_excluded(last_mile.as_posix()))
+        self.assertTrue((ROOT / last_mile).is_file())
 
     def test_committed_attributes(self) -> None:
         items = rule_attributes(ROOT)
@@ -767,6 +798,32 @@ class SeededTrees(unittest.TestCase):
         self.assertEqual(items[0].path, Path(".scratch"))
         self.assertEqual(items[0].line, 0)
 
+    def test_archive_reports_directories_with_no_file_beneath_them(self) -> None:
+        omitted_file = Path("examples/empty/nested/omitted.txt")
+        kept_file = Path("examples/empty-kept/nested/kept.txt")
+        empty = Path("examples/empty")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for file in (omitted_file, kept_file):
+                path = root / file
+                path.parent.mkdir(parents=True)
+                path.write_text("A seeded archive file.\n", encoding="utf-8")
+            attributes = root / ATTRIBUTES_PATH
+            attributes.write_text(f"{omitted_file.as_posix()} export-ignore\n", encoding="utf-8")
+            _commit_seed(root)
+
+            items = rule_archive(root)
+            self.assertEqual([item.path for item in items], [empty, omitted_file.parent])
+            for item in items:
+                self.assertEqual(item.line, 0)
+                self.assertIn(f"directory {item.path.as_posix()!r}", item.problem)
+                self.assertIn("kept in the Git archive with no file beneath it", item.problem)
+                self.assertIn(".gitattributes and tools/exportboundary.py", item.fix)
+                self.assertIn("or keep a file in it", item.fix)
+
+            attributes.write_text(f"{empty.as_posix()}/ export-ignore\n", encoding="utf-8")
+            self.assertEqual(rule_archive(root), [])
+
     def test_archive_reports_omitted_and_missing_kept_notes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -786,9 +843,11 @@ class SeededTrees(unittest.TestCase):
             omit_lines = "".join(f"{pattern} export-ignore\n" for pattern in OMITTED_NOTE_PATTERNS)
             attributes.write_text(omit_lines, encoding="utf-8")
             items = rule_archive(root)
-            self.assertEqual([item.path for item in items], [kept])
+            self.assertEqual([item.path for item in items], [kept, Path("docs"), Path(RELEASE_NOTES)])
             self.assertIn("is missing", items[0].problem)
             self.assertIn("-export-ignore", items[0].fix)
+            for item in items[1:]:
+                self.assertIn("kept in the Git archive with no file beneath it", item.problem)
 
             keep_lines = "".join(f"{pattern} -export-ignore\n" for pattern in KEPT_NOTE_PATTERNS)
             attributes.write_text(omit_lines + keep_lines, encoding="utf-8")

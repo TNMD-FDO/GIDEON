@@ -69,9 +69,12 @@ NIGHTLY_SET_SLICES: Final = Path("eval/sets/eval-v1/slices")
 # judgments is last: it gates nothing and passes when its turns succeed, so the
 # unit's exit, its last suite's, stays zero behind a red Research gate and the
 # challenger line still runs; the nightly rules, which read rows, page the gate.
+# pipe-last-mile follows the other two frontend suites and precedes the Research
+# slices, so a night that overruns still reads the Legal chat's stored answers.
 NIGHTLY_SUITES: Final = (
     "general-smoke",
     "guardrails",
+    "pipe-last-mile",
     "research-qa-lookup",
     "research-qa-unanswerable",
     "research-qa-section-attribution",
@@ -83,6 +86,7 @@ NIGHTLY_SUITES: Final = (
 # copied because the render imports nothing from the evaluation package, and
 # held equal by test. On a box with no live generation each skips and pages none.
 NIGHTLY_GENERATION_SUITES: Final = frozenset({
+    "pipe-last-mile",
     "research-qa-lookup",
     "research-qa-unanswerable",
     "research-qa-section-attribution",

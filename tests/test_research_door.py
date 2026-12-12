@@ -797,16 +797,24 @@ class FullResearchTurn(unittest.TestCase):
             "quotations": [], "reason": None,
         }
         delta = events.text(clean, (span,))
-        terminal = events.answer(clean, "complete", self.timings, sentences=(span,), parts=(
+        closing_parts: tuple[events.ClosingPartPayload, ...] = (
             {"kind": "reach", "text": closing},
             {"kind": "cut_short", "text": "Fictitious skipped text."},
-        ))
+        )
+        terminal = events.answer(clean, "complete", self.timings, sentences=(span,), parts=closing_parts)
         reply = self.send(stream_envelope((*self.prefix, delta, events.text(self.delta), terminal), self.elapsed))
         assert isinstance(reply, research_door.FullReply)
         inline = f"{clause} {rendered}."
         self.assertEqual(reply.answer, f"{inline}\n\n{closing}")
         self.assertEqual((reply.released, reply.displayed), (clean, inline))
         self.assertEqual((reply.streamed, reply.streamed_displayed), (clean + self.delta, inline + self.delta))
+        self.assertEqual(
+            tuple((part.kind, part.text) for part in reply.parts),
+            tuple((part["kind"], part["text"]) for part in closing_parts),
+        )
+        for value in (reply, reply.parts, *reply.parts):
+            for part in closing_parts:
+                self.assertNotIn(part["text"], repr(value))
         self.assertEqual(reply.text_events, 2)
         placed = research_door.PlacedCitation(span["citations"][0]["passage"], rendered)
         self.assertEqual(reply.sentences, (
@@ -968,15 +976,13 @@ class FullResearchTurn(unittest.TestCase):
                 reply = self.send(stream_envelope((*self.prefix, terminal), self.elapsed))
                 self.assert_failure(reply, research_door.Failure("turn-reply-invalid"))
 
-    def test_passages_are_kept_in_number_order_with_text_out_of_reprs(self) -> None:
-        expected = tuple(
-            research_door.Passage(number, entry["chunk_id"], PASSAGE_DOC_ID, f"Fictitious source passage {number}.")
+    def test_passages_keep_chip_facts_in_number_order_with_text_out_of_reprs(self) -> None:
+        frames = tuple(
+            passage_frame(number, entry["chunk_id"], entry["pool_rank"], f"Fictitious source passage {number}.")
             for number, entry in enumerate(self.selected, start=1)
         )
-        frames = tuple(
-            passage_frame(passage.number, passage.chunk_id, entry["pool_rank"], passage.text)
-            for passage, entry in zip(expected, self.selected, strict=True)
-        )
+        expected = tuple(json.loads(frame.splitlines()[1].removeprefix(b"data: ")) for frame in frames)
+        sentinels = tuple(body[key] for body in expected for key in ("name", "citation", "document"))
 
         for terminal, reply_type in (
             (events.answer(self.answer, "complete", self.timings), research_door.FullReply),
@@ -987,12 +993,19 @@ class FullResearchTurn(unittest.TestCase):
                 reply = self.send(stream_envelope((*frames, *tail), self.elapsed))
                 self.assertIsInstance(reply, reply_type)
                 if isinstance(reply, research_door.FullReply):
-                    self.assertEqual(reply.passages, expected)
+                    self.assertEqual(
+                        tuple((p.number, p.chunk_id, p.doc_id, p.text, p.name, p.citation) for p in reply.passages),
+                        tuple(
+                            (body["number"], body["chunk_id"], body["payload"]["doc_id"],
+                             body["document"], body["name"], body["citation"])
+                            for body in expected
+                        ),
+                    )
                     self.assertNotIn("passages=", repr(reply))
-                for passage in expected:
-                    self.assertNotIn(passage.text, repr(reply))
+                for sentinel in sentinels:
+                    self.assertNotIn(sentinel, repr(reply))
                     for field in fields(reply):
-                        self.assertNotIn(passage.text, repr(getattr(reply, field.name)))
+                        self.assertNotIn(sentinel, repr(getattr(reply, field.name)))
 
     def test_passage_ignores_renderer_fields_and_unknown_keys(self) -> None:
         first, *remaining = self.passages
@@ -1000,24 +1013,26 @@ class FullResearchTurn(unittest.TestCase):
         tail = (*remaining, self.retrieve, self.generate, events.answer(self.answer, "complete", self.timings))
         original = self.send(stream_envelope((first, *tail), self.elapsed))
         self.assertIsInstance(original, research_door.FullReply)
-        body.update(name=None, citation=True, unknown=self.delta)
+        body.update(bare_citation=None, risk_state=True, unknown=self.delta)
         body["payload"]["unknown"] = self.delta
         changed = self.send(stream_envelope((events.encode("passage", body), *tail), self.elapsed))
         self.assertEqual(changed, original)
 
-    def test_missing_and_malformed_passage_text_or_document_id_are_refused(self) -> None:
+    def test_missing_and_malformed_passage_fields_are_refused(self) -> None:
         first, *remaining = self.passages
         body = json.loads(first.splitlines()[1].removeprefix(b"data: "))
         tail = (*remaining, self.retrieve, self.generate, events.answer(self.answer, "complete", self.timings))
         invalid = {
-            "missing document": {key: value for key, value in body.items() if key != "document"},
             "missing payload": {key: value for key, value in body.items() if key != "payload"},
             "missing doc_id": {**body, "payload": {}},
             "malformed payload": {**body, "payload": self.delta},
         }
         malformed: tuple[object, ...] = (None, "", True, {})
+        for field in ("document", "name", "citation"):
+            invalid[f"missing {field}"] = {key: value for key, value in body.items() if key != field}
+            for value in malformed:
+                invalid[f"{field} {value!r}"] = {**body, field: value}
         for value in malformed:
-            invalid[f"document {value!r}"] = {**body, "document": value}
             invalid[f"doc_id {value!r}"] = {**body, "payload": {**body["payload"], "doc_id": value}}
         for label, payload in invalid.items():
             with self.subTest(label=label):

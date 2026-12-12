@@ -10,10 +10,7 @@ contactPoints:
           singleEmail: true
           subject: "[GIDEON $short_name] {{ .Status | toUpper }}: {{ .CommonLabels.alertname }}"
           message: |
-            {{ range .Alerts }}{{ .Status | toUpper }}: {{ .Labels.alertname }}: {{ .Annotations.summary }}{{ with .Annotations.runbook }}
-            $export_tree_url/{{ . }}{{ end }}
-            {{ end }}
-            What to do: on the box, run gideon status; the full steps are in the runbook named above.
+$page_message
   - orgId: 1
     name: nudge
     receivers:
@@ -38,10 +35,7 @@ contactPoints:
           singleEmail: true
           subject: "[GIDEON $short_name] {{ .Status | toUpper }}: {{ .CommonLabels.alertname }}"
           message: |
-            {{ range .Alerts }}{{ .Status | toUpper }}: {{ .Labels.alertname }}: {{ .Annotations.summary }}{{ with .Annotations.runbook }}
-            $export_tree_url/{{ . }}{{ end }}
-            {{ end }}
-            What to do: on the box, run gideon status; the full steps are in the runbook named above.
+$page_message
   - orgId: 1
     name: incident
     receivers:
@@ -53,10 +47,7 @@ contactPoints:
           singleEmail: true
           subject: "[GIDEON $short_name] {{ .Status | toUpper }}: {{ .CommonLabels.alertname }}{{ with .GroupLabels.reason }}: {{ . }}{{ end }}"
           message: |
-            {{ range .Alerts }}{{ .Status | toUpper }}: {{ .Labels.alertname }}: {{ .Annotations.summary }}{{ with .Annotations.runbook }}
-            $export_tree_url/{{ . }}{{ end }}
-            {{ end }}
-            What to do: on the box, run gideon status; the full steps are in the runbook named above.
+$page_message
   - orgId: 1
     name: heartbeat
     receivers:

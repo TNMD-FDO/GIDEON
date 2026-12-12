@@ -10,12 +10,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from gideon.host import report
+from gideon.host import report, rotate
 from gideon.host import secrets as secrets_module
 from gideon.host.render.command import _SMTP_PASSWORD_NAME
 from gideon.host.render.opensearch import OPENSEARCH_TURN_SECRET_NAME
 from gideon.host.render.proxy import PROXY_AUTH_NAME
 from gideon.host.secrets import (
+    ROTATABLE_CLASSES,
     ROTATABLE_NAMES,
     SECRET_REGISTRY,
     SECRETS_DIR,
@@ -26,6 +27,7 @@ from gideon.host.secrets import (
     is_generated,
     mint_password,
     read_secret,
+    rotatable_names_by_class,
     rotate_generated,
     secret_path,
     select_directory,
@@ -303,27 +305,24 @@ class Registry(unittest.TestCase):
                 "gideon_eval_api_key": "remint",
             },
         )
+
+    def test_rotatable_classes_and_names_follow_the_registry(self) -> None:
+        self.assertEqual(ROTATABLE_CLASSES, ("rewrite", "remint", "seeded"))
+        self.assertIs(rotate.ROTATABLE_CLASSES, secrets_module.ROTATABLE_CLASSES)
+        self.assertEqual(ROTATABLE_NAMES, {
+            secret.name for secret in SECRET_REGISTRY if secret.rotation in ROTATABLE_CLASSES
+        })
+
+    def test_rotatable_names_by_class_preserve_class_and_registry_order(self) -> None:
+        groups = dict(rotatable_names_by_class())
+        self.assertEqual(tuple(groups), ROTATABLE_CLASSES)
         self.assertEqual(
-            ROTATABLE_NAMES,
-            {
-                "grafana_admin_password",
-                "engine_api_key",
-                "embed_api_key",
-                "rerank_2_api_key",
-                "gideon_api_key",
-                "webui_secret_key",
-                "searxng_secret_key",
-                "qdrant_api_key",
-                "qdrant_read_only_api_key",
-                "opensearch_password",
-                "opensearch_transport_key",
-                "opensearch_transport_cert",
-                "opensearch_metrics_password",
-                OPENSEARCH_TURN_SECRET_NAME,
-                "gideon_admin_api_key",
-                "gideon_eval_api_key",
-            },
+            groups["rewrite"],
+            tuple(secret.name for secret in SECRET_REGISTRY if secret.rotation == "rewrite"),
         )
+        self.assertIn("gideon_api_key", groups["rewrite"])
+        self.assertEqual(groups["remint"], ("gideon_admin_api_key", "gideon_eval_api_key"))
+        self.assertEqual(groups["seeded"], ("grafana_admin_password",))
 
     def test_supplied_registry_names_match_the_render_constants(self) -> None:
         self.assertEqual(SUPPLIED_NAMES, {secret.name for secret in SUPPLIED_REGISTRY})

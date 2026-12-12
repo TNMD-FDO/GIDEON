@@ -28,7 +28,8 @@ the stored value without the old one before rewriting the file.
 # A file rotation is safe only when the file alone holds the value; a second
 # home must be changed through that consumer's own route. The exception is a
 # seeded entry: the command resets the stored value through the consumer's own
-# CLI, needing no old value, then rewrites the file.
+# CLI, needing no old value, then rewrites the file. The order is the help's.
+ROTATABLE_CLASSES: Final[tuple[RotationClass, ...]] = ("rewrite", "remint", "seeded")
 SECRETS_DIR = Path("/etc/gideon/secrets")
 SERVICE_GROUP: Final = "gideon"
 SERVICE_GROUP_PROBLEM: Final = f"the {SERVICE_GROUP} service group is missing or invalid"
@@ -162,7 +163,7 @@ GENERATED_NAMES: Final[frozenset[str]] = frozenset(
 ROTATABLE_NAMES: Final[frozenset[str]] = frozenset(
     secret.name
     for secret in SECRET_REGISTRY
-    if secret.rotation in {"rewrite", "remint", "seeded"}
+    if secret.rotation in ROTATABLE_CLASSES
 )
 
 # exempt: one local openssl operation must finish before apply proceeds.
@@ -173,6 +174,17 @@ _GRAFANA_RECREATE: Final = (
     "sudo docker compose -f /etc/gideon/rendered/compose.yaml "
     "up -d --no-deps --force-recreate grafana"
 )
+
+
+def rotatable_names_by_class() -> tuple[tuple[RotationClass, tuple[str, ...]], ...]:
+    """Return nonempty rotatable classes with their names in registry order."""
+
+    groups = []
+    for rotation in ROTATABLE_CLASSES:
+        names = tuple(secret.name for secret in SECRET_REGISTRY if secret.rotation == rotation)
+        if names:
+            groups.append((rotation, names))
+    return tuple(groups)
 
 
 def _apply_command() -> str:

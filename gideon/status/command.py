@@ -18,9 +18,6 @@ from gideon.status import attention, developer, fired, glance
 _SITE_PATH: Final[Path] = Path("/etc/gideon/site.yaml")
 _RENDERED_DIR: Final[Path] = Path("/etc/gideon/rendered")
 _STAGING: Final[str] = backupset.STAGING
-_REGISTRY_FIX: Final[str] = (
-    "Restore config/triggers.yaml from the release checkout, then retry."
-)
 _HEADERS: Final[tuple[str, str, str, str]] = (
     "needs attention",
     "waiting on you",
@@ -55,8 +52,7 @@ def _status_context(
     )
     loaded = triggers.load_trigger_registry(registry_path, host=host)
     if loaded.errors or loaded.registry is None:
-        fix = loaded.errors[0].fix if loaded.errors else _REGISTRY_FIX
-        return f"could not check — {_REGISTRY_PROBLEM} Fix: {fix}"
+        return f"could not check — {_REGISTRY_PROBLEM} Fix: {triggers.REGISTRY_FIX}"
 
     def query(sql: str) -> tuple[str, ...] | Problem:
         return improvement_sections.read_rows(host, rendered_dir, sql)

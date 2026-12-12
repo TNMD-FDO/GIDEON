@@ -36,7 +36,7 @@ from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.render.owui import BREAK_GLASS, EVAL_IDENTITY
 from gideon.host.render.services import slow_start_services
 from gideon.host.report import StageResult, print_stage, refusal
-from gideon.host.secrets import registry_entry, secret_path
+from gideon.host.secrets import ROTATABLE_CLASSES, registry_entry, secret_path
 from gideon.host.stores import ROLE_SPECS
 from gideon.host.sysio import Host, PathLike, RealHost
 
@@ -50,7 +50,6 @@ _ONLY_HOME_RULE: Final = (
     "this command rotates only a secret whose file is its only home, or Grafana's "
     "seeded administrator, whose stored value it resets through Grafana's own CLI"
 )
-_ROTATABLE_CLASSES: Final[frozenset[str]] = frozenset({"rewrite", "remint", "seeded"})
 _GRAFANA_SERVICE: Final = "grafana"
 _RESET_ARGV: Final = (
     "grafana", "cli", "admin", "reset-admin-password", "--password-from-stdin"
@@ -146,7 +145,7 @@ def _pre_run_refusal(name: str) -> int | None:
             f"registry name refuses naming its path (generated: {generated}; supplied: "
             f"{supplied_names}).",
         )
-    if entry.rotation in _ROTATABLE_CLASSES:
+    if entry.rotation in ROTATABLE_CLASSES:
         return None
     if entry.rotation == "role":
         role = _ROLE_NAMES[name]

@@ -23,6 +23,7 @@ from test_improvement_feedback import (
     _rated_item,
     _response,
 )
+from test_improvement_shape import KEPT_SITE_TEXT, shape_reply_line
 from test_improvement_upstream import watch_state_row
 
 from gideon import cli
@@ -55,6 +56,7 @@ from gideon.improvement.sections import (
     SectionReport,
     demand,
     guardrail,
+    shape,
     upstream,
 )
 from gideon.improvement.sections import triggers as triggers_section
@@ -519,10 +521,32 @@ class ReportCase(unittest.TestCase):
             report.refusal(
                 "proposals",
                 "trigger registry could not be loaded",
-                loaded.errors[0].fix,
+                triggers.REGISTRY_FIX,
             ),
         )
         self.assertEqual(len(lines), len(loaded.errors) + 1)
+
+    def test_missing_registry_refuses_with_the_loaders_restore_fix(self) -> None:
+        host = self._host()
+        del host.files[_key(REGISTRY_PATH)]
+        code, stdout, stderr = self._cli(host, ["proposals"])
+
+        self.assertEqual((code, stdout), (1, ""))
+        lines = stderr.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("trigger registry is missing", lines[0])
+        self.assertTrue(lines[0].endswith(f"Fix: {triggers.REGISTRY_FIX}"))
+        self.assertEqual(
+            lines[1],
+            report.refusal(
+                "proposals", "trigger registry could not be loaded", triggers.REGISTRY_FIX
+            ),
+        )
+
+    def test_the_module_holds_no_registry_fix_of_its_own(self) -> None:
+        source = Path(proposals.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("config/triggers.yaml from", source)
+        self.assertNotIn("_REGISTRY_FIX", source)
 
     def test_order_gate_refusal_row_and_walk_continuation(self) -> None:
         host = self._host(build_box=True, run_rc=7)
@@ -708,6 +732,7 @@ triggers:
             IMPROVEMENT / "packet.py",
             IMPROVEMENT / "sections/feedback.py",
             IMPROVEMENT / "sections/guardrail.py",
+            IMPROVEMENT / "sections/shape.py",
             IMPROVEMENT / "sections/demand.py",
             IMPROVEMENT / "sections/challenger.py",
             IMPROVEMENT / "omissionruns.py",
@@ -727,7 +752,7 @@ triggers:
                     self.assertIn(name.split(".", 1)[0], allowed, path)
 
     def test_report_section_order_and_only_fired_rows_count(self) -> None:
-        names = ("triggers", "feedback", "guardrail", "upstream", "demand", "challenger")
+        names = ("triggers", "feedback", "guardrail", "shape", "upstream", "demand", "challenger")
         self.assertEqual(
             tuple(section.name for section in proposals.SECTIONS),
             names,
@@ -737,6 +762,8 @@ triggers:
         self.assertIn("counted", ROW_STATES)
         self.assertFalse(hasattr(proposals, "ROW_STATES"))
         fixed_now = 2_000_000_000.0
+        shape_sql = shape.statement({"fictional-message"})
+        shape_line = shape_reply_line("fictional-message", "fictional-chat")
         demand_sql = demand.statement(fixed_now)
         demand_line = json.dumps({
             "route": "existence",
@@ -744,7 +771,9 @@ triggers:
             "out_of_corpus_objects": [{"type": "court", "resolved": "fictional-missing-court"}],
             "turns": 2,
         })
-        host = self._host(build_box=True, run_stdout_by_sql={demand_sql: demand_line})
+        host = self._host(
+            build_box=True, run_stdout_by_sql={shape_sql: shape_line, demand_sql: demand_line},
+        )
         host.files[str(ROOT / "config/site.example.yaml")] = (ROOT / "config/site.example.yaml").read_text()
         host.files[str(secrets.secret_path("gideon_admin_api_key"))] = "fictional-admin-key"
         page = {"items": [{
@@ -777,9 +806,10 @@ triggers:
             tuple(line.split()[1] for line in rendered.splitlines() if line.startswith("section ")),
             names,
         )
+        self.assertIn("route/lookup: counted — up 1, down 0, down share 0%", rendered)
         self.assertIn("section upstream (office): 0 sources observed", rendered)
         self.assertIn("section demand (office): 2 turns", rendered)
-        self.assertIn("court/fictional-missing-court/existence: counted — 2 objects in 2 turns", rendered)
+        self.assertIn("court/fictional-missing-court/existence: counted — 2 turns", rendered)
         self.assertIn("section challenger (product): none set", rendered)
         self.assertIn("  newest: skipped — none set", rendered)
         self.assertIn(f"{LEGAL_PIPE_ID}: rated", rendered)
@@ -791,20 +821,20 @@ triggers:
         ))
         fired = sum(": fired —" in line for line in trigger_lines)
         self.assertTrue(rendered.rstrip().endswith(
-            f"proposals: {fired} fired, {len(proposals.SECTIONS)} sections, 0 skipped"
+            f"proposals: {fired} fired, 7 sections, 0 skipped"
         ))
         self.assertEqual(calls, [("GET", f"{FEEDBACK_LIST_ROUTE}?page=1")])
-        self.assertEqual(
-            sum((sql or "") == upstream.STATEMENT for _argv, sql in host.calls), 1
-        )
-        self.assertEqual(sum(sql == demand_sql for _argv, sql in host.calls), 1)
+        report_reads = (shape_sql, upstream.STATEMENT, demand_sql)
+        self.assertEqual(tuple(sql for _argv, sql in host.calls if sql in report_reads), report_reads)
         self.assertFalse(host.write_attempted)
 
-    def test_guardrail_follows_feedback_and_shares_one_read_from_either_source(self) -> None:
+    def test_feedback_guardrail_and_shape_share_one_read_from_either_source(self) -> None:
         fixed_now = 4_000_000_000.0
         stamp = int(fixed_now) - 10
         trip_sql = guardrail.statement(fixed_now)
         kept_sql = keptfeedback.statement(fixed_now)
+        shape_sql = shape.statement({"fictional-message"})
+        shape_line = shape_reply_line("fictional-message", "fictional-chat")
         trip_lines = "fictional-family|fictional-pattern|fictional-chat|2\n"
         kept_lines = (
             f"down|fictional-chat|fictional-message|{LEGAL_PIPE_ID}|{stamp}|\n"
@@ -816,9 +846,11 @@ triggers:
         ]
         for kept, words in ((False, "frontend rows"), (True, "kept turns")):
             with self.subTest(source=words):
-                host = self._host(run_stdout_by_sql={trip_sql: trip_lines, kept_sql: kept_lines})
+                host = self._host(run_stdout_by_sql={
+                    trip_sql: trip_lines, kept_sql: kept_lines, shape_sql: shape_line, "FROM public.turn_log": "",
+                })
                 if kept:
-                    host.files[str(SITE_PATH)] = f"{SITE_TEXT.rstrip()}\nretention:\n  kept_turns: 1y\n  chats: 7d\n"
+                    host.files[str(SITE_PATH)] = KEPT_SITE_TEXT
                 else:
                     host.files[str(SITE_PATH)] = SITE_TEXT
                     host.files[str(secrets.secret_path(owuifeedback.ADMIN_KEY_SECRET))] = "fictional-admin-key"
@@ -840,16 +872,21 @@ triggers:
                 rendered = output.getvalue()
                 self.assertEqual(code, 0)
                 self.assertLess(rendered.index("section feedback"), rendered.index("section guardrail"))
+                self.assertLess(rendered.index("section guardrail"), rendered.index("section shape"))
                 self.assertIn(f"1 ratings in the last {FEEDBACK_WINDOW_DAYS} days from {words}, 1 read", rendered)
-                self.assertIn(f"{LEGAL_PIPE_ID}: rated", rendered)
+                self.assertIn(f"{LEGAL_PIPE_ID}: rated — up 0, down 1 [none 1; refused 0, unjoined 1]", rendered)
                 self.assertIn("fictional-pattern: rated — 2 trips, 1 rated down", rendered)
                 self.assertIn("fictional-chat: rated — message fictional-message", rendered)
                 self.assertIn(f"down ratings from {words} over the last {FEEDBACK_WINDOW_DAYS} days", rendered)
+                self.assertIn(
+                    f"section shape (office): 1 ratings in the last {FEEDBACK_WINDOW_DAYS} days from {words}, "
+                    "1 joined to one turn (up 0, down 1)", rendered,
+                )
                 self.assertNotIn(GENERAL_MODEL_ID, rendered)
                 self.assertNotIn("fictional-general-message", rendered)
                 self.assertIn("section challenger (product): skipped — ", rendered)
-                self.assertTrue(rendered.rstrip().endswith("proposals: 0 fired, 6 sections, 2 skipped"))
-                expected_sql = [trip_sql, upstream.STATEMENT, demand.statement(fixed_now)]
+                self.assertTrue(rendered.rstrip().endswith("proposals: 0 fired, 7 sections, 2 skipped"))
+                expected_sql = [trip_sql, shape_sql, upstream.STATEMENT, demand.statement(fixed_now)]
                 if kept:
                     expected_sql.insert(0, kept_sql)
                     factory.assert_not_called()
@@ -857,7 +894,12 @@ triggers:
                 else:
                     factory.assert_called_once_with(api_key="fictional-admin-key")
                     self.assertEqual(client.calls, [("GET", page_path(1))])
-                self.assertEqual([sql for _, sql in host.calls], expected_sql)
+                join_index = int(kept)
+                sql_calls = [sql for _, sql in host.calls]
+                join_sql = sql_calls.pop(join_index)
+                assert join_sql is not None
+                self.assertIn("FROM public.turn_log", join_sql)
+                self.assertEqual(sql_calls, expected_sql)
 
     def test_refused_feedback_read_is_one_refuse_and_exits_one_without_writes(self) -> None:
         host = self._host(build_box=True)
@@ -881,6 +923,8 @@ triggers:
         self.assertIn("section feedback (office): refused", rendered)
         self.assertIn("feedback: refuse — Open WebUI answered", rendered)
         self.assertEqual(rendered.count("feedback: refuse —"), 1)
+        self.assertIn("section shape (office): refused", rendered)
+        self.assertNotIn(shape.SHAPE_STATEMENT, "\n".join(sql for _, sql in host.calls if sql))
         self.assertIn("Fix: Check Open WebUI availability", rendered)
         self.assertNotIn("FICTIONAL_BODY_SENTINEL", rendered)
         trigger_lines = rendered.split("section feedback", 1)[0].splitlines()
@@ -1053,6 +1097,46 @@ class RecordCase(unittest.TestCase):
         self.assertIn("fictional-office: refuse", stdout)
         self.assertEqual(self._detail(self._write_input(host))["refused"], 1)
         self.assertEqual(stdout.splitlines()[-1], proposals.RECORDED_LINE.format(fired=0))
+
+    def test_registered_sections_record_counts_and_keep_shape_rows_out_of_the_audit(self) -> None:
+        fixed_now = 4_000_000_000.0
+        kept_sql = keptfeedback.statement(fixed_now)
+        shape_sql = shape.statement({"fictional-message"})
+        shape_line = shape_reply_line("fictional-message", "fictional-chat")
+        kept_line = f"down|fictional-chat|fictional-message|{LEGAL_PIPE_ID}|{int(fixed_now) - 10}|"
+        for shape_rc, expected_refused in ((0, 0), (7, 1)):
+            with self.subTest(shape_rc=shape_rc):
+                host = RecordingHost(
+                    build_box=False,
+                    returncodes=(0, 0, 0, 0, shape_rc, 0, 0, 0),
+                    run_stdout_by_sql={kept_sql: kept_line, shape_sql: shape_line, "FROM public.turn_log": ""},
+                )
+                host.files["/etc/gideon/site.yaml"] = KEPT_SITE_TEXT
+                with patch.object(proposals.time, "time", return_value=fixed_now):
+                    code, stdout, stderr = self._cli(host, proposals.SECTIONS)
+
+                self.assertEqual((code, stderr), (expected_refused, ""))
+                if shape_rc:
+                    self.assertIn(f"shape: refuse — metrics reader failed with exit code {shape_rc} Fix:", stdout)
+                else:
+                    self.assertIn("route/lookup: counted — up 0, down 1, down share 100%", stdout)
+                self.assertEqual(stdout.splitlines()[-2:], [
+                    "proposals: 0 fired, 7 sections, 2 skipped",
+                    proposals.RECORDED_LINE.format(fired=0),
+                ])
+                audit_sql = self._write_input(host)
+                sql_calls = [sql for _, sql in host.calls]
+                join_sql = sql_calls.pop(2)
+                assert join_sql is not None
+                self.assertIn("FROM public.turn_log", join_sql)
+                self.assertEqual(sql_calls, [
+                    "SELECT 1;\n", kept_sql, guardrail.statement(fixed_now), shape_sql,
+                    upstream.STATEMENT, demand.statement(fixed_now), audit_sql,
+                ])
+                self.assertEqual(self._detail(audit_sql), {
+                    "fired": 0, "sections": 7, "skipped": 2, "refused": expected_refused,
+                    "git_dirty": None, "triggers": [],
+                })
 
     def test_unfired_section_succeeds_and_failed_write_refuses(self) -> None:
         for write_code, expected_code in ((0, 0), (9, 1)):
