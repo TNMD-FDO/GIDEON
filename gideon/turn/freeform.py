@@ -31,7 +31,7 @@ from gideon.turn.plan import case_name_occurrences
 from gideon.turn.quotes import QuotationEntry
 
 # exempt: a version; the acceptances it versions are E54's.
-FREEFORM_RULE: Final = 1
+FREEFORM_RULE: Final = 2
 # exempt: bounds one in-frame read.
 READ_CHAR_LIMIT: Final = 8192
 
@@ -385,6 +385,16 @@ def _passages_hold(candidate: _Candidate, passages: Sequence[PassageEvidence]) -
     return False
 
 
+def _inside_passed_quotation(span: _Span, quote: QuotationEntry, offset: int) -> bool:
+    start, end = span[0] - offset, span[1] - offset
+    # An alteration is the model's own text, so a bare marker there is held as in prose: the
+    # renderer cuts it and would join the words around it into a string no check read.
+    return (
+        quote.verdict == "passed" and quote.start <= start and end <= quote.end
+        and not any(start < right and left < end for left, right in quote.alteration_spans)
+    )
+
+
 def _place_findings(
     candidates: Iterable[_Candidate], offsets: list[int], sentence_ends: list[int],
     quotations: Sequence[Sequence[QuotationEntry]], evidence: CitationEvidence, passages: Sequence[Sequence[PassageEvidence]],
@@ -412,7 +422,7 @@ def _place_findings(
         for index, local_start, local_end in fragments:
             floor = sentence_ends[index - 1] if index else 0
             in_quote = any(
-                quote.verdict == "passed" and floor + quote.start <= start and end <= floor + quote.end
+                _inside_passed_quotation((start, end), quote, floor)
                 for quote in quotations[index]
             )
             findings[index].append(Finding(
@@ -430,11 +440,13 @@ def _place_findings(
     )
 
 
-def _name_spans(text: str, folded: str, names: Iterable[str], passed_quotes: Sequence[_Span]) -> set[_Span]:
+def _name_spans(
+    text: str, folded: str, names: Iterable[str], placed_quotes: Sequence[tuple[int, QuotationEntry]],
+) -> set[_Span]:
     return {
-        (start, end) for name in names if name in folded
-        for start, end in case_name_occurrences(text, name)
-        if not any(left <= start and end <= right for left, right in passed_quotes)
+        span for name in names if name in folded
+        for span in case_name_occurrences(text, name)
+        if not any(_inside_passed_quotation(span, quote, offset) for offset, quote in placed_quotes)
     }
 
 
@@ -455,16 +467,16 @@ def _read_nested(
     )
     folded = _fold(text)
     floors: list[int] = []
-    passed: list[_Span] = []
+    placed_quotes: list[tuple[int, QuotationEntry]] = []
     floor = 0
     for pieces, entries in zip(sentences, quotations, strict=True):
         floors.append(floor)
-        passed.extend((floor + entry.start, floor + entry.end) for entry in entries if entry.verdict == "passed")
+        placed_quotes.extend((floor, entry) for entry in entries)
         floor += sum(len(piece.text) for piece in pieces)
     ends = [*floors[1:], floor]
-    found = _name_spans(text, folded, captions, passed)
+    found = _name_spans(text, folded, captions, placed_quotes)
     lone = [
-        start for start, end in _name_spans(text, folded, names, passed)
+        start for start, end in _name_spans(text, folded, names, placed_quotes)
         if not any(start < right and left < end for left, right in found)
     ]
     results = []

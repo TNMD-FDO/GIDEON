@@ -546,7 +546,7 @@ def owui_environment(
         # One Chat Completions connection, discovered from the service's model
         # list. Leaving out OPENAI_API_CONFIGS keeps the request shape Chat
         # Completions and uses live model discovery. General is the task model,
-        # with follow-ups and autocomplete off. The key rides the env file.
+        # with tags, follow-ups, and autocomplete off. The key rides the env file.
         environment.update(
             {
                 "ENABLE_OPENAI_API": "true",
@@ -557,7 +557,16 @@ def owui_environment(
                 "ENABLE_FORWARD_USER_INFO_HEADERS": "true",
                 "TASK_MODEL_EXTERNAL": GENERAL_MODEL_ID,
                 "ENABLE_TITLE_GENERATION": "true",
-                "ENABLE_TAGS_GENERATION": "true",
+                # One route serves a first thumb click's tags call and a chat's
+                # auto-tags after a turn, and with this off it answers disabled
+                # before any model call, so the one switch ends both; generated
+                # tags held the engine and no GIDEON reader uses them. The page
+                # reads the disabled reply as an empty list, so the rating's tag
+                # write still follows the click, with no engine call. Titles,
+                # search queries, and hand-added tags are unaffected. Upstream
+                # default true (exempt: policy toggles). Re-read the frontend
+                # contract's rows 7 and 9 at a pin bump.
+                "ENABLE_TAGS_GENERATION": "false",
                 "ENABLE_SEARCH_QUERY_GENERATION": "true",
                 # The files handler asks the task model for retrieval queries
                 # unless every files item is marked full-context; the search

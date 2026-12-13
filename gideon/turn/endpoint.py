@@ -38,6 +38,7 @@ from gideon.turn import (
     finalset,
     lexical,
     measures,
+    messagebound,
     notice,
     objectleg,
     objects,
@@ -69,6 +70,7 @@ from gideon.turn.citation import CitationHit, RiskSignal, render_risk
 from gideon.turn.config import RetrievalConfig
 from gideon.turn.embedder import (
     EmbeddingSpace,
+    WindowExceeded,
     check_space,
     embed_query,
     listing_repository,
@@ -712,6 +714,9 @@ class TurnEndpoint:
                     lexical_user=settings.opensearch_user, lexical_password_file=settings.opensearch_password_file,
                     clock=self._clock,
                 )
+        except WindowExceeded:
+            bound_words = messagebound.message_bound(settings.embed_repository, config["rerank.stage2"] == "on")
+            raise TurnFailure(State.MESSAGE_OUTSIDE_WINDOW, bound_words=bound_words) from None
         except TurnFailure as failure:
             raise servable.for_pin(failure, generation) from None
         finally:
@@ -775,6 +780,9 @@ class TurnEndpoint:
                 call_started = self._clock()
                 try:
                     scores = await rerank.score(reranker, settings.rerank_key_file, message, documents)
+                except WindowExceeded:
+                    bound_words = messagebound.message_bound(settings.embed_repository, stage_scored)
+                    raise TurnFailure(State.PAIR_OUTSIDE_WINDOW, "rerank", bound_words=bound_words) from None
                 finally:
                     rerank_seconds = self._clock() - call_started
                     turn_log.timings_ms["rerank"] = rerank_seconds * 1000
@@ -1205,7 +1213,7 @@ class TurnEndpoint:
                         "total": (finished - started) * 1000,
                     }
                     parts = notice.closing_parts(
-                        searched_corpus, lockfiles, checked_text=step.has_checked_text,
+                        searched_corpus, lockfiles, checked_text=step.has_checked_text, cited_text=step.has_cited_text,
                         support_level=support_level, refusal=step.refusal,
                         closing_sentence="scope" if route == "existence" else "every_instance" if every_instance else None,
                         truncated=step.end == "truncated", removal_reasons=step.removal_reasons, overflow=overflow,

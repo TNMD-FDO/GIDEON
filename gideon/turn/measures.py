@@ -1,7 +1,8 @@
-"""Collect research turn measures and write their Prometheus exposition.
+"""Collect research turn and API event-loop measures for Prometheus.
 
-Observations and scrapes run synchronously on the single uvicorn process's
-event loop, so the collector needs no lock. Each process has its own counts.
+Turn observers, the lag probe, and scrapes access the collector synchronously
+on the single uvicorn process's event loop, so the collector needs no lock.
+Each process has its own counts.
 """
 
 from bisect import bisect_left
@@ -38,6 +39,7 @@ FIRST_PARAGRAPH_METRIC: Final = "gideon_turn_first_paragraph_seconds"
 COMPLETE_METRIC: Final = "gideon_turn_complete_seconds"
 TURNS_METRIC: Final = "gideon_turn_turns_total"
 AUDIT_ROWS_UNCONFIRMED_METRIC: Final = "gideon_turn_audit_rows_unconfirmed_total"
+LOOP_LAG_METRIC: Final = "gideon_api_loop_lag_seconds"
 
 RETRIEVAL_HELP: Final = "M1 Retrieval latency for stores and fusion in seconds."
 THROUGH_RERANK_HELP: Final = "M2 Retrieval service latency through rerank in seconds."
@@ -48,12 +50,15 @@ FIRST_PARAGRAPH_HELP: Final = "M4 Time to the first paragraph in seconds."
 COMPLETE_HELP: Final = "M5 Time to the end of a generated answer in seconds."
 TURNS_HELP: Final = "Turns observed by source, outcome, and failure state."
 AUDIT_ROWS_UNCONFIRMED_HELP: Final = "Audit rows not confirmed kept, by kind and outcome."
+LOOP_LAG_HELP: Final = "Delay past the API event loop's scheduled wake-up in seconds."
 
 # M1 and M2 include their bounds. Other edges are exempt: histogram resolution.
 RETRIEVAL_BUCKETS: Final = (0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0, 10.0)
 THROUGH_RERANK_BUCKETS: Final = (0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 20.0, 30.0)
 # The M4 target of 120 s and the M5 target of 240 s are bounds. Other edges are exempt: histogram resolution.
 ANSWER_BUCKETS: Final = (1.0, 2.5, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 600.0)
+# Includes the read deadlines. Other edges are exempt: histogram resolution.
+LOOP_LAG_BUCKETS: Final = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0)
 
 _HISTOGRAMS: Final[dict[str, tuple[str, tuple[float, ...]]]] = {
     RETRIEVAL_METRIC: (RETRIEVAL_HELP, RETRIEVAL_BUCKETS),
@@ -74,9 +79,13 @@ class _Histogram:
     buckets: list[int]
     total: float = 0.0
 
+    def observe(self, edges: tuple[float, ...], seconds: float) -> None:
+        self.buckets[bisect_left(edges, seconds)] += 1
+        self.total += seconds
+
 
 class TurnMeasures:
-    """Keep the service's counts and sums for the fixed set of turn series."""
+    """Keep the service's counts and sums for turns and event-loop lag."""
 
     def __init__(self) -> None:
         self._histograms = {
@@ -92,13 +101,14 @@ class TurnMeasures:
             for state in (failed_states if outcome == "failed" else ("",))
         }
         self._audit_rows_unconfirmed = dict.fromkeys(AUDIT_UNCONFIRMED_PAIRS, 0)
+        self._loop_lag = _Histogram([0] * (len(LOOP_LAG_BUCKETS) + 1))
 
 
-def _seconds(milliseconds: object) -> float | None:
-    if isinstance(milliseconds, bool) or not isinstance(milliseconds, (int, float)) or milliseconds < 0:
+def _nonnegative_seconds(value: object, divisor: int) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
         return None
     try:
-        seconds = milliseconds / 1000
+        seconds = value / divisor
     except OverflowError:
         return None
     return seconds if isfinite(seconds) else None
@@ -134,12 +144,18 @@ def observe_turn(
         (FIRST_PARAGRAPH_METRIC, timings_ms.get("first_text")),
         (COMPLETE_METRIC, complete_ms),
     ):
-        seconds = _seconds(milliseconds)
+        seconds = _nonnegative_seconds(milliseconds, 1000)
         if seconds is not None:
-            histogram = measures._histograms[metric, source]
             _, edges = _HISTOGRAMS[metric]
-            histogram.buckets[bisect_left(edges, seconds)] += 1
-            histogram.total += seconds
+            measures._histograms[metric, source].observe(edges, seconds)
+
+
+def observe_loop_lag(measures: TurnMeasures, seconds: object) -> None:
+    """Record a finite, non-negative delay in seconds."""
+
+    lag = _nonnegative_seconds(seconds, 1)
+    if lag is not None:
+        measures._loop_lag.observe(LOOP_LAG_BUCKETS, lag)
 
 
 def count_unconfirmed_audit_row(measures: TurnMeasures | None, kind: object, outcome: object) -> None:
@@ -152,18 +168,24 @@ def count_unconfirmed_audit_row(measures: TurnMeasures | None, kind: object, out
         measures._audit_rows_unconfirmed[pair] += 1
 
 
+def _format_histogram_samples(
+    lines: list[str], metric: str, edges: tuple[float, ...], histogram: _Histogram, labels: str = "",
+) -> None:
+    bucket_labels = f"{labels}," if labels else ""
+    series_labels = f"{{{labels}}}" if labels else ""
+    for edge, count in zip((*edges, "+Inf"), accumulate(histogram.buckets), strict=True):
+        lines.append(f'{metric}_bucket{{{bucket_labels}le="{edge}"}} {count}')
+    lines.extend((
+        f"{metric}_sum{series_labels} {histogram.total!r}",
+        f"{metric}_count{series_labels} {sum(histogram.buckets)}",
+    ))
+
+
 def _format_histogram(lines: list[str], measures: TurnMeasures, metric: str) -> None:
     help_text, edges = _HISTOGRAMS[metric]
     lines.extend((f"# HELP {metric} {help_text}", f"# TYPE {metric} histogram"))
     for source in SOURCE_VOCABULARY:
-        histogram = measures._histograms[metric, source]
-        labels = f'source="{source}"'
-        for edge, count in zip((*edges, "+Inf"), accumulate(histogram.buckets), strict=True):
-            lines.append(f'{metric}_bucket{{{labels},le="{edge}"}} {count}')
-        lines.extend((
-            f"{metric}_sum{{{labels}}} {histogram.total!r}",
-            f"{metric}_count{{{labels}}} {sum(histogram.buckets)}",
-        ))
+        _format_histogram_samples(lines, metric, edges, measures._histograms[metric, source], f'source="{source}"')
 
 
 def format_metrics(measures: TurnMeasures, gate: _GateMetrics) -> str:
@@ -189,4 +211,6 @@ def format_metrics(measures: TurnMeasures, gate: _GateMetrics) -> str:
     ))
     for (kind, outcome), count in measures._audit_rows_unconfirmed.items():
         lines.append(f'{AUDIT_ROWS_UNCONFIRMED_METRIC}{{kind="{kind}",outcome="{outcome}"}} {count}')
+    lines.extend((f"# HELP {LOOP_LAG_METRIC} {LOOP_LAG_HELP}", f"# TYPE {LOOP_LAG_METRIC} histogram"))
+    _format_histogram_samples(lines, LOOP_LAG_METRIC, LOOP_LAG_BUCKETS, measures._loop_lag)
     return "\n".join(lines) + "\n"

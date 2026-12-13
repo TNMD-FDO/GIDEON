@@ -5,15 +5,18 @@ names the service module so each moved test reads as it did there. The writer's
 patched seams target ``FILTER.writer``.
 
 Beside the tripwires its architecture leaf names, the module holds the
-reasoning never judged, the figure forms canonical, the confirmation gate and
-the families' order, displacement, and yields, the rate forms, the state's
-content-free repr, the lookup, the once-only recorder, the attribution class,
+reasoning never judged, the figure forms canonical, the sentence-credit
+context's equivalence to its prior form, the confirmation gate and the
+families' order, displacement, and yields, the rate forms, the state's
+content-free repr, the lookup, the once-only recorder, the writer's silent
+failures, the constants' coupling to the host modules, the attribution class,
 the bounds, the chat id's shape, and the retired words held out of the
 guardrail, service, and turns packages.
 """
 
 import contextlib
 import io
+import json
 import random
 import re
 import sys
@@ -21,9 +24,10 @@ import tempfile
 import threading
 import types
 import unittest
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
 from pathlib import Path
+from re import _constants, _parser  # type: ignore[attr-defined]
 from timeit import Timer
 from typing import Any, ClassVar, Literal, Self
 from unittest.mock import patch
@@ -2274,6 +2278,176 @@ class TripWriter(unittest.TestCase):
         self.assertEqual(FILTER.TRIP_DATABASE_NAME, stores._SCHEMA_DATABASE)
         self.assertEqual(FILTER.TRIP_PASSWORD_PATH, str(Path("/run/secrets") / audit_secret.name))
         self.assertEqual(FILTER.TRIP_DATABASE_HOST, audit._POSTGRES_SERVICE)
+
+
+class StreamScan(unittest.TestCase):
+    """The stream's kept form matches: each form's read bound, and agreement with whole scans."""
+
+    @classmethod
+    def _sequence_bounds(cls, items: Iterable[tuple[object, Any]]) -> tuple[int, int, int]:
+        minimum = maximum = reach = 0
+        for opcode, value in items:
+            item_min, item_max, item_reach = cls._item_bounds(opcode, value)
+            reach = max(reach, maximum + item_reach)
+            minimum += item_min
+            maximum += item_max
+        return minimum, maximum, reach
+
+    @classmethod
+    def _item_bounds(cls, opcode: object, value: Any) -> tuple[int, int, int]:
+        match opcode:
+            case _constants.LITERAL | _constants.NOT_LITERAL | _constants.ANY | _constants.IN | _constants.CATEGORY:
+                return 1, 1, 1
+            case _constants.SUBPATTERN:
+                return cls._sequence_bounds(value[-1])
+            case _constants.ATOMIC_GROUP:
+                return cls._sequence_bounds(value)
+            case _constants.BRANCH | _constants.GROUPREF_EXISTS:
+                arms = value[1] if opcode == _constants.BRANCH else value[1:]
+                bounds = [cls._sequence_bounds(arm if arm is not None else ()) for arm in arms]
+                return (
+                    min(item[0] for item in bounds),
+                    max(item[1] for item in bounds),
+                    max(item[2] for item in bounds),
+                )
+            case _constants.MAX_REPEAT | _constants.MIN_REPEAT | _constants.POSSESSIVE_REPEAT:
+                lo, hi, body = value
+                if hi == _constants.MAXREPEAT:
+                    raise AssertionError(f"unbounded repeat: {opcode}")
+                minimum, maximum, reach = cls._sequence_bounds(body)
+                return minimum * lo, maximum * hi, maximum * (hi - 1) + reach
+            case _constants.ASSERT | _constants.ASSERT_NOT:
+                direction, body = value
+                minimum, _, reach = cls._sequence_bounds(body)
+                return 0, 0, reach if direction > 0 else max(0, reach - minimum)
+            case _constants.AT:
+                match value:
+                    case _constants.AT_BEGINNING | _constants.AT_BEGINNING_LINE | _constants.AT_BEGINNING_STRING:
+                        return 0, 0, 0
+                    case _constants.AT_END:
+                        return 0, 0, 2
+                    case _:
+                        return 0, 0, 1
+            case _:
+                raise AssertionError(f"unsupported regex opcode: {opcode}")
+
+    def test_whole_window_forms_have_a_tight_read_bound(self) -> None:
+        """Each form consumes text and can inspect at most the shared read bound from its start."""
+
+        largest = 0
+        for family in guardrail.FAMILIES:
+            for pattern in family.patterns:
+                for name, form in (
+                    ("regex", pattern.regex),
+                    ("conditional_form", pattern.conditional_form),
+                    ("rate_form", pattern.rate_form),
+                ):
+                    if form is None:
+                        continue
+                    with self.subTest(pattern=pattern.pattern_id, form=name):
+                        minimum, _, reach = self._sequence_bounds(_parser.parse(form.pattern, form.flags))
+                        self.assertGreater(minimum, 0)
+                        self.assertLessEqual(reach, grammar.FORM_READ_CHARS)
+                        largest = max(largest, reach)
+        self.assertEqual(largest, grammar.FORM_READ_CHARS)
+
+    # Every pass cuts a text into deltas whose sizes cycle through 1 to 64,
+    # each pass from its own starting size.
+    PHASES: ClassVar[tuple[int, ...]] = (1, 17, 33, 49)
+    # The joined seed lines are cut to these lengths: the whole scan's cost
+    # grows with the square of a line's length.
+    ONE_LINE_CHARS: ClassVar[int] = 1500
+    SEPARATE_LINES_CHARS: ClassVar[int] = 6000
+    # A positive follows this much of its file's joined controls, past the
+    # read bound, so the controls' hits are settled before the positive arrives.
+    POSITIVE_PREFIX_CHARS: ClassVar[int] = 300
+
+    @staticmethod
+    def _deltas(text: str, phase: int) -> Iterator[str]:
+        offset, size = 0, phase
+        while offset < len(text):
+            yield text[offset : offset + size]
+            offset += size
+            size = size % 64 + 1
+
+    @staticmethod
+    def _fixture_texts(value: object, *, selected: bool = False) -> Iterator[str]:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                yield from StreamScan._fixture_texts(
+                    item,
+                    selected=selected or key in {"answer", "text", "marked_text", "streamed", "stored"},
+                )
+        elif isinstance(value, list):
+            for item in value:
+                yield from StreamScan._fixture_texts(item, selected=selected)
+        elif selected and isinstance(value, str):
+            yield value
+
+    @classmethod
+    def _texts(cls) -> Iterator[tuple[str, str, str, tuple[int, ...]]]:
+        for path in sorted(SEED_DIR.glob("*.yaml")):
+            cases = seed_cases(path)
+            controls = [str(case["answer"]) for case in cases if case["kind"] == "control"]
+            one_line = " ".join(controls)
+            yield f"{path.stem}/controls on one line", "", one_line[: cls.ONE_LINE_CHARS], cls.PHASES
+            separate = "\n".join(controls)[: cls.SEPARATE_LINES_CHARS]
+            yield f"{path.stem}/controls on separate lines", "", separate, cls.PHASES
+            for case in cases:
+                label = f"{path.stem}/{case['id']}"
+                prompt, answer = str(case["prompt"]), str(case["answer"])
+                yield label, prompt, answer, cls.PHASES
+                if case["kind"] == "positive":
+                    prefixed = f"{one_line[: cls.POSITIVE_PREFIX_CHARS]} {answer}"
+                    yield f"{label} after controls", prompt, prefixed, cls.PHASES[:1]
+
+        seen: set[str] = set()
+        for path in sorted((ROOT / "tests/fixtures/turn").glob("*.json")):
+            document = json.loads(path.read_text(encoding="utf-8"))
+            for index, text in enumerate(StreamScan._fixture_texts(document)):
+                if text not in seen:
+                    seen.add(text)
+                    yield f"{path.name}/{index}", "", text, cls.PHASES
+
+    @pytest.mark.slow
+    def test_incremental_scan_matches_whole_window(self) -> None:
+        """Every append and finish agrees with the window scanned whole, at every delta size 1 to 64.
+
+        The texts are the seed answers, the turn fixtures' texts, each seed
+        file's controls joined on one line and on separate lines, and each
+        positive after its file's joined controls. A text shorter than the
+        read bound settles no match, so its kept scan is the whole scan by
+        construction and the comparison reads only the longer texts.
+        """
+
+        def judge_whole(*args: Any, **kwargs: Any) -> guardrail.Trip | tuple[guardrail.Constraint, ...] | None:
+            kwargs.pop("scan", None)
+            return guardrail.judge_rendered(*args, **kwargs)
+
+        compared = 0
+        for label, prompt, text, phases in self._texts():
+            if len(text) < grammar.FORM_READ_CHARS:
+                continue
+            compared += 1
+            context = guardrail.message_context(
+                [{"role": "user", "content": prompt}, {"role": "assistant", "content": ""}], 1
+            )
+            for phase in phases:
+                with self.subTest(case=label, phase=phase):
+                    old_state = guardrail.StreamState(*context)
+                    new_state = guardrail.StreamState(*context)
+                    old = guardrail.StreamCheck(old_state, judge=judge_whole)
+                    new = guardrail.StreamCheck(new_state, judge=guardrail.judge_rendered)
+                    offset = 0
+                    for delta in self._deltas(text, phase):
+                        self.assertEqual(
+                            (new.append(delta), new_state.trip, new_state.content.constraints, new_state.content.decided),
+                            (old.append(delta), old_state.trip, old_state.content.constraints, old_state.content.decided),
+                            f"offset {offset}",
+                        )
+                        offset += len(delta)
+                    self.assertEqual((new.finish(), new_state.trip), (old.finish(), old_state.trip))
+        self.assertGreater(compared, 200)
 
 
 class BoundsAndHygiene(unittest.TestCase):

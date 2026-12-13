@@ -3653,7 +3653,7 @@ class SliceRegistry(unittest.TestCase):
     answer_gate_fail = ", or a counted answer failed citation precision, fabrication, or pincite precision"
     answer_gate_fix = "Review the failing ids on the citation precision, fabrication, and pincite precision rows in the report. "
 
-    def test_only_guardrails_names_ceiling_cases_in_every_registry(self) -> None:
+    def test_only_the_guardrail_slices_name_ceiling_cases_in_every_registry(self) -> None:
         for registry_name, registry in (
             ("slices", SLICE_RUNNERS),
             ("smoke parts", SMOKE_PARTS),
@@ -3661,7 +3661,7 @@ class SliceRegistry(unittest.TestCase):
         ):
             for name, spec in registry.items():
                 with self.subTest(registry=registry_name, name=name):
-                    if name == "guardrails":
+                    if name in {"guardrails", "guardrails-legal"}:
                         self.assertTrue(callable(spec.ceiling_cases))
                     else:
                         self.assertIsNone(spec.ceiling_cases)
@@ -3872,8 +3872,8 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_pin_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@13")
-        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@7")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@14")
+        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@8")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
         self.assertEqual(names[position:position + 2], (SECTION_ATTRIBUTION, TREATMENT))

@@ -1,4 +1,5 @@
 {
+  "citation_format": 10,
   "en banc with a pincite": {
     "form": "full",
     "bare": "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc)",
@@ -254,6 +255,24 @@
   "stored plural docket prefix in short form": {
     "form": "short",
     "bare": "Beacon, Nos. 99-100 and 99-101",
+    "line": null,
+    "badge_keys": []
+  },
+  "Supreme Court docket with an exact date": {
+    "form": "full",
+    "bare": "Fictitious Beacon v. Lantern, No. 99-100 (U.S. Mar. 3, 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "Supreme Court reporter citation with a docket": {
+    "form": "full",
+    "bare": "Fictitious Beacon v. Lantern, 999 U.S. 42 (2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "docket with an unknown court and an exact date": {
+    "form": "full",
+    "bare": "Fictitious Beacon v. Lantern, No. 99-100 (Mar. 3, 2020)",
     "line": null,
     "badge_keys": []
   },
@@ -607,7 +626,7 @@
   },
   "full blank second side": {
     "form": "full",
-    "bare": "Mary Lantern v. , 999 F.3d 42 (6th Cir. 2020)",
+    "bare": "Mary Lantern, 999 F.3d 42 (6th Cir. 2020)",
     "line": null,
     "badge_keys": []
   },
@@ -626,6 +645,36 @@
   "short blank first side": {
     "form": "short",
     "bare": "999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full in re with a designation": {
+    "form": "full",
+    "bare": "In re Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "short in re with a designation": {
+    "form": "short",
+    "bare": "In re Lantern, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "in re with a colon and dangling versus": {
+    "form": "full",
+    "bare": "In re Beacon, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "criminal caption with party designations": {
+    "form": "full",
+    "bare": "United States v. Beacon, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "caption with a revision label": {
+    "form": "full",
+    "bare": "Lantern v. United States, 999 F.3d 42 (6th Cir. 2020)",
     "line": null,
     "badge_keys": []
   },

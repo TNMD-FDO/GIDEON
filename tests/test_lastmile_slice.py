@@ -41,7 +41,7 @@ from gideon.evaluation import command, lastmile, lastmile_slice, research_door, 
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, select_cases
 from gideon.evaluation.generation import GenerationAccess
 from gideon.evaluation.results import CaseResult, RunContext, SliceResult
-from gideon.evaluation.slices import SLICE_RUNNERS
+from gideon.evaluation.slices import DEFINITION_KEY, SLICE_RUNNERS
 from gideon.evaluation.turns import managed, run, session
 from gideon.evaluation.turns.access import TurnAccess
 from gideon.host import owui
@@ -177,7 +177,10 @@ class LastMileRunner(unittest.TestCase):
         loaded = _loaded(2, 1, 3)
         loaded = replace(loaded, unsigned_ids=frozenset({loaded.active_ids[-1]}))
         host, frontend, progress, context = self.pair(loaded, ("whole", "parts"))
-        with patch.object(session, "prompt_text", wraps=session.prompt_text) as builder:
+        with (
+            patch.object(session, "prompt_text", wraps=session.prompt_text) as builder,
+            patch.object(lastmile, "read_door", wraps=lastmile.read_door) as reader,
+        ):
             result = lastmile_slice.run_lastmile(loaded, SLICE, context)
         self.assertTrue(result.verdict, result.report)
         self.assertEqual(result.gated_cases, 2)
@@ -189,8 +192,9 @@ class LastMileRunner(unittest.TestCase):
         self.assertEqual([row.metrics["mode"] for row in result.results], ["whole", "parts"])
         self.assertEqual(lastmile_slice.turn_calls(loaded, SLICE), 4 * run.LEGAL_ENGINE_CALLS_PER_TURN)
         self.assertIs(SLICE_RUNNERS[SLICE].engine_calls, SLICE_RUNNERS[SLICE].turn_calls)
-        for row, request, post in zip(result.results, host.requests, frontend.posts, strict=True):
+        for row, request, post, read in zip(result.results, host.requests, frontend.posts, reader.call_args_list, strict=True):
             prompt = session.prompt_text(row.case_id, SENTINEL, cast(str, loaded.cases_by_id[row.case_id]["question"]))
+            self.assertEqual(read.args[1], prompt)
             self.assertEqual(post["model"], LEGAL_PIPE_ID)
             self.assertEqual(post["user_message"]["content"], prompt)
             self.assertEqual(request, {"message": prompt, "message_id": row.provenance_ref, "generation": GENERATION.name})
@@ -427,6 +431,7 @@ class LastMileCommand(unittest.TestCase):
         self.assertEqual(len(frontend.deleted_chats), len(results))
         sql = _write_sql(host)
         self.assertEqual(_binding(sql, "run_verdict"), "fail")
+        self.assertEqual(json.loads(_binding(sql, "overrides"))[SLICE][DEFINITION_KEY], "pipe-last-mile@3")
         for index, row in enumerate(results):
             metrics = _result_metrics(sql, index)
             self.assertEqual(metrics, row.metrics)

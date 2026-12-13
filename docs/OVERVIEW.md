@@ -27,9 +27,9 @@ GIDEON refuses three kinds of calculation outright: filing deadlines, Sentencing
 | Reading citations exactly | GIDEON recognizes citations in text and keeps their exact wording and location, so a search can find that particular source. |
 | The eval harness | The eval harness runs the nightly questions and compares each result with the last release's. |
 | Learning from use | Feedback and refusals become proposals for a person to review, and nothing changes on its own. |
-| Backups and recovery | Backups keep the database, documents, settings, and indexes, with secrets encrypted, and recovery drills show the copies can be restored. |
+| Backups and recovery | Backups keep the database, documents, settings, and indexes, and recovery drills show the copies can be restored. GIDEON encrypts only the secrets in a backup, so the backup target's own protection guards the rest. |
 | The front door and monitoring | An encrypted entrance serves the chat and the staff's monitoring pages, and alerts report failures, capacity problems, and missed work. |
-| Security | Office sign-in and matter permissions control access, case text stays out of logs, and General sends a search to the web only when the user has turned web search on. |
+| Security | Office sign-in and matter permissions control access, case text stays out of logs, and General sends a search to the web only when the user has turned web search on. Administrators can read every chat, since anyone who administers the server can reach its data in any case. |
 | The tests and tools | Automated tests and rehearsals check the system's rules, installation, recovery, and the chat as a person would use it. |
 
 ## Where to read more

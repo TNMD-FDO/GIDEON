@@ -28,8 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 PIPE = load_pipe(ROOT / "compose/open-webui/functions/legal_pipe.py")
 CORPUS = SearchedCorpus(("Fictitious Court of Paper Appeals",), "2099-04-01")
 EMPTY_CORPUS = SearchedCorpus((), "")
+NO_OVERFLOW = notice.OverflowCounts()
 OTHER_SNAPSHOT = ("corpus-2098-12-31",)
 QUESTION = "What did the fictitious court say about paper receipts?"
+EVERY_INSTANCE_QUESTION = "List every fictitious decision about paper receipts."
 CHIP_DOCUMENT = "Fictitious chip document with the yellow receipt passage."
 PANEL_HEADING = "Fictitious treatment panel heading"
 LABEL = "Fictitious party"
@@ -55,7 +57,9 @@ def stream(
     corpus: SearchedCorpus = CORPUS,
     fixed_text: str | None = None,
     support: Literal["ok", "thin"] = "ok",
-    closing_sentence: Literal["scope", "every_instance"] | None = None,
+    closing_sentence: lastmile.ClosingSentence | None = None,
+    cited: bool = True,
+    overflow: notice.OverflowCounts = NO_OVERFLOW,
     reasons: Sequence[notice.RemovalReason] = (),
     lockfiles: tuple[str, ...] | None = None,
     prose: str = PROSE,
@@ -71,6 +75,8 @@ def stream(
     spans: list[events.SentencePayload] = []
     family = guardrail.DEADLINE_FAMILY.name if end == "tripped" else None
     checked = fixed_text is None and end in ("complete", "truncated")
+    if closing_sentence == "scope":
+        retrieval["provenance"]["route"] = "existence"
     if fixed_text is not None:
         retrieval.update(support_level="none", final_set=[])
         if end == "complete":
@@ -94,21 +100,20 @@ def stream(
             ))
         text = notice.NOTHING_SURVIVES_NOTICE if end == "unverified" else ""
         if checked:
-            text = f"{CLAIM}\n\n{prose}"
-            spans.extend((
-                {
+            text = f"{CLAIM}\n\n{prose}" if cited else prose
+            if cited:
+                spans.append({
                     "start": 0, "end": len(CLAIM), "kind": "source_claim", "shown": "sentence", "details": (),
                     "citations": [{
                         "offset": len(CLAIM), "passage": 1, "before": " ", "text": pincite,
                         "form": "full", "bare_text": pincite, "unpinciteable_line": None,
                     }],
                     "quotations": [{"start": CLAIM.index("“"), "end": len(CLAIM), "whole": True}], "reason": None,
-                },
-                {
-                    "start": len(CLAIM) + 2, "end": len(text), "kind": "analysis", "shown": "sentence",
-                    "details": (), "citations": [], "quotations": [], "reason": None,
-                },
-            ))
+                })
+            spans.append({
+                "start": len(text) - len(prose), "end": len(text), "kind": "analysis", "shown": "sentence",
+                "details": (), "citations": [], "quotations": [], "reason": None,
+            })
         if end != "unverified":
             for index, reason in enumerate(reasons):
                 text += ("\n\n" if checked and index == 0 else " ") if text else ""
@@ -120,7 +125,8 @@ def stream(
                 })
 
     parts = notice.closing_parts(
-        corpus, lockfiles, checked_text=checked, support_level=support, closing_sentence=closing_sentence,
+        corpus, lockfiles, checked_text=checked, cited_text=checked and cited,
+        support_level=support, closing_sentence=closing_sentence, overflow=overflow,
         refusal=guardrail.refusal_for(family) if family is not None else None,
         truncated=end == "truncated", removal_reasons=reasons,
     )
@@ -147,12 +153,12 @@ def placed(entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def read_door(frames: Sequence[bytes]) -> lastmile.DoorReading:
+def read_door(frames: Sequence[bytes], prompt: str = QUESTION) -> lastmile.DoorReading:
     host = FakeHost()
     with patch.object(host, "run", return_value=stream_envelope(frames, 1.0)):
-        reply = research_door.send_full(host, RENDERED, QUESTION)
+        reply = research_door.send_full(host, RENDERED, prompt)
     assert isinstance(reply, research_door.FullReply), reply
-    return lastmile.read_door(reply)
+    return lastmile.read_door(reply, prompt)
 
 
 def render_pipe(
@@ -222,8 +228,9 @@ class LastMile(unittest.TestCase):
         content, sources = render_pipe(frames)
         stored = lastmile.read_stored(content, sources)
         row = lastmile.compare(door, stored)
-        self.assertTrue(door.checked)
+        self.assertEqual(door.form, "noted")
         self.assertTrue(stored.checked)
+        self.assertTrue(stored.cited)
         self.assertEqual(row.mode, "parts")
         self.assertEqual(row.shape, (
             "thin-support", "card", "treatment", "prose", "removal-mark", "sources-table", "note", "footer",
@@ -419,34 +426,88 @@ class LastMile(unittest.TestCase):
         # The definition fullmatches the eval set's one SHA-256 home, the staging digest's form.
         self.assertEqual(lastmile.SHA256_PATTERN.pattern + r"\Z", DIGEST_PATTERN.pattern)
 
-    def test_reach_only_removes_each_exact_ending_in_either_direction(self) -> None:
-        endings: tuple[Literal["scope", "every_instance"] | None, ...] = (None, "scope", "every_instance")
-        for closing_sentence, corpus in product(endings, (CORPUS, EMPTY_CORPUS)):
-            with self.subTest(closing_sentence=closing_sentence, court_count=len(corpus.court_names)):
-                checked = stream(corpus=corpus, closing_sentence=closing_sentence)
-                unchecked = stream("unverified", corpus=corpus)
-                for research_frames, pipe_frames in ((checked, unchecked), (unchecked, checked)):
-                    door = read_door(research_frames)
-                    content, sources = render_pipe(pipe_frames)
-                    row = lastmile.compare(door, lastmile.read_stored(content, sources))
+    def test_reach_compares_shared_sentences_across_all_pairs_of_forms(self) -> None:
+        for corpus, overflow in product((CORPUS, EMPTY_CORPUS), (
+            NO_OVERFLOW,
+            notice.OverflowCounts(searched=1, past_cap=2),
+            notice.OverflowCounts(searched=3, unseated=2),
+            notice.OverflowCounts(searched=3, past_cap=1, unseated=2),
+        )):
+            frames: dict[lastmile.Form, tuple[bytes, ...]] = {
+                "noted": stream(corpus=corpus, overflow=overflow),
+                "uncited": stream(cited=False, corpus=corpus, overflow=overflow),
+                "unchecked": stream("unverified", corpus=corpus, overflow=overflow),
+            }
+            doors = {form: read_door(encoded) for form, encoded in frames.items()}
+            stored = {form: lastmile.read_stored(*render_pipe(encoded)) for form, encoded in frames.items()}
+            for door_form, stored_form in product(frames, repeat=2):
+                with self.subTest(door_form=door_form, stored_form=stored_form, corpus=corpus, overflow=overflow):
+                    door = doors[door_form]
+                    reading = stored[stored_form]
+                    self.assertEqual(door.form, door_form)
+                    self.assertIs(reading.cited, stored_form == "noted")
+                    self.assertIs(reading.checked, stored_form != "unchecked")
+                    row = lastmile.compare(door, reading)
                     self.assertEqual(row.mode, "parts")
-                    self.assertTrue(row.reach_only)
                     self.assertIsNone(row.difference)
-                door = read_door(checked)
-                content, sources = render_pipe(unchecked)
-                wrong_corpus = SearchedCorpus(("Fictitious Canvas Circuit",), CORPUS.case_law_date)
-                wrong, _ = render_pipe(stream("unverified", corpus=wrong_corpus))
-                self.assertNotEqual(content, wrong)
-                row = self.assert_difference(door, wrong, sources, "reach")
-                self.assertFalse(row.reach_only)
-                checked_content, _ = render_pipe(checked)
-                reach = door.parts["reach"]
-                self.assert_difference(
-                    read_door(unchecked), checked_content.replace(reach, reach + " Fictitious ending."),
-                    sources, "reach",
-                )
+                    self.assertIs(row.reach_only, door_form != stored_form)
 
-    def test_checked_footer_and_thin_support_are_exact_in_reach_only_mode(self) -> None:
+    def test_reach_still_compares_searched_courts_and_overflow_when_both_forms_carry_them(self) -> None:
+        wrong_corpus = SearchedCorpus(("Fictitious Canvas Circuit",), CORPUS.case_law_date)
+        door = read_door(stream())
+        wrong_courts, sources = render_pipe(stream("unverified", corpus=wrong_corpus))
+        row = self.assert_difference(door, wrong_courts, sources, "reach")
+        self.assertTrue(row.reach_only)
+
+        door = read_door(stream(overflow=notice.OverflowCounts(searched=1, past_cap=1)))
+        wrong_overflow, sources = render_pipe(stream(cited=False, overflow=notice.OverflowCounts(searched=1, past_cap=2)))
+        row = self.assert_difference(door, wrong_overflow, sources, "reach")
+        self.assertTrue(row.reach_only)
+
+    def test_noted_reach_requires_the_turns_exact_bound_ending(self) -> None:
+        endings: tuple[tuple[lastmile.ClosingSentence | None, str], ...] = (
+            (None, QUESTION), ("scope", EVERY_INSTANCE_QUESTION), ("every_instance", EVERY_INSTANCE_QUESTION),
+        )
+        for (expected, prompt), (stored_ending, _) in product(endings, repeat=2):
+            with self.subTest(expected=expected, stored_ending=stored_ending):
+                door = read_door(stream("unverified", corpus=EMPTY_CORPUS, closing_sentence=expected), prompt)
+                self.assertEqual(door.closing_sentence, expected)
+                content, sources = render_pipe(stream(corpus=EMPTY_CORPUS, closing_sentence=stored_ending))
+                if expected == stored_ending:
+                    row = lastmile.compare(door, lastmile.read_stored(content, sources))
+                    self.assertIsNone(row.difference)
+                else:
+                    row = self.assert_difference(door, content, sources, "reach")
+                self.assertTrue(row.reach_only)
+
+    def test_uncited_stored_reply_must_drop_the_notes_without_a_closing_sentence(self) -> None:
+        door = read_door(stream(support="thin"))
+        content, sources = render_pipe(stream(cited=False, support="thin"))
+        noted_reach = PIPE._alert(PIPE._NOTE, door.parts["reach"])
+        footer = PIPE._alert(PIPE._IMPORTANT, door.parts["footer"])
+        thin = PIPE._alert(PIPE._WARNING, door.parts["thin_support"])
+        kept = "\n\n".join((thin, content, noted_reach, footer))
+        self.assert_difference(door, kept, sources, "reach")
+
+        searched = notice.searched_sentence(CORPUS.court_names, CORPUS.case_law_date)
+        self.assert_difference(door, content + "\n\n" + PIPE._alert(PIPE._NOTE, searched), sources, "reach")
+
+    def test_uncited_stored_reply_must_keep_the_notes_when_the_turn_has_a_closing_sentence(self) -> None:
+        endings: tuple[lastmile.ClosingSentence, ...] = ("scope", "every_instance")
+        for ending in endings:
+            with self.subTest(ending=ending):
+                door = read_door(stream(cited=False, closing_sentence=ending, support="thin"), EVERY_INSTANCE_QUESTION)
+                self.assertEqual((door.form, door.closing_sentence), ("noted", ending))
+                content, sources = render_pipe(stream(cited=False, closing_sentence=ending, support="thin"))
+                stored = lastmile.read_stored(content, sources)
+                self.assertTrue(stored.checked)
+                self.assertFalse(stored.cited)
+                self.assertIsNone(lastmile.compare(door, stored).difference)
+
+                bare, sources = render_pipe(stream(cited=False, support="thin"))
+                self.assert_difference(door, bare, sources, "reach")
+
+    def test_noted_footer_and_thin_support_are_exact_in_reach_only_mode(self) -> None:
         unchecked = stream("unverified", support="thin")
         door = read_door(unchecked)
         checked = stream(support="thin", lockfiles=door.lockfiles)
@@ -454,12 +515,16 @@ class LastMile(unittest.TestCase):
         checked_content, sources = render_pipe(checked)
         texts = {
             part.kind: part.text for part in notice.closing_parts(
-                CORPUS, door.lockfiles, checked_text=True, support_level=door.support_level,
+                CORPUS, door.lockfiles, checked_text=True, cited_text=True, support_level=door.support_level,
             )
         }
         self.assertEqual(checked_door.parts["footer"], texts["footer"])
-        self.assertIn(PIPE._alert(PIPE._IMPORTANT, texts["footer"]), checked_content)
-        self.assertIsNone(lastmile.compare(door, lastmile.read_stored(checked_content, sources)).difference)
+        footer = "\n\n" + PIPE._alert(PIPE._IMPORTANT, texts["footer"])
+        self.assertTrue(checked_content.endswith(footer))
+        for without_notes in (door, read_door(stream(cited=False, support="thin"))):
+            with self.subTest(form=without_notes.form):
+                self.assertIsNone(lastmile.compare(without_notes, lastmile.read_stored(checked_content, sources)).difference)
+                self.assert_difference(without_notes, checked_content.removesuffix(footer), sources, "footer")
 
         foreign, _ = render_pipe(stream(support="thin", lockfiles=OTHER_SNAPSHOT))
         row = self.assert_difference(door, foreign, sources, "footer")
@@ -470,11 +535,17 @@ class LastMile(unittest.TestCase):
         self.assert_difference(
             read_door(stream("unverified", support="ok")), checked_content, sources, "thin-support",
         )
-        content, sources = render_pipe(unchecked)
-        self.assert_difference(door, alert + "\n\n" + content, sources, "thin-support")
-        self.assert_difference(
-            door, content.replace("\n>\n", f"\n>\n> {texts['thin_support']}\n>\n", 1), sources, "thin-support",
+        alerts: tuple[tuple[lastmile.Element, str, str], ...] = (
+            ("thin-support", texts["thin_support"], PIPE._WARNING), ("footer", texts["footer"], PIPE._IMPORTANT),
         )
+        for frames in (unchecked, stream(cited=False, support="thin")):
+            without_notes = read_door(frames)
+            content, sources = render_pipe(frames)
+            for kind, text, header in alerts:
+                for as_note in (False, True):
+                    with self.subTest(form=without_notes.form, kind=kind, as_note=as_note):
+                        block = PIPE._alert(PIPE._NOTE if as_note else header, text)
+                        self.assert_difference(without_notes, content + "\n\n" + block, sources, kind)
 
     def test_note_only_reply_accepts_fixed_text_and_rejects_generated_prose(self) -> None:
         frames = stream("unverified", reasons=REASONS[:2])
@@ -497,11 +568,17 @@ class LastMile(unittest.TestCase):
         content, sources = render_pipe(frames)
         stored = lastmile.read_stored(content, sources)
         row = lastmile.compare(door, stored)
-        self.assertFalse(door.checked)
+        self.assertEqual(door.form, "unchecked")
         self.assertFalse(stored.checked)
         self.assertIsNone(row.difference)
         self.assertEqual((row.removal_marks, row.stored_removals), (1, 2))
-        self.assert_difference(door, "0 " + content, sources, "reach")
+
+        prose = lastmile.read_stored("0 " + content, sources)
+        self.assertTrue(prose.checked)
+        self.assertFalse(prose.cited)
+        row = lastmile.compare(door, prose)
+        self.assertIsNone(row.difference)
+        self.assertTrue(row.reach_only)
 
     def test_refusal_and_cut_short_are_read_as_cards_alerts(self) -> None:
         cases: tuple[tuple[events.EndWord, lastmile.BlockKind], ...] = (
@@ -533,7 +610,7 @@ class LastMile(unittest.TestCase):
                 other_reasons = (*reasons, reasons[0])
                 other_notice, = (
                     part.text for part in notice.closing_parts(
-                        CORPUS, door.lockfiles, checked_text=True, support_level=door.support_level,
+                        CORPUS, door.lockfiles, checked_text=True, cited_text=True, support_level=door.support_level,
                         removal_reasons=other_reasons,
                     ) if part.kind == "removals"
                 )
@@ -566,7 +643,7 @@ class LastMile(unittest.TestCase):
             passed.metrics(), changed.metrics(), reach.metrics(), lines,
         ):
             for text in (
-                CHIP_DOCUMENT, PANEL_HEADING, CITATION, LABEL, PIN_CITE, PROSE,
+                CHIP_DOCUMENT, PANEL_HEADING, CITATION, LABEL, PIN_CITE, PROSE, QUESTION,
                 *(chip.chunk_id for chip in door.chips), *door.parts.values(),
             ):
                 self.assertNotIn(text, repr(value))
@@ -586,5 +663,8 @@ class LastMile(unittest.TestCase):
                     imports.add(node.module)
         self.assertEqual(
             {name for name in imports if name.split(".")[0] not in sys.stdlib_module_names},
-            {"gideon.evaluation.evalset.SHA256_PATTERN", "gideon.guardrail", "gideon.turn.events", "gideon.turn.notice"},
+            {
+                "gideon.evaluation.evalset.SHA256_PATTERN", "gideon.guardrail",
+                "gideon.turn.events", "gideon.turn.notice", "gideon.turn.reach",
+            },
         )

@@ -18,6 +18,8 @@ from gideon.turn.citation import (
     PinciteCause,
     PinciteState,
     RiskState,
+    SeparatorRunCounts,
+    SeparatorRunKind,
     TagFailureReason,
 )
 from gideon.turn.finalset import SUPPORT_LEVELS, SupportLevel
@@ -357,6 +359,13 @@ def _hold_counts(counts: object) -> dict[str, int | None]:
     }
 
 
+def _separator_run_counts(counts: object) -> dict[str, int | None]:
+    kinds = get_args(SeparatorRunKind)
+    if not isinstance(counts, SeparatorRunCounts):
+        return dict.fromkeys(kinds)
+    return {kind: _nonnegative_int(getattr(counts, kind)) for kind in kinds}
+
+
 def _gate_report(
     report: HoldReport | None, hold_entries: list[_HoldEntry], repair: RepairOutcome | None, *, final_set_size: int,
 ) -> dict[str, object] | None:
@@ -390,6 +399,7 @@ def _gate_report(
             "full": _nonnegative_int(citations.full),
             "short": _nonnegative_int(citations.short),
             "bare_markers_removed": _nonnegative_int(citations.bare_markers_removed),
+            "separator_runs": _separator_run_counts(citations.separator_runs),
             "sections": _vocabulary_counts(citations.sections, SECTION_LABELS),
             "badges": _vocabulary_counts(citations.badges, BADGE_KEYS),
             "risk": _vocabulary_counts(citations.risk, _RISK_STATES),

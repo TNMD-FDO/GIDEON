@@ -136,8 +136,9 @@ async def score(
         state = State.RERANKER_REPLY_INVALID if ok else State.RERANKER_UNAVAILABLE
         raise TurnFailure(state, "rerank") from None
     if not ok:
-        state = State.PAIR_OUTSIDE_WINDOW if embedder.outside_window(reply) else State.RERANKER_UNAVAILABLE
-        raise TurnFailure(state, "rerank")
+        if embedder.outside_window(reply):
+            raise embedder.WindowExceeded
+        raise TurnFailure(State.RERANKER_UNAVAILABLE, "rerank")
 
     scores = _parse_reply(reply, len(ordered))
     return {passage.chunk_id: scores[index] for index, passage in enumerate(ordered)}

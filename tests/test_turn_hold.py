@@ -361,6 +361,64 @@ class FreeCitationHold(unittest.TestCase):
         for call in finder.call_args_list:
             self.assertNotIn(hit.reporter_cites[0], call.args[0])
 
+    def test_quotation_citations_at_every_stream_split(self) -> None:
+        lantern = "The fictitious lantern went dark"
+        quoted_cite = f"The fictitious clerk cited {self.reporter} when the lantern went dark"
+        cases = (
+            ("edge alteration", f"[{self.reporter}] {lantern}", lantern, False),
+            ("interior alteration", f"The fictitious lantern [{self.reporter}] went dark", lantern, False),
+            ("verbatim", quoted_cite, quoted_cite, True),
+            (
+                "ellipsis", f"The fictitious clerk cited … {self.reporter} when the lantern went dark",
+                f"The fictitious clerk cited the harbor decision, {self.reporter} when the lantern went dark", True,
+            ),
+            (
+                "beside an alteration", f"The fictitious clerk cited {self.reporter} [after] the lantern went dark",
+                quoted_cite, True,
+            ),
+        )
+        base = fictitious_hit()
+        tag = f"[SRC:{base.number}]"
+        opening = f"The fictitious register introduces the entry {tag}.\n\n"
+        for case, quoted, passage, passes in cases:
+            hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
+            claim = f"The register reads “{quoted}”"
+            draft = f"{opening}{claim} {tag}."
+            for split in range(len(draft) + 1):
+                with self.subTest(case=case, split=split):
+                    paragraph_hold, (_, release) = self.finish_draft((draft[:split], draft[split:]), (hit,))
+                    self.assertEqual(release.report.tallies["quote_verbatim"]["passed"], 1)
+                    self.assertEqual(release.report.checks[self.check], hold.CheckCounts(int(not passes), 0, 0))
+                    if passes:
+                        self.assertEqual(paragraph_hold.held_sentences, ())
+                        self.assertEqual(release.text, f"{claim}.")
+                    else:
+                        (pending,) = paragraph_hold.held_sentences
+                        self.assertEqual(pending.failures, {self.check: (hold.CheckFailure("reporter_cite", ()),)})
+                        self.assertEqual(release.text, notice.VERIFYING_PLACEHOLDER)
+
+    def test_rewrites_must_drop_the_citation_in_a_quotation_alteration(self) -> None:
+        passage = "The fictitious lantern went dark"
+        altered = f"The fictitious lantern [{self.reporter}] went dark"
+        base = fictitious_hit()
+        hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
+        tag = f"[SRC:{hit.number}]"
+        draft = f"The fictitious register opens here {tag}.\n\nThe register reads “{altered}” {tag}."
+
+        for quoted, repaired in ((altered, False), (passage, True)):
+            with self.subTest(repaired=repaired):
+                paragraph_hold, (opening, _) = self.finish_draft((draft,), (hit,))
+                (pending,) = paragraph_hold.held_sentences
+                self.assertEqual(pending.failures, {self.check: (hold.CheckFailure("reporter_cite", ()),)})
+
+                claim = f"The clerk confirms “{quoted}”"
+                pieces, passes = paragraph_hold.check_rewrite(f"{claim} {tag}.", held=pending)
+                self.assertEqual(passes, repaired)
+                final = paragraph_hold.resolve({pending.sentence.position: pieces if passes else None})
+                assert final is not None
+                self.assertEqual(final.text, opening.text + (f"{claim}." if repaired else notice.REMOVAL_NOTICE))
+                self.assertEqual(final.report.checks[self.check], hold.CheckCounts(1, int(repaired), int(not repaired)))
+
     def test_one_line_finding_holds_both_sentences_it_crosses(self) -> None:
         draft = f"See {self.split_reporter} for the fictitious lantern rule."
         finder = Mock(wraps=self.find_citations)
@@ -994,6 +1052,62 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(result.report.sentences_checked, 2)
         self.assertEqual(result.report.citations.tags, 2)
         self.assertEqual(result.report.checks[self.check], hold.CheckCounts(1, 0, 1))
+
+    def test_separator_runs_survive_trip_and_resolution_once(self) -> None:
+        opening = "Fictitious lantern glowed [SRC:1], [SRC:1].\n\n"
+        held = "Fictitious claim failed [SRC:1] and [SRC:1][SRC:9].\n\n"
+        tail = "Fictitious discarded claim [SRC:1] and [SRC:1].\n\n"
+        refusal = "Fictitious refusal."
+        expected = citation.SeparatorRunCounts(punctuation=1)
+        for end in ("tripped", "complete"):
+            with self.subTest(end=end):
+                self.reader = citation.TagReader(self.hits)
+                self.hold = hold.ParagraphHold(
+                    self.hits, screen=lambda text: refusal if "Fictitious discarded claim" in text else None,
+                    **citation_inputs(),
+                )
+                (released,) = self.feed(opening)
+                self.assertEqual(released.text, "Fictitious lantern glowed,.\n\n")
+                self.assertEqual(released.report.citations.separator_runs, expected)
+                (waiting,) = self.feed(held)
+                self.assertEqual(waiting.text, notice.VERIFYING_PLACEHOLDER + "\n\n")
+                self.assertEqual(waiting.sentences[0].shown, "placeholder")
+                self.assertEqual(waiting.report.citations.separator_runs, expected)
+
+                final: hold.HoldResult | None
+                if end == "tripped":
+                    self.assertEqual(self.feed(tail), ())
+                    self.assertEqual(self.hold.refusal, refusal)
+                    final = self.hold.trip(refusal, separator="\n")
+                    (refusal_release,) = final.releases
+                    self.assertEqual(refusal_release.report.citations.separator_runs, expected)
+                else:
+                    self.assertEqual(self.finish(), ())
+                    final = self.hold.resolve()
+
+                assert final is not None
+                self.assertEqual(final.end, end)
+                self.assertEqual(final.text, released.text + notice.REMOVAL_NOTICE + "\n\n")
+                self.assertEqual(final.sentences[1].shown, "removed")
+                self.assertEqual(final.report.citations.separator_runs, expected)
+
+    def test_separator_runs_count_the_delivered_rewrite(self) -> None:
+        (released,) = self.feed(
+            "Fictitious lantern glowed [SRC:1]; [SRC:1]. "
+            "Fictitious claim failed [SRC:1], [SRC:1], [SRC:1][SRC:9].\n\n",
+        )
+        self.assertEqual(released.text, f"Fictitious lantern glowed;. {notice.VERIFYING_PLACEHOLDER}\n\n")
+        self.assertEqual(released.report.citations.separator_runs, citation.SeparatorRunCounts(punctuation=1))
+        self.assertEqual(self.finish(), ())
+        (held,) = self.hold.held_sentences
+        pieces, accepted = self.hold.check_rewrite("Fictitious lantern remained lit [SRC:1] and [SRC:1].", held=held)
+        self.assertTrue(accepted)
+        final = self.hold.resolve({held.sentence.position: pieces})
+        assert final is not None
+        self.assertEqual(final.end, "complete")
+        self.assertEqual(final.text, "Fictitious lantern glowed;. Fictitious lantern remained lit and.\n\n")
+        self.assertEqual(final.report.checks[self.check], hold.CheckCounts(1, 1, 0))
+        self.assertEqual(final.report.citations.separator_runs, citation.SeparatorRunCounts(punctuation=1, word=1))
 
     def test_bounded_entries_preserve_counts_positions_and_redact_original_text(self) -> None:
         limit = hold.HOLD_ENTRY_LIMIT

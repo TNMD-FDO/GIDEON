@@ -26,6 +26,7 @@ from gideon.casecite.found import CaseCiteExtraction
 from gideon.extraction import ExactObject
 from gideon.turn import endpoint, measures, rerank
 from gideon.turn.config import RETRIEVAL_CONFIG
+from gideon.turn.embedder import WindowExceeded
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.generation import TURN_COLLECTION
 from gideon.turn.instruction import RETRIEVAL_INSTRUCTION
@@ -612,7 +613,11 @@ class RerankClient(unittest.IsolatedAsyncioTestCase):
     async def test_window_error_at_either_level_and_other_statuses(self) -> None:
         window = turn_fixture("rerank-window.json")
         for body in (window, window["error"]):
-            await self.assert_failure(Mock(return_value=httpx.Response(400, json=body)), State.PAIR_OUTSIDE_WINDOW, 400)
+            respond = Mock(return_value=httpx.Response(400, json=body))
+            async with self.client(respond) as client:
+                with self.assertRaises(WindowExceeded) as raised:
+                    await rerank.score(client, self.key_file, QUERY, self.passages)
+            self.assertEqual(raised.exception.args, ())
         for response in (
             httpx.Response(400, text="Fictitious non-JSON reranker error."),
             httpx.Response(400, json={"error": {"message": "Fictitious unrelated reranker error."}}),

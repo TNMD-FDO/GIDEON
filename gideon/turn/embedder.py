@@ -101,6 +101,10 @@ def _json(response: httpx.Response) -> object:
         raise TurnFailure(State.EMBEDDER_UNAVAILABLE) from None
 
 
+class WindowExceeded(Exception):
+    """A pooling server refused its input at the context window."""
+
+
 def outside_window(reply: object) -> bool:
     """Read a pooling server's 400 body as the context-window refusal, the embedder's and the reranker's."""
 
@@ -127,7 +131,7 @@ async def _embed(
         "dimensions": space.width,
     })
     if response.status_code == HTTPStatus.BAD_REQUEST and outside_window(_json(response)):
-        raise TurnFailure(State.MESSAGE_OUTSIDE_WINDOW)
+        raise WindowExceeded
     if response.status_code != HTTPStatus.OK:
         raise TurnFailure(State.EMBEDDER_UNAVAILABLE)
     return parse_embedding(_json(response), len(texts))

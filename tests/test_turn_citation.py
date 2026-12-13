@@ -8,7 +8,7 @@ from dataclasses import FrozenInstanceError, replace
 from datetime import date
 from itertools import groupby
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args
 
 from test_turn_notice import assert_no_green_state
 
@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 9)
+        self.assertEqual(citation.CITATION_FORMAT, 10)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -79,6 +79,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citation_parts(self) -> None:
         expected_parts = json.loads(FIXTURE.with_name("citation-pieces.json").read_text(encoding="utf-8"))
+        self.assertEqual(expected_parts.pop("citation_format"), self.fixture["citation_format"])
         self.assertEqual(expected_parts.keys(), self.fixture["examples"].keys())
         for name, expected in expected_parts.items():
             with self.subTest(name=name):
@@ -199,6 +200,18 @@ class RenderedCitation(unittest.TestCase):
         self.assertEqual(parts.bare, "")
         self.assertEqual(parts.whole, f"[{hit.number}]")
 
+    def test_supreme_court_docket_court_is_shown_only_in_full_docket_form(self) -> None:
+        hit = self.hit("Supreme Court docket with an exact date")
+        self.assertEqual(
+            citation.render_citation(replace(hit, decided_date=None)),
+            "Fictitious Beacon v. Lantern, No. 99-100 (U.S.) [1]",
+        )
+        self.assertEqual(citation.render_citation(hit, short=True), "Fictitious Beacon, No. 99-100 [1]")
+        self.assertEqual(
+            citation.render_citation(replace(hit, docket=None)),
+            "Fictitious Beacon v. Lantern (Mar. 3, 2020) [1]",
+        )
+
     def test_full_forms_with_false_and_null_en_banc_status(self) -> None:
         for form, status in (("full opinion marked false for en banc", False), ("full opinion with unread en banc status", None)):
             with self.subTest(form=form):
@@ -239,14 +252,17 @@ class RenderedCitation(unittest.TestCase):
                 hit = replace(base, case_name=caption)
                 full = citation.build_citation_parts(hit).lead
                 short = citation.build_citation_parts(hit, short=True).lead
-                first, versus, second = caption.partition(" v. ")
+                stepped, shapes = citation.caption_step(caption)
+                if not shapes:
+                    self.assertEqual(stepped, caption)
+                first, versus, second = stepped.partition(" v. ")
                 if versus and first.strip() and second.strip():
                     self.assertEqual(short, citation.source_party(caption))
                     self.assertIn(versus, full)
                     self.assertIn(short, full.split(versus, 1))
                 else:
-                    self.assertEqual(full, caption)
-                    self.assertEqual(short, citation.short_name(caption))
+                    self.assertEqual(full, stepped)
+                    self.assertEqual(short, citation.short_name(stepped))
 
     def test_a_controlling_published_hit_carries_no_badge(self) -> None:
         base = self.hit("full controlling published opinion without a pincite")
@@ -280,6 +296,13 @@ class RenderedCitation(unittest.TestCase):
     def test_risk_word_tables_match_the_worker_vocabularies(self) -> None:
         self.assertEqual(citation.SIGNAL_WORDS.keys(), set(TREATMENT_SIGNALS))
         self.assertEqual(citation.QUALIFIER_WORDS.keys(), set(QUALIFIERS))
+
+    def test_risk_parenthetical_uses_the_rewritten_in_re_name(self) -> None:
+        risk = citation.RiskSignal(
+            state="negative", source="pattern", signal="reversed", qualifier="none",
+            name=self.hit("full in re with a designation").case_name, court_form=None, year=None,
+        )
+        self.assertEqual(citation.render_risk(risk), "(reversed — see In re Lantern)")
 
     def test_a_caution_list_signal_refuses_to_render(self) -> None:
         base = self.hit("negative list without a qualifier")
@@ -349,6 +372,92 @@ class RenderedCitation(unittest.TestCase):
         assert flagged.risk is not None and flagged.risk.name is not None
         self.assertNotIn(flagged.risk.name, repr(flagged))
         self.assertNotIn(flagged.risk.name, repr(flagged.risk))
+
+
+class CaptionStep(unittest.TestCase):
+    conley_first = "Steven J. Conley"
+    conley_second = "Melvin Rigdon Davis Martin Jenetta Dandridge Ted Arnold Angel Navarro James Hager"
+    conley_caption = f"{conley_first}, Conley-Appellant v. {conley_second}"
+
+    def test_caption_rewrites_cover_every_shape_and_are_stable_on_a_second_pass(self) -> None:
+        rewritten = (
+            ("In re John W. Franklin", "In re Franklin", ("in re party",)),
+            ("In Re Edward Hanserd, Movant", "In re Hanserd", ("in re opening", "designation", "in re party")),
+            ("In re: Anthony Mazzio v.", "In re Mazzio", ("dangling v.", "in re opening", "in re party")),
+            ("Larry Boyett, Jr. v.", "Larry Boyett, Jr.", ("dangling v.",)),
+            ("Barrett v. United States Revisions: 1/14/26", "Barrett v. United States", ("revision label",)),
+            (
+                "United States of America, Plaintiff-Appellee/cross-Appellant v. "
+                "Anthony Sheppard, Defendant-Appellant/cross-Appellee",
+                "United States v. Anthony Sheppard",
+                ("designation", "united states of america", "designation"),
+            ),
+            ("In Re Carl Green, Movant", "In re Green", ("in re opening", "designation", "in re party")),
+            ("In re: Bowen, Edward v.", "In re Bowen", ("dangling v.", "in re opening", "in re party")),
+            ("Inre Dewitt McDonald v.", "In re McDonald", ("dangling v.", "in re opening", "in re party")),
+            (
+                "United States of America, and Cross-Appellee v. Ekelman & Associates, Inc.",
+                "United States v. Ekelman & Associates, Inc.",
+                ("designation", "united states of america"),
+            ),
+            ("Weir v. The United States of America.", "Weir v. United States", ("united states of america",)),
+            (
+                "Hindu Incense, Plaintiff-Appellee/cross-Appellant v. "
+                "Charles Meadows and Dorothy Meadows, Defendants-Appellants/cross-Appellees",
+                "Hindu Incense v. Charles Meadows and Dorothy Meadows",
+                ("designation", "designation"),
+            ),
+            ("In Re Disbarment of Kovler", "In re Disbarment of Kovler", ("in re opening",)),
+            (
+                "Beacon Works, Attorney-Appellant v. Lantern Works", "Beacon Works v. Lantern Works",
+                ("designation", "designation, an unlisted word beside a listed one"),
+            ),
+            (
+                "Beacon Works Plaintiff-Appellant v. Lantern Works", "Beacon Works v. Lantern Works",
+                ("designation", "designation, no comma before it"),
+            ),
+            (
+                "Beacon Works, Plaintiff- Appellant v. Lantern Works, Defendant/ Appellee", "Beacon Works v. Lantern Works",
+                ("designation", "designation"),
+            ),
+            (
+                self.conley_caption, f"{self.conley_first} v. {self.conley_second}",
+                ("designation", "designation, an unlisted word beside a listed one"),
+            ),
+        )
+        unchanged = (
+            "In re Eli Lilly",
+            "In re Grand Jury Subpoena Duces Tecum",
+            "Real Party at Interest-Appellee",
+            "Beacon Works, Plaintiff in Error v. Lantern Works",
+            "",
+            "  \t",
+            " v. Mary Lantern",
+            "Beacon Works Attorney-Appellant v. Lantern Works",
+            ", Conley-Appellant v. Fictitious Harbor",
+        )
+        adversary_proceedings = (
+            "In Re Jack Wayne Bursack, Debtor. Rally Hill Productions, Inc. v. Bursack",
+            "In re: v. Byrd",
+            "  On Appeal in Re Fictitious Lantern Works, Debtor, Mary Beacon, Trustee v. Fictitious Harbor  ",
+        )
+        cases = (
+            *rewritten,
+            *((name, name, ()) for name in unchanged),
+            *((name, name, ("in re adversary",)) for name in adversary_proceedings),
+        )
+        seen_shapes: set[str] = set()
+        for name, expected, expected_shapes in cases:
+            with self.subTest(name=name):
+                caption, shapes = citation.caption_step(name)
+                self.assertEqual((caption, shapes), (expected, expected_shapes))
+                self.assertEqual(citation.caption_step(caption)[0], caption)
+                seen_shapes.update(shapes)
+        self.assertEqual(seen_shapes, set(citation.CAPTION_SHAPES))
+
+    def test_caption_keeps_the_party_named_before_a_surname_compound(self) -> None:
+        self.assertEqual(citation._read_caption(self.conley_caption), ("Conley v. Rigdon", "Conley"))
+        self.assertEqual(citation.source_party(self.conley_caption), "Conley")
 
 
 class SourceParty(unittest.TestCase):
@@ -749,6 +858,36 @@ class TagPieces(unittest.TestCase):
         self.assertEqual(reader.finish(), ())
 
 
+class SeparatorRuns(unittest.TestCase):
+    def test_classifier_reads_only_the_closed_separator_vocabulary(self) -> None:
+        punctuation, word = "punctuation", "word"
+        self.assertEqual(get_args(citation.SeparatorRunKind), (punctuation, word))
+        for text, expected in (
+            ("", None),
+            (" \t\n\u2003\x1c", None),
+            (",", punctuation),
+            (";", punctuation),
+            (",;\u2003,", punctuation),
+            ("and", word),
+            (",AND;\tAnD", word),
+            ("and\x1cand", word),
+            ("sand", None),
+            ("and/or", None),
+            ("android", None),
+            ("andand", None),
+            ("and_", None),
+            ("ａｎｄ", None),
+            (",\u200b", None),
+            ("; or", None),
+            (" and see ", None),
+            ("/", None),
+            ("and.", None),
+            (", [SRC:9],", None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(citation.classify_separator_run(text), expected)
+
+
 class ReleaseCitations(unittest.TestCase):
     def setUp(self) -> None:
         self.majority = fictitious_hit()
@@ -820,6 +959,52 @@ class ReleaseCitations(unittest.TestCase):
         self.assertEqual((shown.text, shown.offsets), (".", (0,) * len(typed) + (1,)))
         self.assertEqual(shown.bare_markers_removed, 2)
 
+    def test_separator_runs_preserve_rendering_at_every_split(self) -> None:
+        full = citation.PlacedCitation(0, "", self.full, 1, "full", self.bare_full, None)
+        short = citation.PlacedCitation(1, " ", self.short, 1, "short", self.bare_short, None)
+        zero = citation.SeparatorRunCounts()
+        punctuation = citation.SeparatorRunCounts(punctuation=1)
+        word = citation.SeparatorRunCounts(word=1)
+        for typed, text, offsets, placed, counts in (
+            ("[SRC:1], [SRC:1].", ",.", (0,) * 8 + (1,) * 9 + (2,), (full, short), punctuation),
+            ("[SRC:1]; [SRC:1].", ";.", (0,) * 8 + (1,) * 9 + (2,), (full, short), punctuation),
+            (
+                "[SRC:1], and [SRC:1].", ", and.", (0,) * 8 + (1, 2, 3, 4) + (5,) * 9 + (6,),
+                (full, replace(short, offset=5)), word,
+            ),
+            (
+                "[SRC:1], [SRC:1], [SRC:1].", ",,.", (0,) * 8 + (1,) * 9 + (2,) * 9 + (3,),
+                (full, short, replace(short, offset=2)), citation.SeparatorRunCounts(punctuation=2),
+            ),
+            ("[SRC:1], [4].", ",.", (0,) * 8 + (1,) * 5 + (2,), (full,), punctuation),
+            (
+                "[4] and [SRC:1].", " and.", (0,) * 4 + (1, 2, 3) + (4,) * 9 + (5,),
+                (replace(full, offset=4, before=" "),), word,
+            ),
+            ("[4]; [5].", ";.", (0,) * 4 + (1,) * 5 + (2,), (), punctuation),
+            ("[4][5].", ".", (0,) * 7 + (1,), (), zero),
+            (
+                "[SRC:1]\u2003\x1c[SRC:1].", ".", (0,) * 17 + (1,),
+                (full, replace(short, offset=0, before="; ")), zero,
+            ),
+            (
+                "[SRC:1] and/or [SRC:1].", " and/or.", (0,) * 8 + tuple(range(1, 7)) + (7,) * 9 + (8,),
+                (full, replace(short, offset=7)), zero,
+            ),
+            (
+                "[SRC:1], [SRC:9], [SRC:1].", ", [SRC:9],.", (0,) * 8 + tuple(range(1, 10)) + (10,) * 9 + (11,),
+                (full, replace(short, offset=10)), zero,
+            ),
+            (", [SRC:1],", ",,", (0,) + (1,) * 9 + (2,), (replace(full, offset=1, before=" "),), zero),
+        ):
+            for split in range(len(typed) + 1):
+                with self.subTest(typed=typed, split=split):
+                    reader = citation.TagReader(self.hits)
+                    pieces = reader.feed(typed[:split]) + reader.feed(typed[split:]) + reader.finish()
+                    shown = citation.CitationRenderer().render(pieces)
+                    self.assertEqual((shown.text, shown.offsets, shown.placed), (text, offsets, placed))
+                    self.assertEqual(shown.separator_runs, counts)
+
     def test_other_brackets_and_tags_render_as_before(self) -> None:
         typed = "Fictitious [a] [1a] [] [٣] [SRC:1] [SRC:9] [SRC:[6] [3"
         pieces = self.reader.feed(typed) + self.reader.finish()
@@ -882,6 +1067,27 @@ class ReleaseCitations(unittest.TestCase):
         kept.keep(shown)
         self.assertEqual(kept.report(self.tags), original)
 
+    def test_report_freezes_the_totals_from_rendered_sentences(self) -> None:
+        initial = self.renderer.report(self.tags)
+        self.release("[SRC:1], [SRC:1];")
+        self.release("and [SRC:1], and [SRC:1].")
+        report = self.renderer.report(self.tags)
+        self.assertEqual(initial.separator_runs, citation.SeparatorRunCounts())
+        self.assertEqual(report.separator_runs, citation.SeparatorRunCounts(punctuation=1, word=1))
+        self.assertEqual(repr(report.separator_runs), "SeparatorRunCounts(punctuation=1, word=1)")
+        self.release("[4]; [5].")
+        self.assertEqual(self.renderer.report(self.tags).separator_runs, citation.SeparatorRunCounts(2, 1))
+        self.assertEqual(report.separator_runs, citation.SeparatorRunCounts(1, 1))
+
+    def test_keep_counts_the_separator_runs_from_the_original_render_once(self) -> None:
+        shown = self.release("[SRC:1], [4] and [SRC:1].")
+        kept = citation.CitationRenderer()
+        self.assertEqual(kept.report(self.tags).separator_runs, citation.SeparatorRunCounts())
+        kept.keep(shown)
+        self.assertEqual(kept.report(self.tags).separator_runs, citation.SeparatorRunCounts(1, 1))
+        kept.render(self.reader.feed("[SRC:1]; [5]."))
+        self.assertEqual(kept.report(self.tags).separator_runs, citation.SeparatorRunCounts(2, 1))
+
     def test_neighbouring_citations_keep_each_hit_and_shorten_by_document(self) -> None:
         full_docket = "Fictitious Harbor v. Beacon, No. 98-42 (6th Cir. Mar. 3, 2020) [publication status unknown] [3]"
         short_docket = "Fictitious Harbor, No. 98-42 [publication status unknown] [3]"
@@ -896,6 +1102,7 @@ class ReleaseCitations(unittest.TestCase):
             entries=tuple(citation.TagEntry(index, hit.number, hit.chunk_id) for index, hit in enumerate(
                 (self.majority, self.footnote, self.docket, self.majority, self.docket), 1,
             )),
+            separator_runs=citation.SeparatorRunCounts(word=1),
         ))
 
     def test_a_withheld_mention_leaves_the_later_shown_citation_full(self) -> None:

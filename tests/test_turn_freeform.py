@@ -139,17 +139,27 @@ class FreeformRule(unittest.TestCase):
         for text in (first, second, diagnostic):
             self.assertNotIn(text, repr(result))
 
-    def test_only_a_finding_wholly_inside_a_passed_quotation_is_exempt(self) -> None:
-        text = '“Fictitious Lantern at” 250.'
-        closing = text.index('”') + 1
-        span = text.index("Lantern"), text.index(".")
-        finder = Mock(return_value=(CitationReading(*span, "reference", "case", None, "at 250"),))
+    def test_a_citation_must_fit_inside_a_passed_quotation_and_clear_its_alterations(self) -> None:
         evidence = freeform.build_citation_evidence((), read_user_details(""))
-        quotation = quotes.QuotationEntry(1, 0, closing, (1,), "passed")
+        for text, passes in (
+            ("“Fictitious Lantern at” 250.", False),
+            ("“Fictitious Lantern at 250”.", True),
+            ("“Fictitious [Lantern at 250]”.", False),
+            ("“Fictitious Lantern [at 250]”.", False),
+        ):
+            with self.subTest(text=text):
+                span = text.index("Lantern"), text.index("250") + len("250")
+                finder = Mock(return_value=(CitationReading(*span, "reference", "case", None, "at 250"),))
+                alterations = ((text.index("["), text.index("]") + 1),) if "[" in text else ()
+                quotation = quotes.QuotationEntry(
+                    1, 0, text.index("”") + 1, (1,), "passed", alteration_spans=alterations,
+                )
 
-        result = freeform.read_line(((citation.TextPiece(text),),), finder, evidence, quotations=((quotation,),))
+                result = freeform.read_line(((citation.TextPiece(text),),), finder, evidence, quotations=((quotation,),))
 
-        self.assertEqual(result, (freeform.SentenceReading((freeform.Finding("short_form", *span),), (span,)),))
+                self.assertEqual(result, (freeform.SentenceReading(
+                    (freeform.Finding("short_form", *span, passes=passes),), (span,),
+                ),))
 
     def test_citation_evidence_and_readings_hide_user_and_answer_text_in_repr(self) -> None:
         cite = "999 WL 123456"

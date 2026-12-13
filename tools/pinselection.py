@@ -66,6 +66,7 @@ SELECTED = (
     "test_toolchain_pins",
     "test_turn_frontend_sockets",
     "test_turn_generator",
+    "test_turn_messagebound",
     "test_turns",
     "test_turns_browser",
     "test_turns_door",

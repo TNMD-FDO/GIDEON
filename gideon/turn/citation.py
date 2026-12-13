@@ -15,7 +15,7 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-CITATION_FORMAT: Final = 9
+CITATION_FORMAT: Final = 10
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -66,10 +66,29 @@ _REPORTER_PREFERENCE: Final = (
     "us", "sct", "led2d", "led", "f4th", "f3d", "f2d", "f", "fsupp3d", "fsupp2d", "fsupp", "fapp'x",
 )
 _VENDOR_REPORTERS: Final = frozenset({"wl", "lexis", "bl"})
+# The Supreme Court's citation form is empty; a citation by docket names the court with this.
+_SCOTUS_DOCKET_COURT: Final = "U.S."
 _MONTHS: Final = (
     "Jan.", "Feb.", "Mar.", "Apr.", "May", "June", "July", "Aug.", "Sept.", "Oct.", "Nov.", "Dec.",
 )
 _GOVERNMENT_PARTIES: Final = frozenset({"united states", "state", "commonwealth", "people"})
+
+# The shapes the caption step reads in a recorded case name, in the order it reads them.
+CAPTION_SHAPES: Final = (
+    "revision label", "dangling v.", "in re adversary", "in re opening", "in re party",
+    "designation", "designation, an unlisted word beside a listed one", "designation, no comma before it",
+    "united states of america",
+)
+_LABEL: Final = re.compile(r"\s+Revisions:\s*\d{1,2}/\d{1,2}/\d{2}(?:\d{2})?\s*$")
+_DANGLING: Final = re.compile(r"\s+v\.\s*$")
+_IN_RE: Final = re.compile(r"in\s*re(?![^\W\d_])\s*:?\s*", re.IGNORECASE)
+_LATER_IN_RE: Final = re.compile(r"(?<![^\W\d_])in\s+re(?![^\W\d_])", re.IGNORECASE)
+_COMPOUND: Final = r"[A-Za-z]+(?:\s*[-/]\s*[A-Za-z]+)*"
+# A designation stands alone before the next comma, the side's end, or a later ``v.``.
+_SEGMENT: Final = re.compile(rf",\s*(?:and\s+)?({_COMPOUND})\.?(?:(?=\s*(?:,|$))|,?(?=\s+v\.\s))")
+# A compound of two or more words may close a side with no comma before it.
+_CLOSING: Final = re.compile(r"\s+([A-Za-z]+(?:\s*[-/]\s*[A-Za-z]+)+)\.?$")
+_UNITED_STATES: Final = frozenset({"united states of america", "the united states of america"})
 
 # The readings that explain the party shown in a source name.
 PARTY_READINGS: Final = (
@@ -299,10 +318,110 @@ def _read_party(party: str, united_states: bool, *, stripped: bool) -> tuple[str
     return party, kept
 
 
+def caption_step(name: str) -> tuple[str, tuple[str, ...]]:
+    """Return the caption for party reading and the shapes recognized in the name.
+
+    Adversary proceedings and names with no recognized shape keep their recorded text.
+    """
+
+    caption, shapes = _rewritten(name)
+    if not shapes or shapes == ("in re adversary",):
+        return name, shapes
+    return caption, shapes
+
+
+def _rewritten(name: str) -> tuple[str, tuple[str, ...]]:
+    shapes: list[str] = []
+    caption = name.strip()
+    for pattern, shape in ((_LABEL, "revision label"), (_DANGLING, "dangling v.")):
+        cut = pattern.sub("", caption)
+        if cut and cut != caption:
+            caption = cut
+            shapes.append(shape)
+    opening = _IN_RE.match(caption)
+    if opening is not None and caption[opening.end():].strip():
+        rest = caption[opening.end():].strip()
+        if " v. " in rest or rest.startswith("v. "):
+            # An adversary proceeding keeps its caption even when the first party is absent.
+            return name, ("in re adversary",)
+        if opening.group(0) != "In re ":
+            shapes.append("in re opening")
+        side = _read_side(rest, shapes)
+        shown = read_party(side, False)[0]
+        if shown != side:
+            shapes.append("in re party")
+        return f"In re {shown}", tuple(shapes)
+    head, versus, tail = caption.partition(" v. ")
+    if versus and _LATER_IN_RE.search(caption):
+        # Reporter text can precede the same kind of adversary proceeding.
+        return name, ("in re adversary",)
+    if versus and head.strip() and tail.strip():
+        return f"{_read_side(head, shapes)} v. {_read_side(tail, shapes)}", tuple(shapes)
+    return _read_side(caption, shapes), tuple(shapes)
+
+
+def _read_side(side: str, shapes: list[str]) -> str:
+    side = _drop_designations(side, shapes)
+    if " ".join(side.casefold().rstrip(".").split()) in _UNITED_STATES:
+        shapes.append("united states of america")
+        return "United States"
+    return side
+
+
+def _drop_designations(side: str, shapes: list[str]) -> str:
+    found_shapes: list[str] = []
+
+    def cut(found: re.Match[str]) -> str:
+        if not _designation(found.group(1)):
+            return found.group(0)
+        found_shapes.append("designation" if _all_listed(found.group(1)) else "designation, an unlisted word beside a listed one")
+        return ""
+
+    kept = side.strip()
+    while True:
+        # A cut can leave another designation at the end of the side.
+        before = len(found_shapes)
+        passed = _SEGMENT.sub(cut, kept).strip().rstrip(",").strip()
+        closing = _CLOSING.search(passed)
+        # Without a comma, require listed words or prefixes throughout the compound.
+        if (
+            closing is not None and _designation(closing.group(1)) and _all_listed(closing.group(1))
+            and passed[:closing.start()].strip(" ,")
+        ):
+            passed = passed[:closing.start()].strip().rstrip(",").strip()
+            found_shapes.append("designation, no comma before it")
+        if len(found_shapes) == before:
+            break
+        kept = passed
+    if not found_shapes or not kept:
+        return side.strip()
+    shapes.append("designation")
+    shapes.extend(shape for shape in dict.fromkeys(found_shapes) if shape != "designation")
+    return kept
+
+
+def _designation(compound: str) -> bool:
+    """Recognize a listed word alone or in a hyphen or slash compound."""
+
+    return any(word in partynames.PARTY_DESIGNATIONS for word in _words(compound))
+
+
+def _all_listed(compound: str) -> bool:
+    return all(
+        word in partynames.PARTY_DESIGNATIONS or word in partynames.DESIGNATION_PREFIXES
+        for word in _words(compound)
+    )
+
+
+def _words(compound: str) -> list[str]:
+    return [word.strip().casefold() for word in re.split(r"[-/]", compound)]
+
+
 def source_party(case_name: str) -> str:
     """Return the short-form party in the form used by a source name."""
 
-    selected, united_states = _split_party(case_name)
+    caption, _ = caption_step(case_name)
+    selected, united_states = _split_party(caption)
     party = selected.strip()
     return read_party(party, united_states)[0] if party else ""
 
@@ -310,6 +429,7 @@ def source_party(case_name: str) -> str:
 def _read_caption(name: str) -> tuple[str, str]:
     """Return the shown full caption and the party named in short form."""
 
+    name, _ = caption_step(name)
     head, versus, tail = name.partition(" v. ")
     first, second = head.strip(), tail.strip()
     if not versus or not first or not second:
@@ -712,11 +832,14 @@ def build_citation_parts(
         name = party if short else caption
     cite = shown_cite(hit)
     reference = cite
+    court = hit.court_form
     if cite and pincite is not None and pincite.pages:
         pages = pincite.pages
         reference = f"{cite.rsplit(maxsplit=1)[0]} at {pages}" if short else f"{cite}, {pages}"
     if cite is None and hit.docket:
         reference = hit.docket if hit.docket.startswith(("No.", "Nos.")) else f"No. {hit.docket}"
+        if court == "":
+            court = _SCOTUS_DOCKET_COURT
 
     head = ", ".join(part for part in (name, reference) if part)
     lead = [head]
@@ -724,7 +847,7 @@ def build_citation_parts(
         decided = ""
         if day := hit.decided_date:
             decided = str(day.year) if cite else f"{_MONTHS[day.month - 1]} {day.day}, {day.year}"
-        court_date = " ".join(part for part in (hit.court_form, decided) if part)
+        court_date = " ".join(part for part in (court, decided) if part)
         if court_date:
             lead.append(f"({court_date})")
         if hit.en_banc:
@@ -745,6 +868,7 @@ def render_citation(hit: CitationHit, *, short: bool = False, pincite: MentionPi
     """Render one hit, with the caller choosing short form for a document already cited.
 
     Supply a decision date only when exact. The Supreme Court's citation form is empty.
+    A full docket citation in that form names the court as U.S.
     """
 
     return build_citation_parts(hit, short=short, pincite=pincite).whole
@@ -782,9 +906,41 @@ class PinciteHitCounts:
     counts: Mapping[str, int]
 
 
+SeparatorRunKind = Literal["punctuation", "word"]
+
+
+@dataclass(frozen=True, slots=True)
+class SeparatorRunCounts:
+    """Counts of separator runs left in shown text."""
+
+    punctuation: int = 0
+    word: int = 0
+
+    def __add__(self, other: "SeparatorRunCounts") -> "SeparatorRunCounts":
+        return SeparatorRunCounts(self.punctuation + other.punctuation, self.word + other.word)
+
+
+_SEPARATOR_AND: Final = re.compile("and", re.ASCII | re.IGNORECASE)
+
+
+def classify_separator_run(text: str) -> SeparatorRunKind | None:
+    """Classify kept text made up of commas, semicolons, whole words `and`, and whitespace."""
+
+    kind: SeparatorRunKind | None = None
+    for delimiter, chars in groupby(text, lambda char: char.isspace() or char in ",;"):
+        if delimiter:
+            if kind is None and any(char in ",;" for char in chars):
+                kind = "punctuation"
+        else:
+            if not _SEPARATOR_AND.fullmatch("".join(chars)):
+                return None
+            kind = "word"
+    return kind
+
+
 @dataclass(frozen=True, slots=True)
 class GateReport:
-    """A content-free snapshot of tag resolution, bare markers, and citation counts."""
+    """A content-free snapshot of tag resolution, bare markers, citations, and separator runs."""
 
     citation_format: int
     tags: int
@@ -808,6 +964,7 @@ class GateReport:
     bare_marker_entries: tuple[BareMarkerEntry, ...] = ()
     bare_marker_entries_truncated: bool = False
     bare_markers_removed: int = 0
+    separator_runs: SeparatorRunCounts = SeparatorRunCounts()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1055,13 +1212,14 @@ class PlacedCitation:
 
 @dataclass(frozen=True, slots=True)
 class RenderedSentence:
-    """A sentence's clean text, citations, mapping from the typed offsets, and markers removed."""
+    """A sentence's clean text, citations, typed-to-clean offsets, and marker and separator counts."""
 
     text: str = field(repr=False)
     citations: tuple[CitationUse, ...] = ()
     placed: tuple[PlacedCitation, ...] = ()
     offsets: tuple[int, ...] = field(default=(), repr=False)
     bare_markers_removed: int = 0
+    separator_runs: SeparatorRunCounts = SeparatorRunCounts()
 
     def inline(self) -> str:
         """Return the sentence with its citations inserted in display order."""
@@ -1145,6 +1303,7 @@ class CitationRenderer:
         self._unpinciteable_lines = 0
         self._pincite_hits: dict[int, tuple[str, Counter[str]]] = {}
         self._bare_markers_removed = 0
+        self._separator_runs = SeparatorRunCounts()
 
     def render(
         self, pieces: Iterable[Piece], *, pincites: Sequence[MentionPincite] | None = None,
@@ -1160,8 +1319,22 @@ class CitationRenderer:
         placed: list[PlacedCitation] = []
         after_citation = False
         bare_markers_removed = 0
+        separator_text: list[str] | None = None
+        separator_counts: Counter[SeparatorRunKind] = Counter()
+
+        def count_separator_run() -> None:
+            nonlocal separator_text
+            if separator_text is None:
+                separator_text = []
+            elif separator_text:
+                kind = classify_separator_run("".join(separator_text))
+                if kind is not None:
+                    separator_counts[kind] += 1
+                separator_text.clear()
+
         for piece in read_text_runs(pieces):
             if isinstance(piece, ResolvedTag):
+                count_separator_run()
                 pending = layout.citation(len(piece.text))
                 before = "; " if after_citation and piece.joins_previous else pending
                 pincite = pincites[len(citations)] if pincites is not None else None
@@ -1179,19 +1352,31 @@ class CitationRenderer:
                 bare_markers_removed += cut.removed
                 for segment in cut.segments:
                     if isinstance(segment, int):
+                        count_separator_run()
                         layout.cut(segment)
-                    elif layout.text(segment):
-                        after_citation = False
-            elif layout.text(piece.text):
-                after_citation = False
+                    else:
+                        if separator_text is not None:
+                            separator_text.append(segment)
+                        if layout.text(segment):
+                            after_citation = False
+            else:
+                if separator_text is not None:
+                    separator_text.append(piece.text)
+                if layout.text(piece.text):
+                    after_citation = False
         text, offsets = layout.finish()
+        separator_runs = SeparatorRunCounts(
+            punctuation=separator_counts["punctuation"], word=separator_counts["word"],
+        )
         self._bare_markers_removed += bare_markers_removed
-        return RenderedSentence(text, tuple(citations), tuple(placed), offsets, bare_markers_removed)
+        self._separator_runs += separator_runs
+        return RenderedSentence(text, tuple(citations), tuple(placed), offsets, bare_markers_removed, separator_runs)
 
     def keep(self, rendered: RenderedSentence) -> None:
-        """Record a kept sentence's displayed citation uses and removed markers."""
+        """Record a kept sentence's displayed citations, removed markers, and separator runs."""
 
         self._bare_markers_removed += rendered.bare_markers_removed
+        self._separator_runs += rendered.separator_runs
         for use in rendered.citations:
             self._record(use)
 
@@ -1254,4 +1439,5 @@ class CitationRenderer:
             bare_marker_entries=tuple(tags.bare_marker_entries),
             bare_marker_entries_truncated=tags.bare_markers > len(tags.bare_marker_entries),
             bare_markers_removed=self._bare_markers_removed,
+            separator_runs=self._separator_runs,
         )

@@ -30,7 +30,13 @@ from gideon.turn.answer import (
     TokenUsage,
     stream_state,
 )
-from gideon.turn.citation import CanonicalSpan, CitationHit, TagReader, render_citation
+from gideon.turn.citation import (
+    CanonicalSpan,
+    CitationHit,
+    PlacedCitation,
+    TagReader,
+    render_citation,
+)
 from gideon.turn.events import EndWord, SentenceKind, SentenceShown
 from gideon.turn.hold import ParagraphHold, SentenceSpan
 from gideon.turn.prompt import EvidenceHit, PromptProvenance, legal_messages
@@ -167,6 +173,31 @@ class TurnAnswer(unittest.TestCase):
             with self.subTest(end=end, spans=spans):
                 self.assertIs(AnswerStep(end=end, _sentences=spans).has_checked_text, expected)
 
+    def test_cited_text_requires_a_citation_on_a_shown_terminal_sentence(self) -> None:
+        citation = PlacedCitation(21, " ", "Fictitious Harbor v. Beacon [1]", 1, "full", "Fictitious Harbor v. Beacon", None)
+        uncited = SentenceSpan(0, 10, "analysis", "sentence")
+        cited = SentenceSpan(11, 21, "source_claim", "sentence", citations=(citation,))
+        removed = replace(cited, shown="removed")
+        placeholder = replace(cited, shown="placeholder")
+        citation_only = replace(cited, start=cited.end, citations=(replace(citation, before=""),))
+        cases: tuple[tuple[EndWord | None, tuple[SentenceSpan, ...], bool], ...] = (
+            ("complete", (uncited, cited), True),
+            ("complete", (uncited,), False),
+            ("complete", (uncited, removed), False),
+            ("complete", (citation_only,), True),
+            ("truncated", (cited,), True),
+            ("truncated", (uncited,), False),
+            ("tripped", (cited, placeholder), True),
+            ("tripped", (uncited, placeholder), False),
+            ("tripped", (), False),
+            ("unverified", (cited,), False),
+            ("abstained", (), False),
+            (None, (cited,), False),
+        )
+        for end, spans, expected in cases:
+            with self.subTest(end=end, spans=spans):
+                self.assertIs(AnswerStep(end=end, _sentences=spans).has_cited_text, expected)
+
     def test_answer_event_encodes_closing_parts_without_changing_text_or_offsets(self) -> None:
         text = "The fictitious harbor stayed open."
         span = SentenceSpan(0, len(text), "analysis", "sentence", ((4, 14),))
@@ -201,6 +232,7 @@ class TurnAnswer(unittest.TestCase):
                 (released,) = step.events
                 self.assertTrue(released.is_paragraph)
                 self.assertTrue(step.has_checked_text)
+                self.assertTrue(step.has_cited_text)
                 self.assertEqual(event_data(released, "text"), {"text": trailing, "sentences": spans})
                 final = step.answer_event({})
                 assert final is not None

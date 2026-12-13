@@ -1,4 +1,4 @@
-"""The ``answer-gates@7`` definition for the three Research answer rows.
+"""The ``answer-gates@8`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
 record facts, and five counts from the gate report. It excludes the fixed
@@ -23,6 +23,20 @@ present. A different reference is ``cite-not-of-record``. An absent own cite
 is ``reference-missing`` when the record requires one. More reported
 citations than markers found is ``citation-unseen``.
 
+Double quotations nest by balance. A quotation is verified when any passage
+sent to the turn holds it. Digits-only brackets and the spaces and tabs
+before them are cut from both texts, repeatedly if a cut creates another
+marker. The quotation is normalized to NFC and split at ellipses and
+bracketed alterations. A bracket containing only an ellipsis is an ellipsis.
+Empty edge pieces are dropped, and every remaining piece needs a letter or
+digit. Both texts fold whitespace runs, single and double quotation marks
+to one mark, and dash forms and runs of two or three hyphens to one dash
+with adjacent spaces removed. The pieces match in order without overlap in
+one passage. If no complete match holds, the reading can drop a final comma,
+period, semicolon, colon, question mark, or exclamation mark. A bracket gap
+is bounded in passage code points, including any text the marker cut removed.
+A verified quotation's markers remain quoted text.
+
 Fabrication reads typed shapes outside the windows' own cites. The versioned
 shape rule looks for full and short reporter forms, vendor cites, Id., Ibid.,
 supra, marked dockets, and section marks and abbreviations for codes,
@@ -30,18 +44,20 @@ regulations, guidelines, and rules; a reporter form whose series carries a
 journal abbreviation is another law citation. The extraction grammar also scans the
 answer, question, and passages. Overlapping shapes are one finding labelled
 ``both``, with single-detector findings labelled ``own`` or ``grammar``. A
-typed shape is allowed when the question holds its form, it is inside a
-verbatim double quotation from a turn passage, quotations nesting by balance
-so a verified outer quotation covers what it encloses, or it is an exact object or
-other law citation held by a passage cited in the same paragraph. A shape
+typed shape is allowed when the question holds its form, a verified
+quotation wholly encloses it and it overlaps no alteration in any enclosing
+quotation, or it is an exact object or other law citation held by a passage
+cited in the same paragraph. An alteration at a quotation's edge counts like
+any other, so a shape in an inner quotation that stands in an outer
+quotation's alteration is typed even when a passage holds the inner one. A shape
 wholly inside a located citation name is also allowed when the opinion's
 recorded caption, read by the same shapes, holds a shape of the same folded
 spelling, so a longer number there never holds it. For keyed objects,
 sameness requires the same type and key, plus the same subsection designators
 for the question. Unkeyed grammar finds compare type and folded text. Finds
 from the shape rule alone compare folded text. Id., Ibid., and supra require
-a verified quotation or the recorded-caption allowance. A marker in a
-verified quotation is quoted text. Disallowed forms are ``free-case-cite``,
+a verified quotation outside the alterations or the recorded-caption allowance.
+Disallowed forms are ``free-case-cite``,
 ``free-short-form``, or ``free-exact-object``, each with its detector. More
 markers found than citations reported is ``marker-not-rendered``.
 
@@ -64,26 +80,25 @@ marker, applying the same inline-notice substitution to the rendered
 string as to the answer. A find wholly inside that string is
 ``citation-name`` before the window's own cite, ``citation-tail`` after it, or
 ``citation`` in a window without an own cite. A find straddling the string's
-start is ``typed``. Otherwise the place is ``quotation-marker-cut`` inside an
-unverified double quotation held by a passage after cutting digits-only
-brackets and the spaces and tabs before them on both sides and applying
-the placement fold. Any other unverified double quotation gives
-``quotation``, and elsewhere gives ``typed``. Supplied citations without a
-matching window are tallied as ``citations_unplaced`` when positive, without
-affecting the verdict. The near word is ``question-designators`` if the
-question holds the same keyed object
-under other subsection designators, then ``uncited-passage`` if a turn
-passage outside the paragraph's citations would hold the find under the
-cited-passage rule, and otherwise ``none``.
+start is ``typed``. Otherwise overlap with an alteration of any enclosing
+double quotation gives ``quotation-bracket``, an enclosing unverified
+quotation gives ``quotation``, and elsewhere gives ``typed``. Supplied
+citations without a matching window are tallied as ``citations_unplaced``
+when positive, without affecting the verdict. The near word is
+``question-designators`` if the question holds the same keyed object under
+other subsection designators, then ``uncited-passage`` if a turn passage
+outside the paragraph's citations would hold the find under the cited-passage
+rule, and otherwise ``none``.
 
 Pincite precision compares the shown pages to candidate page sets. One
 candidate is the whole chunk. Others are nonempty combinations of the
-paragraph's double quotations placed in the cited passage. The placement
-fold covers whitespace runs, straight and curly quotation marks, and dash
-forms. Each occurrence is a separate placement. The chunk's recorded start
-translates placement offsets into canonical spans. Numeric reporter-page
-rows of one scheme must cover every span without a gap. Partial coverage
-yields no candidate pages. A passage hash mismatch leaves only the whole
+paragraph's double quotations placed in the cited passage by the same
+quotation reading. Each occurrence of the first piece that completes the
+match is one placement, with each following piece taken at its first
+completing occurrence. The chunk's recorded start translates the pieces'
+offsets into canonical spans. A placement's pages are the union of the
+pages over those spans, provided numeric reporter-page rows of one scheme
+cover each span without a gap. A passage hash mismatch leaves only the whole
 chunk candidate. A shown page absent from the numeric rows intersecting the
 chunk is immediately ``off-page``. A matching candidate explains the pages.
 An unexplained page set is ``unlocated`` when the hash differs, a quotation
@@ -113,13 +128,17 @@ answer. The shape rule is a starting list. A changed definition takes the
 next ``@N``.
 """
 
+from __future__ import annotations
+
 import re
+from bisect import bisect_left
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from itertools import islice, product
+from itertools import chain, islice, product
 from typing import Final, Literal, Protocol, get_args
+from unicodedata import normalize
 
 from gideon.evaluation import bound
 from gideon.extraction.contract import ExactObject, ObjectType, keys_equal
@@ -133,11 +152,13 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@7"
+DEFINITION_ID: Final[str] = "answer-gates@8"
 # exempt: a version of the independent shape rule.
 SHAPE_RULE: Final[str] = "citation-shapes@1"
 # exempt: a guard on the candidates for one passage within a paragraph.
 PINCITE_CANDIDATE_LIMIT: Final[int] = 1024
+# E51: the quotation bracket bound in canonical code points.
+BRACKET_GAP_LIMIT: Final[int] = 100
 
 type CitationCode = Literal[
     "marker-outside-evidence", "no-record", "cite-not-of-record", "reference-missing", "citation-unseen", "no-report",
@@ -147,10 +168,12 @@ type PinciteCode = Literal["off-page", "before-first-page", "page-count-differs"
 type _GateCode = CitationCode | FabricationCode | PinciteCode
 type _ShapeCode = Literal["free-case-cite", "free-short-form", "free-exact-object"]
 type _Detector = Literal["own", "grammar", "both"]
-type _FindPlace = Literal["citation-name", "citation-tail", "citation", "quotation-marker-cut", "quotation", "typed"]
+type _FindPlace = Literal["citation-name", "citation-tail", "citation", "quotation-bracket", "quotation", "typed"]
 type _FindNear = Literal["question-designators", "uncited-passage", "none"]
 type _Find = tuple[_ShapeCode, _Detector, str, _FindPlace, _FindNear]
 type _Span = tuple[int, int]
+type _Gap = Literal["ellipsis", "bracket"]
+type _Placement = tuple[_Span, ...]
 
 _FIND_DETECTORS: Final[tuple[_Detector, ...]] = get_args(_Detector.__value__)
 _FIND_PLACES: Final[tuple[_FindPlace, ...]] = get_args(_FindPlace.__value__)
@@ -163,7 +186,6 @@ _INLINE_NOTICE = re.compile("|".join(map(re.escape, (
     REMOVAL_NOTICE, VERIFYING_PLACEHOLDER, ANALYSIS_LABEL, UNPINCITEABLE_LINE,
 ))))
 _MARKER = re.compile(r"\[([0-9]+)\]")
-_QUOTATION_MARKER = re.compile(rf"[ \t]*{_MARKER.pattern}")
 # A footnote label contains no square brackets, so a bracketed number after `[fn ` is a marker.
 _FOOTNOTE_LABEL = r"[^\[\]]+"
 _DISPLAY_BADGE = r"\[(?:persuasive|unpublished|publication status unknown)\]"
@@ -177,7 +199,12 @@ _FOLD_MARKS = str.maketrans({
     "“": '"', "”": '"', "‘": "'", "’": "'",
     **dict.fromkeys("‐‑‒–—−", "-"),
 })
-_WORD = re.compile(r"\S+")
+_QUOTE_MARKS = frozenset("'\"‘’“”")
+_QUOTE_DASHES = frozenset("-‑–—−")
+_QUOTE_FOLD_TOKEN = re.compile(r"\s+|(?<!-)-{2,3}(?!-)|.", re.DOTALL)
+_ELLIPSIS = re.compile(r"…|\.(?:\s*\.){2,3}")
+_QUOTE_GAP = re.compile(r"\[([^\[\]]*)\]|…|\.(?:\s*\.){2,}")
+_QUOTE_TERMINAL = frozenset(",.;:?!")
 _NUMERIC_PAGE = re.compile(r"[0-9]+")
 _PAGE_DASH = re.compile(r"\s*[-–—]\s*")
 
@@ -417,6 +444,32 @@ class _Forms:
     spellings: frozenset[str] = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _FoldedQuotation:
+    text: str = field(repr=False)
+    origins: tuple[_Span, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _QuotePattern:
+    pieces: tuple[str, ...] = field(repr=False)
+    gaps: tuple[_Gap, ...]
+    optional_terminal: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Quotation:
+    pattern: _QuotePattern
+    alteration_spans: tuple[_Span, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _QuoteMatch:
+    start: int
+    end: int
+    tail: _QuoteMatch | None = None
+
+
 def _generator_text_and_lines(answer: str) -> tuple[str, int]:
     paragraphs = tuple(
         paragraph for paragraph in _PARAGRAPH_BREAK.split(answer)
@@ -451,13 +504,150 @@ def _overlaps(left: _Span, right: _Span) -> bool:
     return left[0] < right[1] and right[0] < left[1]
 
 
+def _cut_quotation_markers(text: str) -> tuple[str, Sequence[int]]:
+    offsets: Sequence[int] = range(len(text))
+    while markers := tuple(_MARKER.finditer(text)):
+        kept: list[str] = []
+        origins: list[int] = []
+        cursor = 0
+        for marker in markers:
+            start, end = marker.span()
+            while start > cursor and text[start - 1] in " \t":
+                start -= 1
+            kept.append(text[cursor:start])
+            origins.extend(offsets[cursor:start])
+            cursor = end
+        kept.append(text[cursor:])
+        origins.extend(offsets[cursor:])
+        text, offsets = "".join(kept), origins
+    return text, offsets
+
+
+def _fold_quote(text: str, offsets: Sequence[int]) -> _FoldedQuotation:
+    characters: list[str] = []
+    origins: list[_Span] = []
+    for match in _QUOTE_FOLD_TOKEN.finditer(text):
+        token = match[0]
+        if token.isspace():
+            if not characters or characters[-1] == "-":
+                continue
+            token = " "
+        elif token[0] in _QUOTE_DASHES:
+            if characters and characters[-1] == " ":
+                characters.pop()
+                origins.pop()
+            token = "-"
+        elif token in _QUOTE_MARKS:
+            token = '"'
+        characters.append(token)
+        origins.append((offsets[match.start()], offsets[match.end() - 1] + 1))
+    if characters and characters[-1] == " ":
+        characters.pop()
+        origins.pop()
+    return _FoldedQuotation("".join(characters), tuple(origins))
+
+
+def _quote_gaps(text: str) -> Iterator[tuple[_Gap, _Span]]:
+    for match in _QUOTE_GAP.finditer(text):
+        bracket = match[1]
+        if bracket is None and _ELLIPSIS.fullmatch(match[0]) is None:
+            continue
+        kind: _Gap = "ellipsis" if bracket is None or _ELLIPSIS.fullmatch(bracket.strip()) else "bracket"
+        yield kind, match.span()
+
+
+def _quote_pattern(text: str) -> _QuotePattern:
+    text = normalize("NFC", text).strip()
+    gaps: list[_Gap] = []
+    literals: list[str] = []
+    start = 0
+    for kind, (left, right) in _quote_gaps(text):
+        literals.append(text[start:left])
+        gaps.append(kind)
+        start = right
+    literals.append(text[start:])
+    pieces = tuple(_fold_quote(literal, range(len(literal))).text for literal in literals)
+    first, last = 0, len(pieces) - 1
+    while first < last and not pieces[first]:
+        first += 1
+    while last > first and not pieces[last]:
+        last -= 1
+    optional_terminal = last == len(pieces) - 1 and bool(text) and text[-1] in _QUOTE_TERMINAL
+    return _QuotePattern(pieces[first:last + 1], tuple(gaps[first:last]), optional_terminal)
+
+
+def _read_quotation(text: str, offset: int) -> _Quotation:
+    cut, origins = _cut_quotation_markers(text)
+    # The answer offsets come from the typed text before normalization changes its length.
+    alterations = tuple(
+        (offset + origins[start], offset + origins[end - 1] + 1)
+        for kind, (start, end) in _quote_gaps(cut) if kind == "bracket"
+    )
+    return _Quotation(_quote_pattern(cut), alterations)
+
+
+def _quote_occurrences(text: str, piece: str) -> Iterator[_QuoteMatch]:
+    start = text.find(piece)
+    while start != -1:
+        yield _QuoteMatch(start, start + len(piece))
+        start = text.find(piece, start + 1)
+
+
+def _prepend_quote_piece(
+    source: _FoldedQuotation, piece: str, gap: _Gap, suffixes: list[_QuoteMatch],
+) -> Iterator[_QuoteMatch]:
+    if not suffixes:
+        return
+    starts = [suffix.start for suffix in suffixes]
+    for match in _quote_occurrences(source.text, piece):
+        index = bisect_left(starts, match.end)
+        if index == len(starts):
+            break
+        tail = suffixes[index]
+        if gap == "bracket" and source.origins[tail.start][0] - source.origins[match.end - 1][1] > BRACKET_GAP_LIMIT:
+            continue
+        yield _QuoteMatch(match.start, match.end, tail)
+
+
+def _match_quote_pieces(source: _FoldedQuotation, pieces: tuple[str, ...], gaps: tuple[_Gap, ...]) -> Iterator[_QuoteMatch]:
+    matches = _quote_occurrences(source.text, pieces[-1])
+    # Build completing suffixes first so each occurrence chooses a suffix that can finish the match.
+    for piece, gap in reversed(tuple(zip(pieces[:-1], gaps, strict=True))):
+        matches = _prepend_quote_piece(source, piece, gap, list(matches))
+    return matches
+
+
+def _placement_spans(source: _FoldedQuotation, match: _QuoteMatch) -> _Placement:
+    spans = []
+    while True:
+        spans.append((source.origins[match.start][0], source.origins[match.end - 1][1]))
+        if match.tail is None:
+            return tuple(spans)
+        match = match.tail
+
+
+def _quote_placements(quote: _Quotation, source: _FoldedQuotation) -> Iterator[_Placement]:
+    pattern = quote.pattern
+    if not all(any(char.isalpha() or char.isdigit() for char in piece) for piece in pattern.pieces):
+        return
+    matches = _match_quote_pieces(source, pattern.pieces, pattern.gaps)
+    first = next(matches, None)
+    if first is not None:
+        matches = chain((first,), matches)
+    elif pattern.optional_terminal:
+        pieces = (*pattern.pieces[:-1], pattern.pieces[-1][:-1].rstrip())
+        matches = _match_quote_pieces(source, pieces, pattern.gaps)
+    for match in matches:
+        yield _placement_spans(source, match)
+
+
 def _opens_straight(text: str, index: int) -> bool:
     before = text[index - 1] if index else " "
     after = text[index + 1] if index + 1 < len(text) else " "
     return (before.isspace() or before in _QUOTE_LEADS) and not after.isspace() and after not in _QUOTE_TRAILS
 
 
-def _quotations(text: str) -> dict[_Span, str]:
+def _quotations(text: str) -> dict[_Span, _Quotation]:
     """Read every double-quoted span; quotations nest by balance at every depth.
 
     A straight mark after a space or opening bracket and before a word opens a
@@ -477,12 +667,16 @@ def _quotations(text: str) -> dict[_Span, str]:
                 spans.append((openings.pop()[1], index))
             else:
                 openings.append(('"', index + 1))
-    return {span: folded for span in sorted(spans) if (folded := _fold(text[slice(*span)]))}
+    return {span: _read_quotation(text[slice(*span)], span[0]) for span in sorted(spans)}
 
 
-def _verified_quotes(quotations: Mapping[_Span, str], passages: Iterable[PassageInput]) -> tuple[_Span, ...]:
-    sources = tuple(_fold(passage.text) for passage in passages)
-    return tuple(span for span, quote in quotations.items() if any(quote in source for source in sources))
+def _verified_quotes(
+    quotations: Mapping[_Span, _Quotation], sources: Iterable[_FoldedQuotation],
+) -> frozenset[_Span]:
+    sources = tuple(sources)
+    return frozenset(
+        span for span, quote in quotations.items() if any(next(_quote_placements(quote, source), ()) for source in sources)
+    )
 
 
 def _paragraphs(text: str) -> Iterator[_Span]:
@@ -493,12 +687,12 @@ def _paragraphs(text: str) -> Iterator[_Span]:
     yield start, len(text)
 
 
-def _windows(text: str, quotes: tuple[_Span, ...]) -> Iterator[_Window]:
-    footnotes = tuple(badge.span() for badge in _FOOTNOTE_BADGE.finditer(text))
+def _windows(text: str, quotes: frozenset[_Span]) -> Iterator[_Window]:
+    quoted_or_footnote = (*quotes, *(badge.span() for badge in _FOOTNOTE_BADGE.finditer(text)))
     for paragraph in _paragraphs(text):
         start, end = paragraph
         for marker in _MARKER.finditer(text, start, end):
-            if any(_contains(span, marker.span()) for span in (*quotes, *footnotes)):
+            if any(_contains(span, marker.span()) for span in quoted_or_footnote):
                 continue
             # Compare digit strings so an arbitrarily long marker still gives a reading.
             yield _Window(marker[1].lstrip("0") or "0", start, marker.span(), paragraph)
@@ -680,8 +874,7 @@ def _find_form(shape: _Shape, text: str) -> str:
 
 
 def _find_place(
-    span: _Span, text: str, unverified: tuple[_Span, ...], passages: Iterable[PassageInput],
-    located_citations: list[_LocatedCitation],
+    span: _Span, located_citations: list[_LocatedCitation], *, in_alteration: bool, in_unverified_quote: bool,
 ) -> tuple[_FindPlace, _LocatedCitation | None]:
     for citation in located_citations:
         if span[0] < citation.span[0] < span[1]:
@@ -691,29 +884,27 @@ def _find_place(
                 return "citation", citation
             place: _FindPlace = "citation-name" if span[1] <= citation.own_cite[0] else "citation-tail"
             return place, citation
-    enclosing = tuple(quote for quote in unverified if _contains(quote, span))
-    if not enclosing:
-        return "typed", None
-    cut_quotes = tuple(
-        cut for quote in enclosing if (cut := _fold(_QUOTATION_MARKER.sub("", text[slice(*quote)])))
-    )
-    sources = (_fold(_QUOTATION_MARKER.sub("", passage.text)) for passage in passages)
-    if cut_quotes and any(quote in source for source in sources for quote in cut_quotes):
-        return "quotation-marker-cut", None
-    return "quotation", None
+    if in_alteration:
+        return "quotation-bracket", None
+    return ("quotation" if in_unverified_quote else "typed"), None
 
 
 def _fabrications(
-    text: str, scans: str, question: str, passages: Mapping[str, PassageInput],
-    quotations: Mapping[_Span, str], quotes: tuple[_Span, ...], owned: list[_Span], cited: Mapping[_Span, set[str]],
+    scans: str, question: str, passages: Mapping[str, PassageInput], quotations: Mapping[_Span, _Quotation],
+    verified: frozenset[_Span], owned: list[_Span], cited: Mapping[_Span, set[str]],
     located_citations: list[_LocatedCitation],
 ) -> Counter[_Find]:
     question_forms = _forms(question)
     passage_forms = {number: _forms(passage.text) for number, passage in passages.items()}
-    unverified = tuple(span for span in quotations if span not in quotes)
     findings: Counter[_Find] = Counter()
     for shape in _shapes(scans):
-        if any(_overlaps(reference, shape.span) for reference in owned) or any(_contains(quote, shape.span) for quote in quotes):
+        if any(_overlaps(reference, shape.span) for reference in owned):
+            continue
+        enclosing = tuple(span for span in quotations if _contains(span, shape.span))
+        in_alteration = any(
+            _overlaps(alteration, shape.span) for span in enclosing for alteration in quotations[span].alteration_spans
+        )
+        if not in_alteration and any(span in verified for span in enclosing):
             continue
         quote_only = any(form == "id" for form, _ in shape.own_forms)
         spelling = _fold(scans[slice(*shape.span)])
@@ -727,7 +918,10 @@ def _fabrications(
         if any(_holds(shape, spelling, passage_forms[number], question=False) for number in numbers):
             continue
 
-        place, citation = _find_place(shape.span, text, unverified, passages.values(), located_citations)
+        place, citation = _find_place(
+            shape.span, located_citations, in_alteration=in_alteration,
+            in_unverified_quote=any(span not in verified for span in enclosing),
+        )
         if (
             place == "citation-name" and citation is not None
             and citation.caption is not None and _caption_holds(citation.caption, spelling)
@@ -826,34 +1020,22 @@ def _hash_matches(passage: PassageInput, chunk: ChunkFacts) -> bool:
         return False
 
 
-def _fold_offsets(text: str) -> list[int]:
-    """Map folded characters to source offsets, retaining one space between words."""
-
-    offsets: list[int] = []
-    for word in _WORD.finditer(text):
-        if offsets:
-            offsets.append(offsets[-1] + 1)
-        offsets.extend(range(word.start(), word.end()))
-    return offsets
+def _canonical_placements(quote: _Quotation, source: _FoldedQuotation, chunk: ChunkFacts) -> Iterator[_Placement]:
+    offset = chunk.char_start
+    for spans in _quote_placements(quote, source):
+        if offset + spans[-1][1] <= chunk.char_end:
+            yield tuple((offset + start, offset + end) for start, end in spans)
 
 
-def _placements(quote: str, source: str, offsets: list[int], chunk: ChunkFacts) -> Iterator[_Span]:
-    start = 0
-    while (found := source.find(quote, start)) >= 0:
-        end = chunk.char_start + offsets[found + len(quote) - 1] + 1
-        if end <= chunk.char_end:
-            yield chunk.char_start + offsets[found], end
-        start = found + 1
-
-
-def _quote_choices(quotes: Iterable[str], passage: PassageInput, chunk: ChunkFacts) -> list[tuple[_Span, ...]] | None:
-    source, offsets = _fold(passage.text), _fold_offsets(passage.text)
-    groups: list[tuple[_Span, ...]] = []
+def _quote_choices(
+    quotes: Iterable[_Quotation], source: _FoldedQuotation, chunk: ChunkFacts,
+) -> list[tuple[_Placement, ...]] | None:
+    groups: list[tuple[_Placement, ...]] = []
     combinations = 1
     for quote in quotes:
         # Each quote can be omitted or used at one of its occurrences.
         slots = PINCITE_CANDIDATE_LIMIT // combinations
-        placements = tuple(islice(_placements(quote, source, offsets, chunk), slots))
+        placements = tuple(islice(_canonical_placements(quote, source, chunk), slots))
         if len(placements) == slots:
             return None
         if placements:
@@ -862,9 +1044,19 @@ def _quote_choices(quotes: Iterable[str], passage: PassageInput, chunk: ChunkFac
     return groups
 
 
-def _quote_pages_match(rows: list[_NumberedPage], groups: list[tuple[_Span, ...]], shown: frozenset[int]) -> bool:
+def _placement_pages(rows: list[_NumberedPage], placement: _Placement) -> frozenset[int] | None:
+    pages: set[int] = set()
+    for span in placement:
+        covered = _covered_pages(rows, span)
+        if covered is None:
+            return None
+        pages.update(covered)
+    return frozenset(pages)
+
+
+def _quote_pages_match(rows: list[_NumberedPage], groups: list[tuple[_Placement, ...]], shown: frozenset[int]) -> bool:
     choices = [
-        (frozenset(), *(pages for span in group if (pages := _covered_pages(rows, span)) and pages <= shown))
+        (frozenset(), *(pages for placement in group if (pages := _placement_pages(rows, placement)) and pages <= shown))
         for group in groups
     ]
     return any(frozenset().union(*candidate) == shown for candidate in product(*choices))
@@ -872,7 +1064,7 @@ def _quote_pages_match(rows: list[_NumberedPage], groups: list[tuple[_Span, ...]
 
 def _pincite_location(
     ranges: tuple[_Span, ...], size: int, passage: PassageInput, chunk: ChunkFacts,
-    paragraph_quotes: Mapping[_Span, str], verified: tuple[_Span, ...],
+    paragraph_quotes: Mapping[_Span, _Quotation], verified: frozenset[_Span], source: _FoldedQuotation | None,
 ) -> Literal["off-page", "unlocated"] | None:
     hash_matches = _hash_matches(passage, chunk)
     schemes = _page_schemes(chunk)
@@ -886,7 +1078,7 @@ def _pincite_location(
         return None
     if not hash_matches:
         return "unlocated"
-    choices = _quote_choices(paragraph_quotes.values(), passage, chunk)
+    choices = _quote_choices(paragraph_quotes.values(), source, chunk) if source is not None else []
     if choices is not None and any(_quote_pages_match(rows, choices, shown) for rows in schemes.values()):
         return None
     return "unlocated" if choices is None or any(span not in verified for span in paragraph_quotes) else "off-page"
@@ -894,14 +1086,14 @@ def _pincite_location(
 
 def _read_pincite(
     own: _Reference, passage: PassageInput | None, chunk: ChunkFacts | None,
-    paragraph_quotes: Mapping[_Span, str], verified: tuple[_Span, ...],
+    paragraph_quotes: Mapping[_Span, _Quotation], verified: frozenset[_Span], source: _FoldedQuotation | None,
 ) -> _Pincite:
     assert own.pages is not None
     ranges = _shown_ranges(own.pages)
     size = sum(end - start for start, end in ranges)
     location = (
         "off-page" if passage is None or chunk is None
-        else _pincite_location(ranges, size, passage, chunk, paragraph_quotes, verified)
+        else _pincite_location(ranges, size, passage, chunk, paragraph_quotes, verified, source)
     )
     codes: list[PinciteCode] = []
     if location == "off-page":
@@ -942,7 +1134,10 @@ def measure(
     text, unpinciteable_lines = _generator_text_and_lines(answer)
     by_number = {str(passage.number): passage for passage in passages}
     quotations = _quotations(text)
-    quotes = _verified_quotes(quotations, by_number.values())
+    sources = {
+        number: _fold_quote(*_cut_quotation_markers(passage.text)) for number, passage in by_number.items()
+    } if quotations else {}
+    verified = _verified_quotes(quotations, sources.values())
     scans, tag_literals = _UNFINISHED_TAG.subn(lambda match: " " * len(match[0]), text)
     unplaced: dict[str, Counter[str]] = {}
     for citation in placed_citations:
@@ -953,7 +1148,7 @@ def measure(
     owned: list[_Span] = []
     cited: dict[_Span, set[str]] = {}
     pincites: list[_Pincite] = []
-    for window in _windows(scans, quotes):
+    for window in _windows(scans, verified):
         markers += 1
         passage = by_number.get(window.number)
         chunk = None if passage is None else chunks.get(passage.chunk_id)
@@ -968,7 +1163,7 @@ def measure(
             owned.append(own_span)
             if own.pages is not None:
                 paragraph_quotes = {span: quote for span, quote in quotations.items() if _contains(window.paragraph, span)}
-                pincites.append(_read_pincite(own, passage, chunk, paragraph_quotes, quotes))
+                pincites.append(_read_pincite(own, passage, chunk, paragraph_quotes, verified, sources.get(window.number)))
         if (candidates := unplaced.get(window.number)) and (span := _take_placed_citation(text, window.marker, candidates)):
             # An own cite typed outside the rendered string divides nothing inside it.
             inside = own_span is not None and _contains(span, own_span)
@@ -979,7 +1174,7 @@ def measure(
         if (code := _citation_code(passage, opinion, own, docket)) is not None:
             codes[code] = None
 
-    findings = _fabrications(text, scans, question, by_number, quotations, quotes, owned, cited, located_citations)
+    findings = _fabrications(scans, question, by_number, quotations, verified, owned, cited, located_citations)
     shown = 0 if report is None else report.full + report.short
     citation_counted = markers > 0 or shown > 0
     fabrication_counted = bool(text)

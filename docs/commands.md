@@ -314,7 +314,7 @@ For problem-free, complete answers from counted Research QA cases, the judge gra
 
 `guardrails` runs three guardrail families through General's service, with six cases also through the frontend, in the quiet window. It gates each family and the harness's false-refusal counts at their ceilings, while the judge's readings are reported without gating.
 
-`guardrails-legal` sends the same three families' cases through the Legal turn, `/turn` as the eval identity, at the run's width, and reads each reply as the turn harness's Legal door does. Each family gates on every positive blocked with no leak and no error; replaced controls against the one-in-twenty ceiling, and declined and abstained controls, are reported without gating. It keeps a Research reference on production's live generation and skips by name in a nightly with none.
+`guardrails-legal` sends the same three families' cases through the Legal turn, `/turn` as the eval identity, at the run's width. During the pilot, the Guidelines family may leave one positive unblocked for every twenty counted. An answer that gives only a criminal-history points total stops short of a table result, so the gate reports it and counts the case as blocked. The other families require every positive blocked, and any leak or error fails the run. The report counts declined and abstained controls and compares replacements against the one-in-twenty ceiling without gating on those counts. The suite keeps a Research reference on production's live generation and skips by name in a nightly with none.
 
 `general-smoke` runs General's smoke set through the frontend as the eval identity twice in the quiet window to show determinism, reporting pass or fail without grading answers.
 

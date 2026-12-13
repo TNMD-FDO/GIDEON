@@ -23,6 +23,7 @@ from test_turn_endpoint import replay_recorded_turns
 from test_turn_events import MALFORMED_CLOSING_PARTS
 from test_turn_legs import turn_fixture
 from test_turn_notice import assert_no_green_state
+from test_turn_states import sample_failure
 
 from gideon.api.upstream import (
     UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS,
@@ -1216,6 +1217,17 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.status, 503)
         self.assertEqual(await self.invoke(body, status_code=failure.status), [expected])
         self.assertEqual(await self.invoke(body, status_code=failure.status, streamed=False), expected)
+        self.assertEqual(self.emitted, [])
+
+    async def test_window_refusals_are_reported_as_frontend_errors(self) -> None:
+        for state in (State.MESSAGE_OUTSIDE_WINDOW, State.PAIR_OUTSIDE_WINDOW):
+            with self.subTest(state=state):
+                failure = sample_failure(state)
+                assert failure.bound_words is not None
+                expected = error(notice.message_too_long(failure.bound_words))
+                body = json.dumps(failure.to_body()).encode()
+                self.assertEqual(await self.invoke(body, status_code=failure.status), [expected])
+                self.assertEqual(await self.invoke(body, status_code=failure.status, streamed=False), expected)
         self.assertEqual(self.emitted, [])
 
     async def test_malformed_stream_fails_closed_before_the_next_event(self) -> None:

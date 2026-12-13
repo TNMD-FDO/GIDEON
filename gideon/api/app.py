@@ -1,9 +1,10 @@
 """The Starlette application and request boundary for the API service."""
 
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Callable, Sequence, Set
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import cast
 
 import httpx
@@ -20,6 +21,7 @@ from gideon.turn.generation import Connect
 from gideon.turn.rerank import Gate
 
 from .auth import BearerAuthMiddleware
+from .looplag import probe_loop_lag
 from .model import model_listing
 from .relay import UPSTREAM_ERROR, CompletionRelay
 from .settings import Settings
@@ -191,8 +193,15 @@ def create_app(
                 reranker=await turn_client(settings.rerank_url, rerank_transport) if settings.rerank_url is not None else None,
             )
             application.state.rerank_gate = Gate(cast(int, RETRIEVAL_CONFIG["rerank.semaphore"]))
-            application.state.turn_measures = measures.TurnMeasures()
-            yield
+            turn_measures = measures.TurnMeasures()
+            application.state.turn_measures = turn_measures
+            lag_probe = asyncio.create_task(probe_loop_lag(turn_measures))
+            try:
+                yield
+            finally:
+                lag_probe.cancel()
+                with suppress(asyncio.CancelledError):
+                    await lag_probe
 
     routes = [
         Route(_HEALTH_PATH, health, methods=["GET"]),

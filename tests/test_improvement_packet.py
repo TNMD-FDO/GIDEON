@@ -273,25 +273,33 @@ class LegalBuckets(unittest.IsolatedAsyncioTestCase):
         case = looks["refusal"]
         for family, refusal in guardrail.REFUSAL_BY_FAMILY.items():
             self.assertEqual(packet.bucket_for(_turn(refusal, model_id=LEGAL_PIPE_ID)), ("refused", family))
-            for checked_text in (False, True):
+            for checked_text, cited_text in ((False, False), (True, False), (True, True)):
                 parts = notice.closing_parts(
-                    corpus, ("corpus-2099-01-01",), checked_text=checked_text,
+                    corpus, ("corpus-2099-01-01",), checked_text=checked_text, cited_text=cited_text,
                     support_level="adequate", refusal=refusal,
                 )
-                answer = case["answer"] | {
+                reply = looks["uncited"] if checked_text and not cited_text else case
+                answer = reply["answer"] | {
+                    "end": case["answer"]["end"],
                     "parts": [{"kind": part.kind, "text": part.text} for part in parts],
                 }
                 if not checked_text:
                     answer.update(text="", sentences=[])
-                frames = test_legal_pipe.answer_look_frames(case | {
-                    "answer": answer, "texts": case["texts"] if checked_text else [],
+                frames = test_legal_pipe.answer_look_frames(reply | {
+                    "answer": answer, "texts": reply["texts"] if checked_text else [],
                 })
                 for look in test_legal_pipe.LOOKS:
-                    with self.subTest(family=family, checked_text=checked_text, look=look):
+                    with self.subTest(family=family, checked_text=checked_text, cited_text=cited_text, look=look):
                         stored, = await calls.invoke(*frames, look=look)
-                        self.assertEqual(packet.bucket_for(_turn(stored, model_id=LEGAL_PIPE_ID)), ("answered", None))
-                        self.assertLess(stored.index(refusal), stored.index(search))
-                        if checked_text:
+                        bucket = packet.bucket_for(_turn(stored, model_id=LEGAL_PIPE_ID))
+                        if checked_text and not cited_text:
+                            self.assertEqual(bucket, ("refused", family))
+                            self.assertLess(stored.index(reply["answer"]["text"]), stored.index(refusal))
+                            self.assertNotIn(search, stored)
+                        else:
+                            self.assertEqual(bucket, ("answered", None))
+                            self.assertLess(stored.index(refusal), stored.index(search))
+                        if cited_text:
                             footer = next(part.text for part in parts if part.kind == "footer")
                             self.assertLess(stored.index(search), stored.index(footer))
                         else:

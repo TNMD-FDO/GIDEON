@@ -115,6 +115,14 @@ class AnswerStep:
         return self.end not in (None, "unverified") and any(span.shown == "sentence" for span in self._sentences)
 
     @property
+    def has_cited_text(self) -> bool:
+        """Whether a checked sentence in the terminal answer shows a citation."""
+
+        return self.end not in (None, "unverified") and any(
+            span.shown == "sentence" and span.citations for span in self._sentences
+        )
+
+    @property
     def removal_reasons(self) -> tuple[RemovalReason, ...]:
         """The terminal answer's removal reasons in sentence order."""
 

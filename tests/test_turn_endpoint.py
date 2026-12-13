@@ -83,6 +83,7 @@ from gideon.turn import (
     lean,
     lexical,
     measures,
+    messagebound,
     notice,
     objectleg,
     objects,
@@ -95,7 +96,7 @@ from gideon.turn import (
     turnaudit,
     turnlog,
 )
-from gideon.turn.answer import LEGAL_BRANCH
+from gideon.turn.answer import LEGAL_BRANCH, AnswerMechanics
 from gideon.turn.caller import Caller, Floor
 from gideon.turn.canonical import read_canonical
 from gideon.turn.citation import (
@@ -147,6 +148,8 @@ LOG_FRAMEWORK_FIELDS = frozenset({"created", "msecs", "relativeCreated", "thread
 FULL_TURN: dict[str, object] = {"message": MESSAGE}
 RETRIEVE: dict[str, object] = {"message": MESSAGE, "stop_after": "retrieve"}
 _NO_HISTORY_BEFORE_STRIP = {"entries": 0, "assistant_entries": 0, "citations_removed": None}
+_FIXTURE_EMBEDDER_WINDOW = (10_500, "sha256:fictitious-tokenizer")
+_EMBEDDER_WINDOW_ERROR = "Fictitious maximum context length error"
 MODELS_ROUTE = "/v1/models"
 COMPLETIONS_ROUTE = "/v1/chat/completions"
 CHAT_ID = "fixture-research-chat"
@@ -923,11 +926,14 @@ class TurnEndpoint(TurnEndpointFixture):
     ) -> None:
         labels = lockfiles or (self.lockfile,)
         corpus = self.searched_fixture_corpus(labels, court_ids=court_ids)
+        cited_text = any(span["shown"] == "sentence" and span["citations"] for span in answer["sentences"])
+        carries_notes = checked_text and (cited_text or closing_sentence is not None)
         closing = notice.closing_block(
-            corpus, labels, checked_text=checked_text, support_level=support_level, closing_sentence=closing_sentence,
+            corpus, labels, checked_text=checked_text, cited_text=cited_text,
+            support_level=support_level, closing_sentence=closing_sentence,
         )
         kinds = ["reach"] if closing else []
-        if checked_text:
+        if carries_notes:
             kinds.append("footer")
             if support_level == "thin":
                 kinds.insert(0, "thin_support")
@@ -2056,11 +2062,12 @@ class TurnEndpoint(TurnEndpointFixture):
         ])
         kind, answer = emitted[-1]
         self.assertEqual((kind, answer["end"]), ("answer", "complete"))
-        reach, = (part["text"] for part in answer["parts"] if part["kind"] == "reach")
-        self.assertIn(
-            f"Legal searched for the first {cap} different references in your question by name and not the {skipped} after them.",
-            reach,
-        )
+        self.assertEqual(answer["sentences"], [sentence_payload(text)])
+        self.assertEqual(answer["parts"], [{
+            "kind": "reach",
+            "text": f"Legal searched for the first {cap} different references in your question by name "
+                    f"and not the {skipped} after them.",
+        }])
         self.assertEqual(json.loads(self.turn_row()["provenance"])["legs"]["objects"], detail["legs"]["objects"])
 
         self.upstream_replies[self.msearch_path] = httpx.Response(503, text=references[-1])
@@ -2741,17 +2748,95 @@ class TurnEndpoint(TurnEndpointFixture):
         })
         self.assertIsNone(row["out_of_corpus_objects"])
 
-    def test_embedder_refusals_write_failed_rows(self) -> None:
-        cases: tuple[tuple[object, int, str], ...] = (
-            ({}, 503, "embedder_unavailable"),
-            (httpx.Response(400, json={"error": {"message": "Fictitious maximum context length error"}}),
-             400, "message_outside_window"),
+    def test_embedder_unavailable_writes_a_failed_row(self) -> None:
+        with patch.dict(self.upstream_replies, {"/v1/embeddings": {}}):
+            self.assert_refused(self.request(), 503, "embedder_unavailable", pinned=True)
+        row = self.assert_failed_row("embedder_unavailable")
+        self.assertEqual(json.loads(row["provenance"]), {"history": _NO_HISTORY_BEFORE_STRIP})
+
+    def assert_window_refusal(
+        self, response: httpx.Response, state: State, *, stage2: bool, word: str | None = None,
+    ) -> dict[str, Any]:
+        _, reranker_window, _ = messagebound.RERANKER_WINDOW
+        bound_words = messagebound.calculate_bound(
+            _FIXTURE_EMBEDDER_WINDOW[0], reranker_window if stage2 else None, messagebound.CHUNK_MAXIMUM,
         )
-        for reply, status, state in cases:
-            with self.subTest(state=state), patch.dict(self.upstream_replies, {"/v1/embeddings": reply}):
-                self.assert_refused(self.request(), status, state, pinned=True)
-                row = self.assert_failed_row(state)
+        self.assert_refused(response, 400, state.value, word, pinned=True)
+        self.assertEqual(response.json()["error"]["message"], notice.message_too_long(bound_words))
+        row = self.assert_failed_row(state.value, word)
+        self.assertNotIn("bound_words", repr(row))
+        self.assertNotIn(f"{bound_words:,}", repr(row))
+        return row
+
+    def test_embedder_window_refusal_uses_the_effective_rerank_switch(self) -> None:
+        with_reranker = replace(self.settings, rerank_url="http://fixture-reranker")
+        rerank = Mock()
+        self.rerank_transport = httpx.MockTransport(rerank)
+        cases = (
+            ("release", with_reranker, RETRIEVE, RETRIEVAL_CONFIG["rerank.stage2"] == "on"),
+            ("eval override", with_reranker, {**RETRIEVE, "overrides": {"rerank.stage2": "off"}}, False),
+            ("no reranker", self.settings, RETRIEVE, False),
+        )
+        upstream = self.upstream
+        for case, settings, body, stage2 in cases:
+            lexical_started = asyncio.Event()
+            lexical_cancelled = asyncio.Event()
+
+            async def refuse_embedding(
+                request: httpx.Request, started: asyncio.Event = lexical_started,
+                cancelled: asyncio.Event = lexical_cancelled,
+            ) -> httpx.Response:
+                if request.url.path == self.lexical_path:
+                    started.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        cancelled.set()
+                if request.url.path == "/v1/embeddings":
+                    await started.wait()
+                    return httpx.Response(400, json={"error": {"message": _EMBEDDER_WINDOW_ERROR}})
+                return upstream(request)
+
+            with (
+                self.subTest(case=case), patch.object(self, "upstream", refuse_embedding),
+                patch.dict(messagebound.EMBEDDER_WINDOWS, {settings.embed_repository: _FIXTURE_EMBEDDER_WINDOW}),
+            ):
+                response = self.request(settings=settings, payload=body, private_values=(_EMBEDDER_WINDOW_ERROR,))
+                row = self.assert_window_refusal(response, State.MESSAGE_OUTSIDE_WINDOW, stage2=stage2)
+                self.assertTrue(lexical_cancelled.is_set())
                 self.assertEqual(json.loads(row["provenance"]), {"history": _NO_HISTORY_BEFORE_STRIP})
+                self.assertNotIn("embedding", json.loads(row["timings_ms"]))
+        rerank.assert_not_called()
+
+    def test_reranker_window_refusal_keeps_call_timing_and_releases_the_seat(self) -> None:
+        settings = replace(
+            self.settings, rerank_url="http://fixture-reranker", rerank_key_file=self.settings.embed_key_file,
+        )
+        window = turn_fixture("rerank-window.json")
+        respond = Mock(return_value=httpx.Response(400, json=window))
+        self.rerank_transport = httpx.MockTransport(respond)
+        with patch.dict(messagebound.EMBEDDER_WINDOWS, {settings.embed_repository: _FIXTURE_EMBEDDER_WINDOW}):
+            response = self.request(settings=settings, scrape=True, private_values=(window["error"]["message"],))
+
+        respond.assert_called_once()
+        row = self.assert_window_refusal(response, State.PAIR_OUTSIDE_WINDOW, stage2=True, word="rerank")
+        timings = json.loads(row["timings_ms"])
+        self.assertEqual((timings["rerank_queue"], timings["rerank"]), (1000.0, 1000.0))
+        self.assertEqual(self.metrics_after[measures.RERANK_IN_FLIGHT_METRIC], 0)
+
+    def test_window_refusal_for_an_unlisted_embedder_is_an_internal_error(self) -> None:
+        repository = self.settings.embed_repository
+        self.assertNotIn(repository, messagebound.EMBEDDER_WINDOWS)
+        refusal = httpx.Response(400, json={"error": {"message": _EMBEDDER_WINDOW_ERROR}})
+        with patch.dict(self.upstream_replies, {"/v1/embeddings": refusal}):
+            response = self.request(private_values=(repository, _EMBEDDER_WINDOW_ERROR))
+
+        self.assert_refused(response, 500, "internal_error", pinned=True)
+        self.assertEqual(response.json(), TurnFailure(State.INTERNAL_ERROR).to_body())
+        line, = self.turn_logs
+        self.assertEqual(line.getMessage(), f"state=internal_error word=- generation={self.generation} exception=ValueError")
+        row = self.assert_failed_row("internal_error")
+        self.assertNotIn(repository, repr(row))
 
     def test_embedding_failure_with_plan_off_keeps_the_completed_strip_count(self) -> None:
         answer = "Fictitious earlier answer from Kestrel, No. 20-300 (2020) [1]."
@@ -4914,7 +4999,9 @@ class TurnEndpoint(TurnEndpointFixture):
         user = "Fictitious earlier question. Keep [1] as typed."
         label, = evidence["lockfiles"]
         date = turn_fixture("courts.json")["lockfiles"][label]["case_law_date"]
-        closing = notice.closing_block(SearchedCorpus((), date), [label], checked_text=True, support_level="thin")
+        closing = notice.closing_block(
+            SearchedCorpus((), date), [label], checked_text=True, cited_text=True, support_level="thin",
+        )
         assistant = f"The fictitious opinion is {source['case_name']}, {cite} ({year}) [1].\n\n{closing}"
         self.citation_finder = lambda text: (finding_at(assistant, cite, "full"),) if text == assistant else ()
         emitted = self.frozen_events(
@@ -5673,6 +5760,82 @@ class TurnEndpoint(TurnEndpointFixture):
                 (hit_repr,) = hit_reprs
                 self.assertNotIn(name, hit_repr)
 
+    def test_passage_citations_rewrite_captions_and_keep_recorded_attribution(self) -> None:
+        treatment = turn_fixture("cluster-treatment.json")
+        flagged_cluster = treatment["clusters"]["pattern"]
+        treatment_row = next(row for row in treatment["rows"] if row["cluster_id"] == flagged_cluster)
+        self.treatment_rows = ((flagged_cluster, treatment_row["state"], treatment_row["signals"]),)
+        signal, = treatment_row["signals"]
+        citing_name = "Fictitious Quay, Plaintiff-Appellant v. Lantern Works"
+        citing_doc = signal["doc_id"]
+        self.treatment_opinions[citing_doc] = (
+            citing_doc, citing_name, signal["court"], date(signal["year"], 3, 4), False,
+        )
+
+        in_re_chunk, docket_chunk, flagged_chunk = ("fixture-in-re-chunk", "fixture-docket-chunk", "fixture-flagged-chunk")
+        decided = self.opinion_date
+        records: dict[str, OpinionRow] = {
+            in_re_chunk: ("fixture-in-re-opinion", "In Re Mary Lantern, Movant", "ca11", decided, False,
+                          None, "published", ["999 F.3d 42"], 99111, None, None),
+            docket_chunk: ("fixture-docket-opinion", "Fictitious Beacon v. Lantern Revisions: 3/4/99", "scotus", decided,
+                           False, "99-100", "published", [], 99112, None, None),
+            flagged_chunk: ("fixture-flagged-opinion", "Fictitious Violet Harbor v. Lantern Revisions: 3/4/99", "ca11",
+                            decided, False, None, "published", ["999 F.3d 43"], flagged_cluster, None, None),
+        }
+        by_doc = {record[0]: record for record in records.values()}
+
+        async def opinion_rows(doc_ids: Sequence[str]) -> Sequence[OpinionRow]:
+            return [by_doc[doc_id] for doc_id in doc_ids]
+
+        self.lexical_candidates(tuple(records))
+        lexical = self.upstream_replies[self.lexical_path]
+        assert isinstance(lexical, dict)
+        for hit in lexical["hits"]["hits"]:
+            hit["_source"]["court"] = records[hit["_id"]][2]
+        self.upstream_replies[self.mget_path] = {"docs": [
+            {**self.passage_doc, "_id": chunk_id, "_source": {
+                **self.passage_doc["_source"], "doc_id": record[0], "section_id": f"{record[0]}-section",
+                "text": f"Fictitious passage from {record[0]}.",
+            }}
+            for chunk_id, record in records.items()
+        ]}
+        stream = sse(payload({"content": "The fictitious panel considered the record [SRC:1]."}, finish_reason="stop"))
+        self.completions = [completion(FixtureStream(stream))]
+        with patch.object(self, "opinion_rows", side_effect=opinion_rows):
+            emitted = self.read_events(self.request(payload=FULL_TURN))
+        self.assert_answer_row(emitted, "complete")
+
+        parenthetical = f"(overruled in part — see Fictitious Quay, 11th Cir. {signal['year']})"
+        expected = {
+            in_re_chunk: (f"In re Lantern, 999 F.3d 42 (11th Cir. {decided.year})",
+                          f"In re Lantern (11th Cir. {decided.year})", None),
+            docket_chunk: (f"Fictitious Beacon v. Lantern, No. 99-100 (U.S. Mar. {decided.day}, {decided.year})",
+                           f"Fictitious Beacon ({decided.year})", None),
+            flagged_chunk: (f"Fictitious Violet Harbor v. Lantern, 999 F.3d 43 (11th Cir. {decided.year}) {parenthetical}",
+                            f"Fictitious Violet Harbor (11th Cir. {decided.year})", parenthetical),
+        }
+        passages = [data for kind, data in emitted if kind == "passage"]
+        self.assertCountEqual([data["chunk_id"] for data in passages], records.keys())
+        courts = turn_fixture("courts.json")["courts"]
+        prompt_lines = self.legal_request_messages()[-1]["content"].splitlines()
+        for passage in passages:
+            chunk_id, number = passage["chunk_id"], passage["number"]
+            with self.subTest(chunk_id=chunk_id):
+                full, name, expected_parenthetical = expected[chunk_id]
+                _, recorded, court, *_ = records[chunk_id]
+                self.assertEqual(passage["citation"], f"{full} [{number}]")
+                self.assertEqual(passage["name"], f"{name} [{number}]")
+                self.assertEqual(passage["risk_parenthetical"], expected_parenthetical)
+                self.assertEqual(passage["risk_state"], treatment_row["state"] if expected_parenthetical else None)
+                source = passage["payload"]
+                attribution = (f"{recorded} ({courts[court]['name']} {decided.year}) | "
+                               f"{TIER_LABELS[source['authority_tier']]} | {SECTION_LABELS[source['section_type']]}")
+                self.assertEqual(passage["attribution"], attribution)
+                heading = f"[SRC:{number}] {attribution}"
+                if expected_parenthetical:
+                    heading += f" | Treatment signal: {treatment_row['state']} {expected_parenthetical}"
+                self.assertIn(heading, prompt_lines)
+
     def test_legal_prompt_numbers_every_passage_in_a_final_set_past_twenty(self) -> None:
         chunk_ids = [f"fixture-numbered-chunk-{index}" for index in range(21)]
         self.lexical_candidates(chunk_ids)
@@ -5855,6 +6018,98 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual((kind, answer["end"]), ("answer", "complete"))
                 self.assert_answer_close(answer, text, support_level=retrieval["support_level"], closing_sentence=choice)
 
+    def test_uncited_answer_omits_corpus_notes_at_ok_and_thin_support(self) -> None:
+        text = "The fictitious harbor stayed open."
+        for support in ("ok", "thin"):
+            with self.subTest(support=support):
+                settings = self.settings
+                if support == "thin":
+                    majority, *_ = turn_fixture("passages-mget.json")["docs"]
+                    self.lexical_candidates((majority["_id"],))
+                    settings = replace(settings, courts_circuit=("ca8",))
+                self.completions = [completion(FixtureStream(sse(payload({"content": text}, finish_reason="stop"))))]
+                emitted = self.read_events(self.request(payload=FULL_TURN, settings=settings))
+                row = self.assert_answer_row(emitted, "complete")
+                answer = emitted[-1][1]
+                self.assertEqual(row["support_level"], support)
+                self.assertEqual(answer["sentences"], [sentence_payload(text)])
+                self.assertEqual(answer["parts"], [])
+                self.assert_hold_shown_count(answer, json.loads(row["gate_report"])["hold"])
+
+    def test_cited_and_exempt_answers_keep_the_corpus_notes(self) -> None:
+        plain = "The fictitious harbor stayed open."
+        every_instance = "List every fictitious harbor case."
+        corpus = self.searched_fixture_corpus((self.lockfile,))
+        searched = (
+            f"Searched: {' and '.join(corpus.court_names)}, "
+            f"case law as of {notice.render_case_law_date(corpus.case_law_date)}."
+        )
+        bound = "This answer is built from the top-ranked passages and is not a complete list."
+        footer = (
+            f"Quotes and pincites verified against GIDEON's corpus text ({self.lockfile}). "
+            "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
+            "not point-specific overruling, statutory abrogation, implicit overruling, or anything decided after the snapshot. "
+            "GIDEON is not a citator. Validate every authority in Westlaw or Lexis before filing or client reliance."
+        )
+        for route, message, cited, ending in (
+            (None, MESSAGE, True, ""),
+            (None, every_instance, False, " A case missing from this answer is not evidence that no such case exists."),
+            ("existence", every_instance, False, " Not finding a holding here is not evidence that none exists."),
+        ):
+            with self.subTest(route=route, cited=cited):
+                body = {**FULL_TURN, "message": message}
+                if route is not None:
+                    body["overrides"] = {"query_plan": "on"}
+                    self.plan_reply = httpx.Response(200, json=planner_completion(intent="existence"))
+                draft = f"{REPAIR_SUPPORTED} [SRC:1]." if cited else plain
+                self.completions = [completion(FixtureStream(sse(payload({"content": draft}, finish_reason="stop"))))]
+                emitted = self.read_events(self.request(payload=body, numbered_legs=route is not None))
+                row = self.assert_answer_row(emitted, "complete")
+                answer = emitted[-1][1]
+                self.assertEqual(row["support_level"], "ok")
+                self.assertEqual(json.loads(row["provenance"])["route"], route)
+                (span,) = answer["sentences"]
+                self.assertEqual(span["shown"], "sentence")
+                self.assertIs(bool(span["citations"]), cited)
+                self.assertEqual(answer["parts"], [
+                    {"kind": "reach", "text": f"{searched} {bound}{ending}"},
+                    {"kind": "footer", "text": footer},
+                ])
+                self.assert_hold_shown_count(answer, json.loads(row["gate_report"])["hold"])
+
+    def test_uncited_answer_keeps_the_cut_short_and_removal_parts(self) -> None:
+        text = "The fictitious harbor stayed open."
+        draft = f"{text} {UNSUPPORTED_CHARGE}"
+        self.completions = [completion(FixtureStream(sse(payload({"content": draft}, finish_reason="length"))))]
+        emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(UNSUPPORTED_CHARGE,)))
+        row = self.assert_answer_row(emitted, "truncated")
+        answer = emitted[-1][1]
+        shown, removed = answer["sentences"]
+        self.assertEqual(shown, sentence_payload(text))
+        self.assertEqual((removed["shown"], removed["citations"]), ("removed", []))
+        self.assertEqual(answer["parts"], [
+            {"kind": "cut_short", "text": "This answer reached Legal's length limit and was cut short. "
+             "A narrower question may get a complete answer."},
+            {"kind": "removals", "text": "Legal removed one of its own sentences because it gave a date or number "
+             "without pointing to a passage it found.", "reasons": [{"reason": "figure_without_passage", "count": 1}]},
+        ])
+        self.assert_hold_shown_count(answer, json.loads(row["gate_report"])["hold"])
+
+    def test_uncited_answer_keeps_the_refusal_after_a_trip_at_resolution(self) -> None:
+        text = "The fictitious harbor stayed open."
+        trip = guardrail.judge_rendered((DEADLINE_TEXT,), DEADLINE_TEXT)
+        assert isinstance(trip, guardrail.Trip)
+        self.completions = [completion(FixtureStream(sse(payload({"content": text}, finish_reason="stop"))))]
+        # An untagged answer first releases at finish. Trip its final screen after that release.
+        with patch.object(AnswerMechanics, "_screen", autospec=True, side_effect=(None, trip)) as screen:
+            emitted = self.read_events(self.request(payload=FULL_TURN))
+        row = self.assert_answer_row(emitted, "tripped")
+        answer = emitted[-1][1]
+        self.assertEqual(screen.call_count, 2)
+        self.assertEqual(answer["sentences"], [sentence_payload(text)])
+        self.assertEqual(answer["parts"], [{"kind": "refusal", "text": guardrail.REFUSAL_BY_FAMILY[trip.family]}])
+        self.assert_hold_shown_count(answer, json.loads(row["gate_report"])["hold"])
+
     def test_retrieve_only_records_every_instance_from_the_message(self) -> None:
         message = "How many fictitious harbor decisions addressed the notice rule?"
         with patch.object(
@@ -5939,6 +6194,12 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assert_research_audit(row, sent_count=sum(kind == "passage" for kind, _ in emitted))
         return row
 
+    def assert_hold_shown_count(self, answer: Mapping[str, Any], hold: Mapping[str, Any]) -> None:
+        shown = [span for span in answer["sentences"] if span["shown"] == "sentence"]
+        removed = hold["sentences"]["removed"] + sum(hold["lean"]["removed"].values())
+        self.assertEqual(sum(hold["kinds"].values()) - removed, len(shown))
+        self.assertEqual(hold["source_claims_shown"], sum(bool(span["citations"]) for span in shown))
+
     def full_date_parenthetical(self) -> str:
         return f"(11th Cir. Mar. {self.opinion_date.day}, {self.opinion_date.year})"
 
@@ -5963,6 +6224,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "citations": {
                 "full": 1, "short": short, "sections": {self.passage_doc["_source"]["section_type"]: count},
                 "bare_markers_removed": 0,
+                "separator_runs": {"punctuation": 0, "word": 0},
                 "badges": badges or {}, "risk": {}, "footnotes_unnumbered": footnotes_unnumbered, "docket_form": docket_form,
                 "pincites": {pincite_cause: count}, "pincite_basis": {"passage": count},
                 "unpinciteable_lines": unpinciteable_lines,
@@ -6051,6 +6313,28 @@ class TurnEndpoint(TurnEndpointFixture):
             "entries_truncated": False,
         })
         self.assertEqual(report["citations"]["bare_markers_removed"], 1)
+
+    def test_typed_separators_stay_on_the_wire_and_are_counted_in_the_row(self) -> None:
+        claim = "The fictitious harbor stayed open"
+        draft = f"{claim} [SRC:1], [SRC:1] and [SRC:1]."
+        self.completions = [completion(FixtureStream(sse(payload({"content": draft}, finish_reason="stop"))))]
+        emitted = self.read_events(self.request(payload=FULL_TURN))
+
+        clean = f"{claim}, and."
+        full = f"{self.opinion_name} {self.full_date_parenthetical()}"
+        short = self.opinion_name.partition(" v. ")[0]
+        sentences = [sentence_payload(clean, "source_claim", citations=(
+            placed_citation(full, len(claim)),
+            placed_citation(short, len(f"{claim},"), form="short"),
+            placed_citation(short, len(f"{claim}, and"), form="short"),
+        ))]
+        self.assertEqual([data for kind, data in emitted if kind == "text"], [{"text": clean, "sentences": sentences}])
+        row = self.assert_answer_row(emitted, "complete")
+        terminal = emitted[-1][1]
+        self.assertEqual((terminal["text"], terminal["sentences"]), (clean, sentences))
+        self.assert_answer_close(terminal, f"{claim} {full} [1], {short} [1] and {short} [1].")
+        report = json.loads(row["gate_report"])
+        self.assertEqual(report["citations"]["separator_runs"], {"punctuation": 1, "word": 1})
 
     def test_failed_quotation_is_held_and_then_repaired_or_removed_without_leaking(self) -> None:
         sentinel = "The fictitious copper albatross swallowed the register"
@@ -6820,6 +7104,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 report = json.loads(row["gate_report"])
                 self.assertEqual(report["repair"]["outcome"], "tripped")
                 self.assertEqual(report["hold"]["paragraphs_released"], int(has_support))
+                self.assert_hold_shown_count(emitted[-1][1], report["hold"])
                 self.assertEqual(json.loads(row["timings_ms"])["first_text"] is not None, has_support)
 
     def test_placeholder_cannot_release_an_isolated_definition_row(self) -> None:
@@ -6965,6 +7250,8 @@ class TurnEndpoint(TurnEndpointFixture):
         })
         corpus = self.searched_fixture_corpus((self.lockfile,))
         self.assertEqual(reach, {"kind": "reach", "text": notice.searched_sentence(corpus.court_names, corpus.case_law_date)})
+        row = self.assert_answer_row(emitted, "complete")
+        self.assert_hold_shown_count(answer, json.loads(row["gate_report"])["hold"])
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
 
     def test_lean_removal_agrees_across_the_wire_summary_and_turn_row(self) -> None:
@@ -6994,6 +7281,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(report["lean_rule"], lean.LEAN_RULE)
         self.assertEqual(report["lean"], {"read": counts, "removed": counts})
         self.assertEqual(report["sentences"], {"held": 0, "repaired": 0, "removed": 1})
+        self.assert_hold_shown_count(answer, report)
         (entry,) = report["entries"]
         (miss,) = json.loads(row["misses"])
         self.assertEqual(entry["position"], {"paragraph": 1, "sentence": 2})
@@ -7057,6 +7345,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(report["citations"], {
             "full": 0, "short": 0, "sections": {}, "badges": {}, "risk": {}, "footnotes_unnumbered": 0, "docket_form": 0,
             "bare_markers_removed": 0,
+            "separator_runs": {"punctuation": 0, "word": 0},
             "pincites": {}, "pincite_basis": {}, "unpinciteable_lines": 0, "pincite_hits": [],
         })
         self.assertEqual(report["hold"], {

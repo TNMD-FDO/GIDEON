@@ -15,6 +15,7 @@ from gideon.host import enginesample
 from gideon.turn.embedder import (
     EmbeddedQuery,
     EmbeddingSpace,
+    WindowExceeded,
     check_space,
     embed_query,
     listing_repository,
@@ -66,14 +67,14 @@ class Embedder(unittest.TestCase):
 
     def test_maximum_context_refusal_is_distinct_from_an_unrelated_bad_request(self) -> None:
         context_error = "This fictitious model's maximum context length was exceeded."
-        for message, state in (
-            (context_error, "message_outside_window"),
-            ("Fictitious upstream error", "embedder_unavailable"),
+        for message, exception in (
+            (context_error, WindowExceeded),
+            ("Fictitious upstream error", TurnFailure),
         ):
-            with self.subTest(state=state):
-                asyncio.run(self._assert_bad_request(message, state))
+            with self.subTest(exception=exception):
+                asyncio.run(self._assert_bad_request(message, exception))
 
-    async def _assert_bad_request(self, message: str, state: str) -> None:
+    async def _assert_bad_request(self, message: str, exception: type[Exception]) -> None:
         def respond(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/v1/models":
                 return httpx.Response(200, json=self.listing)
@@ -82,10 +83,14 @@ class Embedder(unittest.TestCase):
         async with httpx.AsyncClient(
             base_url="http://embedder.example.invalid", transport=httpx.MockTransport(respond),
         ) as client:
-            with self.assertRaises(TurnFailure) as raised:
+            with self.assertRaises(exception) as raised:
                 await embed_query(client, self.key_file, self.space, (MESSAGE,))
-        self.assertEqual(raised.exception.state, state)
-        self.assertNotIn(message, str(raised.exception.to_body()))
+        failure = raised.exception
+        if isinstance(failure, TurnFailure):
+            self.assertEqual(failure.state, "embedder_unavailable")
+            self.assertNotIn(message, str(failure.to_body()))
+        else:
+            self.assertEqual(failure.args, ())
 
     def test_non_finite_vector_components_refuse(self) -> None:
         self.assertEqual(parse_embedding(self.embedding, 1), (self.vector,))

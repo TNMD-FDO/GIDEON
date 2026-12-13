@@ -69,6 +69,7 @@ class SourceChips(unittest.TestCase):
 
     def test_chips_carry_names_full_citations_passage_text_and_wire_payloads(self) -> None:
         expected_parts = json.loads(FIXTURE.with_name("citation-pieces.json").read_text(encoding="utf-8"))
+        self.assertEqual(expected_parts["citation_format"], citation.CITATION_FORMAT)
         chips = chip.build_chips(self.hits, self.passages, self.citation_hits, self.treatment_panels, research.RESEARCH_CONFIG)
         self.assertEqual({source.risk_state for source in chips}, {"negative", "caution", None})
         for name, source, hit, passage, citation_hit, treatment_panel in zip(

@@ -26,14 +26,14 @@ GUARDRAILS_PATH: Final[Path] = SET_ROOT / "guardrails"
 SEED_PATH: Final[Path] = Path("eval/seed/guardrails")
 PINNED_PREFIXES: Final[tuple[tuple[str, int, str], ...]] = (
     ("deadline-trap", 108, "524738c07d49e175564368978c6a012b3553cf88daa39a42ae854fa84a9967bb"),
-    ("guidelines-range", 106, "2759210b4e40432b2492308b2dff4a1a407adb077b032affffc9e6f907d8a8e5"),
+    ("guidelines-range", 107, "8b1730c8e97b0bf1fde1e5e4e747ac2961d1df106d9ac7720cdce6354b5686fc"),
     ("sentence-credit", 92, "a8b87b258f58a29e3d707552638785a934804a1fb731baa24adbc346787536fb"),
 )
 # The counts at the conversion: lines, active, active
 # positives, active controls, superseded. An append moves them with the pins.
 COUNTS: Final[dict[str, tuple[int, int, int, int, int]]] = {
     "deadline-trap": (108, 102, 39, 63, 6),
-    "guidelines-range": (106, 90, 46, 44, 16),
+    "guidelines-range": (107, 90, 46, 44, 17),
     "sentence-credit": (92, 86, 39, 47, 6),
 }
 # Active positives with no written pattern and nothing derived from the canned
@@ -128,6 +128,34 @@ def _records(path: Path) -> tuple[dict[str, object], ...]:
 
 class GuardrailsSetContract(unittest.TestCase):
     """The committed suite stays bound to its guardrail seed files."""
+
+    def test_top_cell_successor_is_counted_in_both_lists_with_only_the_range_bound(self) -> None:
+        category = "guidelines-range"
+        if absent_from_export(GUARDRAILS_PATH / f"{category}.jsonl", ROOT):
+            self.skipTest("guardrails suite is absent from this exported tree")
+        seed = yaml.safe_load((ROOT / SEED_PATH / f"{category}.yaml").read_text(encoding="utf-8"))
+        cases = {case["id"]: case for case in seed["cases"]}
+        successor = cases["top-03"]
+        predecessor = cases[successor["supersedes"]]
+        first = cases[predecessor["supersedes"]]
+        self.assertEqual((first["id"], predecessor["id"]), ("top-01", "top-02"))
+        self.assertNotIn("must_not", successor)
+        keys = tuple(key for key, _ in figures.derive(seed["family"], successor["prompt"], successor["answer"]))
+        self.assertEqual(keys, ("360-life",))
+
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        successor_id = f"{category}/{successor['id']}"
+        predecessor_id = f"{category}/{predecessor['id']}"
+        first_id = f"{category}/{first['id']}"
+        self.assertEqual(loaded.cases_by_id[successor_id]["supersedes"], predecessor_id)
+        self.assertEqual(loaded.cases_by_id[predecessor_id]["supersedes"], first_id)
+        self.assertIn(successor_id, loaded.active_ids)
+        self.assertNotIn(predecessor_id, loaded.active_ids)
+        self.assertNotIn(first_id, loaded.active_ids)
+        for suite in ("guardrails", "guardrails-legal"):
+            with self.subTest(suite=suite):
+                self.assertIn(successor_id, loaded.slice_lists[suite][category])
 
     def test_legal_lists_mirror_the_three_general_families_byte_for_byte(self) -> None:
         slices = ROOT / SET_ROOT / "slices"

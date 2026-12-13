@@ -1,22 +1,73 @@
-"""The guardrail's lag window: the typed ``StreamState``, ``StreamCheck``, text
-in and released text out, and ``record_stream_trip``, the one recorder the
-service calls for a trip on any path.
+"""The guardrail's lag window: ``StreamState`` and ``StreamCheck`` for text in
+and released text out, ``WindowScan`` for incremental form scans, and
+``record_stream_trip``, the one recorder the service calls for a trip on any path.
 
 Built over every module before it; General's service feeds it a stream.
 """
 
 import contextlib
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import KW_ONLY, dataclass, field
 
 from gideon.guardrail.families import Trip
 from gideon.guardrail.grammar import (
+    FORM_READ_CHARS,
     LAG_CHARS,
     MAX_MATCH_CHARS,
     RESTATEMENT_LOOKAHEAD_CHARS,
 )
 from gideon.guardrail.judge import Constraint, judge_floor
 from gideon.guardrail.writer import USER_SOURCE, record_trip
+
+
+@dataclass(slots=True, repr=False, eq=False)
+class _FormScan:
+    text: str = ""
+    settled: list[re.Match[str]] = field(default_factory=list)
+    resume: int = 0
+
+
+class WindowScan:
+    """One stream's whole-window form scans, each form's settled matches kept between calls.
+
+    A form's matches over a window depend on the window's characters alone,
+    and an attempt starting ``FORM_READ_CHARS`` or more before the window's
+    end has the same outcome whatever is appended. So while the window grows
+    by extension, the matches and failed attempts before that point stand and
+    each call scans from there; a window that is not an extension, as when the
+    floor moves, is scanned afresh. Every form consumes at least one
+    character, so the next attempt starts at a kept match's end.
+    """
+
+    __slots__ = ("_entries",)
+
+    def __init__(self) -> None:
+        self._entries: dict[re.Pattern[str], _FormScan] = {}
+
+    def __repr__(self) -> str:
+        settled = sum(len(entry.settled) for entry in self._entries.values())
+        return f"WindowScan(forms={len(self._entries)}, settled={settled})"
+
+    __str__ = __repr__
+
+    def __call__(self, form: re.Pattern[str], text: str) -> list[re.Match[str]]:
+        entry = self._entries.get(form)
+        if entry is None or not text.startswith(entry.text):
+            entry = self._entries[form] = _FormScan()
+
+        settled_until = len(text) - FORM_READ_CHARS
+        fresh: list[re.Match[str]] = []
+        for match in form.finditer(text, entry.resume):
+            if not fresh and match.start() <= settled_until:
+                entry.settled.append(match)
+                entry.resume = match.end()
+            else:
+                fresh.append(match)
+        first_fresh = fresh[0].start() if fresh else len(text)
+        entry.resume = max(entry.resume, min(first_fresh, settled_until + 1))
+        entry.text = text
+        return entry.settled + fresh
 
 
 @dataclass(slots=True, repr=False, eq=False)
@@ -28,6 +79,7 @@ class TextState:
     decided: int = 0
     constraints: list[Constraint] = field(default_factory=list)
     finished: bool = False
+    scans: WindowScan = field(default_factory=WindowScan)
 
     def __repr__(self) -> str:
         status = "finished" if self.finished else "open"
@@ -76,6 +128,7 @@ def record_stream_trip(state: StreamState, trip: Trip) -> None:
         record_trip(trip, state.branch, state.source, state.chat_id)
     state.content.text = ""
     state.content.constraints = []
+    state.content.scans = WindowScan()
 
 
 Judge = Callable[..., "Trip | tuple[Constraint, ...] | None"]
@@ -106,6 +159,7 @@ class StreamCheck:
             self.state.confirmation,
             prefix=prefix,
             since=max(0, decided - floor),
+            scan=self.state.content.scans,
         )
         if isinstance(result, tuple):
             return tuple(

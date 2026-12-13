@@ -18,6 +18,7 @@ from test_evaluation_baselines import assert_import_boundary
 from test_turn_endpoint import replay_recorded_turns
 from test_turn_events import MALFORMED_CLOSING_PARTS
 from test_turn_finalset import documents, entry, found_pins
+from test_turn_states import sample_failure
 from test_turns_door import FakeHost
 
 from gideon.evaluation import baselines, research_door
@@ -1291,7 +1292,7 @@ class FullResearchTurn(unittest.TestCase):
     def test_pre_stream_refusals_keep_only_known_states(self) -> None:
         for state in State:
             with self.subTest(state=state):
-                refused = TurnFailure(state)
+                refused = sample_failure(state)
                 body = refused.to_body()
                 body["error"]["message"] = self.answer
                 self.assert_failure(

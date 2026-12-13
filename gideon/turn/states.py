@@ -63,7 +63,7 @@ RequestWord = Literal[
 type FailureWord = StageWord | LegWord | ReasonWord | RequestWord
 
 _WORDS: Final = frozenset((*get_args(StageWord), *get_args(LegWord), *get_args(ReasonWord), *get_args(RequestWord)))
-_ERRORS: Final[dict[State, tuple[HTTPStatus, str]]] = {
+_ERRORS: Final[dict[State, tuple[HTTPStatus, str | None]]] = {
     State.INVALID_REQUEST: (HTTPStatus.BAD_REQUEST, "The turn request is invalid."),
     State.EVAL_ONLY_FIELD: (HTTPStatus.FORBIDDEN, "This field is reserved for evaluation."),
     State.CALLER_NOT_ADMITTED: (HTTPStatus.FORBIDDEN, "The caller is not admitted to this turn."),
@@ -84,14 +84,14 @@ _ERRORS: Final[dict[State, tuple[HTTPStatus, str]]] = {
     State.EXTRACTION_FAILED: (HTTPStatus.INTERNAL_SERVER_ERROR, "Exact-object extraction failed."),
     State.EMBEDDER_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The embedder is unavailable."),
     State.EMBEDDER_OUTSIDE_SPACE: (HTTPStatus.SERVICE_UNAVAILABLE, "The embedder is outside the retrieval space."),
-    State.MESSAGE_OUTSIDE_WINDOW: (HTTPStatus.BAD_REQUEST, "The message exceeds the embedding context window."),
+    State.MESSAGE_OUTSIDE_WINDOW: (HTTPStatus.BAD_REQUEST, None),
     State.STORE_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The retrieval store is unavailable."),
     State.STORE_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The retrieval store returned an invalid reply."),
     State.RETRIEVAL_TIMEOUT: (HTTPStatus.GATEWAY_TIMEOUT, "The retrieval deadline expired."),
     State.RERANKER_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The reranker is unavailable."),
     State.RERANKER_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The reranker returned an invalid reply."),
     State.RERANK_QUEUE_TIMEOUT: (HTTPStatus.SERVICE_UNAVAILABLE, "The rerank queue deadline expired."),
-    State.PAIR_OUTSIDE_WINDOW: (HTTPStatus.BAD_REQUEST, "The message and a passage exceed the reranker context window."),
+    State.PAIR_OUTSIDE_WINDOW: (HTTPStatus.BAD_REQUEST, None),
     State.GENERATOR_UNAVAILABLE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generator is unavailable."),
     State.GENERATOR_OUTSIDE_RELEASE: (HTTPStatus.SERVICE_UNAVAILABLE, "The generator is outside the release."),
     State.GENERATOR_REPLY_INVALID: (HTTPStatus.BAD_GATEWAY, "The generator returned an invalid reply."),
@@ -101,18 +101,30 @@ _ERRORS: Final[dict[State, tuple[HTTPStatus, str]]] = {
 
 
 class TurnFailure(Exception):
-    """A turn failure carrying a fixed state and an optional vocabulary word."""
+    """A turn failure with a fixed state, an optional word, and a bound for window states."""
 
-    def __init__(self, state: State, word: FailureWord | None = None) -> None:
+    def __init__(
+        self, state: State, word: FailureWord | None = None, *, bound_words: int | None = None,
+    ) -> None:
+        _, message = _ERRORS[state]
+        if message is None:
+            if bound_words is None:
+                raise ValueError(f"{state.value} requires bound_words")
+            # Built here, so a bound the notice refuses fails where the failure is raised, never in the reply.
+            message = notice.message_too_long(bound_words)
+        elif bound_words is not None:
+            raise ValueError(f"{state.value} does not accept bound_words")
         super().__init__(state.value)
         self.state = state
         self.word = word if word in _WORDS else None
+        self.bound_words = bound_words
+        self._message = message
 
     @property
     def status(self) -> HTTPStatus:
         return _ERRORS[self.state][0]
 
     def to_body(self) -> dict[str, dict[str, object]]:
-        status, message = _ERRORS[self.state]
+        status = self.status
         error_type = "invalid_request_error" if status < HTTPStatus.INTERNAL_SERVER_ERROR else "server_error"
-        return error_body(message, error_type=error_type, code=self.state.value, param=self.word)
+        return error_body(self._message, error_type=error_type, code=self.state.value, param=self.word)

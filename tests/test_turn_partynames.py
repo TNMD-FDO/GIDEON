@@ -11,7 +11,8 @@ from test_host_import_boundary import absolute_targets
 from gideon.turn import citation, partynames
 
 STRIPPED_WORD_LISTS = (
-    "CONNECTIVES", "ENTITY_WORDS", "DESIGNATORS", "ROLE_WORDS", "TITLES", "RANKS_AND_OFFICES",
+    "CONNECTIVES", "ENTITY_WORDS", "DESIGNATORS", "ROLE_WORDS", "PARTY_DESIGNATIONS", "DESIGNATION_PREFIXES",
+    "TITLES", "RANKS_AND_OFFICES",
     "DOTTED_TITLES", "FAMILY_FIRST",
     "FAMILY_BEFORE", "FAMILY_AFTER_MIDDLE", "DESCRIPTIVE_FIRST", "SURNAME_TAILS",
     "GIVEN_NAMES", "ORGANIZATION_FIRST",
@@ -41,6 +42,11 @@ class PartyNameVocabulary(unittest.TestCase):
                 for word in particle:
                     self.assertEqual(word, word.casefold())
                     self.assertTrue(word.removesuffix(".").isalpha(), word)
+
+    def test_party_designations_pair_each_singular_with_its_plural(self) -> None:
+        designations = partynames.PARTY_DESIGNATIONS
+        singular = {word for word in designations if not word.endswith("s")}
+        self.assertEqual(designations - singular, {f"{word}s" for word in singular})
 
     def test_proceedings_are_casefolded_prefixes_with_a_trailing_space(self) -> None:
         self.assertEqual(partynames.PROCEEDINGS, ("in re ", "ex parte ", "estate of "))

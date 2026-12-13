@@ -52,13 +52,15 @@ CUT_AT: Final[str] = f"cut at {TURN_TIMEOUT_SECONDS:.0f} s"
 # BROWSER_ENGINE_CALLS_PER_TURN engine calls, a Legal turn
 # LEGAL_ENGINE_CALLS_PER_TURN.
 SMOKE_TURNS: Final[int] = 30
-# A frontend page's turn sends the answer, then the page's title and tag tasks
-# (follow-ups are rendered off in render/owui.py); the API mode's managed turn
-# sends no background tasks. The starting value reflects 65 engine calls for
-# 24 completions, or 62 over 21 browser turns.
+# A frontend page's turn sends the answer, then the page's title task (tag and
+# follow-up generation are rendered off in render/owui.py); the API mode's
+# managed turn sends no background tasks. The value was 3 while the tags task
+# ran (65 engine calls over 24 completions) and is 2 from a count of the API
+# service's completion request lines for one page-form turn before and after
+# that switch.
 # Correct it from the engine access log's POST /v1/chat/completions lines over a
 # run's span, divided by that run's browser turns.
-BROWSER_ENGINE_CALLS_PER_TURN: Final[int] = 3
+BROWSER_ENGINE_CALLS_PER_TURN: Final[int] = 2
 # exempt: a count of the Legal route's generator requests, never a tuned
 # figure: the query plan, the answer, the answer's one thinking-off retry, and
 # the one repair.

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "cases": [
     {
       "name": "equivalent spelling and unit",
@@ -118,6 +118,59 @@
         {"number": 1, "passage": "The fictitious register describes the lantern."}
       ],
       "line": "The register reads “The fictitious beacon stayed lit for 87 days” [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [], "failures": {"quote_verbatim": ["not_in_passage"]}}
+      ],
+      "tally": {}
+    },
+    {
+      "name": "a figure in an alteration is matched elsewhere in its passage",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious beacon stayed lit until the watch changed before dawn. The prior fictitious watch lasted 87 days."}
+      ],
+      "line": "The register reads “The fictitious beacon stayed lit [for 87 days] before dawn” [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [58, 65], "run_start": 80, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "an alteration's figure uses the quotation's following tag run",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious beacon stayed lit until the watch changed before dawn."},
+        {"number": 2, "passage": "The prior fictitious watch lasted 87 days."}
+      ],
+      "line": "The prior entry confirms the watch [SRC:2] while the register reads “The fictitious beacon stayed lit [for 87 days] before dawn” [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [107, 114], "run_start": 129, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "a bare number word in an alteration is tallied",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious register listed several lanterns."}
+      ],
+      "line": "The register reads “The fictitious register listed [three] lanterns” [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [], "failures": {}}
+      ],
+      "tally": {"number_words_read": 1, "number_words_passages_lack": 1, "number_words_all_sources_lack": 1}
+    },
+    {
+      "name": "a failed quotation excludes its bracketed figure",
+      "users": [],
+      "hits": [
+        {"number": 1, "passage": "The fictitious beacon stayed lit until the watch changed before dawn."}
+      ],
+      "line": "The register reads “The fictitious beacon went dark [for 87 days] before dawn” [SRC:1].",
       "answer_findings": [],
       "sentences": [
         {"figures": [], "failures": {"quote_verbatim": ["not_in_passage"]}}

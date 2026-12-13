@@ -18,7 +18,7 @@ GIDEON is a public-domain work of the United States government, so any office ma
 
 ## Status
 
-GIDEON is pre-release: it installs, runs the general-purpose assistant, backs up, upgrades, and holds an indexed case-law corpus of the Supreme Court and the Sixth Circuit on its first server, but no staff use it yet. The legal research that will search that corpus is partly built and answers only the project's own evaluation, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.4.42`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
+GIDEON is pre-release: it installs, runs the general-purpose assistant, backs up, upgrades, and holds an indexed case-law corpus of the Supreme Court and the Sixth Circuit on its first server, but no staff use it yet. The legal research that will search that corpus is partly built and answers only the project's own evaluation until the office's staff begin to use it at `v0.5.0`, case documents can be added in a later release, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.4.43`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
 
 ## Install
 
@@ -27,8 +27,8 @@ GIDEON is pre-release: it installs, runs the general-purpose assistant, backs up
 - **Operating system.** Use Ubuntu Server 26.04 on `x86_64`, because provision prepares the server and refuses any other release or architecture.
 - **Packages.** Install `git` and `python3-yaml` with `sudo apt install -y git python3-yaml`. This is safe to run if they are already installed.
 - **Login.** Sign in with your own Linux account, one that can `sudo`, because that account will own `/opt/gideon`. Do not use root.
-- **Hardware.** The reference profile `2x96v-256d` needs 2 × NVIDIA RTX PRO 6000 Blackwell (any edition) with 96 GB VRAM per GPU, plus 256 GB RAM and a 4000 GB data volume. Preflight checks whether installation will work and refuses a hardware shortfall. You can instead declare a server without a GPU at step 2, and preflight will not check these figures on that server.
-- **Download.** Apply turns your settings and the release into a running system. Allow about 31 GB of model files at the first apply, including on a server without a GPU.
+- **Hardware.** The reference profile `2x96v-256d` needs 2 × NVIDIA RTX PRO 6000 Blackwell (any edition) with 96 GB VRAM per GPU, plus 256 GB RAM and a 4000 GB data volume. Preflight checks whether installation will work and refuses a hardware shortfall. You can instead declare a server without a GPU at step 2. That server runs no language model, so its chats do not answer, and it serves for rehearsing installation, backup, and restore; preflight does not check these figures on it.
+- **Download.** Apply turns your settings and the release into a running system. Allow about 54 GB of model files at the first apply, including on a server without a GPU.
 - **Office services.** Have your directory, DNS, backup target, certificates, and mail relay ready as described in [office services setup](docs/runbooks/office-services-setup.md).
 
 ### Steps

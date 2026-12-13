@@ -1057,7 +1057,7 @@ class BrowserTurnIntegration(TestCase):
                 )
             self.assertEqual(code, 0)
             self.assertIn("mode: browser", dry.getvalue())
-            self.assertIn("engine calls: 6 (3 per browser turn)", dry.getvalue())
+            self.assertIn("engine calls: 4 (2 per browser turn)", dry.getvalue())
             self.assertIn(str(chromium.BROWSER_HOME), dry.getvalue())
             self.assertEqual(factory_calls, [])
 
@@ -1431,7 +1431,7 @@ class BrowserTurnIntegration(TestCase):
 
             code, admitted_output, frontend, factory_calls = run_browser_cases(2, "admitted")
             self.assertEqual(code, 0)
-            self.assertIn("2 turns; 6 engine calls (3 per browser turn)", admitted_output)
+            self.assertIn("2 turns; 4 engine calls (2 per browser turn)", admitted_output)
             self.assertEqual(len(factory_calls), 1)
             self.assertTrue(frontend.calls)
 

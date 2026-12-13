@@ -74,6 +74,8 @@ Supported targets include Synology DSM 7, QNAP, TrueNAS SCALE, and plain Linux o
 
 Choose a target with headroom for the retained snapshots. A quota is optional, and it can protect other data on the target's volume. If the target is a replicated pair, push to the primary. Pruning must really delete data, because a trash or recycle folder on the share would hoard every pruned snapshot. The path must also be available unattended after a reboot, since an encrypted volume awaiting manual unlock would fail the nightly push.
 
+The server's login can also delete what it pushed, because pruning runs over that same login, so a compromised server could remove the copies on the target. A copy that login cannot delete, such as snapshots the target takes of the share on its own schedule, survives that case, and GIDEON recommends one without requiring it. Where the account belongs to an administrators group, as in the example below, choose snapshots that group cannot delete early.
+
 Enable data checksums where the filesystem offers them and monitor the target's disk health, because the target must keep a sound backup copy.
 
 Under `backup.target.path`, each push has a directory named by its UTC time and hard-linked to the previous push. The same name with `.partial` appended marks a push in flight, and old pushes are pruned after `backup.remote_days`. Each completed directory holds `push.json`, the sets, and the pgBackRest repository as of that push.

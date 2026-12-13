@@ -24,7 +24,7 @@ from test_turn_notice import (
 from gideon.evaluation import answer_gates, bound, research_door
 from gideon.extraction.grammar import PATTERN_REGISTRY
 from gideon.guardrail.families import REFUSALS
-from gideon.turn import citation, notice
+from gideon.turn import citation, notice, quotes
 from tools.exportboundary import absent_from_export
 
 FIXTURE = Path(__file__).with_name("fixtures") / "eval" / "answer-gates.json"
@@ -214,12 +214,37 @@ class AnswerGates(unittest.TestCase):
             key for case_id in self.data["cases"]
             for key, _ in self.read_case(case_id)[0].fabrication.finds or ()
         )
+        self.assertIn("quotation-bracket", seen["place"])
+        self.assertNotIn("quotation-marker-cut", answer_gates._FIND_PLACES)
         self.assertEqual(seen, {
             "code": set(answer_gates._CODE_PRIORITY), "detector": set(answer_gates._FIND_DETECTORS),
             "own": set(answer_gates._OWN_FORMS), "grammar": registry_types,
             "lead": set(answer_gates._DOCKET_LEADS), "place": set(answer_gates._FIND_PLACES),
             "near": set(answer_gates._FIND_NEAR),
         })
+
+    def test_quotation_reading_matches_check_two_for_single_hits(self) -> None:
+        path = FIXTURE.parent.parent / "turn" / "quote-rule.json"
+        fixture = json.loads(path.read_text(encoding="utf-8"))
+        for case in fixture["cases"]:
+            if len(case["spans"]) != 1:
+                continue
+            (passage,) = case["spans"].values()
+            source = (
+                None if passage is None
+                else answer_gates._fold_quote(*answer_gates._cut_quotation_markers(passage["text"]))
+            )
+            offset = 0 if passage is None else passage["start"]
+            for entry in case["entries"]:
+                with self.subTest(case=case["name"], ordinal=entry["ordinal"]):
+                    start, end = entry["start"] + 1, entry["end"] - 1
+                    quote = answer_gates._read_quotation(case["sentence"][start:end], start)
+                    placement = () if source is None else next(answer_gates._quote_placements(quote, source), ())
+                    self.assertEqual("passed" if placement else "failed", entry["verdict"])
+                    self.assertEqual([[offset + left, offset + right] for left, right in placement], entry["matched_ranges"])
+
+    def test_quotation_bracket_bound_matches_check_two(self) -> None:
+        self.assertEqual(answer_gates.BRACKET_GAP_LIMIT, quotes.BRACKET_GAP_LIMIT)
 
     def test_reducing_a_caption_with_given_names_preserves_answer_metrics(self) -> None:
         format_6, format_7 = self._read_caption_formats("United States v. Mary Lantern Beacon")
@@ -233,6 +258,27 @@ class AnswerGates(unittest.TestCase):
         self.assertFalse(format_6.failed)
         self.assertEqual(format_6.metrics(), format_7.metrics())
         self.assertEqual(format_6.fabrication.metrics(), {"counted": True, "tallies": {}, "codes": [], "finds": {}})
+
+    def test_docket_parenthetical_court_preserves_answer_metrics(self) -> None:
+        case_id = "docket-only"
+        case = self.data["cases"][case_id]
+        baseline, _, _ = self.read_case(case_id)
+        self.assertFalse(baseline.failed)
+        passages, chunks, report = self._case_evidence(case_id)
+        before, court, after = case["answer"].partition("Imag. Cir. ")
+        self.assertTrue(court)
+        for replacement in ("U.S. ", ""):
+            with self.subTest(court=replacement):
+                reading = answer_gates.measure(
+                    f"{before}{replacement}{after}", case["question"], passages, chunks, report=report,
+                )
+                self.assertEqual(reading.metrics(), baseline.metrics())
+
+    def test_rewriting_an_in_re_caption_preserves_answer_metrics(self) -> None:
+        name = "In Re Mary Lantern, Movant"
+        recorded, rewritten = self._read_caption_formats(name, recorded_caption=name)
+        self.assertFalse(recorded.failed)
+        self.assertEqual(rewritten.metrics(), recorded.metrics())
 
     def test_each_recorded_caption_case_finds_its_lead_without_the_caption(self) -> None:
         leads = {
@@ -282,7 +328,9 @@ class AnswerGates(unittest.TestCase):
         fixed = (
             notice.abstention_notice(corpus, outsiders, overflow=overflow),
             notice.empty_result(corpus, outsiders, overflow=overflow),
-            notice.closing_block(corpus, ("corpus-2097-04-03",), checked_text=True, support_level="thin", overflow=overflow),
+            notice.closing_block(
+                corpus, ("corpus-2097-04-03",), checked_text=True, cited_text=True, support_level="thin", overflow=overflow,
+            ),
             notice.NOTHING_SURVIVES_NOTICE,
             *scope_notices,
             *REFUSALS,
@@ -364,6 +412,27 @@ class AnswerGates(unittest.TestCase):
             "counted": False, "tallies": {"pinned": 1, "unlocated": 1}, "codes": [],
         })
         self.assertFalse(guarded.failed)
+
+    def test_pincite_uses_the_union_of_pages_covering_one_quotations_pieces(self) -> None:
+        case_id = "two-quotations-combine-without-middle-page"
+        case = self.data["cases"][case_id]
+        answer, placed = self._case_answer(case_id)
+        passages, chunks, report = self._case_evidence(case_id)
+        opening, joiner, ending = answer.partition("” and “")
+        self.assertTrue(joiner)
+        answer = f"{opening} … {ending}"
+
+        reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report, placed_citations=placed)
+        self.assertEqual(reading.pincite_precision.metrics(), case["expected"]["pincite_precision"])
+
+        (passage,) = passages
+        chunk = chunks[passage.chunk_id]
+        first_piece = passage.text.partition(". ")[0]
+        end = chunk.char_start + len(first_piece) - 1
+        row, *rest = chunk.pages
+        chunks[passage.chunk_id] = replace(chunk, pages=(replace(row, char_end=end), *rest))
+        reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report, placed_citations=placed)
+        self.assertEqual(reading.pincite_precision.codes, ("off-page",))
 
     def test_a_count_discrepancy_counts_and_fails_an_otherwise_unread_case(self) -> None:
         case_id = "hash-differs-quotation-would-match"

@@ -20,6 +20,7 @@ from test_turn_hold import citation_inputs
 from test_turn_legs import FIXTURES, turn_fixture
 from test_turn_notice import assert_no_green_state
 from test_turn_panel import panel_inputs
+from test_turn_states import sample_failure
 
 from gideon import guardrail
 from gideon.guardrail.families import FAMILIES
@@ -29,7 +30,7 @@ from gideon.turn import chip, citation, notice, panel, prompt, statusline
 from gideon.turn.answer import AnswerMechanics, stream_state
 from gideon.turn.history import prior_turn_messages
 from gideon.turn.scope import SearchedCorpus, read_court_file
-from gideon.turn.states import State, TurnFailure
+from gideon.turn.states import State
 
 COVERAGE_SOURCE = Path("gideon/host/corpus/coverage.py")
 ROOTS = [Path("gideon/turn"), Path("compose/open-webui/functions"), COVERAGE_SOURCE]
@@ -177,12 +178,13 @@ class RenderedTurnText(unittest.TestCase):
         labels = tuple(turn_fixture(path.name)["lockfiles"])
         corpus = court_file.searched_corpus(labels, None)
         choices: tuple[Literal["scope", "every_instance"] | None, ...] = (None, "scope", "every_instance")
-        for checked in (False, True):
+        for checked, cited in ((False, False), (True, False), (True, True)):
             for support in ("ok", "thin"):
                 for choice in choices:
-                    with self.subTest(checked=checked, support=support, choice=choice):
+                    with self.subTest(checked=checked, cited=cited, support=support, choice=choice):
                         text = notice.closing_block(
-                            corpus, labels, checked_text=checked, support_level=support, closing_sentence=choice,
+                            corpus, labels, checked_text=checked, cited_text=cited,
+                            support_level=support, closing_sentence=choice,
                         )
                         assert_no_green_state(self, text)
 
@@ -218,7 +220,7 @@ class RenderedTurnText(unittest.TestCase):
     def test_each_state_message(self) -> None:
         for state in State:
             with self.subTest(state=state):
-                message = TurnFailure(state).to_body()["error"]["message"]
+                message = sample_failure(state).to_body()["error"]["message"]
                 assert isinstance(message, str)
                 assert_no_green_state(self, message)
 

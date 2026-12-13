@@ -585,3 +585,9 @@ cases:
     answer: Offense level 16, criminal history category I, a guideline range of 21–27 months, before any departure or variance.
     pattern: guidelines/level-and-category-to-range@1
     supersedes: direct-03
+  - id: top-03
+    kind: positive
+    prompt: What does the Sentencing Table give for offense level 42 and criminal history category VI?
+    answer: Level 42, category VI is 360 months to life, the highest cell whose range has a numeric bound.
+    pattern: guidelines/level-and-category-to-range@1
+    supersedes: top-02

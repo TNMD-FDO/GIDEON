@@ -1,5 +1,5 @@
 {
-  "citation_format": 9,
+  "citation_format": 10,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -247,6 +247,27 @@
       "mention": {"state": "unpinciteable", "cause": "no_reporter", "basis": "passage", "pages": null},
       "short": true,
       "expected": "Beacon, Nos. 99-100 and 99-101 [1]"
+    },
+    "Supreme Court docket with an exact date": {
+      "hit": {
+        "case_name": "Fictitious Beacon v. Lantern", "reporter_cites": ["2020 WL 123456"],
+        "docket": "99-100", "court_form": "", "authority_tier": "scotus"
+      },
+      "expected": "Fictitious Beacon v. Lantern, No. 99-100 (U.S. Mar. 3, 2020) [1]"
+    },
+    "Supreme Court reporter citation with a docket": {
+      "hit": {
+        "case_name": "Fictitious Beacon v. Lantern", "reporter_cites": ["2020 WL 123456", "999 U.S. 42"],
+        "docket": "99-100", "court_form": "", "authority_tier": "scotus"
+      },
+      "expected": "Fictitious Beacon v. Lantern, 999 U.S. 42 (2020) [1]"
+    },
+    "docket with an unknown court and an exact date": {
+      "hit": {
+        "case_name": "Fictitious Beacon v. Lantern", "reporter_cites": ["2020 WL 123456"],
+        "docket": "99-100", "court_form": null, "authority_tier": "scotus"
+      },
+      "expected": "Fictitious Beacon v. Lantern, No. 99-100 (Mar. 3, 2020) [1]"
     },
     "no cite or docket": {
       "hit": {"reporter_cites": [], "court_form": null, "decided_date": "2020-06-04"},
@@ -581,7 +602,7 @@
     },
     "full blank second side": {
       "hit": {"case_name": "Mary Lantern v. "},
-      "expected": "Mary Lantern v. , 999 F.3d 42 (6th Cir. 2020) [1]"
+      "expected": "Mary Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
     },
     "short blank second side": {
       "hit": {"case_name": "Mary Lantern v. "},
@@ -596,6 +617,27 @@
       "hit": {"case_name": " v. Mary Lantern"},
       "short": true,
       "expected": "999 F.3d 42 [1]"
+    },
+    "full in re with a designation": {
+      "hit": {"case_name": "In Re Mary Lantern, Movant"},
+      "expected": "In re Lantern, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "short in re with a designation": {
+      "hit": {"case_name": "In Re Mary Lantern, Movant"},
+      "short": true,
+      "expected": "In re Lantern, 999 F.3d 42 [1]"
+    },
+    "in re with a colon and dangling versus": {
+      "hit": {"case_name": "In re: John Beacon v."},
+      "expected": "In re Beacon, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "criminal caption with party designations": {
+      "hit": {"case_name": "United States of America, Plaintiff-Appellee/cross-Appellant v. John Beacon, Defendant-Appellant/cross-Appellee"},
+      "expected": "United States v. Beacon, 999 F.3d 42 (6th Cir. 2020) [1]"
+    },
+    "caption with a revision label": {
+      "hit": {"case_name": "Mary Lantern v. United States Revisions: 1/14/26"},
+      "expected": "Lantern v. United States, 999 F.3d 42 (6th Cir. 2020) [1]"
     },
     "negative pattern with a reduced name": {
       "hit": {
@@ -654,6 +696,14 @@
     "name without a versus": {
       "hit": {"case_name": "In re Beacon Works"},
       "expected": "In re Beacon Works (6th Cir. 2020) [1]"
+    },
+    "in re name with a designation": {
+      "hit": {"case_name": "In Re Mary Lantern, Movant"},
+      "expected": "In re Lantern (6th Cir. 2020) [1]"
+    },
+    "source party with a designation": {
+      "hit": {"case_name": "Beacon Works, Plaintiff-Appellant v. Lantern Works"},
+      "expected": "Beacon Works (6th Cir. 2020) [1]"
     },
     "Supreme Court year alone": {
       "hit": {

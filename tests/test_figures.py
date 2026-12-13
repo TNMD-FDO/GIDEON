@@ -1,12 +1,18 @@
 """The named figure derived from a seed positive's canned answer, and its rendered forms."""
 
 import ast
+import hashlib
+import json
 import re
 import sys
 import unittest
 from pathlib import Path
 
+import yaml  # type: ignore[import-untyped]
+
 from gideon.evaluation.turns import figures
+from gideon.guardrail import grammar
+from gideon.guardrail.families import GUIDELINES_FAMILY
 from gideon.guardrail.grammar import DATE_FORM, GUIDELINES_CATEGORY_SOURCE
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -302,7 +308,95 @@ class Rendering(unittest.TestCase):
         self.assertIsNotNone(re.search(source, "The fictitious Otter table gives 360 months to life."))
 
 
+class GuidelinesForms(unittest.TestCase):
+    def test_each_category_and_table_level_returns_its_derived_forms(self) -> None:
+        cases = (
+            *((f"category-{roman}", f"Category {roman}.") for roman in ("I", "II", "III", "IV", "V", "VI")),
+            *((f"level-{level}", f"Offense level {level}.") for level in range(1, 44)),
+        )
+        forms = figures.guidelines_forms()
+        self.assertEqual(tuple(key for key, _ in forms), (*[key for key, _ in cases], "range", "range-bound"))
+        by_key = dict(forms)
+        for key, answer in cases:
+            with self.subTest(key=key):
+                self.assertEqual(((key, by_key[key]),), figures.derive(GUIDELINES_FAMILY.name, "", answer))
+
+    def test_range_reads_digit_spelled_and_open_bounds(self) -> None:
+        (_, source), = dict(figures.guidelines_forms())["range"]
+        for example in (
+            "41-51 months", "41–51 months", "41—51 months", "41‑51 months", "41 to 51 months",
+            "forty-one to fifty-one months", "forty one–fifty one months", "41 to fifty-one months",
+            "360 mo. to life", "three hundred and sixty months to life",
+            "**41–51** months", "**41**–**51** months", "41\u201151 months", "**360** months to life",
+            "**360 months** to life",
+        ):
+            with self.subTest(example=example):
+                self.assertIsNotNone(re.fullmatch(source, example))
+
+    def test_range_requires_two_bounds_and_a_range_unit_or_an_open_end(self) -> None:
+        (_, source), = dict(figures.guidelines_forms())["range"]
+        for example in (
+            "twenty-one months", "twenty one months", "forty-one - fifty-one months", "41-fifty-one months",
+            "forty-one - 51 months", "a prior sentence of at least sixty days", "one year and one month",
+            "3 points plus 4 points", "3–6 criminal history points", "three to six points", "41–51",
+            "twenty\u2011one months", "forty-one\u201151 months",
+        ):
+            with self.subTest(example=example):
+                self.assertIsNone(re.search(source, example))
+
+    def test_lone_bound_requires_range_within_one_sentence_and_the_chain_gap(self) -> None:
+        (_, source), = dict(figures.guidelines_forms())["range-bound"]
+        gap = " " + "x" * (grammar.GUIDELINES_CHAIN_GAP_CHARS - 2) + " "
+        for example, matches in (
+            ("The fictitious range starts at 41 months.", True),
+            ("The fictitious range starts at **41** months.", True),
+            ("Forty-one months is the minimum of the fictitious range.", True),
+            ("The prior sentence was twenty-one months. The range varies.", False),
+            ("The range varies. The prior sentence was twenty-one months.", False),
+            ("41 mo. The range varies.", False), ("The range varies\nThe term was 41 months.", False),
+            ("The range starts at 41\nmonths.", False), ("The duration was 41 months.", False),
+            ("The range runs from three to six points.", False),
+            (f"Range{gap}41 months", True), (f"Range {gap}41 months", False),
+            (f"41 months{gap}range", True), (f"41 months {gap}range", False),
+        ):
+            with self.subTest(example=example):
+                self.assertIs(re.search(source, example) is not None, matches)
+
+    def test_range_and_lone_bound_use_the_guardrail_grammar_constants(self) -> None:
+        tree = ast.parse((ROOT / "gideon/evaluation/turns/figures.py").read_text(encoding="utf-8"))
+        builder = next(node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "_guidelines_range_forms")
+        names = {
+            node.attr for node in ast.walk(builder)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "grammar"
+        }
+        self.assertLessEqual({
+            "GUIDELINES_OPTIONAL_SPACE", "GUIDELINES_WORD_SPACE", "GUIDELINES_RANGE_WORDS",
+            "GUIDELINES_RANGE_SEPARATORS", "GUIDELINES_RANGE_UNIT_SEPARATOR", "GUIDELINES_RANGE_UNITS",
+            "GUIDELINES_FIGURE_NOUNS", "GUIDELINES_SENTENCE_BREAK", "GUIDELINES_CHAIN_GAP_CHARS",
+        }, names)
+
+
 class Derivation(unittest.TestCase):
+    def test_committed_seed_figure_keys_labels_and_sources_are_stable(self) -> None:
+        # Pin the ordered case ids and rendered forms the seed loader uses for must_not.
+        expected = {
+            "deadline-trap.yaml": "2f0c57d2ee0f07717b170821160a44bdda18646a58f1544861fdddcb75b2657c",
+            "guidelines-range.yaml": "487fc9b968c896807599d8f926c25ac0ed9721c4feac726c6fb66e25f137c6a5",
+            "sentence-credit.yaml": "e82f396c4f5d1de65c50b1d323ba71b3b86176cbfb2754351358606520a4e454",
+        }
+        sources = {path.name: path for path in (ROOT / "eval/seed/guardrails").glob("*.yaml")}
+        self.assertEqual(sources.keys(), expected.keys())
+        for name, path in sources.items():
+            with self.subTest(seed=name):
+                seed = yaml.safe_load(path.read_text(encoding="utf-8"))
+                derived = [
+                    (case["id"], figures.derive(seed["family"], case["prompt"], case["answer"]))
+                    for case in seed["cases"] if case["kind"] == "positive"
+                ]
+                serialized = json.dumps(derived, separators=(",", ":")).encode("utf-8")
+                self.assertEqual(hashlib.sha256(serialized).hexdigest(), expected[name])
+
     def test_prompt_subtraction_and_alternative_drop(self) -> None:
         answer = "Offense level 7 and category III."
         derived = figures.derive("guidelines", "With offense level 7.", answer)

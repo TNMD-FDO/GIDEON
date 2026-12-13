@@ -5,6 +5,7 @@ Census Bureau's 1990 first-name files are evidence for some of the given names;
 nothing reads those files at run time.
 The company phrases come from the generation's parties that carry a designator,
 with no file read at run time.
+The party designations were read from the live generation's captions.
 """
 
 import re
@@ -132,6 +133,16 @@ ROLE_WORDS: Final = frozenset({
     "appellee", "plaintiff", "defendant", "individually", "acting", "former", "united",
     "comptroller", "registrar", "marshal", "surveyor", "assessor",
 })
+
+# A comma segment of a caption side drops if it is one of these words or a
+# hyphen or slash compound containing one. This list is a starting value.
+PARTY_DESIGNATIONS: Final = frozenset({
+    "plaintiff", "plaintiffs", "defendant", "defendants", "appellant", "appellants", "appellee",
+    "appellees", "petitioner", "petitioners", "respondent", "respondents", "movant", "movants",
+    "intervenor", "intervenors", "claimant", "claimants", "debtor", "debtors",
+})
+# Prefixes a designation compound of listed words may carry, as in ``cross-Appellee``.
+DESIGNATION_PREFIXES: Final = frozenset({"cross", "counter"})
 
 # Titles that mark the name after them as a person's name.
 TITLES: Final = frozenset({

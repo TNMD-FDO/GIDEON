@@ -1,4 +1,4 @@
-"""The recorded quote rule, its document ranges, and its import boundary."""
+"""The recorded quote rule, its document ranges and alteration spans, and its import boundary."""
 
 import ast
 import json
@@ -37,6 +37,7 @@ class QuoteRule(unittest.TestCase):
                 quotes.QuotationEntry(**{
                     **entry, "tag_numbers": tuple(entry["tag_numbers"]),
                     "matched_ranges": tuple(tuple(bounds) for bounds in entry["matched_ranges"]),
+                    "alteration_spans": tuple(tuple(bounds) for bounds in entry.get("alteration_spans", ())),
                 })
                 for entry in case["entries"]
             )
@@ -55,6 +56,20 @@ class QuoteRule(unittest.TestCase):
                         for hit in evidence.values():
                             if hit.span is not None:
                                 self.assertNotIn(hit.span.text, representation)
+
+    def test_typed_gap_spans_agree_with_pattern_gap_count_and_kind(self) -> None:
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        for case in fixture["cases"]:
+            for entry in case["entries"]:
+                if entry["verdict"] != "passed":
+                    continue
+                with self.subTest(case=case["name"], ordinal=entry["ordinal"]):
+                    interior = case["sentence"][entry["start"] + 1:entry["end"] - 1]
+                    cut = quotes._cut_bare_markers(interior)
+                    kinds = tuple(kind for kind, _ in quotes._gap_spans(cut.text))
+                    # Keep edge gaps in the pattern by giving them literal pieces on both sides.
+                    pattern = quotes._pattern(f"Fictitious {cut.text} lantern")
+                    self.assertEqual(kinds, pattern.gaps)
 
     def test_folded_quotation_pieces_read_failed_quotations_as_shown(self) -> None:
         hit = fictitious_hit()

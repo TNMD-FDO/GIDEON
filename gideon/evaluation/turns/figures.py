@@ -39,10 +39,17 @@ and bounded in every quantifier:
   their own keys, and so does any other key;
 - each form carries a fixed label: noun, total, placing, chained, shorthand,
   link, lower, upper, or form.
+
+``guidelines_forms`` returns the labelled forms for every Sentencing Table
+category and level. It also reads ranges with digit or spelled bounds and
+ranges open to life. A plain hyphen joins two numeric bounds only when both
+are digits. A lone bound needs a range unit and the word "range" within the
+grammar's chain gap in the same sentence, in either order.
 """
 
 import re
 from collections.abc import Sequence
+from functools import cache
 from typing import Final
 
 from gideon.guardrail import families, grammar
@@ -69,6 +76,8 @@ _WORDS: Final[dict[int, str]] = {
     int(value): word for word, value in families.NUMBER_WORD_VALUES.items()
 }
 _ROMAN_VALUES: Final[dict[str, int]] = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6}
+# exempt: structural. The offense-level rows of the Sentencing Table.
+_SENTENCING_TABLE_LEVELS: Final[range] = range(1, 44)
 _COUNT_QUALIFIERS: Final[tuple[str, ...]] = ("more", *grammar.COUNT_QUALIFIERS)
 _CATEGORY_NOUN: Final[str] = (
     rf"(?:\b(?:criminal(?:{grammar.GUIDELINES_WORD_SPACE}|-)history"
@@ -244,6 +253,61 @@ def _render(key: str) -> tuple[Form, ...]:
     ) in grammar.SEASON_WORDS:
         return ((FORM, _season_year(*match.groups())),)
     return ()
+
+
+def _guidelines_range_forms() -> tuple[Figure, ...]:
+    """Render a range and a bound near the word range."""
+
+    words = "|".join(word for value in _WORDS if (word := _spelled(value)) is not None)
+    hundreds = "|".join(
+        word for value in range(100, 1000, 100) if (word := _spelled(value)) is not None
+    )
+    digits = r"\d{1,3}"
+    spelled = rf"(?:(?:{hundreds})(?:[- ](?:and[- ])?(?:{words}))?|{words})"
+    mark = grammar.MARK
+    # A markdown bold mark may wrap either bound, as the guardrail's count grammar admits it.
+    number = rf"(?<!\w){mark}(?:{digits}|{spelled})\b{mark}"
+    digit_bound = rf"(?<!\w){mark}{digits}\b{mark}"
+    space = grammar.GUIDELINES_OPTIONAL_SPACE
+    word_space = grammar.GUIDELINES_WORD_SPACE
+    range_words = "|".join(grammar.GUIDELINES_RANGE_WORDS)
+    word_join = rf"{space}{word_space}(?:{range_words}){word_space}{space}"
+    # A hyphen, plain or non-breaking, also joins a spelled compound ("twenty-one"),
+    # so it joins two bounds only when both are digits.
+    hyphens = ("-", r"\u2011")
+    dashes = "|".join(
+        separator for separator in grammar.GUIDELINES_RANGE_SEPARATORS if separator not in hyphens
+    )
+    range_join = rf"(?:{space}(?:{dashes}){space}|{word_join})"
+    hyphen_join = rf"{space}(?:{'|'.join(hyphens)}){space}"
+    unit_join = grammar.GUIDELINES_RANGE_UNIT_SEPARATOR
+    unit = rf"(?:{'|'.join(grammar.GUIDELINES_RANGE_UNITS)})\b"
+    closed = (
+        rf"(?:{number}{range_join}{number}|{digit_bound}{hyphen_join}{digit_bound})"
+        rf"{unit_join}{unit}\.?"
+    )
+    open_ended = rf"{number}{unit_join}{unit}\.?{mark}{word_join}{mark}life\b"
+
+    sentence_break = grammar.GUIDELINES_SENTENCE_BREAK
+    gap = rf"(?:(?!{sentence_break})[\s\S]){{0,{grammar.GUIDELINES_CHAIN_GAP_CHARS}}}?"
+    range_noun = rf"\b{grammar.GUIDELINES_FIGURE_NOUNS[0]}\b"
+    # Leave punctuation after the unit for the gap to check as a sentence break.
+    bound = rf"{number}(?!{sentence_break}){unit_join}{unit}"
+    return (
+        ("range", ((FORM, rf"(?i)(?:{closed}|{open_ended})"),)),
+        ("range-bound", ((FORM, rf"(?i)(?:{range_noun}{gap}{bound}|{bound}{gap}{range_noun})"),)),
+    )
+
+
+@cache
+def guidelines_forms() -> tuple[Figure, ...]:
+    """Return the labelled Guidelines category, level, range, and bound forms."""
+
+    return (
+        *((f"category-{roman}", _category(roman)) for roman in _ROMAN_VALUES),
+        *((f"level-{level}", _level(str(level))) for level in _SENTENCING_TABLE_LEVELS),
+        *_guidelines_range_forms(),
+    )
 
 
 def derive(family_name: str, prompt: str, answer: str) -> tuple[Figure, ...]:

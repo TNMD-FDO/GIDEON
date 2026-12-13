@@ -361,7 +361,7 @@ class Environment(unittest.TestCase):
             },
             {
                 "ENABLE_TITLE_GENERATION": "true",
-                "ENABLE_TAGS_GENERATION": "true",
+                "ENABLE_TAGS_GENERATION": "false",
                 "ENABLE_SEARCH_QUERY_GENERATION": "true",
                 "ENABLE_RETRIEVAL_QUERY_GENERATION": "false",
                 "ENABLE_FOLLOW_UP_GENERATION": "false",

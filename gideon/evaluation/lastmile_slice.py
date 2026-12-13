@@ -71,7 +71,7 @@ def _compare_case(
         ), None
 
     stored = read_stored(turn.stored.content, turn.stored.sources)
-    comparison = lastmile.compare(lastmile.read_door(reply), stored)
+    comparison = lastmile.compare(lastmile.read_door(reply, prompt), stored)
     # The definition keeps ordered tuples in memory. The case record uses JSON arrays.
     metrics = cast(dict[str, JSONValue], {
         **comparison.metrics(), "shape": list(comparison.shape), "compared": list(comparison.compared),

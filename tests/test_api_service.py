@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
+from psycopg import AsyncConnection
 from starlette.applications import Starlette
 
 from gideon import guardrail
@@ -176,6 +177,37 @@ class ApiService(unittest.TestCase):
         async with app.router.lifespan_context(app):
             return app.state.case_extractor, app.state.citation_finder
 
+    def test_lifespan_starts_and_awaits_the_lag_probe_without_opening_a_record_connection(self) -> None:
+        async def run() -> None:
+            started = asyncio.Event()
+            stopped = asyncio.Event()
+
+            async def probe(collector: measures.TurnMeasures) -> None:
+                self.assertIs(collector, app.state.turn_measures)
+                started.set()
+                try:
+                    await asyncio.Future[None]()
+                finally:
+                    await asyncio.sleep(0)
+                    stopped.set()
+
+            with (
+                patch("gideon.api.app.probe_loop_lag", wraps=probe) as run_probe,
+                patch.object(
+                    AsyncConnection, "connect", side_effect=AssertionError("Startup opened a record connection."),
+                ) as connect,
+            ):
+                app = create_app(self.settings(), case_extractor=Mock(), citation_finder=Mock())
+                run_probe.assert_not_called()
+                async with app.router.lifespan_context(app):
+                    await asyncio.wait_for(started.wait(), timeout=1)
+                    self.assertFalse(stopped.is_set())
+                self.assertTrue(stopped.is_set())
+                run_probe.assert_awaited_once_with(app.state.turn_measures)
+                connect.assert_not_called()
+
+        asyncio.run(run())
+
     def test_lifespan_loads_only_missing_case_adapter_entries(self) -> None:
         loaded = objects.CaseAdapter(Mock(), Mock())
         extractor, finder = Mock(), Mock()
@@ -233,6 +265,7 @@ class ApiService(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], measures.CONTENT_TYPE)
         self.assertTrue(response.text.startswith(f"# HELP {measures.RETRIEVAL_METRIC} "))
+        self.assertIn(f"# TYPE {measures.LOOP_LAG_METRIC} histogram", response.text.splitlines())
         engine.assert_not_called()
 
     def test_protected_routes_without_a_key_are_refused_before_the_engine(self) -> None:

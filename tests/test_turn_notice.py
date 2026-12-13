@@ -6,7 +6,7 @@ import sys
 import unittest
 from itertools import product
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Literal, cast, get_args
 
 from test_host_import_boundary import absolute_targets
 
@@ -73,6 +73,7 @@ class TurnNotice(unittest.TestCase):
             with self.subTest(count=count):
                 text = notice.searched_sentence(names[:count], "2099-09-07")
                 self.assertEqual(text, expected)
+                self.assertIsNotNone(re.fullmatch(notice.SEARCHED_PATTERN, text))
                 self._assert_notice_constraints(text)
 
     def test_case_law_date_spells_out_all_twelve_months(self) -> None:
@@ -106,26 +107,31 @@ class TurnNotice(unittest.TestCase):
             ("scope", " Not finding a holding here is not evidence that none exists."),
             ("every_instance", " A case missing from this answer is not evidence that no such case exists."),
         )
-        for (courts, searched), checked, support_level, (choice, sentence), (overflow, past_cap, unseated) in product(
-            searched_forms, (False, True), ("ok", "thin"), choices, OVERFLOW_FORMS,
+        for (courts, searched), (checked, cited), support_level, (choice, sentence), (overflow, past_cap, unseated) in product(
+            searched_forms, ((False, False), (True, False), (True, True)), ("ok", "thin"), choices, OVERFLOW_FORMS,
         ):
-            with self.subTest(courts=courts, checked=checked, support_level=support_level, choice=choice, overflow=overflow):
-                reach = " ".join(filter(None, (searched, past_cap, unseated, bounded + sentence if checked else "")))
-                paragraphs = (reach, footer) if checked else (reach,)
-                if checked and support_level == "thin":
+            with self.subTest(
+                courts=courts, checked=checked, cited=cited, support_level=support_level, choice=choice, overflow=overflow,
+            ):
+                corpus = SearchedCorpus(courts, "2099-09-07")
+                noted = checked and (cited or choice is not None)
+                search = searched if noted or not checked else ""
+                reach = " ".join(filter(None, (search, past_cap, unseated, bounded + sentence if noted else "")))
+                paragraphs = (reach, footer) if noted else (reach,)
+                if noted and support_level == "thin":
                     paragraphs = (thin, *paragraphs)
                 text = notice.closing_block(
-                    SearchedCorpus(courts, "2099-09-07"), labels,
-                    checked_text=checked, support_level=support_level, closing_sentence=choice, overflow=overflow,
+                    corpus, labels, checked_text=checked, cited_text=cited,
+                    support_level=support_level, closing_sentence=choice, overflow=overflow,
                 )
                 self.assertEqual(text, "\n\n".join(paragraphs))
                 self._assert_notice_constraints(text)
                 parts = notice.closing_parts(
-                    SearchedCorpus(courts, "2099-09-07"), labels,
-                    checked_text=checked, support_level=support_level, closing_sentence=choice, overflow=overflow,
+                    corpus, labels, checked_text=checked, cited_text=cited,
+                    support_level=support_level, closing_sentence=choice, overflow=overflow,
                 )
-                kinds = ("reach", "footer") if checked else ("reach",) if reach else ()
-                if checked and support_level == "thin":
+                kinds = ("reach", "footer") if noted else ("reach",) if reach else ()
+                if noted and support_level == "thin":
                     kinds = ("thin_support", *kinds)
                 self.assertEqual(tuple(part.kind for part in parts), kinds)
                 self.assertEqual(tuple(part.text for part in parts), tuple(filter(None, paragraphs)))
@@ -136,9 +142,43 @@ class TurnNotice(unittest.TestCase):
                         self.assertIsNotNone(re.fullmatch(notice.REACH_PATTERN, part.text))
                 refusal = "Fictitious refusal."
                 self.assertEqual(notice.closing_parts(
-                    SearchedCorpus(courts, "2099-09-07"), labels, checked_text=checked, support_level=support_level,
-                    closing_sentence=choice, refusal=refusal, overflow=overflow,
+                    corpus, labels, checked_text=checked, cited_text=cited,
+                    support_level=support_level, closing_sentence=choice, refusal=refusal, overflow=overflow,
                 ), (notice.ClosingPart("refusal", refusal), *parts))
+
+    def test_uncited_answer_keeps_refusal_removals_and_overflow_at_thin_support(self) -> None:
+        parts = notice.closing_parts(
+            SearchedCorpus(("Western Court of Example",), "2099-09-07"), ("corpus-2099-09-30",),
+            checked_text=True, cited_text=False, support_level="thin", refusal="Fictitious refusal.",
+            removal_reasons=("source_not_found",), overflow=notice.OverflowCounts(searched=1, past_cap=2, unseated=1),
+        )
+        self.assertEqual(parts, (
+            notice.ClosingPart("refusal", "Fictitious refusal."),
+            notice.ClosingPart(
+                "removals", "Legal removed one of its own sentences because it pointed to a source Legal did not find.",
+                (("source_not_found", 1),),
+            ),
+            notice.ClosingPart(
+                "reach", "Legal searched for the first reference in your question by name and not the 2 after it. "
+                "Legal found passages for one reference in your question that were too long to include.",
+            ),
+        ))
+
+    def test_uncited_answer_keeps_the_cut_short_line_without_overflow(self) -> None:
+        parts = notice.closing_parts(
+            SearchedCorpus(("Western Court of Example",), "2099-09-07"), ("corpus-2099-09-30",),
+            checked_text=True, cited_text=False, support_level="ok", truncated=True,
+        )
+        self.assertEqual(parts, (notice.ClosingPart(
+            "cut_short", "This answer reached Legal's length limit and was cut short. "
+            "A narrower question may get a complete answer.",
+        ),))
+
+    def test_cited_text_requires_checked_text_in_both_builders(self) -> None:
+        corpus = SearchedCorpus((), "2099-09-07")
+        for builder in (notice.closing_parts, notice.closing_block):
+            with self.subTest(builder=builder.__name__), self.assertRaisesRegex(ValueError, "^cited text requires checked text$"):
+                builder(corpus, (), checked_text=False, cited_text=True, support_level="ok")
 
     def test_reach_pattern_refuses_invalid_counts_wording_and_sentence_order(self) -> None:
         _, past_cap, unseated = next(form for form in OVERFLOW_FORMS if form[0] == notice.OverflowCounts(5, 2, 2))
@@ -245,11 +285,13 @@ class TurnNotice(unittest.TestCase):
                 (2, f"Legal removed 2 of its own sentences because each {phrase}."),
             ):
                 with self.subTest(reason=word, count=count):
-                    (part,) = notice.closing_parts(corpus, (), checked_text=False, support_level="thin", removal_reasons=(word,) * count)
+                    (part,) = notice.closing_parts(
+                        corpus, (), checked_text=False, cited_text=False, support_level="thin", removal_reasons=(word,) * count,
+                    )
                     self.assertEqual(part, notice.ClosingPart("removals", expected, ((word, count),)))
                     self._assert_notice_constraints(part.text)
         reasons = (words[-1], *reversed(words))
-        (part,) = notice.closing_parts(corpus, (), checked_text=False, support_level="ok", removal_reasons=reasons)
+        (part,) = notice.closing_parts(corpus, (), checked_text=False, cited_text=False, support_level="ok", removal_reasons=reasons)
         counts = tuple((word, 2 if word == words[-1] else 1) for word in words)
         entries = "; ".join(f"{count} {phrase}" for (_, count), (_, phrase) in zip(counts, wordings, strict=True))
         self.assertEqual(part, notice.ClosingPart("removals", f"Legal removed {len(reasons)} of its own sentences: {entries}.", counts))
@@ -258,7 +300,7 @@ class TurnNotice(unittest.TestCase):
     def test_cut_short_line_and_all_parts_in_order(self) -> None:
         corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
         parts = notice.closing_parts(
-            corpus, ("corpus-2099-09-30",), checked_text=True, support_level="thin",
+            corpus, ("corpus-2099-09-30",), checked_text=True, cited_text=True, support_level="thin",
             refusal="Fictitious refusal.", truncated=True, removal_reasons=("source_not_found",),
         )
         self.assertEqual(tuple(part.kind for part in parts), ("refusal", "thin_support", "cut_short", "removals", "reach", "footer"))
@@ -266,12 +308,27 @@ class TurnNotice(unittest.TestCase):
         self.assertEqual(text, "This answer reached Legal's length limit and was cut short. A narrower question may get a complete answer.")
         self._assert_notice_constraints(text)
         self.assertEqual(notice.closing_parts(
-            SearchedCorpus((), "2099-09-07"), (), checked_text=False, support_level="thin", truncated=True,
+            SearchedCorpus((), "2099-09-07"), (), checked_text=False, cited_text=False, support_level="thin", truncated=True,
         ), (parts[2],))
 
     def test_search_unavailable(self) -> None:
         self.assertEqual(notice.SEARCH_UNAVAILABLE, "Legal's search is unavailable right now. Try again later.")
         self._assert_notice_constraints(notice.SEARCH_UNAVAILABLE)
+
+    def test_message_too_long(self) -> None:
+        text = notice.message_too_long(4_000)
+        self.assertEqual(
+            text,
+            "This message is too long for Legal to search. "
+            "Legal searches GIDEON's corpus from a question of up to about 4,000 words. "
+            "To ask about a case, name it or give its citation in your question.",
+        )
+        self._assert_notice_constraints(text)
+
+    def test_message_too_long_requires_a_positive_integer(self) -> None:
+        for bound_words in (0, -1, True, 4_000.0, "4000", None):
+            with self.subTest(bound_words=bound_words), self.assertRaises(ValueError):
+                notice.message_too_long(cast(int, bound_words))
 
     def test_fixed_hold_texts(self) -> None:
         for text, expected in (

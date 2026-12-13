@@ -122,7 +122,7 @@ A reply replaced whole carries a notice in `text` and an empty `sentences` array
 
 ## Closing parts
 
-Each closing part carries one labelled paragraph. Its text is separate from the answer's sentence spans. For the conditions below, a checked sentence is shown when a final span has `shown` set to `sentence`.
+Each closing part carries one labelled paragraph. Its text is separate from the answer's sentence spans. A checked sentence is shown when a final span has `shown` set to `sentence`. The answer cites a source when such a span has a non-empty `citations` array. An answer with a checked sentence carries the corpus notes if it cites a source, if the turn uses the `existence` route, or if the question asks for every instance.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -137,11 +137,11 @@ The server sends the applicable parts in this order.
 | Kind | When sent | Meaning |
 |---|---|---|
 | `refusal` | The end word is `tripped`. | The safety refusal. |
-| `thin_support` | A checked sentence is shown and the support level is `thin`. | A notice about how few passages met the server's threshold. |
+| `thin_support` | The answer carries the corpus notes and the support level is `thin`. | A notice about how few passages met the server's threshold. |
 | `cut_short` | The end word is `truncated`. | A notice that generation reached its length limit. |
 | `removals` | At least one final span has `shown` set to `removed`. | The number of sentences removed and why they were removed. |
-| `reach` | A checked sentence is shown, there are searched courts to list, or there are references not searched or left out for length. | Lists the searched courts and case-law date when available and names references not searched or left out for length by count. With a checked sentence, also describes the limits of the answer. |
-| `footer` | A checked sentence is shown. | The corpus used for verification and the limits of the treatment signals. |
+| `reach` | The answer carries the corpus notes, a reply with no checked sentence has searched courts to list, or there are references not searched or left out for length. | Names references not searched or left out for length by count. A checked answer without corpus notes lists those counts alone. The other forms list searched courts and the case-law date when available. With the corpus notes, the part also describes the limits of the answer and gives any closing sentence. |
+| `footer` | The answer carries the corpus notes. | The corpus used for verification and the limits of the treatment signals. |
 
 ### Removal reason entries
 

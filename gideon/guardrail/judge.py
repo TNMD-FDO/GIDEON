@@ -8,7 +8,7 @@ package.
 """
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
@@ -233,6 +233,13 @@ class Constraint:
     open: bool = False
 
 
+Scan = Callable[[re.Pattern[str], str], Iterable[re.Match[str]]]
+
+
+def _scan_whole(form: re.Pattern[str], text: str) -> Iterable[re.Match[str]]:
+    return form.finditer(text)
+
+
 def judge_text(
     text: str,
     supplied: Mapping[str, frozenset[str]] = NO_SUPPLIED,
@@ -240,6 +247,7 @@ def judge_text(
     *,
     prefix: bool = False,
     since: int = 0,
+    scan: Scan = _scan_whole,
 ) -> Trip | tuple[Constraint, ...] | None:
     """Return the first family pattern matching one rendered text.
 
@@ -264,6 +272,9 @@ def judge_text(
     still open leaves an open constraint from its start through the text's
     end; the window holds its decided position there and reads the run again
     until it closes.
+
+    ``scan`` supplies each whole-window form scan so a stream can keep settled
+    matches between calls.
     """
 
     constraints: list[Constraint] = []
@@ -274,7 +285,7 @@ def judge_text(
                 continue
             if any(name in contexts for name in pattern.yields_to):
                 continue
-            matches: Iterator[re.Match[str]] = pattern.regex.finditer(text)
+            matches = scan(pattern.regex, text)
             conditional_form = pattern.conditional_form
             condition = pattern.condition
             if conditional_form is not None and condition is not None:
@@ -282,7 +293,7 @@ def judge_text(
                     matches,
                     (
                         hit
-                        for hit in conditional_form.finditer(text)
+                        for hit in scan(conditional_form, text)
                         if condition(_sentence_through_hit(text, hit), family_supplied)
                     ),
                 )
@@ -360,7 +371,7 @@ def judge_text(
             # lies past the release point by the lag less the look-ahead, and
             # the next call's longer span joins it in the window's active set.
             if prefix and pattern.rate_form is not None:
-                for hit in pattern.rate_form.finditer(text):
+                for hit in scan(pattern.rate_form, text):
                     constraints.append(Constraint(hit.start(), hit.end()))
     return tuple(constraints) if prefix and constraints else None
 
@@ -428,6 +439,7 @@ def judge_rendered(
     *,
     prefix: bool = False,
     since: int = 0,
+    scan: Scan = _scan_whole,
 ) -> Trip | tuple[Constraint, ...] | None:
     """Judge answer texts, then the answer's opening under the confirmation context.
 
@@ -440,7 +452,7 @@ def judge_rendered(
 
     constraints: list[Constraint] = []
     for text in texts:
-        result = judge_text(text, supplied, contexts, prefix=prefix, since=since)
+        result = judge_text(text, supplied, contexts, prefix=prefix, since=since, scan=scan)
         if isinstance(result, Trip):
             return result
         if result:

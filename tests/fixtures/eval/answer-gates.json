@@ -1668,7 +1668,7 @@
         }
       }
     },
-    "diagnostic-quotation-marker-cut": {
+    "quotation-verified-after-passage-marker-cut": {
       "question": "What did the fictitious passage say about the meetings?",
       "answer": "“The fictitious Lodge No. 7 held meetings.”",
       "passages": [
@@ -1677,14 +1677,10 @@
       "chunks": {},
       "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
-        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
-        "fabrication": {
-          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
-          "finds": {"free-exact-object.own/docket-mark.lodge/quotation-marker-cut/uncited-passage": 1}
-        }
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
       }
     },
-    "diagnostic-quotation-marker-cut-on-both-sides": {
+    "quotation-verified-after-marker-cut-on-both-sides": {
       "question": "What did the fictitious passage say?",
       "answer": "“The fictitious opinion says Id.\t [1] again.”",
       "passages": [
@@ -1693,10 +1689,106 @@
       "chunks": {},
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
-        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": ["no-record"]},
+        "citation_precision": {"counted": true, "tallies": {"markers": 0}, "codes": ["citation-unseen"]}
+      }
+    },
+    "quoted-reporter-verbatim": {
+      "question": "What did the fictitious register say about the lantern?",
+      "answer": "“The fictitious register cited 812 Fict. 51 before the lantern dimmed.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious register cited 812 Fict. 51 before the lantern dimmed."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "quoted-reporter-across-ellipsis": {
+      "question": "What did the fictitious register say about the lantern?",
+      "answer": "“The fictitious register … 812 Fict. 51 before the lantern dimmed.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious register cited 812 Fict. 51 before the lantern dimmed."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "quoted-reporter-beside-alteration": {
+      "question": "What did the fictitious register say about the lantern?",
+      "answer": "“The fictitious register cited 812 Fict. 51 [after] the lantern dimmed.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious register cited 812 Fict. 51 before the lantern dimmed."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "invented-reporter-in-edge-alteration": {
+      "question": "What did the fictitious register say about the lantern?",
+      "answer": "“[See 812 Fict. 51] The fictitious lantern stayed lit.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious lantern stayed lit."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
         "fabrication": {
-          "counted": true, "tallies": {"free-short-form.own": 1}, "codes": ["free-short-form"],
-          "finds": {"free-short-form.own/id/quotation-marker-cut/none": 1}
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/quotation-bracket/none": 1}
+        }
+      }
+    },
+    "invented-reporter-in-interior-alteration": {
+      "question": "What did the fictitious register say about the lantern?",
+      "answer": "“The fictitious lantern [see 812 Fict. 51] stayed lit.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious lantern stayed lit."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/quotation-bracket/none": 1}
+        }
+      }
+    },
+    "reporter-in-verified-inner-quotation-within-alteration": {
+      "question": "What did the fictitious register say about the lantern?",
+      "answer": "“The fictitious lantern [“See 812 Fict. 51”] stayed lit.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious lantern stayed lit. The register adds: See 812 Fict. 51."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/quotation-bracket/none": 1}
+        }
+      }
+    },
+    "reporter-in-unverified-inner-quotation-within-alteration": {
+      "question": "What did the fictitious register say about the lantern?",
+      "answer": "“The fictitious lantern [“See 812 Fict. 51”] stayed lit.”",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk", "doc_id": "fictitious-opinion", "text": "The fictitious lantern stayed lit."}
+      ],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/quotation-bracket/none": 1}
         }
       }
     },

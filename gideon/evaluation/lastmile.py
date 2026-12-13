@@ -1,4 +1,4 @@
-"""The ``pipe-last-mile@2`` comparison of the Research door and Legal's stored reply.
+"""The ``pipe-last-mile@3`` comparison of the Research door and Legal's stored reply.
 
 This docstring is the definition's home. A change to a released rule takes the next ``@N``.
 
@@ -25,15 +25,26 @@ shared chips' relative order.
 Card and prose blocks, table rows, removal marks, and treatment alerts are
 tallied. Their wording and tallies can vary across turns.
 
-Next come reach, thin support, and footer. A door footer marks checked text.
-A stored card or prose with a letter or digit outside removal marks also marks
-checked text. Checked stored replies require a checked-only reach ending and
-the exact footer, plus the exact thin-support warning when support is thin.
-The reference texts come from the checked door reply or, for an unchecked door
-reply, the notice builder with that reply's support level and lockfiles.
-Unchecked stored replies carry none of those checked-only elements. Reach
-lines must agree. If only one reply is checked, they agree after removing its
-checked-only ending and the row records a reach-only comparison.
+A door reply with a footer is noted.
+A door reply with a shown sentence and an end other than unverified is uncited
+when it has no footer. The remaining door replies are unchecked. A stored
+card marks a citation. A card or prose with a letter or digit outside removal
+marks also marks checked text. A stored reply owes the noted form when it
+has a card or when it has checked text and the turn has a closing sentence.
+Other stored replies with checked text owe the uncited form. The rest owe the
+unchecked form. The turn takes the scope sentence on the existence route,
+otherwise the every-instance sentence when the prompt asks for every instance.
+
+A noted stored reach ends with the bound sentence and the turn's closing
+sentence, if any. An uncited reach lists overflow alone. An unchecked reach
+can also list searched courts. Reach lines agree over the sentences both
+forms carry. A mixed pair omits the bound ending when one side lacks it and
+omits the Searched sentence when one side is uncited. The row marks different
+forms as reach-only. The noted form requires the exact footer and, when
+support is thin, the exact thin-support alert. The reference texts come from
+the noted door reply or from the notice builder with the door's support
+level and lockfiles. The uncited and unchecked forms carry neither text in
+an alert or a note.
 
 A stored removal notice is required exactly when the body has removal marks.
 The notice precedes the reach line, follows the service's one-reason or mixed
@@ -59,11 +70,13 @@ from typing import Final, Literal, Protocol, get_args
 
 from gideon import guardrail
 from gideon.evaluation.evalset import SHA256_PATTERN
-from gideon.turn import events, notice
+from gideon.turn import events, notice, reach
 
-DEFINITION_ID: Final = "pipe-last-mile@2"
+DEFINITION_ID: Final = "pipe-last-mile@3"
 
 type Mode = Literal["whole", "parts"]
+type Form = Literal["noted", "uncited", "unchecked"]
+type ClosingSentence = Literal["scope", "every_instance"]
 type Element = Literal["shape", "source", "notice", "reach", "thin-support", "footer", "removals"]
 type BlockKind = Literal[
     "note", "thin-support", "footer", "treatment", "refusal", "cut-short",
@@ -97,6 +110,7 @@ _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 # A chunk id is a SHA-256 digest, copied from the staging module and held equal by test.
 
 _REACH = re.compile(notice.REACH_PATTERN)
+_SEARCHED = re.compile(rf"^{notice.SEARCHED_PATTERN}(?: |\Z)")
 _THIN_SUPPORT = re.compile(notice.THIN_SUPPORT_PATTERN)
 _FOOTER = re.compile(notice.FOOTER_PATTERN)
 _FIXED_PARAGRAPH = re.compile(notice.FIXED_PARAGRAPH_PATTERN)
@@ -111,20 +125,21 @@ _EMPTY_CORPUS = _EmptyCorpus()
 
 
 def _notice_parts(
-    *, checked: bool = False, closing_sentence: Literal["scope", "every_instance"] | None = None,
+    *, checked_text: bool = False, cited_text: bool = False, closing_sentence: ClosingSentence | None = None,
     truncated: bool = False, reasons: Sequence[notice.RemovalReason] = (),
 ) -> dict[str, str]:
     return {
         part.kind: part.text for part in notice.closing_parts(
-            _EMPTY_CORPUS, (), support_level="ok", checked_text=checked,
+            _EMPTY_CORPUS, (), support_level="ok", checked_text=checked_text, cited_text=cited_text,
             closing_sentence=closing_sentence, truncated=truncated, removal_reasons=reasons,
         )
     }
 
 
-_REACH_ENDINGS = tuple(_notice_parts(checked=True, closing_sentence=ending)["reach"] for ending in (
-    None, "scope", "every_instance",
-))
+_REACH_ENDINGS: dict[ClosingSentence | None, str] = {
+    ending: _notice_parts(checked_text=True, cited_text=True, closing_sentence=ending)["reach"]
+    for ending in (None, "scope", "every_instance")
+}
 _CUT_SHORT = _notice_parts(truncated=True)["cut_short"]
 _REMOVAL_LEAD = "Legal removed "
 _REMOVAL_ONE_PREFIX = _REMOVAL_LEAD + "one of its own sentences because it "
@@ -170,6 +185,13 @@ class _RetrievalInput(Protocol):
     def support_level(self) -> str: ...
     @property
     def lockfiles(self) -> tuple[str, ...]: ...
+    @property
+    def route(self) -> str | None: ...
+
+
+class _SentenceInput(Protocol):
+    @property
+    def shown(self) -> events.SentenceShown | None: ...
 
 
 class _ReplyInput(Protocol):
@@ -185,6 +207,8 @@ class _ReplyInput(Protocol):
     def passages(self) -> Sequence[_PassageInput]: ...
     @property
     def parts(self) -> Sequence[_PartInput]: ...
+    @property
+    def sentences(self) -> Sequence[_SentenceInput]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,16 +240,14 @@ class DoorReading:
     """The terminal Research reply's passages, released paragraphs, and close."""
 
     mode: Mode
+    form: Form
     end: events.EndWord
     paragraphs: tuple[str, ...] = field(repr=False)
     parts: Mapping[str, str] = field(repr=False)
     chips: tuple[_Chip, ...] = field(repr=False)
     lockfiles: tuple[str, ...] = field(repr=False)
     support_level: str
-
-    @property
-    def checked(self) -> bool:
-        return "footer" in self.parts
+    closing_sentence: ClosingSentence | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +261,19 @@ class StoredReading:
     @property
     def checked(self) -> bool:
         return any(block.checked for block in self.blocks)
+
+    @property
+    def cited(self) -> bool:
+        return any(block.kind == "card" for block in self.blocks)
+
+    def owed_form(self, closing_sentence: ClosingSentence | None) -> Form:
+        """Read the form required by the shown text and the turn's closing sentence."""
+
+        if self.cited:
+            return "noted"
+        if self.checked:
+            return "noted" if closing_sentence is not None else "uncited"
+        return "unchecked"
 
     @property
     def removed_sentences(self) -> int:
@@ -312,18 +347,32 @@ def _door_chip(passage: _PassageInput) -> _Chip:
     )
 
 
-def read_door(reply: _ReplyInput) -> DoorReading:
+def read_door(reply: _ReplyInput, prompt: str) -> DoorReading:
     """Read an already validated terminal Research reply."""
 
     released = reply.released.strip()
+    parts = MappingProxyType({part.kind: part.text for part in reply.parts})
+    if "footer" in parts:
+        form: Form = "noted"
+    elif reply.end != "unverified" and any(span.shown == "sentence" for span in reply.sentences):
+        form = "uncited"
+    else:
+        form = "unchecked"
+    closing_sentence: ClosingSentence | None = None
+    if reply.retrieval.route == "existence":
+        closing_sentence = "scope"
+    elif reach.asks_for_every_instance(prompt):
+        closing_sentence = "every_instance"
     return DoorReading(
         mode="parts" if reply.attempts else "whole",
+        form=form,
         end=reply.end,
         paragraphs=tuple(released.split("\n\n")) if released else (),
-        parts=MappingProxyType({part.kind: part.text for part in reply.parts}),
+        parts=parts,
         chips=tuple(_door_chip(passage) for passage in sorted(reply.passages, key=lambda passage: passage.number)),
         lockfiles=reply.retrieval.lockfiles,
         support_level=reply.retrieval.support_level,
+        closing_sentence=closing_sentence,
     )
 
 
@@ -498,28 +547,35 @@ def _whole_checks(door: DoorReading, stored: StoredReading) -> Iterator[tuple[El
     yield "source", 1 if stored.sources else None
 
 
-def _reach_prefix(reach: str) -> str | None:
-    for ending in _REACH_ENDINGS:
-        if reach == ending:
-            return ""
-        if reach.endswith(" " + ending):
-            return reach[: -len(ending) - 1]
-    return None
+def _reach_ending(line: str) -> str | None:
+    return next((ending for ending in _REACH_ENDINGS.values() if line == ending or line.endswith(" " + ending)), None)
 
 
-def _reach_agrees(door: DoorReading, stored_reach: tuple[str, ...], *, checked: bool) -> bool:
+def _reach_agrees(door: DoorReading, stored_reach: tuple[str, ...], stored_form: Form) -> bool:
     if len(stored_reach) > 1:
         return False
-    reach = stored_reach[0] if stored_reach else ""
+    line = stored_reach[0] if stored_reach else ""
     door_reach = door.parts.get("reach", "")
-    if reach and not _REACH.fullmatch(reach):
+    if line and not _REACH.fullmatch(line):
         return False
-    prefix = _reach_prefix(reach)
-    if checked != (prefix is not None):
+    ending = _reach_ending(line)
+    if ending != (_REACH_ENDINGS[door.closing_sentence] if stored_form == "noted" else None):
         return False
-    if checked == door.checked:
-        return reach == door_reach
-    return prefix == door_reach if checked else reach == _reach_prefix(door_reach)
+    if stored_form == "uncited" and _SEARCHED.match(line):
+        return False
+    if stored_form == door.form:
+        return line == door_reach
+    if ending is not None:
+        line = line.removesuffix(ending).rstrip()
+    if door.form == "noted":
+        door_ending = _reach_ending(door_reach)
+        if door_ending is None:
+            return False
+        door_reach = door_reach.removesuffix(door_ending).rstrip()
+    if "uncited" in (stored_form, door.form):
+        line = _SEARCHED.sub("", line, count=1)
+        door_reach = _SEARCHED.sub("", door_reach, count=1)
+    return line == door_reach
 
 
 def _removal_total(text: str) -> int | None:
@@ -552,32 +608,39 @@ def _removals_agree(paragraphs: tuple[str, ...], marked: int) -> bool:
     return removals == (0,) and _removal_total(paragraphs[0]) == marked
 
 
-def _checked_parts(door: DoorReading) -> Mapping[str, str]:
-    if door.checked:
+def _noted_parts(door: DoorReading) -> Mapping[str, str]:
+    if door.form == "noted":
         return door.parts
     return {
         part.kind: part.text
-        for part in notice.closing_parts(_EMPTY_CORPUS, door.lockfiles, checked_text=True, support_level=door.support_level)
+        for part in notice.closing_parts(
+            _EMPTY_CORPUS, door.lockfiles, checked_text=True, cited_text=True, support_level=door.support_level,
+        )
     }
 
 
-def _parts_checks(door: DoorReading, stored: StoredReading, source_position: int | None) -> Iterator[tuple[Element, int | None]]:
+def _parts_checks(
+    door: DoorReading, stored: StoredReading, stored_form: Form, source_position: int | None,
+) -> Iterator[tuple[Element, int | None]]:
     shape = next((index for index, block in enumerate(stored.blocks, 1) if block.kind == "unknown"), None)
     yield "shape", shape
     yield "source", source_position
 
     notes = tuple(text for block in stored.blocks if block.kind == "note" for text in block.paragraphs)
-    checked = stored.checked
-    reach = tuple(
+    stored_reach = tuple(
         text for text in notes
-        if _REACH.fullmatch(text) or (checked and not text.startswith(_REMOVAL_LEAD))
+        if _REACH.fullmatch(text) or (
+            stored_form != "unchecked" and not text.startswith(_REMOVAL_LEAD)
+            and not _THIN_SUPPORT.fullmatch(text) and not _FOOTER.fullmatch(text)
+        )
     )
-    yield "reach", None if _reach_agrees(door, reach, checked=checked) else 1
+    yield "reach", None if _reach_agrees(door, stored_reach, stored_form) else 1
 
-    expected = _checked_parts(door) if checked else {}
+    noted = stored_form == "noted"
+    expected = _noted_parts(door) if noted else {}
     closing_checks: tuple[tuple[Literal["thin-support", "footer"], str, re.Pattern[str], bool], ...] = (
-        ("thin-support", "thin_support", _THIN_SUPPORT, checked and door.support_level == "thin"),
-        ("footer", "footer", _FOOTER, checked),
+        ("thin-support", "thin_support", _THIN_SUPPORT, noted and door.support_level == "thin"),
+        ("footer", "footer", _FOOTER, noted),
     )
     for kind, key, pattern, required in closing_checks:
         found = tuple(text for block in stored.blocks if block.kind == kind for text in block.paragraphs)
@@ -586,7 +649,7 @@ def _parts_checks(door: DoorReading, stored: StoredReading, source_position: int
         yield kind, None if not in_note and found == target else 1
 
     yield "removals", None if _removals_agree(notes, stored.removed_sentences) else 1
-    if not checked and notes:
+    if stored_form == "unchecked" and notes:
         position = next((
             index for index, text in enumerate(notes, 1)
             if not text.startswith(_REMOVAL_LEAD) and not _FIXED_PARAGRAPH.fullmatch(text)
@@ -604,7 +667,8 @@ def compare(door: DoorReading, stored: StoredReading) -> Row:
     compared: list[Element] = []
     difference = None
     sources = _match_sources(door, stored)
-    checks = _whole_checks(door, stored) if door.mode == "whole" else _parts_checks(door, stored, sources.position)
+    stored_form = stored.owed_form(door.closing_sentence)
+    checks = _whole_checks(door, stored) if door.mode == "whole" else _parts_checks(door, stored, stored_form, sources.position)
     for kind, position in checks:
         compared.append(kind)
         if position is not None:
@@ -614,7 +678,7 @@ def compare(door: DoorReading, stored: StoredReading) -> Row:
     counts = Counter(shape)
     return Row(
         mode=door.mode, end=door.end, shape=shape, compared=tuple(compared), difference=difference,
-        reach_only="reach" in compared and (difference is None or difference.kind != "reach") and door.checked != stored.checked,
+        reach_only=door.mode == "parts" and door.form != stored_form,
         door_removals=_removal_total(door.parts.get("removals", "")) or 0,
         stored_removals=stored.removed_sentences,
         cards=counts["card"], prose=counts["prose"], removal_marks=sum(len(block.marks) for block in stored.blocks),

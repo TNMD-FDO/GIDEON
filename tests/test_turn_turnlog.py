@@ -162,6 +162,7 @@ class TurnLog(unittest.TestCase):
             ),
             bare_marker_entries_truncated=cast(bool, SENTINEL),
             bare_markers_removed=-1,
+            separator_runs=citation.SeparatorRunCounts(punctuation=-1, word=True),
         )
         check = hold.CHECKS[0].id
         quote_check = next(check.id for check in hold.CHECKS if check.id == "quote_verbatim")
@@ -263,6 +264,7 @@ class TurnLog(unittest.TestCase):
             "citations": {
                 "full": 1, "short": 0, "sections": {"majority": 1}, "badges": {"persuasive": 1},
                 "bare_markers_removed": None,
+                "separator_runs": {"punctuation": None, "word": None},
                 "risk": {"negative": 1, "caution": 2},
                 "footnotes_unnumbered": 0, "docket_form": 0,
                 "pincites": {}, "pincite_basis": {}, "unpinciteable_lines": 0, "pincite_hits": [],
@@ -433,8 +435,29 @@ class TurnLog(unittest.TestCase):
                     "entries": [{"ordinal": ordinal, "number": 0, "chunk_id": None} for ordinal in range(1, limit + 1)],
                     "entries_truncated": True,
                 })
-                self.assertEqual(projected["citations"]["bare_markers_removed"], 1)
+                self.assertEqual(projected["citations"], {
+                    "full": 0, "short": 0, "bare_markers_removed": 1, "separator_runs": {"punctuation": 0, "word": 0},
+                    "sections": {}, "badges": {}, "risk": {}, "footnotes_unnumbered": 0, "docket_form": 0,
+                    "pincites": {}, "pincite_basis": {}, "unpinciteable_lines": 0, "pincite_hits": [],
+                })
                 self.assertEqual(projected["repair"]["bare_markers"], 2)
+
+    def test_separator_runs_null_invalid_counts_and_invalid_records(self) -> None:
+        report = hold.ParagraphHold[object]((), **citation_inputs()).report
+        for counts, expected in (
+            (citation.SeparatorRunCounts(2, 3), {"punctuation": 2, "word": 3}),
+            (citation.SeparatorRunCounts(-1, 0), {"punctuation": None, "word": 0}),
+            (citation.SeparatorRunCounts(0, True), {"punctuation": 0, "word": None}),
+            (citation.SeparatorRunCounts(cast(int, 1.0), cast(int, SENTINEL)), {"punctuation": None, "word": None}),
+            ({"punctuation": 2, "word": 3}, {"punctuation": None, "word": None}),
+        ):
+            with self.subTest(counts=counts):
+                self.turn.gate_report = replace(report, citations=replace(
+                    report.citations, separator_runs=cast(citation.SeparatorRunCounts, counts),
+                ))
+                values = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+                projected = cast(dict[str, dict[str, object]], values["gate_report"])
+                self.assertEqual(projected["citations"]["separator_runs"], expected)
 
     def test_gate_report_is_kept_only_for_turns_that_can_send_generator_text(self) -> None:
         paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())
@@ -702,6 +725,7 @@ class Imports(unittest.TestCase):
                             "gideon.turn.citation.GateReport", "gideon.turn.citation.RiskState",
                             "gideon.turn.citation.PinciteBasis", "gideon.turn.citation.PinciteCause",
                             "gideon.turn.citation.PinciteState",
+                            "gideon.turn.citation.SeparatorRunCounts", "gideon.turn.citation.SeparatorRunKind",
                             "gideon.turn.finalset.SUPPORT_LEVELS", "gideon.turn.finalset.SupportLevel",
                             "gideon.turn.hold.CHECKS", "gideon.turn.hold.HOLD_ENTRY_LIMIT",
                             "gideon.turn.hold.CheckCounts", "gideon.turn.hold.HeldEnd",

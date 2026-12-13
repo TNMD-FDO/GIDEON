@@ -427,9 +427,17 @@ def _read_details(
     run_hits = tuple(tuple(tag.hit.number for tag in run.tags if isinstance(tag, ResolvedTag)) for run in runs)
     text = opaque_sentence_text(sentence.pieces)
     evidence = citations.detail_evidence
-    excluded = (*reading.shielded_spans, *(
-        (quote.start, quote.end) for quote in sentence.quotations if quote.verdict in ("passed", "failed")
-    ))
+    excluded = list(reading.shielded_spans)
+    for quote in sentence.quotations:
+        if quote.verdict == "unjudged":
+            continue
+        # Failed quotations have no alteration spans, so their whole range is excluded.
+        start = quote.start
+        for left, right in quote.alteration_spans:
+            if start < left:
+                excluded.append((start, left))
+            start = right
+        excluded.append((start, quote.end))
     candidates, _, _ = read_sentence_details(
         text, False, case_names, shielded_spans=excluded, claim_quotations=False,
     )

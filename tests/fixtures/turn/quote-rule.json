@@ -175,7 +175,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern […] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -183,7 +183,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [. . .] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -191,7 +191,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [....] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 54, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 54, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -247,7 +247,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern glowed all night."}},
       "sentence": "The panel wrote \"Fictitious lantern [burned] all night\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [237, 246]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [237, 246]], "reason": null, "alteration_spans": [[36, 44]]}
       ]
     },
     {
@@ -263,7 +263,7 @@
       "spans": {"1": {"start": 211, "text": "The Fictitious lighthouse stood."}},
       "sentence": "The panel wrote \"Fictitious light[ed]house\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 43, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 231], [231, 236]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 43, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 231], [231, 236]], "reason": null, "alteration_spans": [[33, 37]]}
       ]
     },
     {
@@ -271,7 +271,39 @@
       "spans": {"1": {"start": 211, "text": "One Fictitious lantern rested here."}},
       "sentence": "The panel wrote \"[The] Fictitious lantern [above the harbor]\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 61, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 61, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 233]], "reason": null, "alteration_spans": [[17, 22], [42, 60]]}
+      ]
+    },
+    {
+      "name": "a trailing bracket has a typed span",
+      "spans": {"1": {"start": 211, "text": "One Fictitious lantern rested here."}},
+      "sentence": "The panel wrote “Fictitious lantern rested [above the harbor]” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 62, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[215, 240]], "reason": null, "alteration_spans": [[43, 61]]}
+      ]
+    },
+    {
+      "name": "an alteration follows two cut digits-only brackets",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote “Fictitious lantern [2]\t[7][glowed] stayed lit” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 63, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null, "alteration_spans": [[43, 51]]}
+      ]
+    },
+    {
+      "name": "leading whitespace and a decomposed accent preserve typed offsets",
+      "spans": {"1": {"start": 211, "text": "Before. Fictitious café beacon stayed lit. After."}},
+      "sentence": "The panel wrote “ \tFictitious café [lantern] stayed lit ” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 58, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 234], [242, 252]], "reason": null, "alteration_spans": [[36, 45]]}
+      ]
+    },
+    {
+      "name": "a bracketed three-period ellipsis has no alteration span",
+      "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
+      "sentence": "The panel wrote “Fictitious lantern [...] stayed lit” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 53, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -295,7 +327,7 @@
       "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
       "sentence": "The panel wrote \"Fictitious lantern [2] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -303,7 +335,7 @@
       "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
       "sentence": "The panel wrote \"Fictitious lantern[2] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 50, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 50, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -311,7 +343,7 @@
       "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
       "sentence": "The panel wrote \"[2] Fictitious lantern stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -319,7 +351,7 @@
       "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
       "sentence": "The panel wrote \"Fictitious lantern stayed lit [2]\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -327,7 +359,7 @@
       "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern stayed lit. After."}},
       "sentence": "The panel wrote \"Fictitious lantern [2 [7]] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 55, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 248]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -343,7 +375,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [2] [glowed] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 60, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 60, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null, "alteration_spans": [[40, 48]]}
       ]
     },
     {
@@ -351,7 +383,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern above the imaginary pier stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [1a] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 52, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 52, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [255, 265]], "reason": null, "alteration_spans": [[36, 40]]}
       ]
     },
     {
@@ -359,7 +391,7 @@
       "spans": {"1": {"start": 211, "text": "Before. Fictitious lantern\n [18] stayed lit. After."}},
       "sentence": "The panel wrote \"Fictitious lantern [18] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 52, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 254]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 52, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[219, 254]], "reason": null, "alteration_spans": []}
       ]
     },
     {
@@ -383,7 +415,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [329, 339]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [329, 339]], "reason": null, "alteration_spans": [[36, 44]]}
       ]
     },
     {
@@ -399,7 +431,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern [18] ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [329, 339]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [329, 339]], "reason": null, "alteration_spans": [[36, 44]]}
       ]
     },
     {
@@ -423,7 +455,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé Fictitious lantern glowed stayed lit"}},
       "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[330, 348], [356, 366]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[330, 348], [356, 366]], "reason": null, "alteration_spans": [[36, 44]]}
       ]
     },
     {
@@ -431,7 +463,7 @@
       "spans": {"1": {"start": 211, "text": "Fictitious lantern [glowed] on the pier … then stayed lit."}},
       "sentence": "The panel wrote \"Fictitious lantern [shone] on the pier … stayed lit\" [SRC:1].",
       "entries": [
-        {"ordinal": 1, "start": 16, "end": 69, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [239, 250], [258, 268]], "reason": null}
+        {"ordinal": 1, "start": 16, "end": 69, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[211, 229], [239, 250], [258, 268]], "reason": null, "alteration_spans": [[36, 43]]}
       ]
     },
     {

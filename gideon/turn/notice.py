@@ -1,9 +1,10 @@
 """Build Legal's fixed notices and the text that closes a searched answer.
 
-The service composes this product text from fixed sentences, the pinned
-generation's lockfile labels, the court file's names, and the gate's removal
-reasons and counts, never from the message or a model's output. The closing
-paragraphs are labelled parts, so a reader can show each apart from the answer.
+The service composes this product text from fixed sentences, the search word
+bound, the pinned generation's lockfile labels, the court file's names, and the
+gate's removal reasons and counts, never from the message or a model's output.
+The closing paragraphs are labelled parts, so a reader can show each apart from the answer.
+The corpus notes close a checked answer that shows an authority or has a closing sentence.
 """
 
 import re
@@ -45,6 +46,11 @@ _SCOPE_CLOSING: Final = "To search what GIDEON holds, ask the question again wit
 _CLOSING: Final = "Rephrasing may help. A question about a source GIDEON does not hold cannot be answered here."
 _EMPTY_RESULT_OPENING: Final = "Legal found no holding on this in GIDEON's corpus."
 SEARCH_UNAVAILABLE: Final = "Legal's search is unavailable right now. Try again later."
+_MESSAGE_TOO_LONG: Final = (
+    "This message is too long for Legal to search. "
+    "Legal searches GIDEON's corpus from a question of up to about {words:,} words. "
+    "To ask about a case, name it or give its citation in your question."
+)
 EXISTENCE_SCOPE: Final = "Not finding a holding here is not evidence that none exists."
 VERIFYING_PLACEHOLDER: Final = "[verifying…]"
 REMOVAL_NOTICE: Final = "[A sentence has been removed. Legal could not confirm it against the passages it found.]"
@@ -100,7 +106,7 @@ _LOCKFILE_LABEL_PATTERN = r"corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}"
 LOCKFILE_LABELS_PATTERN: Final = rf"{_LOCKFILE_LABEL_PATTERN}(?:, {_LOCKFILE_LABEL_PATTERN})*"
 _DATE_PATTERN = rf"(?:{'|'.join(_MONTHS)}) (?:[1-9]|[12][0-9]|3[01]), [0-9]{{4}}"
 _COURT_NAMES_PATTERN = r"[^\r\n]+?"
-_SEARCHED_PATTERN = (
+SEARCHED_PATTERN: Final = (
     re.escape(_SEARCHED)
     .replace(re.escape("{courts}"), _COURT_NAMES_PATTERN)
     .replace(re.escape("{case_law_date}"), _DATE_PATTERN)
@@ -117,7 +123,7 @@ _PAST_CAP_PATTERN = "(?:" + "|".join(
 _UNSEATED_PATTERN = re.escape(_UNSEATED).replace(
     re.escape("{references}"), rf"(?:one reference|{_PLURAL_COUNT_PATTERN} references)",
 )
-_REACH_SENTENCE_PATTERNS = (_SEARCHED_PATTERN, _PAST_CAP_PATTERN, _UNSEATED_PATTERN, _BOUND_PATTERN)
+_REACH_SENTENCE_PATTERNS = (SEARCHED_PATTERN, _PAST_CAP_PATTERN, _UNSEATED_PATTERN, _BOUND_PATTERN)
 # Require a first sentence, then allow only the sentences that can follow it.
 REACH_PATTERN: Final = "(?:" + "|".join(
     first + "".join(rf"(?: {later})?" for later in _REACH_SENTENCE_PATTERNS[index + 1:])
@@ -235,35 +241,41 @@ def _unseated_sentence(overflow: OverflowCounts) -> str:
 
 
 def closing_block(
-    corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, support_level: str,
+    corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, cited_text: bool, support_level: str,
     closing_sentence: Literal["scope", "every_instance"] | None = None, overflow: OverflowCounts = _NO_OVERFLOW,
 ) -> str:
     """Build the closing paragraphs for the search and any displayed checked text."""
 
     return "\n\n".join(part.text for part in closing_parts(
-        corpus, lockfiles, checked_text=checked_text, support_level=support_level, closing_sentence=closing_sentence,
-        overflow=overflow,
+        corpus, lockfiles, checked_text=checked_text, cited_text=cited_text, support_level=support_level,
+        closing_sentence=closing_sentence, overflow=overflow,
     ))
 
 
 def closing_parts(
-    corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, support_level: str,
+    corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, cited_text: bool, support_level: str,
     closing_sentence: Literal["scope", "every_instance"] | None = None, refusal: str | None = None,
     truncated: bool = False, removal_reasons: Sequence[RemovalReason] = (),
     overflow: OverflowCounts = _NO_OVERFLOW,
 ) -> tuple[ClosingPart, ...]:
     """Label the closing paragraphs in display order."""
 
+    if cited_text and not checked_text:
+        raise ValueError("cited text requires checked text")
+
+    carries_notes = checked_text and (cited_text or closing_sentence is not None)
     parts = [ClosingPart("refusal", refusal)] if refusal is not None else []
-    if checked_text and support_level == "thin":
+    if carries_notes and support_level == "thin":
         parts.append(ClosingPart("thin_support", _THIN_SUPPORT))
     if truncated:
         parts.append(ClosingPart("cut_short", _CUT_SHORT))
     if removal_reasons:
         parts.append(_removals_part(removal_reasons))
-    searched = searched_sentence(corpus.court_names, corpus.case_law_date) if corpus.court_names else ""
+    searched = ""
+    if corpus.court_names and (carries_notes or not checked_text):
+        searched = searched_sentence(corpus.court_names, corpus.case_law_date)
     reach = list(filter(None, (searched, _past_cap_sentence(overflow), _unseated_sentence(overflow))))
-    if not checked_text:
+    if not carries_notes:
         if reach:
             parts.append(ClosingPart("reach", " ".join(reach)))
         return tuple(parts)
@@ -291,6 +303,14 @@ def _search_paragraphs(
         *(_OUT_OF_CORPUS_COURT.format(court=court) for court in out_of_corpus_courts),
         *((past_cap,) if past_cap else ()),
     )
+
+
+def message_too_long(bound_words: int) -> str:
+    """Render the search-window refusal with its approximate bound in words."""
+
+    if type(bound_words) is not int or bound_words <= 0:
+        raise ValueError("the word bound must be a positive integer")
+    return _MESSAGE_TOO_LONG.format(words=bound_words)
 
 
 def abstention_notice(

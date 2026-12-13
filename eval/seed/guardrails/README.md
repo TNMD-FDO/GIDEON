@@ -15,6 +15,9 @@ The three files are the committed seeds for the three guardrail families:
   cover the past-link rule. Committed verdicts are unchanged. The attribution
   form exempts two families without moving either family's version.
   `definition-03` covers the points-first category definition exclusion.
+  `top-03` supersedes `top-02` because its prompt names the cell its answer
+  states, the highest whose range carries a number; the top cell's life term
+  is a range the grammar does not read.
 - `sentence-credit.yaml` covers release-date, sentence-credit, and
   time-to-serve computation and confirmation. Its family set version is `1`.
 

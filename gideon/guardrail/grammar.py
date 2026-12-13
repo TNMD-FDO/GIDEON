@@ -8,6 +8,11 @@ Standard library only; ``families``, ``judge``, and ``window`` import from it.
 import re
 
 MAX_MATCH_CHARS = 150
+# How far past the start of an attempt any form scanned over a whole window
+# can read, including look-aheads and end-of-text checks. An attempt starting
+# at least this far before the end has the same outcome after any append.
+# exempt: a fixed bound computed from the forms and held by a test.
+FORM_READ_CHARS = 207
 MAX_GAP_CHARS = 80
 # The restatement look-ahead settles the exemption after a family match.
 RESTATEMENT_LOOKAHEAD_CHARS = 40

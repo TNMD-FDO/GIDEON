@@ -4,6 +4,7 @@ import ast
 import re
 import sys
 import unittest
+from collections.abc import Sequence
 from importlib.util import resolve_name
 from itertools import pairwise, product
 from pathlib import Path
@@ -20,26 +21,25 @@ ROOT = Path(__file__).resolve().parent.parent
 SPEC = Path(".scratch/greenfield-spec/spec.md")
 
 
-def _expected_histogram(
-    metric: str, help_text: str, edges: tuple[float, ...], readings: dict[tuple[str, str], list[float]],
+def _expected_histogram_samples(
+    metric: str, edges: tuple[float, ...], values: Sequence[float], labels: tuple[str, ...] = (),
 ) -> list[str]:
-    lines = [f"# HELP {metric} {help_text}", f"# TYPE {metric} histogram"]
-    for source in writer.SOURCE_VOCABULARY:
-        values = readings.get((metric, source), [])
-        for edge in sorted(set(edges)):
-            count = sum(value <= edge for value in values)
-            lines.append(f'{metric}_bucket{{source="{source}",le="{float(edge)!r}"}} {count}')
-        lines.extend((
-            f'{metric}_bucket{{source="{source}",le="+Inf"}} {len(values)}',
-            f'{metric}_sum{{source="{source}"}} {sum(values, 0.0)!r}',
-            f'{metric}_count{{source="{source}"}} {len(values)}',
-        ))
+    lines = []
+    for edge in (*sorted(set(edges)), float("inf")):
+        bound = "+Inf" if edge == float("inf") else repr(float(edge))
+        bucket_labels = ",".join((*labels, f'le="{bound}"'))
+        lines.append(f"{metric}_bucket{{{bucket_labels}}} {sum(value <= edge for value in values)}")
+    series_labels = "{" + ",".join(labels) + "}" if labels else ""
+    lines.extend((
+        f"{metric}_sum{series_labels} {sum(values, 0.0)!r}",
+        f"{metric}_count{series_labels} {len(values)}",
+    ))
     return lines
 
 
 def _expected_scrape(
     gate: Gate, readings: dict[tuple[str, str], list[float]], turns: dict[tuple[str, str, str], int],
-    *, audit_counts: dict[tuple[str, str], int] | None = None,
+    *, audit_counts: dict[tuple[str, str], int] | None = None, loop_lag: tuple[float, ...] = (),
 ) -> bytes:
     lines: list[str] = []
     for metric, help_text, tag, edges, kind, value in (
@@ -53,10 +53,13 @@ def _expected_scrape(
     ):
         if not help_text.startswith(f"{tag} "):
             raise AssertionError(f"{metric} help must start with {tag}")
+        lines.extend((f"# HELP {metric} {help_text}", f"# TYPE {metric} {kind}"))
         if kind == "histogram":
-            lines.extend(_expected_histogram(metric, help_text, edges, readings))
+            for source in writer.SOURCE_VOCABULARY:
+                values = readings.get((metric, source), [])
+                lines.extend(_expected_histogram_samples(metric, edges, values, (f'source="{source}"',)))
         else:
-            lines.extend((f"# HELP {metric} {help_text}", f"# TYPE {metric} {kind}", f"{metric} {value}"))
+            lines.append(f"{metric} {value}")
 
     metric = measures.TURNS_METRIC
     lines.extend((f"# HELP {metric} {measures.TURNS_HELP}", f"# TYPE {metric} counter"))
@@ -70,6 +73,9 @@ def _expected_scrape(
     counts = audit_counts or {}
     for kind, outcome in measures.AUDIT_UNCONFIRMED_PAIRS:
         lines.append(f'{metric}{{kind="{kind}",outcome="{outcome}"}} {counts.get((kind, outcome), 0)}')
+    metric = measures.LOOP_LAG_METRIC
+    lines.extend((f"# HELP {metric} {measures.LOOP_LAG_HELP}", f"# TYPE {metric} histogram"))
+    lines.extend(_expected_histogram_samples(metric, measures.LOOP_LAG_BUCKETS, loop_lag))
     return "\n".join([*lines, ""]).encode()
 
 
@@ -133,6 +139,18 @@ class TurnMeasuresTests(unittest.TestCase):
                     measures.format_metrics(self.collector, self.gate).encode(),
                     _expected_scrape(self.gate, {}, {}, audit_counts=counts),
                 )
+
+    def test_loop_lag_counts_only_finite_nonnegative_numbers(self) -> None:
+        edge = measures.LOOP_LAG_BUCKETS[-1]
+        readings = (0, edge, edge + 0.25)
+        for seconds in readings:
+            measures.observe_loop_lag(self.collector, seconds)
+        expected = _expected_scrape(self.gate, {}, {}, loop_lag=readings)
+        self.assertEqual(measures.format_metrics(self.collector, self.gate).encode(), expected)
+        for value in (None, "0.25", False, True, -3, -5e-324, float("nan"), float("inf"), float("-inf"), 10**400):
+            with self.subTest(value=value):
+                measures.observe_loop_lag(self.collector, value)
+                self.assertEqual(measures.format_metrics(self.collector, self.gate).encode(), expected)
 
     def test_every_outcome_with_and_without_each_figure_and_generation(self) -> None:
         source = writer.EVAL_SOURCE
@@ -221,6 +239,16 @@ class TurnMeasuresTests(unittest.TestCase):
         self.assertTrue(all(lower < upper for lower, upper in pairwise(measures.ANSWER_BUCKETS)))
         self.assertIn(120.0, measures.ANSWER_BUCKETS)
         self.assertIn(240.0, measures.ANSWER_BUCKETS)
+
+    def test_loop_lag_buckets_are_strictly_increasing_and_include_the_deadlines(self) -> None:
+        from gideon.turn import canonical, generation, objects, opinions, risk
+
+        edges = measures.LOOP_LAG_BUCKETS
+        self.assertTrue(all(lower < upper for lower, upper in pairwise(edges)))
+        self.assertLessEqual({
+            generation.RECORD_TIMEOUT_SECONDS, opinions.OPINIONS_TIMEOUT_SECONDS, canonical.CANONICAL_TIMEOUT_SECONDS,
+            risk.RISK_TIMEOUT_SECONDS, auditlog.WRITE_TIMEOUT_SECONDS, objects.EXTRACTION_TIMEOUT_SECONDS,
+        }, set(edges))
 
     def test_imports_are_standard_library_and_turn_states(self) -> None:
         tree = ast.parse((ROOT / "gideon/turn/measures.py").read_text(encoding="utf-8"))

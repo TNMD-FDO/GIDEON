@@ -44,8 +44,9 @@ type _Gap = Literal["ellipsis", "bracket"]
 class QuotationEntry:
     """A quotation's one-based ordinal, sentence range, and verdict.
 
-    The sentence range includes the outer marks. Both it and the matched
-    document ranges are half-open code-point intervals.
+    The sentence range includes the outer marks. A passed entry's alteration
+    spans include the brackets and use the same sentence offsets. All ranges
+    are half-open code-point intervals.
     """
 
     ordinal: int
@@ -56,6 +57,7 @@ class QuotationEntry:
     hit_number: int | None = None
     matched_ranges: tuple[_Range, ...] = ()
     reason: QuoteFailureReason | None = None
+    alteration_spans: tuple[_Range, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +161,22 @@ def _cut_bare_markers(text: str) -> MarkerCut:
     return remove_bare_markers(TextRun(text, tuple(match.span() for match in BARE_MARKER.finditer(text))))
 
 
+def _uncut_ranges(cut: MarkerCut, ranges: tuple[_Range, ...]) -> tuple[_Range, ...]:
+    if not cut.removed or not ranges:
+        return ranges
+    kept_offsets: list[int] = []
+    offset = 0
+    for segment in cut.segments:
+        if isinstance(segment, int):
+            offset += segment
+        else:
+            segment_end = offset + len(segment)
+            kept_offsets.extend(range(offset, segment_end))
+            offset = segment_end
+    # A range can span a cut, so map both of its kept endpoints.
+    return tuple((kept_offsets[first], kept_offsets[last - 1] + 1) for first, last in ranges)
+
+
 @dataclass(frozen=True, slots=True)
 class _Folded:
     text: str = field(repr=False)
@@ -198,6 +216,17 @@ class _Pattern:
     optional_terminal: bool
 
 
+def _gap_spans(text: str) -> Iterator[tuple[_Gap, _Range]]:
+    for match in _GAP_TOKEN.finditer(text):
+        bracket = match[1]
+        if bracket is None:
+            if _ELLIPSIS.fullmatch(match[0]):
+                yield "ellipsis", match.span()
+        else:
+            kind: _Gap = "ellipsis" if _ELLIPSIS.fullmatch(bracket.strip()) else "bracket"
+            yield kind, match.span()
+
+
 def _pattern(text: str) -> _Pattern:
     """Read omission and alteration markers in a quotation; source text stays literal."""
 
@@ -205,13 +234,10 @@ def _pattern(text: str) -> _Pattern:
     pieces: list[str] = []
     gaps: list[_Gap] = []
     start = 0
-    for match in _GAP_TOKEN.finditer(text):
-        bracket = match[1]
-        if bracket is None and _ELLIPSIS.fullmatch(match[0]) is None:
-            continue
-        pieces.append(_fold(text[start:match.start()]).text)
-        gaps.append("ellipsis" if bracket is None or _ELLIPSIS.fullmatch(bracket.strip()) else "bracket")
-        start = match.end()
+    for kind, (gap_start, gap_end) in _gap_spans(text):
+        pieces.append(_fold(text[start:gap_start]).text)
+        gaps.append(kind)
+        start = gap_end
     pieces.append(_fold(text[start:]).text)
 
     first, last = 0, len(pieces) - 1
@@ -354,22 +380,13 @@ def _read_quote(
         cut = _cut_bare_markers(hit.span.text)
         folded = _fold(cut.text)
         if cut.removed:
-            kept_offsets: list[int] = []
-            offset = 0
-            for segment in cut.segments:
-                if isinstance(segment, int):
-                    offset += segment
-                else:
-                    segment_end = offset + len(segment)
-                    kept_offsets.extend(range(offset, segment_end))
-                    offset = segment_end
-            # A folded token can span a cut, so map both of its kept endpoints.
-            origins = tuple((kept_offsets[first], kept_offsets[last - 1] + 1) for first, last in folded.origins)
-            folded = _Folded(folded.text, origins)
+            folded = _Folded(folded.text, _uncut_ranges(cut, folded.origins))
         folded_spans[hit.number] = folded
         return folded
 
-    pattern = _pattern(_cut_bare_markers(sentence[start + 1:end - 1]).text)
+    interior_start = start + 1
+    cut = _cut_bare_markers(sentence[interior_start:end - 1])
+    pattern = _pattern(cut.text)
     reason: QuoteFailureReason = "not_in_passage"
     if all(map(_has_word, pattern.pieces)):
         for hit in hits.values():
@@ -378,7 +395,14 @@ def _read_quote(
                 matched = _find(pattern, folded, limit=BRACKET_GAP_LIMIT)
                 if matched is not None:
                     ranges = _document_ranges(matched, folded, hit.span.char_start)
-                    return QuotationEntry(ordinal, start, end, numbers, "passed", hit.number, ranges)
+                    # Read before normalization and edge trimming to preserve typed offsets.
+                    brackets = tuple(span for kind, span in _gap_spans(cut.text) if kind == "bracket")
+                    alterations = tuple(
+                        (interior_start + first, interior_start + last) for first, last in _uncut_ranges(cut, brackets)
+                    )
+                    return QuotationEntry(
+                        ordinal, start, end, numbers, "passed", hit.number, ranges, alteration_spans=alterations,
+                    )
         if "bracket" in pattern.gaps and any(
             hit.span is not None and _find(pattern, fold_span(hit), limit=None) is not None for hit in hits.values()
         ):

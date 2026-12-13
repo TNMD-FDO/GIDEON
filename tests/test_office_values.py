@@ -149,6 +149,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "opensearch.org",
     "openssh.com",
     "openwebui.com",
+    "perplexity.ai",
     "pkg.dev",
     "playwright.dev",
     "prnewswire.com",

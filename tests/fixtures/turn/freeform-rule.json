@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "cases": [
     {
       "name": "the user's reporter cite with folded spaces in a tagged sentence",
@@ -535,6 +535,125 @@
       ]
     },
     {
+      "name": "an invented reporter in an edge alteration is held",
+      "users": [],
+      "line": "The fictitious docket was sealed. The register reads “[999 F.3d 246] Fictitious lantern stayed lit” [SRC:1].",
+      "findings": [
+        {"start": 55, "end": 67, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "passages": {"1": "Fictitious lantern stayed lit."},
+      "expected": [
+        {
+          "sentence": "The fictitious docket was sealed.",
+          "findings": [],
+          "shielded_spans": []
+        },
+        {
+          "sentence": " The register reads “[999 F.3d 246] Fictitious lantern stayed lit” [SRC:1].",
+          "findings": [
+            {"reason": "reporter_cite", "start": 22, "end": 34, "user_held": false, "passes": false, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[22, 34]]
+        }
+      ]
+    },
+    {
+      "name": "an invented reporter in an interior alteration is held with its bare marker",
+      "users": [],
+      "line": "The register reads “Fictitious lantern [see 999 F.3d 246 [2]] stayed lit” [SRC:1].",
+      "findings": [
+        {"start": 44, "end": 56, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "passages": {"1": "Fictitious lantern stayed lit."},
+      "expected": [
+        {
+          "sentence": "The register reads “Fictitious lantern [see 999 F.3d 246 [2]] stayed lit” [SRC:1].",
+          "findings": [
+            {"reason": "reporter_cite", "start": 44, "end": 56, "user_held": false, "passes": false, "ambiguous_suffix": false},
+            {"reason": "bare_marker", "start": 57, "end": 60, "passes": false}
+          ],
+          "shielded_spans": [[44, 56]]
+        }
+      ]
+    },
+    {
+      "name": "a bare marker in an alteration is held so its cut cannot join a law cite no check read",
+      "users": [],
+      "line": "The register reads “Fictitious lantern [under Rule [2] 42] stayed lit” [SRC:1].",
+      "findings": [],
+      "passages": {"1": "Fictitious lantern stayed lit beside 42 fictitious exhibits."},
+      "expected": [
+        {
+          "sentence": "The register reads “Fictitious lantern [under Rule [2] 42] stayed lit” [SRC:1].",
+          "findings": [
+            {"reason": "bare_marker", "start": 51, "end": 54, "passes": false}
+          ],
+          "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "the user's own reporter in an alteration passes",
+      "users": [
+        {
+          "text": "My fictitious example cites 999 F.3d 246.",
+          "findings": [
+            {"start": 28, "end": 40, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+          ]
+        }
+      ],
+      "line": "The register reads “Fictitious lantern [999 F.3d 246] stayed lit” [SRC:1].",
+      "findings": [
+        {"start": 40, "end": 52, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "passages": {"1": "Fictitious lantern stayed lit."},
+      "expected": [
+        {
+          "sentence": "The register reads “Fictitious lantern [999 F.3d 246] stayed lit” [SRC:1].",
+          "findings": [
+            {"reason": "reporter_cite", "start": 40, "end": 52, "user_held": true, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[40, 52]]
+        }
+      ]
+    },
+    {
+      "name": "a reporter quoted across an ellipsis passes",
+      "users": [],
+      "line": "The register reads “The fictitious register mentioned … 999 F.3d 246” [SRC:1].",
+      "findings": [
+        {"start": 56, "end": 68, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "passages": {"1": "The fictitious register mentioned several decisions, including 999 F.3d 246."},
+      "expected": [
+        {
+          "sentence": "The register reads “The fictitious register mentioned … 999 F.3d 246” [SRC:1].",
+          "findings": [
+            {"reason": "reporter_cite", "start": 56, "end": 68, "user_held": false, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[56, 68]]
+        }
+      ]
+    },
+    {
+      "name": "a quoted reporter beside an alteration passes",
+      "users": [],
+      "line": "The register reads “999 F.3d 246 [discussed] the fictitious beacon” [SRC:1].",
+      "findings": [
+        {"start": 20, "end": 32, "form": "full", "kind": "case", "reporter_cite": "999 F.3d 246", "pincite": null}
+      ],
+      "passages": {"1": "999 F.3d 246 addressed the fictitious beacon."},
+      "expected": [
+        {
+          "sentence": "The register reads “999 F.3d 246 [discussed] the fictitious beacon” [SRC:1].",
+          "findings": [
+            {"reason": "reporter_cite", "start": 20, "end": 32, "user_held": false, "passes": true, "ambiguous_suffix": false}
+          ],
+          "shielded_spans": [[20, 32]]
+        }
+      ]
+    },
+    {
       "name": "failed quotation does not exempt its citation",
       "users": [],
       "line": "“999 F.3d 246 was listed” [SRC:1].",
@@ -913,6 +1032,23 @@
           "sentence": "The Beacon stayed open.",
           "findings": [],
           "shielded_spans": []
+        }
+      ]
+    },
+    {
+      "name": "an alteration exposes a nested caption and a separate lone name",
+      "users": [],
+      "line": "The passage [SRC:1] says “Fictitious lantern [Lantern v. Quay] guided the [Lantern] ferry” [SRC:1].",
+      "findings": [],
+      "passages": {"1": "Fictitious lantern quietly guided the harbor ferry. The fictitious opinion cites Lantern v. Quay, 999 F.3d 248."},
+      "cited_cases": {"1": [{"reporter_cite": "999 F.3d 248", "caption": "Lantern v. Quay"}]},
+      "expected": [
+        {
+          "sentence": "The passage [SRC:1] says “Fictitious lantern [Lantern v. Quay] guided the [Lantern] ferry” [SRC:1].",
+          "findings": [],
+          "shielded_spans": [],
+          "nested_captions": [[46, 61]],
+          "lone_names": 1
         }
       ]
     },

@@ -96,13 +96,13 @@ class TurnHistory(unittest.TestCase):
         choices: tuple[Literal["scope", "every_instance"] | None, ...] = (None, "scope", "every_instance")
         expected = counted_name_only(answer, (finding,))
         self.assertEqual(expected.citations_removed, 1)
-        for courts, choice, support, checked, (overflow, _, _) in product(
-            (corpus.court_names, ()), choices, ("ok", "thin"), (False, True), OVERFLOW_FORMS,
+        for courts, choice, support, (checked, cited), (overflow, _, _) in product(
+            (corpus.court_names, ()), choices, ("ok", "thin"), ((False, False), (True, False), (True, True)), OVERFLOW_FORMS,
         ):
-            with self.subTest(courts=courts, choice=choice, support=support, checked=checked, overflow=overflow):
+            with self.subTest(courts=courts, choice=choice, support=support, checked=checked, cited=cited, overflow=overflow):
                 block = notice.closing_block(
                     replace(corpus, court_names=courts), labels,
-                    checked_text=checked, support_level=support, closing_sentence=choice, overflow=overflow,
+                    checked_text=checked, cited_text=cited, support_level=support, closing_sentence=choice, overflow=overflow,
                 )
                 stored = f"{answer}\n\n{block}" if block else answer
                 self.assertEqual(counted_name_only(stored, (finding,)), expected)
