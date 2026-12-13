@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest import mock
 
 import yaml  # type: ignore[import-untyped]
@@ -25,6 +25,7 @@ from derivedstores_fake import (
     opensearch_snapshot_entry,
     recovery_store_result,
 )
+from forms_harness import assert_logs_fix, command_form
 from test_drillturn import ELAPSED, END, _body, _event, _head
 from test_index_level import generation
 from test_render import EXAMPLE, artifact_source_files, declared_source_files
@@ -64,6 +65,7 @@ from gideon.host.render.qdrant import (
     QDRANT_SNAPSHOTS_ROOT,
 )
 from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
+from gideon.host.render.stackroots import DRILL_STACK
 from gideon.host.render.systemd import DRILL_ENGINE_WAIT_SECONDS
 from gideon.host.report import StageResult
 from gideon.host.steps.disk import data_directory_permissions
@@ -1426,6 +1428,34 @@ class DrillContracts(unittest.TestCase):
             self.assertEqual(run(host, ready=False), 1)
         self.assertIn("frontend: refuse", out.getvalue())
         self.assertIn("logs open-webui", out.getvalue())
+
+    def test_frontend_and_derived_store_log_reads_in_both_forms(self) -> None:
+        services = (QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME)
+        start = tuple(stack.compose_argv(DRILL_ROOT, "up", "-d", *services))
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(run(FakeHost(), ready=False), 1)
+                row = next(line for line in out.getvalue().splitlines() if line.startswith("frontend: refuse"))
+                assert_logs_fix(self, row.partition(" Fix: ")[2], ("open-webui",), DRILL_STACK)
+
+                host = FakeHost()
+                original_run = host.run
+
+                def fail_store_start(
+                    argv: Command, *, original_run=original_run, **kwargs: Any,
+                ) -> subprocess.CompletedProcess[str]:
+                    if tuple(argv) == start:
+                        return completed(argv, returncode=1, stderr="fictitious derived store start failure")
+                    return original_run(argv, **kwargs)
+
+                out = io.StringIO()
+                with mock.patch.object(host, "run", side_effect=fail_store_start), contextlib.redirect_stdout(out):
+                    self.assertEqual(run(host), 1)
+                row = next(line for line in out.getvalue().splitlines() if line.startswith("put-back: refuse"))
+                self.assertIn("fictitious derived store start failure", row)
+                assert_logs_fix(self, row.partition(" Fix: ")[2], services, DRILL_STACK)
 
     def test_audit_contains_checks_and_result(self) -> None:
         host = FakeHost()

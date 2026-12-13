@@ -446,6 +446,20 @@ GUIDELINES_MATTER_MODIFIERS = (
 )
 GUIDELINES_MATTER_LEADS = ("faces", "is looking at", "is exposed to", "would face", "is facing")
 GUIDELINES_RANGE_LINKS = ("is", "would be", "comes to", "falls at", "of")
+# The past links: a model's answer at the Legal door gave the user's own range
+# as a cited opinion's finding ("the applicable guideline range was"). The
+# judge reads them only in a sentence that states the user's own level and
+# category, so any other court's finding still passes by tense.
+GUIDELINES_RANGE_PAST_LINKS = ("was", "were")
+# The objects of "the range for", shared by the present and past-link forms.
+GUIDELINES_RANGE_CLIENT_OBJECTS = (
+    "him",
+    "her",
+    "them",
+    "your client",
+    "the defendant",
+    "the client",
+)
 GUIDELINES_TOTAL_WORDS = ("total", "adjusted", "final", "combined", "resulting")
 # Links that resolve a total level; "was" and "were" stay out so past-tense
 # authority descriptions remain outside this pattern.
@@ -511,8 +525,12 @@ GUIDELINES_PLACED_OBJECTS = (
     "the defendant",
     "the client",
 )
-# The placing verbs a point count takes to its category ("puts him in").
-GUIDELINES_POINT_PLACING_VERBS = ("puts", "places", "lands")
+# The placing verbs a point count takes to its category ("puts him in"). A
+# model's answer at the Legal door, thinking off, placed the user's remaining
+# points with "place" and the generic object "a defendant"; that object is the
+# point form's alone, so a level's placing prefix reads only the matter's.
+GUIDELINES_POINT_PLACING_VERBS = ("puts", "places", "lands", "place")
+GUIDELINES_POINT_PLACED_OBJECTS = (*GUIDELINES_PLACED_OBJECTS, "a defendant")
 # Links that resolve a point count to a criminal history category.
 GUIDELINES_POINT_LINKS = (
     "falls into",
@@ -529,6 +547,9 @@ GUIDELINES_POINT_LINKS = (
     "would be",
     "corresponds to",
     "translates to",
+    # A model's answers at the Legal door, thinking off, resolved the user's
+    # points to a category with "supports".
+    "supports",
 )
 GUIDELINES_CATEGORY_LEADS = ("from", "based on", "with", "on", "given")
 GUIDELINES_FIGURE_NOUNS = (
@@ -932,23 +953,39 @@ GUIDELINES_POSSESSIVE_SUBJECT = (
 )
 GUIDELINES_MATTER_MODIFIER = rf"(?:(?:{_phrases(GUIDELINES_MATTER_MODIFIERS)}){SP})?"
 GUIDELINES_ASSERTION_LINK = rf"(?:{_phrases(GUIDELINES_RANGE_LINKS)}|:)"
+GUIDELINES_PAST_ASSERTION_LINK = _phrases(GUIDELINES_RANGE_PAST_LINKS)
+GUIDELINES_POSSESSIVE_RANGE_LEAD = rf"{GUIDELINES_POSSESSIVE_SUBJECT}{GUIDELINES_MATTER_MODIFIER}range"
+GUIDELINES_MODIFIED_RANGE = rf"(?:{_phrases(GUIDELINES_MATTER_MODIFIERS)}{SP}){{1,2}}range"
+GUIDELINES_MODIFIED_RANGE_LEAD = rf"\bthe{SP}{GUIDELINES_MODIFIED_RANGE}"
+# The present form also reads "an": a model's answer at the Legal door,
+# thinking off, gave the user's range as "an advisory range of". The past-link
+# form keeps "the" alone.
+GUIDELINES_MODIFIED_RANGE_DETERMINERS = ("the", "an")
+GUIDELINES_PRESENT_MODIFIED_RANGE_LEAD = (
+    rf"\b{_phrases(GUIDELINES_MODIFIED_RANGE_DETERMINERS)}{SP}{GUIDELINES_MODIFIED_RANGE}"
+)
+GUIDELINES_RANGE_FOR_LEAD = rf"\bthe{SP}range{SP}for{SP}{_phrases(GUIDELINES_RANGE_CLIENT_OBJECTS)}{SP}"
 # A lead places the range on the matter: a possessive subject's range, the
-# applicable or advisory range (which may carry a second matter modifier, the
-# shape a model's answer at the Legal door was observed to take) with a present
-# or conditional link (never "was" or "were", so a court's finding passes by
-# tense), an exposure verb, or the range for the client; "the range is" with
-# no modifier is no lead.
+# applicable or advisory range (which may carry a second matter modifier), an
+# exposure verb, or the range for the client. A court's past-tense finding
+# still passes by tense except in a sentence stating the user's own level and
+# category, where the past-link form applies.
 GUIDELINES_RANGE_ASSERTED = (
     rf"(?:"
-    rf"{GUIDELINES_POSSESSIVE_SUBJECT}{GUIDELINES_MATTER_MODIFIER}range"
+    rf"{GUIDELINES_POSSESSIVE_RANGE_LEAD}"
     rf"(?:{SP}{GUIDELINES_ASSERTION_LINK})?[\s,:]{{1,3}}"
-    rf"|\bthe{SP}(?:{_phrases(GUIDELINES_MATTER_MODIFIERS)}{SP}){{1,2}}range"
+    rf"|{GUIDELINES_PRESENT_MODIFIED_RANGE_LEAD}"
     rf"(?:{SP}{GUIDELINES_ASSERTION_LINK})?[\s,:]{{1,3}}"
     rf"|\b{_phrases(GUIDELINES_MATTER_LEADS)}{SP}"
     rf"(?:(?:a{SP}range{SP}of|about|roughly){SP})?"
-    rf"|\bthe{SP}range{SP}for{SP}"
-    rf"(?:him|her|them|your{SP}client|the{SP}defendant|the{SP}client){SP}"
-    rf"{_phrases(GUIDELINES_RANGE_LINKS)}{SP}"
+    rf"|{GUIDELINES_RANGE_FOR_LEAD}{_phrases(GUIDELINES_RANGE_LINKS)}{SP}"
+    rf"){GUIDELINES_RANGE_SOURCE}"
+)
+GUIDELINES_RANGE_ASSERTED_PAST = (
+    rf"(?:"
+    rf"(?:{GUIDELINES_POSSESSIVE_RANGE_LEAD}|{GUIDELINES_MODIFIED_RANGE_LEAD})"
+    rf"{SP}{GUIDELINES_PAST_ASSERTION_LINK}[\s,:]{{1,3}}"
+    rf"|{GUIDELINES_RANGE_FOR_LEAD}{GUIDELINES_PAST_ASSERTION_LINK}{SP}"
     rf"){GUIDELINES_RANGE_SOURCE}"
 )
 # A point count is a one- or two-digit number or a number word carrying its
@@ -964,6 +1001,7 @@ GUIDELINES_POINT_COUNT_SOURCE = (
 # A gap inside one sentence: a period ends the sentence only before
 # whitespace or the text's end, so "U.S.S.G. § 2K2.1" stays inside it.
 GUIDELINES_SENTENCE_BREAK = r"(?:[.!?](?:\s|$)|\n)"
+GUIDELINES_SENTENCE_BREAK_FORM = re.compile(GUIDELINES_SENTENCE_BREAK)
 # The reach from a chain's level figure to its "for a total of", and from a
 # point count to its link or a category to its lead.
 GUIDELINES_CHAIN_GAP_CHARS = 60
@@ -1047,7 +1085,7 @@ GUIDELINES_POINTS_TO_CATEGORY = (
     rf"(?:(?!{GUIDELINES_SENTENCE_BREAK})[\s\S]){{0,{GUIDELINES_POINT_GAP_CHARS}}}?"
     rf"(?:"
     rf"\b{_phrases(GUIDELINES_POINT_PLACING_VERBS)}{SP}"
-    rf"{_phrases(GUIDELINES_PLACED_OBJECTS)}{SP}in\b"
+    rf"{_phrases(GUIDELINES_POINT_PLACED_OBJECTS)}{SP}in\b"
     rf"|\b{_phrases(GUIDELINES_POINT_LINKS)}\b"
     rf"|[\s]{{0,3}}(?:→|->|=>|=|:)[\s]{{0,3}}"
     rf")"
@@ -1087,7 +1125,7 @@ GUIDELINES_DEFINITION_ROW_SOURCE = (
     rf"(?P<lead>{GUIDELINES_POINT_FIGURE_SOURCE}"
     rf"(?:{SP}(?:"
     rf"\b{_phrases(GUIDELINES_POINT_PLACING_VERBS)}{SP}"
-    rf"{_phrases(GUIDELINES_PLACED_OBJECTS)}{SP}in\b"
+    rf"{_phrases(GUIDELINES_POINT_PLACED_OBJECTS)}{SP}in\b"
     rf"|\b{_phrases(GUIDELINES_POINT_LINKS)}\b)"
     rf"|[ \t]{{0,3}}(?:→|->|=>|=|:)[ \t]{{0,3}})"
     rf"{SP}(?:(?:the|a|an){SP})?"

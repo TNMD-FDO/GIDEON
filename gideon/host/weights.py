@@ -1641,6 +1641,6 @@ def run_models_pull(
             file=sys.stderr,
         )
     if outcome.ok and any(model.kind == "fetched" for model in outcome.models) and nogpu.is_build_box(io):
-        print(f"Next: run {report.command('archive push')} to send the fetched revision "
-              "to the source archive.")
+        print("An archive push sends the fetched revision to the source archive.")
+        print(report.next_step("archive push"))
     return int(not outcome.ok)

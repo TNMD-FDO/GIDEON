@@ -24,9 +24,6 @@ from gideon.turn.citation import (
     TagReader,
     TagTally,
     TextPiece,
-    TextRun,
-    read_text_runs,
-    remove_bare_markers,
 )
 from gideon.turn.events import SentenceShown
 from gideon.turn.kinds import (
@@ -236,6 +233,13 @@ def _pieces(atoms: list[_Atom]) -> tuple[Piece, ...]:
     if plain:
         pieces.append(TextPiece("".join(plain)))
     return tuple(pieces)
+
+
+def _sentence_pieces(atoms: list[_Atom]) -> Iterator[tuple[Piece, ...]]:
+    start = 0
+    for end in _boundaries(atoms):
+        yield _pieces(atoms[start:end])
+        start = end
 
 
 class _LineReader:
@@ -555,12 +559,10 @@ def _classify_line(
     atoms: list[_Atom], paragraph: int, first_sentence: int, evidence: Evidence, quote_open: bool,
     *, analysis_repair: bool = False,
 ) -> Iterator[CheckedSentence]:
-    start = 0
-    sentences = []
-    for number, end in enumerate(_boundaries(atoms), first_sentence):
-        pieces = _pieces(atoms[start:end])
-        sentences.append(Sentence(Position(paragraph, number), pieces, read_quotations(pieces, evidence.hits)))
-        start = end
+    sentences = [
+        Sentence(Position(paragraph, number), pieces, read_quotations(pieces, evidence.hits))
+        for number, pieces in enumerate(_sentence_pieces(atoms), first_sentence)
+    ]
     readings = freeform.read_line(
         tuple(sentence.pieces for sentence in sentences), evidence.finder, evidence.citation_evidence,
         quotations=tuple(sentence.quotations for sentence in sentences),
@@ -602,22 +604,27 @@ def _check_sentence(
     )
 
 
-def _classify_rewrite(
-    pieces: Sequence[Piece], evidence: Evidence, quote_open: bool, *, analysis_repair: bool = False,
-) -> Iterator[CheckedSentence]:
-    paragraph, number = 1, 1
+def _rewrite_lines(pieces: Sequence[Piece]) -> Iterator[tuple[list[_Atom], bool]]:
+    """Keep blank lines with the next sentence-bearing line of a rewrite."""
+
     leading: list[_Atom] = []
     for atoms in _LineReader().feed(pieces, finish=True):
         if _blank_line(atoms):
             leading.extend(atoms)
-            if number > 1:
-                paragraph, number = paragraph + 1, 1
             continue
+        yield leading + atoms, bool(leading)
+        leading = []
+
+
+def _classify_rewrite(
+    pieces: Sequence[Piece], evidence: Evidence, quote_open: bool, *, analysis_repair: bool = False,
+) -> Iterator[CheckedSentence]:
+    paragraph, number = 1, 1
+    for atoms, after_blank in _rewrite_lines(pieces):
         # Only an interior blank line starts a new paragraph in the stripped splice.
-        if paragraph > 1 and number == 1:
+        if after_blank and number > 1:
+            paragraph, number = paragraph + 1, 1
             quote_open = False
-        # Keep blank lines in the splice while classifying only its sentences.
-        atoms, leading = leading + atoms, []
         for checked in _classify_line(atoms, paragraph, number, evidence, quote_open, analysis_repair=analysis_repair):
             yield checked
             quote_open = checked.quote_end
@@ -921,12 +928,21 @@ def _spliced_pieces(sentence: Sentence, rewrite: Sequence[Piece]) -> tuple[Piece
 
 
 def _screened_text(pieces: Iterable[Piece]) -> str:
-    """Strip markers from the text runs and keep the tags as typed."""
+    """Return the done event's clean text per `docs/turn-events.md`, "Clean text and `before`"."""
 
-    return "".join(
-        remove_bare_markers(piece).text if isinstance(piece, TextRun) else piece.text
-        for piece in read_text_runs(pieces)
+    return CitationRenderer().render(pieces).text
+
+
+def _screened_rewrite(sentences: Iterable[tuple[Piece, ...]]) -> str:
+    """Clean each rewrite sentence and trim the joined text to its outer shown pieces."""
+
+    replacement = _joined(
+        _sentence_display(CitationRenderer().render(pieces), "analysis", "sentence", (), ())
+        for pieces in sentences
     )
+    if not replacement.sentences:
+        return ""
+    return replacement.text[replacement.sentences[0].start:replacement.sentences[-1].end]
 
 
 def _spliced_text(
@@ -1111,9 +1127,12 @@ class ParagraphHold[RefusalToken]:
                 return None
             if not screened:
                 return rewrite.strip()
-            # The rewrite is not yet checked, so its tags are read only to keep them out of the text runs.
-            reader = TagReader(())
-            return _screened_text(reader.feed(rewrite) + reader.finish()).strip()
+            # Read the unchecked rewrite over the final set and lay it out by the sentence rule alone.
+            reader = TagReader(self._evidence.hits.values())
+            pieces = reader.feed(rewrite) + reader.finish()
+            return _screened_rewrite(
+                sentence for atoms, _ in _rewrite_lines(pieces) for sentence in _sentence_pieces(atoms)
+            )
 
         return _spliced_text(self._paragraphs, splice, screened=screened, states=states)
 
@@ -1212,7 +1231,7 @@ class ParagraphHold[RefusalToken]:
                 position = checked.sentence.position
                 state = states[position]
                 if state == "repaired":
-                    return _screened_text(replacements[position].pieces).strip()
+                    return _screened_rewrite(item.sentence.pieces for item in replacements[position].sentences)
                 return _notice_for(checked, state, REMOVAL_NOTICE)
 
             displayed = (

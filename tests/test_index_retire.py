@@ -185,7 +185,7 @@ class Retire(unittest.TestCase):
         problem, fix = line.split(" Fix: ", 1)
         self.assertIn(phrase, problem)
         self.assertIn(report.command(f"index retire {self.host.name if name is None else name}"), fix)
-        self.assertNotIn("Next:", out)
+        self.assertNotIn(report.NEXT_LABEL, out)
         return out
 
     def assert_untouched(self, before: dict[str, record.GenerationRow]) -> None:
@@ -201,7 +201,8 @@ class Retire(unittest.TestCase):
                     before = self.host.rows[self.host.name]
                     code, out, err = self.run_retire()
                     self.assertEqual((code, err), (0, ""), out)
-                    self.assertEqual([line.split(":", 1)[0] for line in out.splitlines() if not line.startswith("Next:")], list(STAGES))
+                    lines = out.splitlines()
+                    self.assertEqual([line.split(":", 1)[0] for line in lines[:-1]], list(STAGES))
                     for stage in STAGES:
                         self.assertIn(f"{stage}: ok", out)
                     expected = replace(before, state="retired", retired_at=NOW.isoformat(), failure_reason=None)
@@ -234,9 +235,11 @@ class Retire(unittest.TestCase):
                         f"retire: ok — {self.host.name}: retired at {NOW.isoformat()} from {state}{reason}; stores untouched", out,
                     )
                     gc_command = "index gc --stack ci" if sibling else "index gc"
-                    self.assertIn("never rebuilt in place", out)
-                    self.assertIn(f"a new lockfile by {report.command('corpus cut')} is the path", out)
-                    self.assertIn(f"Next: run {report.command(gc_command)} to drop its index and collection.", out)
+                    self.assertEqual(lines[-2:], [
+                        f"next: ok — {self.host.name}: never rebuilt in place; a new lockfile by "
+                        f"{report.command('corpus cut')} is the path; {report.command(gc_command)} drops its index and collection",
+                        report.next_step(gc_command),
+                    ])
                     lock = backuplock.ENGINE_LOCK if sibling else backuplock.CORPUS_LOCK
                     stack_name = CI_STACK if sibling else PRODUCTION_STACK
                     self.assertEqual(self.host.lock_paths, [lock.path])
@@ -272,7 +275,7 @@ class Retire(unittest.TestCase):
                     self.assertIn(f"already retired at {before[self.host.name].retired_at}; nothing to do", out)
                     self.assertIn("retire: ok — already retired; skipped record retirement", out)
                     gc_command = "index gc --stack ci" if sibling else "index gc"
-                    self.assertIn(f"Next: run {report.command(gc_command)}", out)
+                    self.assertEqual(out.splitlines()[-1], report.next_step(gc_command))
                     self.assert_untouched(before)
 
     def test_absent_generation_fixes_address_the_record_on_its_own_stack(self) -> None:

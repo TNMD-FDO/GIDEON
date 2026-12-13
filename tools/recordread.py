@@ -61,7 +61,7 @@ def opinion_caption(opinion: OpinionFacts) -> str:
 
 
 def record_fix(rendered_dir: PathLike) -> str:
-    return f"Run {report.command('apply')}, then {stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)} and retry."
+    return f"Run {report.command('apply')}, then {stack.logs_fix(rendered_dir, record.POSTGRES_SERVICE)}, then retry."
 
 
 def read_rows(io: Host, rendered_dir: PathLike, stage: str, sql: str) -> list[object]:

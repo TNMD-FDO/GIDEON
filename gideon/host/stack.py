@@ -1,4 +1,4 @@
-"""Shared Docker Compose command construction for host operations."""
+"""Shared Compose commands, service probes, and log fixes for host operations."""
 
 import json
 import os
@@ -10,6 +10,13 @@ import yaml  # type: ignore[import-untyped]
 
 from gideon.host import report
 from gideon.host.render.api import API_MOUNT_TARGET, API_WORKING_DIRECTORY
+from gideon.host.render.stackroots import (
+    CI_ROOT,
+    CI_STACK,
+    DRILL_ROOT,
+    DRILL_STACK,
+    PRODUCTION_STACK,
+)
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 
@@ -80,11 +87,36 @@ def image_present_argv(reference: str) -> list[str]:
     return ["docker", "image", "inspect", reference]
 
 
-def logs_fix(rendered_dir: PathLike, service: str) -> str:
-    """The operator's next command when *service* misbehaves: its Compose logs."""
+def stack_for_root(root: PathLike) -> str:
+    """Return the log stack for a rendered root by comparing paths in memory."""
 
-    compose_file = Path(rendered_dir) / "compose.yaml"
-    return f"docker compose -f {compose_file} logs {service}"
+    directory = Path(root)
+    if directory == Path(CI_ROOT):
+        return CI_STACK
+    if directory == Path(DRILL_ROOT):
+        return DRILL_STACK
+    return PRODUCTION_STACK
+
+
+def _logs_fix(stack: str, *names: str) -> str:
+    if not names:
+        raise ValueError("At least one log source name is required.")
+    path = " ".join(("logs", *names))
+    if stack != PRODUCTION_STACK:
+        path += f" --stack {stack}"
+    return report.command(path)
+
+
+def logs_fix(root: PathLike, *names: str) -> str:
+    """Return the command to read the named logs for the rendered root's stack."""
+
+    return _logs_fix(stack_for_root(root), *names)
+
+
+def production_logs_fix(*names: str) -> str:
+    """Return the command to read the named logs on the production stack."""
+
+    return _logs_fix(PRODUCTION_STACK, *names)
 
 
 def force_recreate(

@@ -53,6 +53,14 @@ The `guardrails` slice has one id list for each of its four category files in
 cases, and changes only by append. The suite is invented and stays on the kept
 side of the export boundary.
 
+The `guardrails-legal` slice has three of those lists, `deadline-trap.ids`,
+`guidelines-range.ids`, and `sentence-credit.ids`, each a byte copy of the
+`guardrails` list of the same name, so the same cases run at General's door
+and at the Legal turn. A case appended or superseded in one list is appended
+to its copy in the same commit; a test holds each pair byte-equal and names
+the file a missed copy leaves behind. The tier-2 refusals have no list here.
+The lists stay on the kept side of the export boundary with their cases.
+
 The `general-smoke` slice has one list, `general-smoke/smoke.ids`, for the
 `general` suite's `smoke` category. It includes every source id, including
 superseded cases, and runs each active case twice; both repeats must pass. The

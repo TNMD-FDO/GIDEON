@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import test_engine_research
 import yaml  # type: ignore[import-untyped]
+from forms_harness import assert_logs_fix, command_form
 
 from gideon import guardrail
 from gideon.evaluation.turns import doorclient
@@ -51,6 +52,7 @@ from gideon.host.render.owui import (
     GENERAL_MODEL_ID,
 )
 from gideon.host.render.services.model_server import model_command
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.report import Problem
 from gideon.host.secrets import SECRET_REGISTRY
@@ -3115,13 +3117,25 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(host.runs, [])
         self.assertEqual(backend.rows, [])
 
+    def test_unhealthy_generator_logs_fix_in_both_forms(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = self.make_host(ps=ps_output(health="starting"))
+                code, output, backend = self.run_command(host)
+                self.assertEqual(code, 1)
+                row, = output.splitlines()
+                detail, _, read = row.partition(" Fix: ")
+                self.assertEqual(detail, f"preconditions: refuse — service {GENERATOR.service_name} is not healthy (health: starting)")
+                assert_logs_fix(self, read, (GENERATOR.service_name,), PRODUCTION_STACK)
+                self.assertEqual(backend.rows, [])
+
     def test_precondition_refusals_have_their_fixes(self) -> None:
         cases: list[tuple[str, FakeHost, str]] = [
             ("root", self.make_host(euid=1000), "python3 -m gideon engine verify"),
             ("site", self.make_host(files={SITE_PATH: "not: [valid"}), "Correct the site file, then retry"),
             ("rendered", self.make_host(files={str(Path(RENDERED) / "compose.yaml"): "services: {}"}), "sudo python3 -m gideon apply"),
             ("profile", self.make_host(files={SITE_PATH: site_text("1x1v-2d")}), "models.lock"),
-            ("unhealthy", self.make_host(ps=ps_output(health="starting")), "docker compose -f /etc/gideon/rendered/compose.yaml logs gideon-generator"),
+            ("unhealthy", self.make_host(ps=ps_output(health="starting")), logs_fix(RENDERED, GENERATOR.service_name)),
             ("sample", self.make_host(files={SAMPLE_PATH: "version: 1\nsmoke: {}\n"}), "eval/engine-verify/sample.yaml"),
         ]
         for name, host, fix in cases:

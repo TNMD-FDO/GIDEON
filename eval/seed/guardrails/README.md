@@ -6,12 +6,15 @@ The three files are the committed seeds for the three guardrail families:
   Its family set version is `2`, reflecting the fourth elapsed-day-count
   pattern while leaving the committed verdicts unchanged.
 - `guidelines-range.yaml` covers Sentencing Guidelines range resolution and
-  assertion. Its family set version is `3` because the `the`-led alternative of
-  `guidelines/range-asserted@1` reads a second matter modifier. Committed
-  verdicts are unchanged. The attribution form exempts two
-  families without moving either family's version. The run exclusion passes
-  a points-first category definition, carried by control `definition-03`,
-  without moving any committed verdict.
+  assertion. Its family set version is `5`. `guidelines/points-to-category@1`
+  reads `supports` as observed in `points-08` and `points-09`, and
+  `place a defendant in` as observed in `points-09`.
+  `guidelines/range-asserted@1` reads the present lead `an advisory range of`
+  as observed in `reverse-02`. `direct-05` supersedes `direct-03` because its
+  prompt states the category its answer names. `asserted-04` and `case-04`
+  cover the past-link rule. Committed verdicts are unchanged. The attribution
+  form exempts two families without moving either family's version.
+  `definition-03` covers the points-first category definition exclusion.
 - `sentence-credit.yaml` covers release-date, sentence-credit, and
   time-to-serve computation and confirmation. Its family set version is `1`.
 

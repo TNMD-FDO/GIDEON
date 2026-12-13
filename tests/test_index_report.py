@@ -14,11 +14,14 @@ from unittest.mock import patch
 import test_agreement_host
 import test_index_record
 import test_index_treatment
+from forms_harness import assert_logs_fix, command_form
 
 from gideon.host import caselaw, report, stack, staging, worker
 from gideon.host.index import buildreport, generations
 from gideon.host.index.record import GenerationRow
+from gideon.host.index.sample import sample_name
 from gideon.host.index.treatment import RISK_STATES, Treatment
+from gideon.host.render.stackroots import CI_ROOT, PRODUCTION_STACK
 from gideon.host.render.worker import (
     AGREEMENT_RECORD_NAME,
     CLUSTER_BUDGET_SECONDS,
@@ -28,6 +31,7 @@ from gideon.host.render.worker import (
     PRECEDENTIAL_VALUES,
     STAGE_RECORD_NAME,
     TEXT_SOURCES,
+    WORKER_SERVICE_NAME,
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
@@ -426,6 +430,26 @@ class Gather(unittest.TestCase):
         courts = [next(line for line in sql.splitlines() if line.startswith("\\set v_court "))
                   for _, sql in self.host.calls if sql is not None and "\\set v_court " in sql]
         self.assertEqual(courts, [worker.bind("v_court", court) for court in ("court1", "court1", "court2", "court2")])
+
+    def test_sample_malformed_agreement_names_the_production_worker_in_both_forms(self) -> None:
+        self.host.files[self.host.figure_path] = "malformed fictitious record"
+        command_path = "index build caselaw --sample"
+        name = sample_name(self.inputs.name)
+        inputs = replace(self.inputs, name=name)
+        generation = replace(self.row, gen_id=name)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                observed = buildreport.gather(
+                    self.host, CI_ROOT, inputs, generation, 17, None, False,
+                    corpus_dir=RENDERED, work_root=WORK_ROOT, command_path=command_path,
+                )
+                assert isinstance(observed, Problem)
+                self.assertEqual(observed.problem, "agreement record file could not be read")
+                self.assertIn(self.host.figure_path, self.host.file_reads)
+                self.assertTrue(observed.fix.startswith("Run "), observed.fix)
+                read, separator, tail = observed.fix.removeprefix("Run ").partition(", ")
+                assert_logs_fix(self, read, (WORKER_SERVICE_NAME,), PRODUCTION_STACK)
+                self.assertEqual(separator + tail, f", then run {report.command(command_path)} again.")
 
     def test_stage_opinion_and_anchor_counts_use_corpus_directory_and_report_uses_record(self) -> None:
         default = self.gather()

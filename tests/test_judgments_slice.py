@@ -601,9 +601,8 @@ class Command(unittest.TestCase):
             _summary_line(stdout, "gate:"),
             "gate: refuse — one or more judged queries had a failed turn, an unresolved pool entry, "
             "a missing ranked list, or a ranked entry the generation does not hold; reference uncompared "
-            "Fix: Review the reported "
-            "query ids and check the Research service logs for failed turns or unresolved pool entries. "
-            "For a ranked file, add a list for each missing query id or use --generation <name> to score "
+            "Fix: Review the reported query ids. For failed turns or unresolved pool entries, "
+            f"run {stack.production_logs_fix(API_SERVICE_NAME)}. For a ranked file, add a list for each missing query id or use --generation <name> to score "
             "against the generation it was drawn from.",
         )
 

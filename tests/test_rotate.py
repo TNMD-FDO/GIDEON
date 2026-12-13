@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
+from forms_harness import assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_apply import (
     PSQL_CORPUS_QUERY,
@@ -68,6 +69,7 @@ from gideon.host.render.opensearch import (
 from gideon.host.render.owui import BANNERS_ROUTE
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.services.prometheus import PrometheusService
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.secrets import SECRET_REGISTRY, SECRETS_DIR
 from gideon.host.site import SiteConfig, load_site
@@ -1209,16 +1211,14 @@ class GrafanaRotation(RealStack):
                     code, out, err = run_rotate(host, self.name)
                 self.assertEqual((code, err), (0, ""), out)
                 checked.assert_not_called()
-                self.assertEqual(stages(out), ["preconditions", "plan", "reset", "rotate", "verify", "Next"])
+                self.assertEqual(stages(out)[:-1], ["preconditions", "plan", "reset", "rotate", "verify"])
                 self.assertIn("no engine lock taken — nothing is recreated", out)
                 self.assertIn(f"{self.name}: seeded", out)
                 self.assertIn("grafana reads the file at first start only and is not recreated", out)
                 self.assertIn("CLI in the grafana service with the value on stdin", out)
                 self.assertIn(f"stored password for {GRAFANA_ADMIN_USER} reset", out)
                 self.assertIn(f"signed in as {GRAFANA_ADMIN_USER} through the ingress", out)
-                self.assertTrue(out.endswith(
-                    f"Next: copy the new value from {self.path} into the office password manager.\n"
-                ))
+                self.assertEqual(out.splitlines()[-1], f"Copy the new value from {self.path} into the office password manager.")
                 value = host.files[self.path].rstrip("\n")
                 self.assertNotEqual(host.files[self.path], before_files[self.path])
                 self.assertEqual(host.writes, [self.path])
@@ -1254,35 +1254,36 @@ class GrafanaRotation(RealStack):
             OSError(f"fictitious execution failure {value}"),
         )
         for installed in (False, True):
-            report.set_installed_form(installed)
-            for outcome in outcomes:
-                with self.subTest(installed=installed, outcome=type(outcome).__name__):
-                    host = self.ready_host()
-                    before_files = dict(host.files)
-                    before = host.files[f"{RENDERED}/applied.yaml"]
-                    host.commands[self.reset] = outcome
-                    with patch.object(secrets, "mint_password", return_value=value) as mint:
-                        code, out, err = run_rotate(host, self.name)
-                    self.assertEqual((code, err), (1, ""), out)
-                    mint.assert_called_once_with()
-                    self.assertEqual(stages(out), ["preconditions", "plan", "reset"])
-                    row = next(line for line in out.splitlines() if line.startswith("reset: refuse"))
-                    logs_command = logs_fix(RENDERED, "grafana")
-                    self.assertIn(logs_command, row)
-                    self.assertNotIn(f"sudo {logs_command}", row)
-                    self.assertIn(f"{report.command(f'secrets rotate {self.name}')} again", out)
-                    self.assertIn("Nothing was written", out)
-                    if isinstance(outcome, subprocess.TimeoutExpired):
-                        self.assertIn(f"exceeded {rotate._RESET_TIMEOUT} s", out)
-                    elif isinstance(outcome, subprocess.CompletedProcess):
-                        detail = report.command_detail(outcome).replace(value, "<redacted>")
-                        self.assertIn(detail, out)
-                    self.assertEqual(host.files, before_files)
-                    self.assertEqual(host.writes, [])
-                    self.assertEqual(host.grafana_credentials, [])
-                    self.assertEqual(host.grafana.requests, [])
-                    self.assertNotIn("Next:", out)
-                    self.assert_isolated(host, before, out + err, value)
+            with self.subTest(installed=installed), command_form(installed):
+                for outcome in outcomes:
+                    with self.subTest(outcome=type(outcome).__name__):
+                        host = self.ready_host()
+                        before_files = dict(host.files)
+                        before = host.files[f"{RENDERED}/applied.yaml"]
+                        host.commands[self.reset] = outcome
+                        with patch.object(secrets, "mint_password", return_value=value) as mint:
+                            code, out, err = run_rotate(host, self.name)
+                        self.assertEqual((code, err), (1, ""), out)
+                        mint.assert_called_once_with()
+                        self.assertEqual(stages(out), ["preconditions", "plan", "reset"])
+                        row = next(line for line in out.splitlines() if line.startswith("reset: refuse"))
+                        fix = row.partition(" Fix: ")[2]
+                        prefix = "Nothing was written; read the logs with "
+                        self.assertTrue(fix.startswith(prefix), row)
+                        read, separator, retry = fix.removeprefix(prefix).partition(", then run ")
+                        assert_logs_fix(self, read, ("grafana",), PRODUCTION_STACK)
+                        self.assertEqual(separator + retry, f", then run {report.command(f'secrets rotate {self.name}')} again.")
+                        if isinstance(outcome, subprocess.TimeoutExpired):
+                            self.assertIn(f"exceeded {rotate._RESET_TIMEOUT} s", out)
+                        elif isinstance(outcome, subprocess.CompletedProcess):
+                            detail = report.command_detail(outcome).replace(value, "<redacted>")
+                            self.assertIn(detail, out)
+                        self.assertEqual(host.files, before_files)
+                        self.assertEqual(host.writes, [])
+                        self.assertEqual(host.grafana_credentials, [])
+                        self.assertEqual(host.grafana.requests, [])
+                        self.assertNotIn("Copy the new value", out)
+                        self.assert_isolated(host, before, out + err, value)
 
     def test_service_group_write_refusal_stops_before_verifying_and_can_be_rerun(self) -> None:
         for installed in (False, True):
@@ -1307,7 +1308,7 @@ class GrafanaRotation(RealStack):
                 self.assertEqual(host.files, before_files)
                 self.assertEqual(host.writes, [])
                 self.assertEqual(host.grafana_credentials, [])
-                self.assertNotIn("Next:", out)
+                self.assertNotIn("Copy the new value", out)
                 self.assert_isolated(host, before, out + err, value)
                 host.commands[SERVICE_GROUP] = done(SERVICE_GROUP, stdout="gideon:x:4242:\n")
                 code, out, err = run_rotate(host, self.name)
@@ -1335,7 +1336,7 @@ class GrafanaRotation(RealStack):
                     else:
                         self.assertIn(f"HTTP {status}", out)
                     self.assertNotIn("fictitious-response-body", out)
-                    self.assertNotIn("Next:", out)
+                    self.assertNotIn("Copy the new value", out)
                     self.assertEqual(host.writes, [self.path])
                     self.assertEqual(host.write_modes[self.path], 0o440)
                     self.assertEqual(host.chown_calls, [(self.path, 0, 4242)])
@@ -1359,7 +1360,7 @@ class GrafanaRotation(RealStack):
                 self.assertIn(f"Run {report.command(f'secrets rotate {self.name}')} again", out)
                 self.assertEqual(host.writes, [self.path])
                 self.assertEqual(host.grafana_credentials, [])
-                self.assertNotIn("Next:", out)
+                self.assertNotIn("Copy the new value", out)
                 self.assert_isolated(host, before, out + err, host.files[self.path].strip())
 
     def test_default_ingress_factory_and_client_construction_failure(self) -> None:
@@ -1648,8 +1649,7 @@ class PartialRotation(RealStack):
         code, out, err = run_rotate(host, "gideon_api_key")
         self.assertEqual(code, 1)
         self.assertEqual(err, "")
-        self.assertIn("sudo docker compose", out)
-        self.assertIn(f"logs {API_SERVICE_NAME}", out)
+        self.assertIn(f"Run {logs_fix(RENDERED, API_SERVICE_NAME)},", out)
         self.assertIn("sudo python3 -m gideon apply", out)
         self.assertIn("sudo python3 -m gideon secrets rotate gideon_api_key again", out)
         self.assertEqual(host.lock_log[-1], ("release", backuplock.ENGINE_LOCK.path))

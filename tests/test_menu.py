@@ -12,10 +12,24 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import test_index_level
+import test_restore
+from forms_harness import COMMAND_PREFIXES
 from test_host_steps import FakeHost
+from test_index_record import RENDERED
 
 from gideon.cli import build_parser
-from gideon.host import agentsession, logs, menu, report, startscreen
+from gideon.host import (
+    agentsession,
+    backupset,
+    logs,
+    menu,
+    report,
+    restore,
+    startscreen,
+)
+from gideon.host.index import level
+from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.sysio import Command, CommandStream, PathLike
 from gideon.improvement import review
 
@@ -25,6 +39,11 @@ ENTRIES = tuple(entry for situation in startscreen.SITUATIONS for entry in situa
 
 def entry_number(path: str) -> int:
     return next(number for number, entry in enumerate(ENTRIES, 1) if entry.path == path)
+
+
+def next_step_lines(*paths: str, installed: bool = True) -> tuple[str, ...]:
+    with patch.object(report, "_installed_form", installed):
+        return tuple(f"{report.next_step(path)}\n" for path in paths)
 
 
 class FlushedOutput(io.StringIO):
@@ -326,7 +345,7 @@ class Menu(unittest.TestCase):
                 self.assertEqual(len(host.launches), 1)
 
     def test_review_inherits_the_terminal_and_returns_without_offering_a_next_step(self) -> None:
-        child_line = "Fictitious review text. Next: Run gideon status.\n"
+        child_line, = next_step_lines("status", installed=False)
         transcript, host, env = self.session(
             f"{entry_number(review.COMMAND_PATH)}\nCSA-17\n\nq\n",
             installed=False, uid=1000, no_bytecode=True, code=23, attached_lines=(child_line,),
@@ -340,14 +359,15 @@ class Menu(unittest.TestCase):
         self.assertIn("\nexit code 23\nWhere to start:", transcript)
 
     def test_review_chosen_as_a_next_step_is_also_attached(self) -> None:
-        sentence = f"Run gideon {review.COMMAND_PATH} --reviewer <role-id>."
+        path = f"{review.COMMAND_PATH} --reviewer <role-id>"
         transcript, host, env = self.session(
-            f"{entry_number('proposals')}\n\n1\nTRAD-attorney-2\n\nq\n", lines=(f"Next: {sentence}\n",),
+            f"{entry_number('proposals')}\n\n1\nTRAD-attorney-2\n\nq\n", lines=next_step_lines(path),
         )
         prefix = (sys.executable, "-u", "-m", "gideon")
         argv = (*prefix, *review.COMMAND_PATH.split(), "--reviewer", "TRAD-attorney-2")
         self.assertEqual(host.launches, [((*prefix, "proposals"), ROOT, env)])
         self.assertEqual(host.attached_launches, [(argv, ROOT, env)])
+        self.assertIn(f"  1. gideon {path}\n", transcript)
         self.assertEqual(transcript.count("Choose a next step"), 1)
         self.assertIn("\nexit code 0\nWhere to start:", transcript)
 
@@ -381,7 +401,7 @@ class Menu(unittest.TestCase):
             f"{entry_number('status')}\n\n2\n\nq\n", code=2,
             lines=(
                 f"Fixture alert. Fix: {first}\n",
-                "Fixture progress. Next: Run gideon proposals.\n",
+                *next_step_lines("proposals"),
                 f"Another alert. Fix: {second}\n",
                 "An unrelated line.\n",
                 f"Fix: {text}\n",
@@ -399,24 +419,87 @@ class Menu(unittest.TestCase):
             ((sys.executable, "-u", "-m", "gideon", "backup", "run"), ROOT, env),
         ])
 
-    def test_other_runs_offer_only_the_last_fix_or_next_line_in_the_run_form(self) -> None:
-        for marker in ("Fix:", "Next:"):
-            with self.subTest(marker=marker):
-                final = "Run python3 -m gideon status, then retry."
+    def test_success_offers_every_next_step_in_order_as_a_command(self) -> None:
+        first, second = next_step_lines("backup run", "status", installed=False)
+        transcript, host, _ = self.session(
+            f"{entry_number('proposals')}\n\nq\n", installed=False,
+            lines=(first, "Fix: Run gideon alerts test.\n", second, "Unrelated final output.\n"),
+        )
+        self.assertIn(
+            "\nexit code 0\n  1. sudo python3 -m gideon backup run\n  2. sudo python3 -m gideon status\n"
+            "Choose a next step by number",
+            transcript,
+        )
+        self.assertEqual(len(host.launches), 1)
+
+    def test_success_without_next_steps_offers_the_last_fix(self) -> None:
+        final = "Run python3 -m gideon status, then retry."
+        transcript, host, _ = self.session(
+            f"{entry_number('proposals')}\n\nq\n", installed=False,
+            lines=("Fix: Run gideon alerts test.\n", f"Fixture ending. Fix: {final}\n"),
+        )
+        self.assertIn(f"\nexit code 0\n  1. sudo python3 -m gideon status — {final}\nChoose a next step", transcript)
+        self.assertEqual(len(host.launches), 1)
+
+    def test_failure_offers_the_last_fix_even_with_next_steps(self) -> None:
+        first, second = next_step_lines("backup run", "apply")
+        final = "Run gideon status, then retry."
+        transcript, host, _ = self.session(
+            f"{entry_number('proposals')}\n\nq\n", code=23,
+            lines=("Fix: Run gideon alerts test.\n", first, f"Fixture refusal. Fix: {final}\n", second),
+        )
+        self.assertIn(f"\nexit code 23\n  1. gideon status — {final}\nChoose a next step", transcript)
+        self.assertEqual(len(host.launches), 1)
+
+    def test_a_next_step_label_inside_child_output_is_not_offered(self) -> None:
+        step_line, = next_step_lines("status")
+        line = f"Fixture progress. {step_line}"
+        transcript, host, _ = self.session(f"{entry_number('proposals')}\n\nq\n", lines=(line,))
+        self.assertIn(f"{line}\nexit code 0\nWhere to start:", transcript)
+        self.assertEqual(len(host.launches), 1)
+
+    def test_a_next_step_the_parser_cannot_bind_is_printed_as_text(self) -> None:
+        for path in (
+            "backup run --fictitious-option", "backup run fictitious-extra",
+            "backup run, then retry", "restore",
+            f"logs --stack ci {next(unit for unit in logs.source_names()[1] if unit not in logs.source_names('ci')[0])}",
+        ):
+            with self.subTest(path=path):
                 transcript, host, _ = self.session(
-                    f"{entry_number('proposals')}\n\nq\n", installed=False,
-                    lines=(
-                        "Fix: Run gideon alerts test.\n",
-                        "Next: Run gideon backup run.\n",
-                        f"Fixture ending. {marker} {final}\n",
-                        "Unrelated final output.\n",
-                    ),
+                    f"{entry_number('proposals')}\n\nq\n", lines=next_step_lines(path),
                 )
-                steps = transcript.partition("\nexit code 0\n")[2]
-                self.assertTrue(steps.startswith(f"  1. sudo python3 -m gideon status — {final}\n"))
-                self.assertNotIn("  2. ", steps)
-                self.assertNotIn("Where to start:", steps)
+                self.assertIn(f"\nexit code 0\ngideon {path}\nPress Enter for the menu or q to quit:", transcript)
+                self.assertNotRegex(transcript.partition("\nexit code 0\n")[2], r"(?m)^  \d+\.")
                 self.assertEqual(len(host.launches), 1)
+
+    def test_restore_offers_each_printed_next_step_and_opens_the_selected_command(self) -> None:
+        row = test_index_level.generation("live")
+        stores = test_index_level.FakeHost([row])
+        stores.counts[QDRANT_SERVICE_NAME][row.gen_id] = None
+        leveled = level.level_all(stores, RENDERED, recovered=(), command_path="restore")
+        assert isinstance(leveled, level.LevelReport), leveled
+
+        manifest = test_restore.manifest()
+        selected = backupset.SetRef(manifest.label, backupset.set_dir(manifest.label), manifest.finished, True, manifest)
+        build = f"index build {row.collection} --lockfile {row.corpus_lockfile}"
+        paths = ("host provision", "apply", build, f"index promote {row.gen_id}", "backup run --full")
+        for installed, prefix in COMMAND_PREFIXES.items():
+            with self.subTest(installed=installed):
+                with patch.object(report, "_installed_form", installed):
+                    stage, lines = restore._next_stage(
+                        test_restore.make_host(manifest_value=manifest), selected,
+                        build_box=False, has_gideon_ids=False, closing_lines=(),
+                        level_commands=level.next_commands(leveled),
+                    )
+                transcript, host, _ = self.session(
+                    f"{entry_number('restore')}\n1\nrestore\n3\nq\n", installed=installed,
+                    lines=tuple(f"{line}\n" for line in (report.stage_line(stage), *lines)),
+                )
+                choices = "".join(f"  {number}. {prefix} {path}\n" for number, path in enumerate(paths, 1))
+                self.assertIn(f"\nexit code 0\n{choices}Choose a next step by number", transcript)
+                self.assertIn(f"$ {prefix} {build}\nEnter to run", transcript)
+                self.assertEqual(len(host.launches), 1)
+                self.assertEqual(host.launches[0][0][-3:], ("restore", "--from", "staging"))
 
     def test_restore_next_step_keeps_its_selector_and_requires_the_guard_word(self) -> None:
         sentence = "Run gideon restore --from staging --set <label>, then retry."
@@ -438,12 +521,12 @@ class Menu(unittest.TestCase):
                     self.assertIn("Nothing ran.\nWhere to start:", transcript)
 
     def test_next_step_prompts_once_for_the_whole_angle_bracket_span(self) -> None:
-        sentence = "Run gideon eval pair --run fixture-tested --against <run id>, then compare."
+        path = "eval pair --run fixture-tested --against <run id>"
         transcript, host, env = self.session(
             f"{entry_number('proposals')}\n\n1\nfixture comparand\n\nq\n",
-            lines=(f"Next: {sentence}\n",),
+            lines=next_step_lines(path),
         )
-        self.assertIn(f"  1. gideon eval pair --run fixture-tested --against <run id> — {sentence}\n", transcript)
+        self.assertIn(f"  1. gideon {path}\n", transcript)
         self.assertEqual(transcript.count("Enter <run id>"), 1)
         self.assertIn("$ gideon eval pair --run fixture-tested --against 'fixture comparand'\n", transcript)
         argv = (sys.executable, "-u", "-m", "gideon", "eval", "pair", "--run", "fixture-tested", "--against", "fixture comparand")
@@ -518,7 +601,8 @@ class Menu(unittest.TestCase):
         journal = f"2097-03-04 05:06:07+00:00 {service} fixture message. Fix: Run gideon backup run.\n"
         fix = "Run gideon status, then retry."
         refusal = report.refusal("logs", "fictitious journal refusal.", fix) + "\n"
-        for lines, code in (((journal,), 0), ((refusal, journal), 1)):
+        output = (journal, *next_step_lines("apply"))
+        for lines, code in ((output, 0), ((refusal, *output), 1)):
             with self.subTest(code=code):
                 transcript, host, env = self.session(keys, lines=lines, code=code)
                 self.assertIn(journal, transcript)
@@ -540,16 +624,18 @@ class Menu(unittest.TestCase):
             guard = entry.guard
             assert guard is not None
             value = "v9.9.9-fixture\n" if entry.value is not None else ""
-            for installed, bare in ((True, "gideon"), (False, "sudo python3 -m gideon")):
-                for code, marker in ((0, "Next:"), (23, "Fix:")):
+            for installed, bare in COMMAND_PREFIXES.items():
+                next_steps = next_step_lines("apply", "backup run --full", installed=installed)
+                fix = f"Run {bare} status, then read the fictitious report."
+                lines = (*next_steps, f"Fix: {fix}\n")
+                for code, expected in ((0, f"{bare} apply\n{bare} backup run --full"), (23, fix)):
                     with self.subTest(hint=entry.hint, installed=installed, code=code):
-                        sentence = f"Run {bare} status, then read the fictitious report."
                         transcript, host, _ = self.session(
                             f"{number}\n{value}{guard.word}\n{entry_number('status')}\n\n",
-                            installed=installed, code=code, lines=(f"{marker} {sentence}\n",),
+                            installed=installed, code=code, lines=lines,
                         )
                         self.assertTrue(transcript.endswith(
-                            f"\nexit code {code}\n{sentence}\nRun {bare} to start the menu again.\n"
+                            f"\nexit code {code}\n{expected}\nRun {bare} to start the menu again.\n"
                         ))
                         self.assertEqual(len(host.launches), 1)
                         self.assertEqual(transcript.count("Where to start:"), 1)
@@ -563,11 +649,18 @@ class Menu(unittest.TestCase):
         self.assertEqual(host.closed_streams, [23])
 
     def test_second_child_interrupt_exits_the_stream_context_before_exhaustion(self) -> None:
+        fix = "Run gideon status, then retry."
         transcript, host, _ = self.session(
-            f"{entry_number('status')}\n\nq\n", code=23,
-            lines=(KeyboardInterrupt(), "Fixture child still running.\n", KeyboardInterrupt(), "Fixture unread line.\n"),
+            f"{entry_number('proposals')}\n\nq\n",
+            lines=(
+                KeyboardInterrupt(), *next_step_lines("apply"), f"Fix: {fix}\n",
+                "Fixture child still running.\n", KeyboardInterrupt(), "Fixture unread line.\n",
+            ),
         )
-        self.assertIn("Fixture child still running.\n\nexit code 130\nWhere to start:", transcript)
+        self.assertIn(
+            f"Fixture child still running.\n\nexit code 130\n  1. gideon status — {fix}\nChoose a next step",
+            transcript,
+        )
         self.assertNotIn("Fixture unread line.", transcript)
         self.assertEqual(host.closed_streams, [None])
 

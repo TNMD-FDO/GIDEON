@@ -438,7 +438,7 @@ class Converge(unittest.TestCase):
         report = converge(FakeHost(respond, {**SECRETS, **MIGRATIONS}), RENDERED, root=ROOT)
         self.assertFalse(report.ok)
         self.assertIn("could not connect", report.problem or "")
-        self.assertIn("docker compose", report.fix)
+        self.assertEqual(report.fix, logs_fix(RENDERED, "postgres"))
 
     def test_failed_migration_names_the_file_and_records_nothing_after_it(self) -> None:
         server = FreshServer()

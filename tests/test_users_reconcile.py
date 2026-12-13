@@ -10,10 +10,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.host import report
 from gideon.host.ldap import ldapsearch_argv
 from gideon.host.owui import Client, Response
 from gideon.host.render.owui import BREAK_GLASS, EVAL_IDENTITY
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.stack import exec_argv
 from gideon.host.sysio import Command, PathLike
 from gideon.host.users import run_reconcile
@@ -315,11 +318,16 @@ class Refusals(unittest.TestCase):
         self.assertEqual(front.role_updates, [])
 
     def test_frontend_not_ready_refuses_with_logs(self) -> None:
-        front = frontend()
-        front.ready = False
-        code, _, err = reconcile(FakeHost(directory(), files()), front, now=False)
-        self.assertEqual(code, 1)
-        self.assertIn("logs open-webui", err)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                front = frontend()
+                front.ready = False
+                code, out, err = reconcile(FakeHost(directory(), files()), front, now=False)
+                self.assertEqual((code, out), (1, ""))
+                row, = err.splitlines()
+                detail, _, read = row.partition(" Fix: ")
+                self.assertIn("Open WebUI is not ready", detail)
+                assert_logs_fix(self, read, ("open-webui",), PRODUCTION_STACK)
 
     def test_password_never_reaches_argv(self) -> None:
         host = FakeHost(directory(), files())

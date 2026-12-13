@@ -1010,7 +1010,7 @@ def _put_back_stage(
         api_services = (*(row.service_name for row in drill_relays(context.inputs)), API_SERVICE_NAME)
         api_up = run_stage(
             io, name, stack.compose_argv(DRILL_ROOT, "up", "-d", *api_services),
-            "start the drill API and relays", stack.logs_fix(DRILL_ROOT, " ".join(api_services)),
+            "start the drill API and relays", stack.logs_fix(DRILL_ROOT, *api_services),
         )
         if not api_up.ok:
             return result(False, api_up.detail, api_up.fix)
@@ -1025,7 +1025,7 @@ def _put_back_stage(
     started = clock() if clock is not None else None
     up = run_stage(
         io, name, stack.compose_argv(DRILL_ROOT, "up", "-d", *services),
-        "start the drill's derived stores", stack.logs_fix(DRILL_ROOT, " ".join(services)),
+        "start the drill's derived stores", stack.logs_fix(DRILL_ROOT, *services),
     )
     if not up.ok:
         return result(False, up.detail, up.fix)

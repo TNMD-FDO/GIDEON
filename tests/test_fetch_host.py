@@ -11,8 +11,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import cast
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.host import backupset, fetch, report, stack
 from gideon.host.render import worker
+from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike, RealHost
 from gideon.worker.fetch import (
     FILE_MODE,
@@ -361,6 +364,23 @@ class FetchHost(unittest.TestCase):
                              snapshots_root=SNAPSHOTS),
             report.Problem,
         )
+
+    def test_read_record_fix_uses_the_run_form_and_rendered_stack(self) -> None:
+        host = FakeHost()
+        host.files[f"{SNAPSHOTS}/{DESTINATION}{worker.RECORD_SUFFIX}"] = "fictitious non-JSON record"
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for root, stack_name in (("/etc/gideon/rendered", PRODUCTION_STACK), (CI_ROOT, CI_STACK)):
+                    with self.subTest(stack=stack_name):
+                        result = fetch.read_record(
+                            host, DESTINATION, snapshots_root=SNAPSHOTS, rendered_dir=root,
+                        )
+                        assert isinstance(result, report.Problem)
+                        self.assertEqual(result.problem, "fetch record file could not be read")
+                        self.assertTrue(result.fix.startswith("Run "))
+                        command, separator, tail = result.fix.removeprefix("Run ").partition(", ")
+                        self.assertEqual(separator + tail, ", then retry.")
+                        assert_logs_fix(self, command, (worker.WORKER_SERVICE_NAME,), stack_name)
 
     def test_seeded_record_is_whole_only_under_a_dated_destination(self) -> None:
         expected = dict(record_for(), form=worker.SEEDED_FORM, job=None,

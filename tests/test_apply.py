@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import shlex
 import stat as stat_module
 import subprocess
 import unittest
@@ -20,6 +21,7 @@ from zoneinfo import ZoneInfo
 import test_corpus_coverage
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
+from forms_harness import assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_imagestore import image_listing
 from test_owui import live_model_actions
@@ -100,6 +102,7 @@ from gideon.host.render.owui import (
     LEGAL_PIPE_ID,
 )
 from gideon.host.render.services import all_service_names, store_services
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.stack import compose_argv, exec_argv
 from gideon.host.sysio import Command, Host, PathLike
@@ -2011,8 +2014,12 @@ class Refusals(unittest.TestCase):
         host = ApplyHost(commands, base_files())
         code, out, _ = apply(host)
         self.assertEqual(code, 1)
-        self.assertIn("unexpected service(s): unexpected", out)
-        self.assertIn("logs unexpected", out)
+        row = next(line for line in out.splitlines() if line.startswith("verify: refuse"))
+        detail, _, fix = row.partition(" Fix: ")
+        self.assertIn("unexpected service(s): unexpected", detail)
+        # No log source carries an undeclared service's name, so the fix lists the containers.
+        listing = shlex.join(compose_argv(RENDERED, "ps", "--all"))
+        self.assertEqual(fix, f"Run sudo {listing} to find the unexpected container this render does not declare.")
 
     def test_slow_start_is_polled_then_passes(self) -> None:
         commands = healthy_commands()
@@ -2270,7 +2277,7 @@ class VerifyModelListing(unittest.TestCase):
         self.assertIn("apply-manifest: ok", out)
         self.assertIn(
             f"verify: refuse — Open WebUI live model listing /api/models did not show {GENERAL_MODEL_ID} "
-            f"after 30 readings. Fix: docker compose -f {RENDERED}/compose.yaml logs open-webui",
+            f"after 30 readings. Fix: {stack.logs_fix(RENDERED, 'open-webui')}",
             out.splitlines(),
         )
         self.assertEqual(sum(sleeps), 60.0)
@@ -2782,18 +2789,44 @@ class NewStages(unittest.TestCase):
         self.assertIn("timers: refuse — systemctl disable failed for gideon-eval-nightly.timer", out)
         self.assertNotIn(f"{RENDERED}/applied.yaml", host.writes)
 
-    def test_timer_that_will_not_activate_refuses_with_journalctl(self) -> None:
+    def test_timer_that_will_not_activate_refuses_with_the_logs_fix(self) -> None:
         commands = healthy_commands()
         commands[SYSTEMCTL_ACTIVE] = done(SYSTEMCTL_ACTIVE, 3, stdout="inactive\n")
         host = ApplyHost(commands, base_files())
         code, out, _ = apply(host)
         self.assertEqual(code, 1)
         self.assertIn("timers: refuse", out)
-        self.assertIn("journalctl -u gideon-users-reconcile.timer", out)
+        source = Path(SYSTEMCTL_ACTIVE[-1]).stem.removeprefix("gideon-")
+        self.assertIn(f"Fix: {stack.logs_fix(RENDERED, source)}", out)
         self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
         calls = argv_calls(host)
         self.assertLess(calls.index(SYSTEMCTL_RELOAD), calls.index(SYSTEMCTL_LINK_SERVICE))
         self.assertLess(calls.index(SYSTEMCTL_LINK_SERVICE), calls.index(SYSTEMCTL_ENABLE))
+
+    def test_service_timer_and_stale_unit_log_reads_in_both_forms(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = ApplyHost(healthy_commands(), base_files())
+                host.grafana.status = 503
+                code, out, err = apply(host)
+                self.assertEqual((code, err), (1, ""))
+                row = next(line for line in out.splitlines() if line.startswith("verify: refuse"))
+                self.assertIn("Grafana health endpoint returned HTTP 503", row)
+                assert_logs_fix(self, row.partition(" Fix: ")[2], ("grafana",), PRODUCTION_STACK)
+
+                commands = healthy_commands()
+                commands[SYSTEMCTL_ACTIVE] = done(SYSTEMCTL_ACTIVE, 3, stdout="inactive\n")
+                code, out, err = apply(ApplyHost(commands, base_files()))
+                self.assertEqual((code, err), (1, ""))
+                row = next(line for line in out.splitlines() if line.startswith("timers: refuse"))
+                source = Path(SYSTEMCTL_ACTIVE[-1]).stem.removeprefix("gideon-")
+                assert_logs_fix(self, row.partition(" Fix: ")[2], (source,), PRODUCTION_STACK)
+
+                stale = self._restored_onto_a_no_gpu_host("Failed to disable unit: Access denied\n", "loaded")
+                code, out, err = apply(stale)
+                self.assertEqual((code, err), (1, ""))
+                row = next(line for line in out.splitlines() if line.startswith("timers: refuse"))
+                self.assertEqual(row.partition(" Fix: ")[2], "journalctl -u gideon-eval-nightly.timer")
 
     def test_person_stopped_timer_stays_stopped_and_is_reported(self) -> None:
         commands = healthy_commands()

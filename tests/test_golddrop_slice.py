@@ -82,7 +82,12 @@ class GoldDropHost(EvalHost):
                 raise self.given_error
             reply = self.given_stdout
             if reply is None:
-                reply = "".join(json.dumps({"source_id": source_id}) + "\n" for source_id in sorted(self.given))
+                binding = next(line for line in input.splitlines() if line.startswith("\\set v_source_ids "))
+                requested = json.loads(read_psql_set(binding, "v_source_ids"))
+                reply = "".join(
+                    json.dumps({"source_id": source_id}) + "\n"
+                    for source_id in sorted(self.given.intersection(requested))
+                )
             return subprocess.CompletedProcess(list(argv), self.given_code, reply, PRIVATE)
         if input is not None and "FROM public.generation_documents" in input:
             self.calls.append((tuple(argv), input))
@@ -432,6 +437,27 @@ class Runner(GoldDropFixture):
             f"gold documents {len(sample.gold_hashes(loaded))}: dropped 2 (absent 2, hash changed 0), "
             f"ceiling {golddrop_slice.GOLD_DROP_CEILING_PERCENT} %\n", production.report,
         )
+
+    def test_sample_ignores_a_given_cited_id_absent_from_the_manifest(self) -> None:
+        cited_id = "fictitious-cited:opinion:901"
+        gold_ids = sorted({identifier for signoff in self.loaded.signoffs for identifier in signoff.must_cite})
+        self.host.given = {*gold_ids, cited_id}
+        self.assertNotIn(cited_id, self.host.manifest)
+
+        result = self.run_slice(context=self.sample_context())
+
+        self.assertTrue(result.verdict, result.report)
+        self.assertTrue(all(row.verdict == "pass" and row.metrics["dropped"] == [] for row in result.results))
+        self.assertIn(
+            "unbuilt gold documents 0 (not given to the sample's build, not counted): none\n"
+            f"gold documents {len(gold_ids)}: dropped 0 (absent 0, hash changed 0), "
+            f"ceiling {golddrop_slice.GOLD_DROP_CEILING_PERCENT} %\n"
+            "absent source ids: none\n",
+            result.report,
+        )
+        [given_sql] = [sql for _, sql in self.host.calls if sql is not None and sql.endswith(golddrop_slice.GIVEN_SQL)]
+        binding = next(line for line in given_sql.splitlines() if line.startswith("\\set v_source_ids "))
+        self.assertEqual(json.loads(read_psql_set(binding, "v_source_ids")), gold_ids)
 
     def test_sample_with_no_recorded_ids_drops_every_absent_id(self) -> None:
         judged = replace(_judgment(), source_id="fictional/judged-only", sha256="b" * 64)

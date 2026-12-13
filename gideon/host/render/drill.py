@@ -46,10 +46,9 @@ from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService, opensearch_service
 from gideon.host.render.services.postgres import PostgresService, postgres_argv
 from gideon.host.render.services.qdrant import QdrantService
+from gideon.host.render.stackroots import DRILL_ROOT
 
 DRILL_PROJECT: Final = "gideon-drill"
-DRILL_STACK: Final = "drill"
-DRILL_ROOT: Final = "/data/drill"
 DRILL_PORT: Final = 18090
 DRILL_QDRANT_DATA_ROOT: Final = f"{DRILL_ROOT}/qdrant"
 DRILL_QDRANT_SNAPSHOTS_ROOT: Final = f"{DRILL_ROOT}/qdrant-snapshots"

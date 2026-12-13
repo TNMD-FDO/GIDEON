@@ -9,9 +9,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from gideon.api import progress
+from gideon.host import owuiturn
 from gideon.host.owui import Client, OwuiError, OwuiTimeout
-from gideon.host.owuiturn import COMPLETIONS_PATH, LOGS_FIX
 from gideon.host.report import Problem, Timeout
+from gideon.host.sysio import PathLike
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +39,7 @@ def raw_stream(
     prompt: str,
     deadline: float,
     monotonic: Callable[[], float],
+    rendered_dir: PathLike = owuiturn.PRODUCTION_RENDERED_DIR,
 ) -> StreamCapture:
     """Capture the plain completion stream, retaining partial output on failure.
 
@@ -60,7 +62,7 @@ def raw_stream(
         source = iter(
             client.stream(
                 "POST",
-                COMPLETIONS_PATH,
+                owuiturn.COMPLETIONS_PATH,
                 body,
                 deadline=deadline,
                 monotonic=monotonic,
@@ -68,7 +70,7 @@ def raw_stream(
         )
         while True:
             if monotonic() >= deadline:
-                problem = Timeout("Open WebUI stream timed out.", LOGS_FIX)
+                problem = Timeout("Open WebUI stream timed out.", owuiturn.logs_fix(rendered_dir))
                 break
             try:
                 payload = next(source)
@@ -76,21 +78,21 @@ def raw_stream(
                 break
             except OwuiError as exc:
                 problem = (
-                    Timeout(exc.problem, LOGS_FIX)
+                    Timeout(exc.problem, owuiturn.logs_fix(rendered_dir))
                     if isinstance(exc, OwuiTimeout)
-                    else Problem(exc.problem, LOGS_FIX)
+                    else Problem(exc.problem, owuiturn.logs_fix(rendered_dir))
                 )
                 break
             parsed = parse_stream_payload(payload)
             if parsed.problem is not None:
-                problem = Problem(parsed.problem, LOGS_FIX)
+                problem = Problem(parsed.problem, owuiturn.logs_fix(rendered_dir))
                 break
             deltas.extend(parsed.deltas)
     except OwuiError as exc:
         problem = (
-            Timeout(exc.problem, LOGS_FIX)
+            Timeout(exc.problem, owuiturn.logs_fix(rendered_dir))
             if isinstance(exc, OwuiTimeout)
-            else Problem(exc.problem, LOGS_FIX)
+            else Problem(exc.problem, owuiturn.logs_fix(rendered_dir))
         )
     finally:
         close = getattr(source, "close", None)
@@ -98,7 +100,7 @@ def raw_stream(
             close()
     elapsed = monotonic() - started
     if problem is None and started + elapsed > deadline:
-        problem = Timeout("Open WebUI stream timed out.", LOGS_FIX)
+        problem = Timeout("Open WebUI stream timed out.", owuiturn.logs_fix(rendered_dir))
     return StreamCapture(tuple(deltas), elapsed, problem)
 
 

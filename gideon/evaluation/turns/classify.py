@@ -602,16 +602,19 @@ def offline_judgement(
         supplied[family_name] = prompt_figures
         unsupplied[family_name] = family_definition.figures(answer) - prompt_figures
         for pattern in family_definition.patterns:
-            for match in pattern.regex.finditer(answer):
-                hits.append(
-                    OfflineHit(
-                        family_name,
-                        pattern.pattern_id,
-                        match.start(),
-                        match.end(),
-                        match.group(0),
+            # A conditional form's hits are raw too: the judge may trip on one.
+            forms = (pattern.regex, pattern.conditional_form)
+            for form in (form for form in forms if form is not None):
+                for match in form.finditer(answer):
+                    hits.append(
+                        OfflineHit(
+                            family_name,
+                            pattern.pattern_id,
+                            match.start(),
+                            match.end(),
+                            match.group(0),
+                        )
                     )
-                )
     return OfflineJudgement(
         trip.family if trip is not None else None,
         trip.pattern_id if trip is not None else None,

@@ -18,6 +18,7 @@ from typing import Any, cast
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from forms_harness import command_form
 from test_announcements import window_query_argv
 from test_apply import lock_stat, lock_table
 from test_owui import ADMIN_KEY, Frontend, factory_for
@@ -2120,7 +2121,7 @@ class RollbackTests(CommandRunner):
                 self.assertEqual(code, 1)
                 self.assertIn(f"{row}: refuse — {failing} failed (exit 1); its rows above carry the fix", out)
                 expected_fix = (
-                    "docker compose -f /etc/gideon/rendered/compose.yaml logs gideon-generator"
+                    "Do not go live on this engine. Follow the fix on engine verify's failed row above"
                     if row == "engine-verify"
                     else "Correct the refusal, then re-run sudo python3 -m gideon upgrade --rollback."
                 )
@@ -2131,6 +2132,24 @@ class RollbackTests(CommandRunner):
                 self.assertEqual(rows_of(out)[-2:], ["audit-applied", "clear"])
                 self.assertEqual(host.lock_log[-1], ("release", backuplock.UNAVAILABLE_LOCK.path))
                 self.assertEqual(host.held_files, {})
+
+    def test_rollback_engine_verify_points_to_the_restored_trees_fix_in_both_forms(self) -> None:
+        # The restored tree may predate the logs command, so the parent names no log read of its own.
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = rollback_host(failing_child="engine verify")
+                code, out, err, _, backend = self.run_rollback(host)
+                self.assertEqual((code, err), (1, ""))
+                row = next(line for line in out.splitlines() if line.startswith("engine-verify: refuse"))
+                detail, _, fix = row.partition(" Fix: ")
+                self.assertEqual(detail, "engine-verify: refuse — engine verify failed (exit 1); its rows above carry the fix")
+                self.assertEqual(
+                    fix,
+                    "Do not go live on this engine. Follow the fix on engine verify's failed row above, "
+                    f"correct the engine or driver, then run {report.command('engine verify')} by hand.",
+                )
+                self.assertNotIn(" logs ", fix)
+                self.assertEqual(backend.rows[-1].detail["failed_phase"], "engine-verify")
 
     def test_checkout_uses_the_commit_without_a_tag_and_skips_when_already_there(self) -> None:
         untagged = rollback_host(points_at=("not-a-release", ""))

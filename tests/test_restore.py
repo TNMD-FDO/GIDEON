@@ -21,6 +21,7 @@ from derivedstores_fake import (
     level_store_result,
     recovery_store_result,
 )
+from forms_harness import assert_logs_fix, command_form
 from test_index_level import generation
 
 from gideon.host import (
@@ -46,6 +47,7 @@ from gideon.host.index.record import DemotionOutcome
 from gideon.host.render import RenderedSet, RenderInputs
 from gideon.host.render.command import RenderOutcome
 from gideon.host.render.compose import STORE_SERVICES
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.steps.site_dirs import AGE_RECIPIENT_PATH
 from gideon.host.sysio import Command, Host, PathLike
 
@@ -1051,7 +1053,7 @@ class RestoreContracts(RenderedRestoreCase):
         self.assertLess(verify_index, down_index)
         self.assertIn("age -d -i <identity file kept off-box>", out.getvalue())
         self.assertIn("not the set's", out.getvalue())
-        self.assertIn("Next: sudo python3 -m gideon host provision", out.getvalue())
+        self.assertIn("Next: sudo python3 -m gideon host provision", out.getvalue().splitlines())
         self.assertIn("stop: ok — stopped the host registry", out.getvalue())
         self.assertIn(
             "stores: ok — frontend and ingress down; the store tier running; qdrant: no snapshot in the set; opensearch: no snapshot in the set; level: no generation recorded; the host registry running",
@@ -1500,8 +1502,11 @@ class RestoreContracts(RenderedRestoreCase):
             f"; re-owned by the recorded ids ({restore.REOWN_NO_RECORD_DETAIL})",
             output,
         )
-        self.assertIn("Next: sudo python3 -m gideon host provision", output)
-        self.assertIn("then sudo python3 -m gideon apply", output)
+        self.assertEqual(output.splitlines()[-3:], [
+            "Next: sudo python3 -m gideon host provision",
+            "Next: sudo python3 -m gideon apply",
+            "Next: sudo python3 -m gideon backup run --full",
+        ])
 
     def test_missing_gideon_account_refuses_before_select(self) -> None:
         fake = make_host(fail_gideon_ids=True)
@@ -2550,13 +2555,15 @@ class IndexRestore(RenderedRestoreCase):
         self.assertIn("SELECT row_to_json(generation)", fake.generation_statements[0])
         self.assertIn("; level: no generation recorded; ", output)
         self.assertEqual(self._detail(fake)["level"], {})
-        self.assertTrue(output.rstrip().endswith(
-            "then sudo python3 -m gideon apply, then sudo python3 -m gideon backup run --full"
-        ))
+        self.assertEqual(output.splitlines()[-3:], [
+            "Next: sudo python3 -m gideon host provision",
+            "Next: sudo python3 -m gideon apply",
+            "Next: sudo python3 -m gideon backup run --full",
+        ])
 
-    def test_next_commands_resume_each_label_then_promote_in_both_next_shapes(self) -> None:
+    def test_next_commands_resume_each_label_then_promote_with_and_without_ids(self) -> None:
         rows = (generation("built"), generation("live", label="corpus-2099-02-03"))
-        self.addCleanup(report.set_installed_form, False)
+        self.addCleanup(report.set_installed_form, report.installed_form())
         report.set_installed_form(False)
         for has_ids in (False, True):
             with self.subTest(has_ids=has_ids):
@@ -2573,18 +2580,25 @@ class IndexRestore(RenderedRestoreCase):
                 code, output = self._run(fake)
                 self.assertEqual(code, 0, output)
                 commands = [
-                    "sudo python3 -m gideon apply",
-                    *(f"sudo python3 -m gideon index build {row.collection} --lockfile {row.corpus_lockfile}" for row in rows),
-                    f"sudo python3 -m gideon index promote {rows[1].gen_id}",
-                    "sudo python3 -m gideon backup run --full",
+                    "apply",
+                    *(f"index build {row.collection} --lockfile {row.corpus_lockfile}" for row in rows),
+                    f"index promote {rows[1].gen_id}",
+                    "backup run --full",
                 ]
-                prefix = "Next: " if has_ids else (
-                    "Next: sudo python3 -m gideon host provision (the first provision's mode flags), "
-                    "because this set records no gideon ids, then "
+                next_row = (
+                    "next: ok — frontend and ingress down; the store tier running; "
+                    "no host registry: not the build box"
                 )
+                if not has_ids:
+                    commands.insert(0, "host provision")
+                    next_row += (
+                        "; the set records no gideon ids, so sudo python3 -m gideon host provision, with the "
+                        "first provision's mode flags, re-owns the managed /data directories before the apply"
+                    )
+                self.assertEqual(self._row(output, "next"), next_row)
                 self.assertEqual(
                     [line for line in output.splitlines() if line.startswith("Next:")],
-                    [prefix + ", then ".join(commands)],
+                    [f"Next: sudo python3 -m gideon {path}" for path in commands],
                 )
 
 
@@ -2984,31 +2998,35 @@ class PointInTimeRestore(RenderedRestoreCase):
         self._assert_not_stopped(fake)
 
     def test_failed_info_or_history_read_under_at_refuses_at_select_with_the_logs_fix(self) -> None:
-        for operation in ("info", "repo-ls", "repo-get"):
-            with self.subTest(operation=operation):
-                fake = make_host(running=True)
-                original_run = fake.run
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for operation in ("info", "repo-ls", "repo-get"):
+                    with self.subTest(operation=operation):
+                        fake = make_host(running=True)
+                        original_run = fake.run
 
-                def fail_read(
-                    argv: Command, *, operation: str = operation,
-                    original_run=original_run, **kwargs: Any,
-                ) -> subprocess.CompletedProcess[str]:
-                    result = original_run(argv, **kwargs)
-                    if "pgbackrest" in argv and operation in argv:
-                        return completed(argv, stdout=result.stdout, returncode=7, stderr="fictitious repository read failure")
-                    return result
+                        def fail_read(
+                            argv: Command, *, operation: str = operation,
+                            original_run=original_run, **kwargs: Any,
+                        ) -> subprocess.CompletedProcess[str]:
+                            result = original_run(argv, **kwargs)
+                            if "pgbackrest" in argv and operation in argv:
+                                return completed(
+                                    argv, stdout=result.stdout, returncode=7,
+                                    stderr="fictitious repository read failure",
+                                )
+                            return result
 
-                with patch.object(fake, "run", side_effect=fail_read):
-                    code, output, errors = self.run_restore(fake, at=fake.manifest_value.finished.isoformat())
-                self.assertEqual(code, 1)
-                self.assertEqual(errors, "")
-                row = self._row(output, "select")
-                self.assertIn("select: refuse — pgBackRest", row)
-                self.assertIn("fictitious repository read failure", row)
-                self.assertTrue(row.endswith(f"Fix: {stack.logs_fix(RENDERED, 'postgres')}"), row)
-                self.assertEqual(output.splitlines(), [row])
-                self.assertTrue(fake.running)
-                self._assert_not_stopped(fake)
+                        with patch.object(fake, "run", side_effect=fail_read):
+                            code, output, errors = self.run_restore(fake, at=fake.manifest_value.finished.isoformat())
+                        self.assertEqual((code, errors), (1, ""))
+                        row = self._row(output, "select")
+                        self.assertIn("select: refuse — pgBackRest", row)
+                        self.assertIn("fictitious repository read failure", row)
+                        assert_logs_fix(self, row.partition(" Fix: ")[2], ("postgres",), PRODUCTION_STACK)
+                        self.assertEqual(output.splitlines(), [row])
+                        self.assertTrue(fake.running)
+                        self._assert_not_stopped(fake)
 
     def test_target_at_uses_latest_without_reading_history_and_keeps_the_select_row(self) -> None:
         fake = make_host(source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n")
@@ -3076,7 +3094,7 @@ class RestoreBySetLabel(RenderedRestoreCase):
         # before the target, at second granularity) would skip it for the older one.
         self.assertIn(f"--set={manifest().pgbackrest_label}", restore_call)
         self.assertIn("--target-timeline=2", restore_call)
-        self.assertIn("Next: sudo python3 -m gideon host provision", out)
+        self.assertIn("Next: sudo python3 -m gideon host provision", out.splitlines())
 
     def test_target_restore_recovers_the_set_on_its_own_timeline_to_its_boundary(self) -> None:
         """--from target with no --at: the newest snapshot's set, its backup, its timeline, its boundary."""

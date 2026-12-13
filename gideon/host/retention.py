@@ -37,8 +37,6 @@ from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
-_AUDIT_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "postgres")
-_FRONTEND_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "open-webui")
 # Exempt operational constant: the reboot catch-up wait, in attempts of 5 s.
 _READY_ATTEMPTS: Final[int] = 12
 # The admin chat listing's fixed page size.
@@ -128,13 +126,21 @@ def _password_fix() -> str:
     return report.apply_fix()
 
 
+def _audit_fix() -> str:
+    return stack.logs_fix(_RENDERED_DIR, "postgres")
+
+
+def _frontend_fix() -> str:
+    return stack.logs_fix(_RENDERED_DIR, "open-webui")
+
+
 def _refuse(problem: str, fix: str) -> int:
     print(report.refusal("retention sweep", problem, fix), file=sys.stderr)
     return 1
 
 
 def _invalid() -> owui.OwuiError:
-    return owui.OwuiError("Open WebUI returned an invalid retention response.", _FRONTEND_FIX)
+    return owui.OwuiError("Open WebUI returned an invalid retention response.", _frontend_fix())
 
 
 def _identifier(value: object) -> str:
@@ -156,7 +162,7 @@ def _expired(updated_at: object, boundary: int) -> bool:
 def _body(response: owui.Response) -> object:
     if response.status != 200:
         raise owui.OwuiError(
-            f"Open WebUI retention request returned HTTP {response.status}.", _FRONTEND_FIX
+            f"Open WebUI retention request returned HTTP {response.status}.", _frontend_fix()
         )
     return response.body
 
@@ -241,7 +247,7 @@ class _Sweep:
     def fail(
         self, stage: Literal["chats", "files", "feedback", "audit"], problem: str
     ) -> None:
-        failure = Problem(problem, _AUDIT_FIX if stage == "audit" else _FRONTEND_FIX)
+        failure = Problem(problem, _audit_fix() if stage == "audit" else _frontend_fix())
         if stage == "chats":
             self.summary = replace(
                 self.summary, chats_failed=self.summary.chats_failed + 1,
@@ -431,7 +437,7 @@ class _Sweep:
             try:
                 problem = owuiturn.delete_chat(self.client, chat_id)
             except (owui.OwuiError, OSError):
-                problem = Problem("Open WebUI chat deletion failed.", _FRONTEND_FIX)
+                problem = Problem("Open WebUI chat deletion failed.", _frontend_fix())
             if problem is not None:
                 protected.update(files)
                 self.fail("chats", "Open WebUI did not confirm chat deletion.")
@@ -648,7 +654,7 @@ def _capture(
     )
     if audit.write_rows(io, rendered_dir, (row,)) is None:
         return capture, SweepReport(audit_written=1)
-    return capture, SweepReport(audit_problem=Problem("Retention capture audit write failed.", _AUDIT_FIX))
+    return capture, SweepReport(audit_problem=Problem("Retention capture audit write failed.", _audit_fix()))
 
 
 def _print_report(summary: SweepReport) -> int:
@@ -718,12 +724,12 @@ def run_retention_sweep(
     try:
         ready = owui.wait_ready(make_client(), attempts=_READY_ATTEMPTS, sleep=sleep)
     except (owui.OwuiError, OSError):
-        return _refuse("Open WebUI readiness request failed.", _FRONTEND_FIX)
+        return _refuse("Open WebUI readiness request failed.", _frontend_fix())
     if not ready.ok:
-        return _refuse("Open WebUI is not ready.", _FRONTEND_FIX)
+        return _refuse("Open WebUI is not ready.", _frontend_fix())
     audit_problem = audit.probe(io, rendered_dir)
     if audit_problem is not None:
-        return _refuse(f"audit writer is unavailable: {audit_problem}", _AUDIT_FIX)
+        return _refuse(f"audit writer is unavailable: {audit_problem}", _audit_fix())
 
     claim = backuplock.claim(
         io, command=report.command_name("retention sweep"), now=datetime.fromtimestamp(started, UTC),
@@ -745,7 +751,7 @@ def run_retention_sweep(
             token = owuiturn.signin(make_client, BREAK_GLASS.email, password.value)
             client = make_client(token=token)
         except (owui.OwuiError, OSError):
-            report.print_stage(StageResult("signin", False, "Open WebUI sign-in failed.", _FRONTEND_FIX))
+            report.print_stage(StageResult("signin", False, "Open WebUI sign-in failed.", _frontend_fix()))
             if summary.audit_problem is not None:
                 _print_counted_stage("audit", summary.audit_problem, f"written={summary.audit_written}")
             return 1

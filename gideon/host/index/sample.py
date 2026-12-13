@@ -33,11 +33,16 @@ class GoldDocument:
 
 @dataclass(frozen=True, slots=True)
 class SampleInputs:
-    """The gold documents, fill rate, and reported eval set version."""
+    """Gold documents, fill rate, eval set version, and cited case inputs.
+
+    The host resolves ``cited_clusters`` to ``cited_source_ids`` separately from gold.
+    """
 
     gold: tuple[GoldDocument, ...]
     fill_per_million: int
     set_version: str
+    cited_clusters: tuple[int, ...] = ()
+    cited_source_ids: tuple[str, ...] = ()
 
 
 def in_fill(label: str, doc_id: str, per_million: int) -> bool:
@@ -68,12 +73,21 @@ def sample_inputs_hash(base_hash: str, label: str, per_million: int) -> str:
 
 
 def arguments(inputs: SampleInputs) -> dict[str, object]:
-    """Serialize a sample's bounded queue arguments without its reporting version."""
+    """Serialize the fill rate and the queue's list of gold and cited documents."""
+
+    documents = list(inputs.gold)
+    if inputs.cited_source_ids:
+        gold_ids = {document.source_id for document in inputs.gold}
+        documents.extend(
+            GoldDocument(identifier, None)
+            for identifier in set(inputs.cited_source_ids) - gold_ids
+        )
+        documents.sort(key=lambda document: document.source_id)
 
     return {
         "gold": [
             {"source_id": document.source_id, "sha256": document.sha256}
-            for document in inputs.gold
+            for document in documents
         ],
         "fill_per_million": inputs.fill_per_million,
     }

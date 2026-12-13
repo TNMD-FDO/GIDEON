@@ -7,6 +7,7 @@ import unittest
 from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import UTC, datetime, timedelta
 
+from forms_harness import assert_logs_fix, command_form
 from test_index_lexical_host import JOB_ID, QueueHost, sample_inputs
 from test_index_record import NAME, RENDERED, inputs_for, row_for
 
@@ -20,13 +21,14 @@ from gideon.host.index.dense import (
     read_dense,
 )
 from gideon.host.index.lexical import BuildRead
-from gideon.host.index.sample import GoldDocument
+from gideon.host.index.sample import GoldDocument, sample_name
 from gideon.host.render.engine import EMBED_SERVICE_NAME
 from gideon.host.render.qdrant import (
     QDRANT_REST_PORT,
     QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
 )
+from gideon.host.render.stackroots import CI_ROOT, PRODUCTION_STACK
 from gideon.host.render.worker import (
     DENSE_FAILURE_REASONS,
     DENSE_LOCK_PREFIX,
@@ -47,10 +49,10 @@ def dense_inputs() -> DenseInputs:
     )
 
 
-def failed_host(reason: str) -> QueueHost:
+def failed_host(reason: str, *, name: str = NAME) -> QueueHost:
     host = QueueHost()
     host.status = "failed"
-    host.generation_output = json.dumps(asdict(replace(row_for(), state="failed", failure_reason=reason)))
+    host.generation_output = json.dumps(asdict(replace(row_for(), gen_id=name, state="failed", failure_reason=reason)))
     return host
 
 
@@ -270,6 +272,26 @@ class Read(unittest.TestCase):
                     self.assertIn("no longer matches its inputs", result.failure.problem)
                 elif reason == "config-mismatch":
                     self.assertIn("Remove the derived collection", fix)
+
+    def test_sample_embed_failure_names_the_production_server_in_both_forms(self) -> None:
+        command_path = "index build caselaw --sample"
+        name = sample_name(NAME)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = failed_host("embed", name=name)
+                result = read_dense(host, CI_ROOT, JOB_ID, name, command_path=command_path)
+                assert isinstance(result, BuildRead) and result.failure is not None
+                self.assertEqual(result.failure.problem, "dense embedding server failed")
+                self.assertEqual(result.reason, "embed")
+                self.assertEqual([argv for argv, _ in host.calls], [worker.psql_argv(CI_ROOT)] * 2)
+                fix = result.failure.fix
+                self.assertTrue(fix.startswith("Run "), fix)
+                read, separator, tail = fix.removeprefix("Run ").partition(", ")
+                assert_logs_fix(self, read, (EMBED_SERVICE_NAME,), PRODUCTION_STACK)
+                self.assertEqual(
+                    separator + tail,
+                    f", then {report.command('engine verify')}, then run {report.command(command_path)} again.",
+                )
 
     def test_collection_removal_reads_the_key_only_inside_the_store_container(self) -> None:
         host = failed_host("config-mismatch")

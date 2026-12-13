@@ -23,6 +23,7 @@ from test_corpus_coverage import FIXTURES, coverage_fixtures, record_row
 from test_corpus_install import (
     NO_LEGAL_ROW,
     NOW,
+    PROMOTION_SENTENCE,
     RENDERED,
     SITE_PATH,
     FakeHost,
@@ -148,7 +149,8 @@ class InstallBuild(unittest.TestCase):
         self.assertIn(detail, out)
         self.assertIn(report.command("corpus install"), out)
         self.assertNotIn("retain:", out)
-        self.assertNotIn("Next:", out)
+        self.assertNotIn(PROMOTION_SENTENCE, out.splitlines())
+        self.assertNotIn(report.NEXT_LABEL, out)
         return out
 
     def _assert_finished_install(
@@ -531,7 +533,9 @@ class InstallBuild(unittest.TestCase):
         self.assertEqual(self.host.generations[row.gen_id].corpus_lockfile, first)
         self.assertEqual(set(self.host.generations), {row.gen_id})
         self.assertEqual(self.host.deferred, [])
-        self.assertIn(f"Next: run {report.command(f'index promote {row.gen_id}')} to serve it.", out)
+        self.assertEqual(out.splitlines()[-3:], [
+            NO_LEGAL_ROW, PROMOTION_SENTENCE, report.next_step(f"index promote {row.gen_id}"),
+        ])
 
     def test_installed_move_supersedes_earlier_labels_and_keeps_the_previous_timestamp(self) -> None:
         previous, abandoned = self.fixture.labels
@@ -742,19 +746,31 @@ class InstallBuild(unittest.TestCase):
         self.assertFalse(directory.exists())
         self.assertEqual(self.host.record_rows[label]["installed_at"], NOW.isoformat())
 
-    def test_next_line_names_built_generations_and_omits_live_ones(self) -> None:
+    def test_promotion_steps_follow_coverage_only_for_built_generations(self) -> None:
         for state in ("built", "live"):
             with self.subTest(state=state):
                 fixture = self._new_fixture()
                 row = self._seed_generation(fixture, state)
                 code, out, err = fixture.run_install()
                 self.assertEqual((code, err), (0, ""), out)
-                next_lines = [line for line in out.splitlines() if line.startswith("Next:")]
-                expected = [f"Next: run {report.command(f'index promote {row.gen_id}')} to serve it."]
-                self.assertEqual(next_lines, expected if state == "built" else [])
-                if next_lines:
-                    self.assertLess(out.index("retain: ok"), out.index(NO_LEGAL_ROW))
-                    self.assertLess(out.index(NO_LEGAL_ROW), out.index("Next:"))
+                expected = [NO_LEGAL_ROW]
+                if state == "built":
+                    expected.extend([PROMOTION_SENTENCE, report.next_step(f"index promote {row.gen_id}")])
+                lines = out.splitlines()
+                self.assertLess(out.index("retain: ok"), out.index(NO_LEGAL_ROW))
+                self.assertEqual(lines[lines.index(NO_LEGAL_ROW):], expected)
+
+    def test_promotion_steps_follow_generation_row_order_with_one_explanation(self) -> None:
+        older, newer = (self._seed_generation(self.fixture, "built", label=label) for label in self.fixture.labels)
+        with patch.object(install, "_collections", return_value=(newer.gen_id, older.gen_id)):
+            code, out, err = self.fixture.run_install()
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(out.splitlines()[-4:], [
+            NO_LEGAL_ROW, PROMOTION_SENTENCE,
+            report.next_step(f"index promote {newer.gen_id}"),
+            report.next_step(f"index promote {older.gen_id}"),
+        ])
 
     def _coverage_frontend(self) -> tuple[test_owui.Frontend, Callable[..., owui.Client], dict[str, object]]:
         frontend = test_owui.Frontend()
@@ -824,11 +840,12 @@ class InstallBuild(unittest.TestCase):
                     code, out, err = self.fixture.run_install(client_factory=factory)
 
                 self.assertEqual((code, err), (0, ""), out)
-                self.assertEqual(out.splitlines()[-3:], [
+                self.assertEqual(out.splitlines()[-4:], [
                     f"retain: ok — 2 kept ({older}, {newer}), 0 removed, 0 unpinned",
                     f"coverage: ok — Legal coverage is from {newer}: {source.court_count} courts, "
                     f"snapshot date {source.snapshot_date}; removed models: {stray}",
-                    f"Next: run {report.command(f'index promote {row.gen_id}')} to serve it.",
+                    PROMOTION_SENTENCE,
+                    report.next_step(f"index promote {row.gen_id}"),
                 ])
                 models = manifest["models"]
                 assert isinstance(models, list)
@@ -842,7 +859,7 @@ class InstallBuild(unittest.TestCase):
 
     def test_expired_coverage_wait_names_the_holder_and_keeps_promotion_directions(self) -> None:
         self.fixture._hold_record("installed")
-        self._seed_generation(self.fixture, "built")
+        generation = self._seed_generation(self.fixture, "built")
         _, factory, _ = self._coverage_frontend()
         holder = self._hold_model_records()
         sleeps: list[float] = []
@@ -859,7 +876,9 @@ class InstallBuild(unittest.TestCase):
         self.assertEqual(self.host.model_records_holder, holder.to_json())
         self.assertEqual(self.host.model_records_releases, 0)
         self.assertLess(out.index("retain: ok"), out.index(row))
-        self.assertLess(out.index(row), out.index("Next:"))
+        self.assertEqual(out.splitlines()[-3:], [
+            row, PROMOTION_SENTENCE, report.next_step(f"index promote {generation.gen_id}"),
+        ])
         read.assert_not_called()
         self._assert_released(self.host)
 
@@ -996,14 +1015,16 @@ class InstallBuild(unittest.TestCase):
                 self.assertFalse(cleanup.exists())
                 self.assertEqual(self.host.record_rows[label]["state"], "installed")
                 self.assertLess(out.index("retain: ok"), out.index("coverage: refuse"))
-                self.assertTrue(out.endswith(f"Next: run {report.command(f'index promote {row.gen_id}')} to serve it.\n"))
+                self.assertEqual(out.splitlines()[-2:], [
+                    PROMOTION_SENTENCE, report.next_step(f"index promote {row.gen_id}"),
+                ])
                 self.assertIsNone(self.host.model_records_holder)
                 self.assertIsNone(self.host.lock_holder)
         self.assertEqual(self.host.model_records_releases, 3)
 
     def test_interrupt_during_coverage_prints_recovery_and_releases_both_locks(self) -> None:
         label = self.fixture.labels[0]
-        self._seed_generation(self.fixture, "built")
+        generation = self._seed_generation(self.fixture, "built")
         _, factory, _ = self._coverage_frontend()
 
         def interrupt(*_args: Any, **_kwargs: Any) -> None:
@@ -1021,7 +1042,9 @@ class InstallBuild(unittest.TestCase):
         self.assertIn(f"coverage: refuse — interrupted; {label} is installed", out)
         self.assertIn(report.command("apply"), out)
         self.assertIn(report.command(f"corpus install {label}"), out)
-        self.assertLess(out.index("coverage: refuse"), out.index("Next:"))
+        lines = out.splitlines()
+        self.assertTrue(lines[-3].startswith("coverage: refuse — "), out)
+        self.assertEqual(lines[-2:], [PROMOTION_SENTENCE, report.next_step(f"index promote {generation.gen_id}")])
         self.assertIsNone(self.host.model_records_holder)
         self.assertEqual(self.host.model_records_releases, 1)
         self._assert_released(self.host)
@@ -1215,5 +1238,6 @@ class InstallBuild(unittest.TestCase):
         self.assertFalse(any(name.split(".")[-1] == "promote" for name in modules))
         code, out, err = self.fixture.run_install()
         self.assertEqual((code, err), (0, ""), out)
-        self.assertIn("Next: run", out)
+        name, = self.host.generations
+        self.assertEqual(out.splitlines()[-3:], [NO_LEGAL_ROW, PROMOTION_SENTENCE, report.next_step(f"index promote {name}")])
         self.assertFalse(any("index promote" in " ".join(argv) for argv in self.host.calls))

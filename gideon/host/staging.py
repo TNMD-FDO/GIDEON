@@ -65,10 +65,11 @@ def _retry_fix(instruction: str, command_path: str) -> str:
     return f"{instruction} Then run {report.command(command_path)} again."
 
 
-def _logs_fix(rendered_dir: PathLike, command_path: str) -> str:
-    return _retry_fix(
-        f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}.", command_path,
-    )
+def _logs_fix(rendered_dir: PathLike, command_path: str, *, inspect: str | None = None) -> str:
+    instruction = f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}"
+    if inspect is not None:
+        instruction += f" and inspect {inspect}"
+    return _retry_fix(f"{instruction}.", command_path)
 
 
 def _is_int(value: object) -> TypeGuard[int]:
@@ -224,7 +225,7 @@ def defer_stage(
 
 
 def _read_json(
-    host: Host, path: Path, kind: str, command_path: str,
+    host: Host, path: Path, kind: str, command_path: str, *, rendered_dir: PathLike,
 ) -> dict[str, object] | None | Problem:
     try:
         if not host.exists(path):
@@ -233,12 +234,12 @@ def _read_json(
     except (OSError, UnicodeError, ValueError):
         return Problem(
             f"stage {kind} file could not be read",
-            _retry_fix("Inspect the worker logs and the stage file.", command_path),
+            _logs_fix(rendered_dir, command_path, inspect="the stage file"),
         )
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         return Problem(
             f"stage {kind} file is invalid",
-            _retry_fix("Inspect the worker logs and the stage file.", command_path),
+            _logs_fix(rendered_dir, command_path, inspect="the stage file"),
         )
     return value
 
@@ -279,7 +280,7 @@ def _record_from_json(value: dict[str, object], label: str, source: str) -> Stag
 
 def read_record(
     host: Host, label: str, source: str, *, work_root: PathLike = WORK_ROOT,
-    command_path: str = COMMAND_PATH,
+    command_path: str = COMMAND_PATH, rendered_dir: PathLike = "/etc/gideon/rendered",
 ) -> StageRecord | None | Problem:
     """Read a whole stage record through the host seam, if one is present."""
 
@@ -287,14 +288,14 @@ def read_record(
         if problem is not None:
             return problem
     path = work_directory(label, source, work_root=work_root) / STAGE_RECORD_NAME
-    value = _read_json(host, path, "record", command_path)
+    value = _read_json(host, path, "record", command_path, rendered_dir=rendered_dir)
     if isinstance(value, Problem) or value is None:
         return value
     record = _record_from_json(value, label, source)
     if record is None:
         return Problem(
             "stage record file is invalid",
-            _retry_fix("Inspect the worker logs and the stage record.", command_path),
+            _logs_fix(rendered_dir, command_path, inspect="the stage record"),
         )
     return record
 
@@ -378,6 +379,7 @@ def read_stage(
     if row.status == "succeeded":
         record = read_record(
             host, label, source, work_root=work_root, command_path=command_path,
+            rendered_dir=rendered_dir,
         )
         if isinstance(record, Problem):
             return Problem(record.problem, _logs_fix(rendered_dir, command_path))
@@ -391,7 +393,7 @@ def read_stage(
         path = work_directory(label, source, work_root=work_root).with_name(
             f"{source}.{STAGE_FAILURE_NAME}"
         )
-        value = _read_json(host, path, "failure", command_path)
+        value = _read_json(host, path, "failure", command_path, rendered_dir=rendered_dir)
         if isinstance(value, Problem):
             return Problem(value.problem, _logs_fix(rendered_dir, command_path))
         if value is not None and value.get("job") == job_id:

@@ -14,10 +14,12 @@ from typing import Any
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
+from forms_harness import assert_logs_fix, command_form
 from test_grafana import canned_grafana_connection
 
 from gideon.host import alerts, audit, grafana, report, secrets, stack
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.site import load_site
 from gideon.host.sysio import Command, PathLike
 
@@ -278,20 +280,19 @@ class CommandTests(unittest.TestCase):
                         self.assertIsNone(backend.rows[0].detail["smtp_code"])
 
     def test_receiver_lookup_and_transport_failures_show_the_logs_fix(self) -> None:
-        self.addCleanup(report.set_form_from_environment, os.environ.copy())
         for installed in (False, True):
-            report.set_installed_form(installed)
-            for reply in (
-                (500, {"message": "Fictitious receiver lookup failure."}),
-                ConnectionRefusedError("Fictitious refused connection."),
-            ):
-                with self.subTest(installed=installed, reply=reply):
-                    code, out, backend = self.run_with_grafana_replies(reply)
-                    self.assertEqual(code, 1, out)
-                    send = next(line for line in out.splitlines() if line.startswith("send: refuse"))
-                    self.assertEqual(send.split(" Fix: ", 1)[1], stack.logs_fix(RENDERED, "grafana"))
-                    self.assertIn("audit: ok", out)
-                    self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+            with self.subTest(installed=installed), command_form(installed):
+                for reply in (
+                    (500, {"message": "Fictitious receiver lookup failure."}),
+                    ConnectionRefusedError("Fictitious refused connection."),
+                ):
+                    with self.subTest(reply=reply):
+                        code, out, backend = self.run_with_grafana_replies(reply)
+                        self.assertEqual(code, 1, out)
+                        send = next(line for line in out.splitlines() if line.startswith("send: refuse"))
+                        assert_logs_fix(self, send.partition(" Fix: ")[2], ("grafana",), PRODUCTION_STACK)
+                        self.assertIn("audit: ok", out)
+                        self.assertEqual(backend.rows[0].detail["outcome"], "failed")
 
     def test_receiver_delivery_failure_keeps_the_smtp_fix_and_reply_code(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())

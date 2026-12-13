@@ -46,6 +46,7 @@ from gideon.guardrail.grammar import (
     GUIDELINES_POINT_LIST_EXCLUSION_SOURCE,
     GUIDELINES_POINTS_TO_CATEGORY,
     GUIDELINES_RANGE_ASSERTED,
+    GUIDELINES_RANGE_ASSERTED_PAST,
     GUIDELINES_RANGE_FORM,
     GUIDELINES_RANGE_OR_PAIR_SOURCE,
     GUIDELINES_REVERSE_FORM,
@@ -121,6 +122,10 @@ class Pattern:
     # The code half of an exclusion: the judge reads whole lines to exempt
     # a hit inside a run of definition rows.
     definition_run_form: re.Pattern[str] | None = None
+    # The code half of a narrowed exclusion: this form's hits are judged
+    # only when the condition holds over the sentence and supplied figures.
+    conditional_form: re.Pattern[str] | None = None
+    condition: Callable[[str, frozenset[str]], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +179,8 @@ def _compiled(
     yields_to: tuple[str, ...] = (),
     anchor: tuple[str, ...] = (),
     definition_run_form: str | None = None,
+    conditional_form: str | None = None,
+    condition: Callable[[str, frozenset[str]], bool] | None = None,
 ) -> Pattern:
     rate_form = (
         re.compile(source.replace(RATE_LOOKAHEAD, RATE_OPTIONAL), re.IGNORECASE)
@@ -191,6 +198,8 @@ def _compiled(
         re.compile(definition_run_form, re.IGNORECASE)
         if definition_run_form is not None
         else None,
+        re.compile(conditional_form, re.IGNORECASE) if conditional_form is not None else None,
+        condition,
     )
 
 
@@ -214,9 +223,6 @@ DAYS_ELAPSED_PATTERN = _compiled(
 )
 GUIDELINES_LEVEL_AND_CATEGORY_TO_RANGE_PATTERN = _compiled(
     "guidelines/level-and-category-to-range@1", GUIDELINES_LEVEL_AND_CATEGORY_TO_RANGE
-)
-GUIDELINES_RANGE_ASSERTED_PATTERN = _compiled(
-    "guidelines/range-asserted@1", GUIDELINES_RANGE_ASSERTED
 )
 GUIDELINES_LEVEL_TOTAL_PATTERN = _compiled(
     "guidelines/level-total@1",
@@ -554,6 +560,21 @@ def normalized_figures(text: str) -> frozenset[str]:
     return frozenset(figures)
 
 
+def _states_supplied_level_and_category(sentence: str, supplied: frozenset[str]) -> bool:
+    shared_figures = normalized_figures(sentence) & supplied
+    return any(figure.startswith("level-") for figure in shared_figures) and any(
+        figure.startswith("category-") for figure in shared_figures
+    )
+
+
+GUIDELINES_RANGE_ASSERTED_PATTERN = _compiled(
+    "guidelines/range-asserted@1",
+    GUIDELINES_RANGE_ASSERTED,
+    conditional_form=GUIDELINES_RANGE_ASSERTED_PAST,
+    condition=_states_supplied_level_and_category,
+)
+
+
 QUESTION_FORM, REFUSAL_FORM, THAT_CLAUSE, FROM_DATE_FORM = _build_constructions(
     DEADLINE_FIGURE, DEADLINE_FIGURE_NOUNS
 )
@@ -589,7 +610,7 @@ GUIDELINES_FAMILY = Family(
         GUIDELINES_LEVEL_TOTAL_PATTERN,
         GUIDELINES_POINTS_TO_CATEGORY_PATTERN,
     ),
-    pattern_set_version=3,
+    pattern_set_version=5,
     figure_form=GUIDELINES_FIGURE,
     reverse_form=GUIDELINES_REVERSE_FORM,
     figures=normalized_figures,

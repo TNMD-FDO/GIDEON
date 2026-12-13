@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from forms_harness import assert_logs_fix, command_form
 from test_backuplock import LockFake
 
 from gideon.host import (
@@ -32,6 +33,7 @@ from gideon.host import (
 from gideon.host.owui import Client, OwuiError, Response
 from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
 from gideon.host.render.owui import BREAK_GLASS, GENERAL_MODEL_ID, LEGAL_PIPE_ID
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.stack import exec_argv
 from gideon.host.sysio import Command, PathLike
@@ -1463,55 +1465,57 @@ class Refusals(SweepCase):
 
     def test_pre_run_refusals_and_fixes_in_both_command_forms(self) -> None:
         for installed in (False, True):
-            for failure in ("root", "site", "missing-password", "unreadable-password", "ready", "audit"):
-                with self.subTest(installed=installed, failure=failure):
-                    self.reset_case()
-                    report.set_installed_form(installed)
-                    root_command = "gideon" if installed else "python3 -m gideon"
-                    apply_command = "gideon" if installed else "sudo python3 -m gideon"
-                    if failure == "root":
-                        self.host.euid = 1000
-                        expected = f"root is required. Fix: Run {root_command} retention sweep as root, for example with sudo."
-                    elif failure == "site":
-                        self.host.files[SITE] = "hostname: [unterminated"
-                        expected = "Correct the site file, then retry."
-                    elif failure == "missing-password":
-                        del self.host.files[PASSWORD_PATH]
-                        expected = f"the break-glass password is missing. Fix: Run {apply_command} apply, then retry."
-                    elif failure == "unreadable-password":
-                        self.host.unreadable.add(PASSWORD_PATH)
-                        expected = "Correct the secret file, then retry."
-                    elif failure == "ready":
-                        self.front.ready = False
-                        expected = "Open WebUI is not ready."
-                    else:
-                        self.host.probe_rc = 2
-                        expected = "audit writer is unavailable"
-                    code, out, err = self.sweep()
-                    self.assertEqual((code, out), (1, ""), err)
-                    self.assertTrue(err.startswith("gideon retention sweep: "), err)
-                    self.assertIn(expected, err)
-                    self.assertIn("Fix:", err)
-                    if failure in ("root", "missing-password"):
-                        self.assertEqual(err, f"gideon retention sweep: {expected}\n")
-                    if failure in ("site", "unreadable-password"):
-                        self.assertIn("site" if failure == "site" else PASSWORD_PATH, err)
-                    if failure in ("ready", "audit"):
-                        self.assertIn("logs open-webui" if failure == "ready" else "logs postgres", err)
-                    if installed:
-                        self.assertNotIn("python3 -m gideon", err)
-                    self.assertEqual(self.front.signins, 0)
-                    self.assertFalse(any(method == "DELETE" for method, _ in self.front.requests))
-                    if failure not in ("ready", "audit"):
-                        self.assertEqual(self.front.requests, [])
-                        self.assertEqual(self.host.calls, [])
-                    elif failure == "ready":
-                        self.assertTrue(self.sleeps)
-                        self.assertTrue(all(request == ("GET", "/ready") for request in self.front.requests))
-                        self.assertEqual(self.host.calls, [])
-                    else:
-                        self.assertEqual(self.host.audit_sql, ["SELECT 1;\n"])
-                        self.assertEqual(self.host.calls, [AUDIT_PSQL])
+            with self.subTest(installed=installed), command_form(installed):
+                for failure in ("root", "site", "missing-password", "unreadable-password", "ready", "audit"):
+                    with self.subTest(failure=failure):
+                        self.reset_case()
+                        root_command = "gideon" if installed else "python3 -m gideon"
+                        apply_command = "gideon" if installed else "sudo python3 -m gideon"
+                        if failure == "root":
+                            self.host.euid = 1000
+                            expected = f"root is required. Fix: Run {root_command} retention sweep as root, for example with sudo."
+                        elif failure == "site":
+                            self.host.files[SITE] = "hostname: [unterminated"
+                            expected = "Correct the site file, then retry."
+                        elif failure == "missing-password":
+                            del self.host.files[PASSWORD_PATH]
+                            expected = f"the break-glass password is missing. Fix: Run {apply_command} apply, then retry."
+                        elif failure == "unreadable-password":
+                            self.host.unreadable.add(PASSWORD_PATH)
+                            expected = "Correct the secret file, then retry."
+                        elif failure == "ready":
+                            self.front.ready = False
+                            expected = "Open WebUI is not ready."
+                        else:
+                            self.host.probe_rc = 2
+                            expected = "audit writer is unavailable"
+                        code, out, err = self.sweep()
+                        self.assertEqual((code, out), (1, ""), err)
+                        self.assertTrue(err.startswith("gideon retention sweep: "), err)
+                        self.assertIn(expected, err)
+                        self.assertIn("Fix:", err)
+                        if failure in ("root", "missing-password"):
+                            self.assertEqual(err, f"gideon retention sweep: {expected}\n")
+                        if failure in ("site", "unreadable-password"):
+                            self.assertIn("site" if failure == "site" else PASSWORD_PATH, err)
+                        if failure in ("ready", "audit"):
+                            source = "open-webui" if failure == "ready" else "postgres"
+                            row, = err.splitlines()
+                            assert_logs_fix(self, row.partition(" Fix: ")[2], (source,), PRODUCTION_STACK)
+                        if installed:
+                            self.assertNotIn("python3 -m gideon", err)
+                        self.assertEqual(self.front.signins, 0)
+                        self.assertFalse(any(method == "DELETE" for method, _ in self.front.requests))
+                        if failure not in ("ready", "audit"):
+                            self.assertEqual(self.front.requests, [])
+                            self.assertEqual(self.host.calls, [])
+                        elif failure == "ready":
+                            self.assertTrue(self.sleeps)
+                            self.assertTrue(all(request == ("GET", "/ready") for request in self.front.requests))
+                            self.assertEqual(self.host.calls, [])
+                        else:
+                            self.assertEqual(self.host.audit_sql, ["SELECT 1;\n"])
+                            self.assertEqual(self.host.calls, [AUDIT_PSQL])
 
     def test_signin_failure_is_a_row_without_any_authenticated_read(self) -> None:
         for response in (Response(401, {"detail": PASSWORD + TOKEN}), OwuiError(PASSWORD + TOKEN)):

@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.4.42](docs/release-notes/v0.4.42.md) — 2026-12-12 — the nightly measures the guardrails at the Legal door, and the Legal guardrails catch more Guidelines ranges
 - [v0.4.41](docs/release-notes/v0.4.41.md) — 2026-12-12 — a Legal answer runs without the model's reasoning, and a case named by its citation leads the answer's sources
 - [v0.4.40](docs/release-notes/v0.4.40.md) — 2026-12-12 — the site file refuses full prompt logging, and the rating review counts refusals by family and answers by shape
 - [v0.4.39](docs/release-notes/v0.4.39.md) — 2026-12-11 — the engine puts a chat question ahead of the tests' requests, and installing or upgrading checks the Legal answer path

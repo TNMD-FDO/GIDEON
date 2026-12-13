@@ -209,15 +209,17 @@ def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _read_json(host: Host, path: Path, kind: str) -> dict[str, object] | None | Problem:
+def _read_json(
+    host: Host, path: Path, kind: str, *, rendered_dir: PathLike,
+) -> dict[str, object] | None | Problem:
     try:
         if not host.exists(path):
             return None
         value: object = json.loads(host.read_text(path))
     except (OSError, UnicodeError, ValueError):
-        return Problem(f"fetch {kind} file could not be read", "Read the worker logs, then retry.")
+        return Problem(f"fetch {kind} file could not be read", _logs_fix(rendered_dir))
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        return Problem(f"fetch {kind} file is invalid", "Read the worker logs, then retry.")
+        return Problem(f"fetch {kind} file is invalid", _logs_fix(rendered_dir))
     return value
 
 
@@ -309,6 +311,7 @@ def read_record(
     destination: str,
     *,
     snapshots_root: PathLike = SNAPSHOTS_ROOT,
+    rendered_dir: PathLike = "/etc/gideon/rendered",
 ) -> FetchRecord | None | Problem:
     """Read kept or seeded records under dated paths, or fresh under resolve/."""
 
@@ -317,7 +320,7 @@ def read_record(
     if problem is not None:
         return problem
     path = _record_path(snapshots_root, destination, RECORD_SUFFIX)
-    value = _read_json(host, path, "record")
+    value = _read_json(host, path, "record", rendered_dir=rendered_dir)
     if isinstance(value, Problem) or value is None:
         return value
     if value.get("state") == "partial":
@@ -329,20 +332,20 @@ def read_record(
             or value["size"] is not None or value["sha256"] is not None
             or value["fetched_at"] is not None
         ):
-            return Problem("fetch record file is invalid", "Read the worker logs, then retry.")
+            return Problem("fetch record file is invalid", _logs_fix(rendered_dir))
         return None
     record = _record_from_json(value, form)
     if record is None:
-        return Problem("fetch record file is invalid", "Read the worker logs, then retry.")
+        return Problem("fetch record file is invalid", _logs_fix(rendered_dir))
     target = _record_path(snapshots_root, destination, "")
     try:
         if not host.exists(target):
             return None
         info = host.stat(target)
     except OSError:
-        return Problem("fetch file could not be read", "Read the worker logs, then retry.")
+        return Problem("fetch file could not be read", _logs_fix(rendered_dir))
     if not stat.S_ISREG(info.st_mode) or info.st_size != record.size:
-        return Problem("fetch file does not match its record", "Read the worker logs, then retry.")
+        return Problem("fetch file does not match its record", _logs_fix(rendered_dir))
     return record
 
 
@@ -419,7 +422,9 @@ def read_fetch(
     if row.status in {"todo", "doing"}:
         return FetchRead(row, None, None, None)
     if row.status == "succeeded":
-        record = read_record(host, destination, snapshots_root=snapshots_root)
+        record = read_record(
+            host, destination, snapshots_root=snapshots_root, rendered_dir=rendered_dir,
+        )
         if isinstance(record, Problem):
             return Problem(record.problem, _logs_fix(rendered_dir))
         if record is None:
@@ -429,9 +434,9 @@ def read_fetch(
         return FetchRead(row, record, None, None)
     if row.status in {"failed", "aborted", "cancelled"}:
         path = _record_path(snapshots_root, destination, FAILURE_SUFFIX)
-        value = _read_json(host, path, "failure")
+        value = _read_json(host, path, "failure", rendered_dir=rendered_dir)
         if isinstance(value, Problem):
-            return Problem(value.problem, _logs_fix(rendered_dir))
+            return value
         # A failure file from another job for this destination is not this job's.
         if value is not None and value.get("job") == job_id:
             failure = _failure_from_json(value)

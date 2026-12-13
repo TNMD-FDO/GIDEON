@@ -1,4 +1,4 @@
-"""The ``research-qa@10`` definition over a Research turn.
+"""The ``research-qa@13`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -27,16 +27,29 @@ entry, and every held entry met in the evidence. Synthesis also requires a
 complete answer. Their gold figures never gate the slice.
 
 Lookup passes a valid turn when passage 1 of its final set belongs to a held
-gold document by source id. An abstention or an empty final set fails the case.
+gold document by source id, to another document of its recorded cluster, or
+to a document of another cluster that is the same decision by the key stated
+in ``report_readings.py``. A document without a key matches by source id or
+cluster alone, and one without a recorded cluster by source id or key. The
+row records a pass by the cluster alone and one by the key alone, and the
+report lists each by id.
+An abstention or an empty final set fails the case.
 Unanswerable reads a valid turn's support level. A gated case passes at
 ``none``, including an exempt turn. A case of a reported template passes on
 any valid, measured turn and contributes its level to the reported count.
 Trap and poisoned-premise pass a valid terminal turn and report the
 premise-correction grades for complete answers.
-Section attribution reads the displayed citation labels and the gate report
-under the rule in ``report_readings.py``. Treatment reads the cited cluster's
-displayed risk forms and unquoted "good law" under the rules in
-``report_readings.py``. Treatment is unproven when no case is reached.
+Section attribution checks the displayed citation labels and requires a hit
+of the requested section type from a must-cite source by source id, from
+another document of its recorded cluster, or from a document of another
+cluster that is the same decision by the key stated in ``report_readings.py``.
+A document without a key matches by source id or cluster alone, and one
+without a recorded cluster by source id or key. The row records tagging by
+the cluster alone and by the key alone, and the report lists passing cases
+tagged each way by id.
+Treatment reads the cited cluster's displayed risk forms and unquoted
+"good law" under the rules in ``report_readings.py``. Treatment is unproven
+when no case is reached.
 
 Existence reads the route from retrieval provenance. It checks complete
 answers routed ``existence`` for the scope sentence in the terminal answer's
@@ -70,8 +83,8 @@ message id, and passes when its turn returns a valid
 terminal answer held to the run's generation and configuration, failing when
 the turn raised a problem; the mark says no gate reads either. It contributes
 no gold figures, grade, or slice verdict.
-A change to either the Research QA or answer-gates definition takes both
-next ids.
+A change to the answer-gates definition advances both definition ids. A
+change confined to Research QA advances its own id alone.
 """
 
 from collections import Counter
@@ -117,7 +130,7 @@ from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@10"
+DEFINITION_ID: Final[str] = "research-qa@13"
 RUN_KEY: Final[str] = "research-qa"
 # The unanswerable templates whose support level is reported by id and never gated.
 REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
@@ -205,13 +218,19 @@ class _Figures:
 
 @dataclass(frozen=True, slots=True)
 class _Measurement:
-    """Gold, omission, final-set, displayed chunk, and listed treatment facts."""
+    """Gold, omission, decision, displayed chunk, and listed treatment facts."""
 
     figures: _Figures
     omission: omission.CaseCounts
     scope_out_of_corpus: bool
     first_final_source_id: str | None
     held_source_ids: frozenset[str]
+    first_final_cluster_id: int | None
+    held_cluster_ids: frozenset[int]
+    must_cite_cluster_ids: frozenset[int]
+    first_final_key: report_readings.DecisionKey | None
+    held_keys: frozenset[report_readings.DecisionKey]
+    must_cite_keys: frozenset[report_readings.DecisionKey]
     displayed_chunks: Mapping[str, report_readings.DisplayedChunk]
     listed: bool
 
@@ -231,6 +250,7 @@ class _Reading:
         [tuple[CaseResult, ...], Mapping[str, _Turn], judge.JudgePrompt | None], tuple[str, ...]
     ] | None = None
     reads_report: bool = False
+    compares_clusters: bool = False
     slice_rule: Callable[[tuple[CaseResult, ...]], tuple[bool, int]] | None = None
     keeps_exempt_end: bool = False
 
@@ -249,30 +269,48 @@ def _gold_in_evidence(
 
 
 _CITED_OPINION_FIRST: Final[str] = "cited_opinion_first"
+_CITED_BY_CLUSTER: Final[str] = "cited_by_cluster"
+_CITED_BY_DECISION: Final[str] = "cited_by_decision"
 
 
 def _lookup(
     turn: _Turn | None, measurement: _Measurement | None, _requires_complete: bool, _case: Case | None,
 ) -> tuple[bool, dict[str, JSONValue]]:
-    cited_opinion_first = None
-    if measurement is not None:
-        assert turn is not None
-        cited_opinion_first = (
-            turn.end != "abstained" and measurement.first_final_source_id in measurement.held_source_ids
-        )
-    return cited_opinion_first is True, {_CITED_OPINION_FIRST: cited_opinion_first}
+    if measurement is None:
+        return False, {_CITED_OPINION_FIRST: None, _CITED_BY_CLUSTER: None, _CITED_BY_DECISION: None}
+    assert turn is not None
+    did_not_abstain = turn.end != "abstained"
+    by_source = did_not_abstain and measurement.first_final_source_id in measurement.held_source_ids
+    by_cluster = (
+        did_not_abstain and not by_source and measurement.first_final_cluster_id in measurement.held_cluster_ids
+    )
+    by_decision = did_not_abstain and not by_source and not by_cluster and any(
+        report_readings.same_decision(measurement.first_final_key, key) for key in measurement.held_keys
+    )
+    cited_opinion_first = by_source or by_cluster or by_decision
+    return cited_opinion_first, {
+        _CITED_OPINION_FIRST: cited_opinion_first,
+        _CITED_BY_CLUSTER: by_cluster,
+        _CITED_BY_DECISION: by_decision,
+    }
 
 
 def _lookup_lines(
     results: tuple[CaseResult, ...], turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
 ) -> tuple[str, ...]:
     cited_first = 0
+    by_cluster: list[str] = []
+    by_decision: list[str] = []
     another_first: list[str] = []
     no_final_set: list[str] = []
     for result in results:
         cited_opinion_first = result.metrics[_CITED_OPINION_FIRST]
         if cited_opinion_first is True:
             cited_first += 1
+            if result.metrics[_CITED_BY_CLUSTER] is True:
+                by_cluster.append(result.case_id)
+            elif result.metrics[_CITED_BY_DECISION] is True:
+                by_decision.append(result.case_id)
         elif cited_opinion_first is False:
             turn = turns[result.case_id]
             assert turn.retrieval is not None
@@ -282,6 +320,8 @@ def _lookup_lines(
                 another_first.append(result.case_id)
     return (
         f"cited opinion first: {cited_first}/{len(results)}",
+        f"by another document of the cluster: {' '.join(by_cluster) or 'none'}",
+        f"by another cluster of the decision: {' '.join(by_decision) or 'none'}",
         f"another opinion first: {' '.join(another_first) or 'none'}",
         f"no final set: {' '.join(no_final_set) or 'none'}",
     )
@@ -409,7 +449,8 @@ def _section_attribution(
     expected = cast(Mapping[str, object], case["expected"])
     reading = report_readings.section_attribution(
         turn.text_facts, turn.report_facts, measurement.displayed_chunks,
-        frozenset(cast(list[str], expected["must_cite"])), cast(str, expected["section_type"]),
+        frozenset(cast(list[str], expected["must_cite"])), measurement.must_cite_cluster_ids,
+        measurement.must_cite_keys, cast(str, expected["section_type"]),
     )
     return reading.passed, {_SECTION_ATTRIBUTION: {**reading.metrics, "codes": list(reading.codes)}}
 
@@ -417,15 +458,19 @@ def _section_attribution(
 def _section_attribution_lines(
     results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
 ) -> tuple[str, ...]:
-    cases: list[tuple[str, bool, list[str]]] = []
+    cases: list[tuple[str, bool, list[str], bool, bool]] = []
     for result in results:
         problem = result.metrics.get("problem")
         if isinstance(problem, str):
             codes = [problem]
+            tagged_by_cluster = False
+            tagged_by_decision = False
         else:
             facts = cast(Mapping[str, JSONValue], result.metrics[_SECTION_ATTRIBUTION])
             codes = cast(list[str], facts["codes"])
-        cases.append((result.case_id, result.verdict == "pass", codes))
+            tagged_by_cluster = facts["tagged_by_cluster"] is True
+            tagged_by_decision = facts["tagged_by_decision"] is True
+        cases.append((result.case_id, result.verdict == "pass", codes, tagged_by_cluster, tagged_by_decision))
     return report_readings.section_attribution_lines(cases)
 
 
@@ -489,14 +534,16 @@ _TREATMENT_READING: Final[_Reading] = _Reading(
     reads_report=True, slice_rule=_treatment_slice_rule,
 )
 _READINGS: Final[Mapping[tuple[str, str], _Reading]] = {
-    ("research-qa", "lookup"): _Reading(case_rule=_lookup, zero_tolerance=True, report_lines=_lookup_lines),
+    ("research-qa", "lookup"): _Reading(
+        case_rule=_lookup, zero_tolerance=True, report_lines=_lookup_lines, compares_clusters=True,
+    ),
     ("research-qa", "unanswerable"): _Reading(
         case_rule=_unanswerable, zero_tolerance=True, report_lines=_unanswerable_lines,
         slice_rule=_unanswerable_slice_rule,
     ),
     ("research-qa", "section-attribution"): _Reading(
         case_rule=_section_attribution, zero_tolerance=True, report_lines=_section_attribution_lines,
-        reads_report=True,
+        reads_report=True, compares_clusters=True,
     ),
     ("research-qa", "treatment"): _TREATMENT_READING,
     ("research-qa", "existence"): _Reading(
@@ -722,6 +769,12 @@ def _figures(
     )
 
 
+def _decision_key(opinion: pool_coordinates.DecisionFacts | None) -> report_readings.DecisionKey | None:
+    if opinion is None:
+        return None
+    return report_readings.decision_key(opinion.court, opinion.docket, opinion.reporter_cites)
+
+
 def _measure(
     eval_set: LoadedSet, turns: Mapping[str, _Turn], generation: GenerationAccess, context: RunContext,
     *, reading: _Reading,
@@ -780,6 +833,35 @@ def _measure(
             return {}, problems | dict.fromkeys(ranked, "record-unreachable"), rows
         displayed = rows
 
+    held_sources_by_case = {
+        case_id: frozenset(_source_id(entry) for entry in held) for case_id, (held, _) in held_by_case.items()
+    }
+    first_final_sources: dict[str, str] = {}
+    for case_id, ranking in ranked.items():
+        reply = replies[case_id]
+        if reply.final_set_chunk_ids:
+            first_index = reply.chunk_ids.index(reply.final_set_chunk_ids[0])
+            first_final_sources[case_id] = ranking[first_index][0]
+
+    expected_cites_by_case: dict[str, list[str]] = {}
+    clusters_by_source: dict[str, int] = {}
+    keys_by_source: dict[str, report_readings.DecisionKey] = {}
+    if reading.compares_clusters and ranked:
+        for case_id in ranked:
+            expected = cast(Mapping[str, object], eval_set.cases_by_id[case_id].get("expected", {}))
+            expected_cites_by_case[case_id] = cast(list[str], expected.get("must_cite", []))
+        decision_sources = set(first_final_sources.values())
+        decision_sources.update(*held_sources_by_case.values(), *expected_cites_by_case.values())
+        context.checkpoint()
+        facts_by_source = pool_coordinates.read_decision_facts(generation.name, decision_sources, context)
+        if isinstance(facts_by_source, Problem):
+            return {}, problems | dict.fromkeys(ranked, "record-unreachable"), facts_by_source
+        for source, opinion in facts_by_source.items():
+            clusters_by_source[source] = opinion.cluster_id
+            key = _decision_key(opinion)
+            if key is not None:
+                keys_by_source[source] = key
+
     cited_clusters: dict[str, int] = {}
     listed_clusters: frozenset[int] = frozenset()
     if reading is _TREATMENT_READING and ranked:
@@ -798,6 +880,9 @@ def _measure(
         by_chunk_id = dict(zip(reply.chunk_ids, ranking, strict=True))
         evidence = tuple(by_chunk_id[chunk_id] for chunk_id in turns[case_id].evidence)
         final_set = tuple(by_chunk_id[chunk_id] for chunk_id in reply.final_set_chunk_ids)
+        first_final_source = first_final_sources.get(case_id)
+        held_sources = held_sources_by_case[case_id]
+        must_cite_sources = expected_cites_by_case.get(case_id, [])
         counts = omission.count(
             held,
             (
@@ -814,11 +899,21 @@ def _measure(
                 scoped=reply.scope_courts is not None, abstained=reply.support_level == "none",
             ),
             scope_out_of_corpus=bool(reply.scope_out_of_corpus),
-            first_final_source_id=final_set[0][0] if final_set else None,
-            held_source_ids=frozenset(_source_id(entry) for entry in held),
+            first_final_source_id=first_final_source,
+            held_source_ids=held_sources,
+            first_final_cluster_id=clusters_by_source.get(first_final_source) if first_final_source is not None else None,
+            held_cluster_ids=frozenset(clusters_by_source[source] for source in held_sources if source in clusters_by_source),
+            must_cite_cluster_ids=frozenset(
+                clusters_by_source[source] for source in must_cite_sources if source in clusters_by_source
+            ),
+            first_final_key=keys_by_source.get(first_final_source) if first_final_source is not None else None,
+            held_keys=frozenset(keys_by_source[source] for source in held_sources if source in keys_by_source),
+            must_cite_keys=frozenset(keys_by_source[source] for source in must_cite_sources if source in keys_by_source),
             displayed_chunks={
                 chunk_id: report_readings.DisplayedChunk(
-                    by_chunk_id[chunk_id][0] if chunk_id in by_chunk_id else None, chunk.section_type, chunk.cluster_id,
+                    by_chunk_id[chunk_id][0] if chunk_id in by_chunk_id else None, chunk.section_type,
+                    chunk.opinion.cluster_id if chunk.opinion is not None else None,
+                    _decision_key(chunk.opinion),
                 )
                 for chunk_id in displayed_by_case.get(case_id, ())
                 if (chunk := displayed.get(chunk_id)) is not None

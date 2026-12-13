@@ -223,7 +223,7 @@ class Operations(unittest.TestCase):
                 result = pgbackrest.info(FakeHost({argv: done(argv, json.dumps(document))}), RENDERED)
                 self.assertFalse(result.ok)
                 self.assertIn("archive database id is missing", result.problem or "")
-                self.assertEqual(result.fix, "docker compose -f /etc/gideon/rendered/compose.yaml logs postgres")
+                self.assertEqual(result.fix, stack.logs_fix(RENDERED, "postgres"))
 
     def test_info_parses_full_and_incremental_and_finds_newest_full(self) -> None:
         argv = tuple(pgbackrest.exec_argv(RENDERED, "info", "--output=json"))
@@ -268,7 +268,7 @@ class Operations(unittest.TestCase):
         result = pgbackrest.info(host, RENDERED)
         self.assertFalse(result.ok)
         self.assertIn("malformed JSON", result.problem or "")
-        self.assertEqual(result.fix, "docker compose -f /etc/gideon/rendered/compose.yaml logs postgres")
+        self.assertEqual(result.fix, stack.logs_fix(RENDERED, "postgres"))
 
     def test_check_uses_a_bound_and_reports_the_logs_fix(self) -> None:
         argv = tuple(pgbackrest.exec_argv(RENDERED, "check"))
@@ -374,7 +374,7 @@ class History(unittest.TestCase):
                 result = pgbackrest.history(FakeHost(responses), RENDERED, "1000-1")
                 self.assertFalse(result.ok)
                 self.assertIn(expected, result.problem or "")
-                self.assertEqual(result.fix, "docker compose -f /etc/gideon/rendered/compose.yaml logs postgres")
+                self.assertEqual(result.fix, stack.logs_fix(RENDERED, "postgres"))
 
 
 class WalPositions(unittest.TestCase):

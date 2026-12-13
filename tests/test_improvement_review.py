@@ -17,6 +17,7 @@ from typing import Any, cast, get_args
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from forms_harness import assert_logs_fix, command_form
 from test_backuplock import LockFake
 
 from gideon.cli import main
@@ -32,6 +33,7 @@ from gideon.host import (
     site,
     stack,
 )
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.steps.command import INSTALL_HOME
 from gideon.host.sysio import Command, CompletedText, PathLike
 from gideon.improvement import candidatesfile, keptreview, review, sections, turnjoin
@@ -790,6 +792,18 @@ class ReviewCases(unittest.TestCase):
                 self.assertEqual(self.host.operations, expected)
                 self.assertEqual(self.host.events, [])
                 self.assertEqual(self.host.lock_host.locks, {})
+
+    def test_read_problem_log_read_in_both_forms(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                self.host = ReviewFake(OLDEST)
+                self.host.failures["queue"] = OSError(DIAGNOSTIC)
+                status, output, error = sit(self.host, "r\n")
+                self.assertEqual((status, output), (1, ""))
+                fix = error.rpartition("Fix: ")[2].strip()
+                self.assertTrue(fix.startswith("Run ") and fix.endswith(", then retry."), error)
+                read = fix.removeprefix("Run ").removesuffix(", then retry.")
+                assert_logs_fix(self, read, (keptturns.POSTGRES_SERVICE,), PRODUCTION_STACK)
 
     def test_keeper_writes_newest_record_sources_in_evidence_order(self) -> None:
         self.host = ReviewFake(MIDDLE)

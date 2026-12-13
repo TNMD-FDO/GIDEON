@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Final
 
 from gideon.evaluation.turns import chromium
-from gideon.host import grafana, report, site
+from gideon.host import grafana, report, site, stack
 from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import Host, RealHost
 from tools.boards import inventory, page
@@ -27,9 +27,6 @@ _LAUNCH_FIX: Final = (
     f"check {chromium.BROWSERS_DIR}, then retry."
 )
 _BOARD_READ_FIX: Final = "Correct the rendered dashboard file, run apply, then retry."
-_BOARD_OPEN_FIX: Final = (
-    "Check the Grafana ingress and browser request log, then retry."
-)
 _BOARD_PANELS_FIX: Final = "Inspect the failing panel rows and screenshot, then correct the board or datasource."
 _CLIENT_FIX: Final = "Check Grafana availability and the office CA, then retry."
 _PANEL_ERROR_FIX: Final = (
@@ -52,6 +49,10 @@ type PageFactory = Callable[
 
 def _render_fix() -> str:
     return report.apply_fix()
+
+
+def _board_open_fix() -> str:
+    return f"Run {stack.logs_fix(inventory.RENDERED_ROOT, 'caddy', 'grafana')}, then retry."
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -306,7 +307,7 @@ def _run(
             signin_problem = outcome.problem
         except Exception:  # noqa: BLE001 - no page exception text may reach a row.
             signin_problem = Problem(
-                "Grafana sign-in page could not be read", _BOARD_OPEN_FIX
+                "Grafana sign-in page could not be read", _board_open_fix()
             )
         if signin_problem is not None:
             _refuse("signin", signin_problem)
@@ -391,11 +392,11 @@ def _run(
                         width=options.width,
                     )
                 except Exception:  # noqa: BLE001 - a failed board must not stop its peers.
-                    result = Problem("Grafana board could not be read", _BOARD_OPEN_FIX)
+                    result = Problem("Grafana board could not be read", _board_open_fix())
                 if isinstance(result, Problem):
                     _refuse(
                         "board",
-                        Problem(f"{item.uid}: {result.problem}", _BOARD_OPEN_FIX),
+                        Problem(f"{item.uid}: {result.problem}", _board_open_fix()),
                     )
                     boards_ok = False
                     continue

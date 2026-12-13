@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from forms_harness import assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_owui import ADMIN_KEY, Frontend, banner_row, factory_for
 from test_owui import FakeHost as FrontendHost
@@ -39,10 +40,10 @@ from gideon.host import (
     secrets,
     servedpins,
     site,
-    stack,
     tls,
 )
 from gideon.host.render.owui import BANNERS_ROUTE
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike
 
 SITE_PATH = "/fictitious-site/site.yaml"
@@ -52,7 +53,6 @@ assert SITE_CONFIG is not None
 HOSTNAME = SITE_CONFIG.hostname
 ZONE = ZoneInfo(SITE_CONFIG.office.timezone)
 KEY_PATH = os.fspath(secrets.secret_path("gideon_admin_api_key"))
-FRONTEND_FIX = f"Run {stack.logs_fix(RENDERED, 'open-webui')}, then retry."
 PRIVATE = "Fictitious text posted by hand."
 BANNER_ID = f"window-{KEY}-ahead"
 PARENT = backuplock.Record("fixture upgrade", os.getpid() + 1, EVENT.at)
@@ -288,19 +288,25 @@ class Sync(SyncFixture):
         self.assertEqual(self.frontend.calls, [])
 
     def test_unreachable_or_not_ready_frontend_refuses_with_logs_fix(self) -> None:
-        for error in (OSError(PRIVATE), ValueError(PRIVATE), None):
-            with self.subTest(error=error), patch.object(
-                self.frontend, "handle", side_effect=error, return_value=owui.Response(503, {"detail": PRIVATE}),
-            ) as handle:
-                code, out, err = self.run_sync()
-                self.assertEqual((code, err), (1, ""))
-                standing, banners = out.splitlines()
-                self.assertEqual(standing, f"standing: ok — {BANNER_ID}")
-                self.assertTrue(banners.startswith("banners: refuse"))
-                self.assertIn("HTTP 503" if error is None else "banner request failed", banners)
-                self.assertIn(f"Fix: {FRONTEND_FIX}", banners)
-                self.assertNotIn(PRIVATE, banners)
-                handle.assert_called_once_with("GET", BANNERS_ROUTE, None, ADMIN_KEY)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for error in (OSError(PRIVATE), ValueError(PRIVATE), None):
+                    with self.subTest(error=error), patch.object(
+                        self.frontend, "handle", side_effect=error,
+                        return_value=owui.Response(503, {"detail": PRIVATE}),
+                    ) as handle:
+                        code, out, err = self.run_sync()
+                        self.assertEqual((code, err), (1, ""))
+                        standing, banners = out.splitlines()
+                        self.assertEqual(standing, f"standing: ok — {BANNER_ID}")
+                        self.assertTrue(banners.startswith("banners: refuse"))
+                        self.assertIn("HTTP 503" if error is None else "banner request failed", banners)
+                        tail = banners.partition(" Fix: Run ")[2]
+                        read, separator, retry = tail.partition(", ")
+                        self.assertEqual(separator + retry, ", then retry.")
+                        assert_logs_fix(self, read, ("open-webui",), PRODUCTION_STACK)
+                        self.assertNotIn(PRIVATE, banners)
+                        handle.assert_called_once_with("GET", BANNERS_ROUTE, None, ADMIN_KEY)
 
     def test_read_back_mismatch_refuses_without_posted_text(self) -> None:
         self.frontend.swallow_banner_set = True

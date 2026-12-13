@@ -283,12 +283,12 @@ def run_corpus_watch(
             f"{len(observations)} observations written, {len(new_sources)} new notices, "
             f"{open_count} open notices"
         )
-        report.print_stage(StageResult("record", True, recorded, ""))
-        for source in new_sources:
-            print(
-                f"Next: a cut is due for {source}: run {report.command('corpus cut')} "
-                "in a window you choose."
-            )
+        detail = recorded
+        if new_sources:
+            detail += f"; a cut is due for {', '.join(new_sources)}, in a window you choose"
+        report.print_stage(StageResult("record", True, detail, ""))
+        if new_sources:
+            print(report.next_step("corpus cut"))
         return 0 if all_ok else 1
     except KeyboardInterrupt:
         if recorded is not None:

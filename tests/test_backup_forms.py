@@ -13,7 +13,13 @@ import test_backupset
 import test_derivedstores
 import test_drill
 import test_restore
-from forms_harness import COMMAND_PREFIXES, PLAIN_COMMAND_PREFIXES, run_entry
+from forms_harness import (
+    COMMAND_PREFIXES,
+    PLAIN_COMMAND_PREFIXES,
+    assert_logs_fix,
+    command_form,
+    run_entry,
+)
 from test_index_level import generation
 
 from gideon.host import (
@@ -27,6 +33,7 @@ from gideon.host import (
     restore,
 )
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.report import Problem
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH, age_identity_fix
 
@@ -44,23 +51,6 @@ class BackupForms(test_restore.RenderedRestoreCase):
         def problem_fix(value: backupset.SetRef | Problem) -> str:
             assert isinstance(value, Problem)
             return value.fix
-
-        def next_line(has_gideon_ids: bool) -> str:
-            selected = backupset.SetRef(
-                test_restore.LOCAL_SET,
-                backupset.set_dir(test_restore.LOCAL_SET),
-                test_restore.manifest().finished,
-                True,
-                test_restore.manifest(),
-            )
-            _, lines = restore._next_stage(
-                test_restore.make_host(),
-                selected,
-                build_box=False,
-                has_gideon_ids=has_gideon_ids,
-                closing_lines=(),
-            )
-            return lines[-1]
 
         def derived_missing_secret_fix() -> str:
             value = derivedstores.store_secret(
@@ -88,8 +78,6 @@ class BackupForms(test_restore.RenderedRestoreCase):
             ("seed tag", lambda: restore._seed_tag_fix(test_restore.manifest().release), f"Check out tag v{test_restore.manifest().release}, run sudo python3 -m gideon apply to render that tag's Compose file (a registry refusal naming the built images is expected), then retry restore; see docs/runbooks/backup-restore.md §5."),
             ("partial", restore._partial_fix, "Start the whole stack with sudo python3 -m gideon apply, or stop it with docker compose -f /etc/gideon/rendered/compose.yaml down, then retry restore."),
             ("incomplete staging", restore._incomplete_staging_fix, "Run sudo python3 -m gideon backup run to complete a set, or on a rebuilt box stop the stack with docker compose -f /etc/gideon/rendered/compose.yaml down, then retry restore."),
-            ("next with ids", lambda: next_line(True), "Next: sudo python3 -m gideon apply, then sudo python3 -m gideon backup run --full"),
-            ("next without ids", lambda: next_line(False), "Next: sudo python3 -m gideon host provision (the first provision's mode flags), because this set records no gideon ids, then sudo python3 -m gideon apply, then sudo python3 -m gideon backup run --full"),
             ("backup root", backup._root_fix, _ROOT_SENTENCE.format(prefix=root_prefix, path="backup run")),
             ("backup apply", backup._apply_fix, "Run sudo python3 -m gideon apply, then retry."),
             ("backup tools", backup._tools_fix, "Run sudo python3 -m gideon host provision --only host-tools, then retry."),
@@ -211,6 +199,32 @@ class BackupForms(test_restore.RenderedRestoreCase):
                         f"gideon {path}: root is required. Fix: {fix}\n",
                     )
 
+    def test_backup_run_and_push_audit_log_reads_in_both_forms(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                backup_host = test_backup._host()
+                audit_argv, = (argv for argv in backup_host.commands if "gideon_audit" in argv)
+                backup_host.commands[audit_argv] = [test_backup.result(audit_argv, returncode=1)]
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = backup.run_backup_run(argparse.Namespace(), host=backup_host, now=test_backup.NOW)
+                self.assertEqual((code, out.getvalue()), (1, ""))
+                row, = err.getvalue().splitlines()
+                self.assertTrue(row.startswith("gideon backup run: audit writer is unavailable:"), row)
+                assert_logs_fix(self, row.partition(" Fix: ")[2], ("postgres",), PRODUCTION_STACK)
+
+                push_host = test_backup_push.host(fail_audit=True)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = backup.run_backup_push(
+                        argparse.Namespace(verify_all=False), host=push_host, now=test_backup_push.NOW,
+                        clock=push_host.clock, environ=push_host.environ,
+                    )
+                self.assertEqual((code, out.getvalue()), (1, ""))
+                row, = err.getvalue().splitlines()
+                self.assertTrue(row.startswith("gideon backup push: audit writer is unavailable:"), row)
+                assert_logs_fix(self, row.partition(" Fix: ")[2], ("postgres",), PRODUCTION_STACK)
+
     def test_backup_run_push_and_drill_rows_follow_the_form(self) -> None:
         for installed in (False, True):
             report.set_installed_form(installed)
@@ -271,11 +285,11 @@ class BackupForms(test_restore.RenderedRestoreCase):
                     f"gideon backup drill: no complete local backup set is available. Fix: Run {command} backup run, then retry.\n",
                 )
 
-    def test_index_build_and_promote_next_lines_follow_both_forms_and_shapes(self) -> None:
+    def test_index_build_and_promote_next_lines_follow_both_command_forms(self) -> None:
         row = generation("live")
         for installed in (False, True):
             report.set_installed_form(installed)
-            command = "gideon" if installed else "sudo python3 -m gideon"
+            command = COMMAND_PREFIXES[installed]
             for has_ids in (True, False):
                 with self.subTest(installed=installed, has_ids=has_ids):
                     value = test_restore.manifest()
@@ -295,19 +309,17 @@ class BackupForms(test_restore.RenderedRestoreCase):
                             host=fake, now=test_restore.NOW,
                         )
                     self.assertEqual(code, 0, out.getvalue())
-                    commands = (
-                        f"{command} apply, then "
-                        f"{command} index build {row.collection} --lockfile {row.corpus_lockfile}, then "
-                        f"{command} index promote {row.gen_id}, then "
-                        f"{command} backup run --full"
-                    )
-                    expected = f"Next: {commands}" if has_ids else (
-                        f"Next: {command} host provision (the first provision's mode flags), "
-                        f"because this set records no gideon ids, then {commands}"
-                    )
+                    commands = [
+                        "apply",
+                        f"index build {row.collection} --lockfile {row.corpus_lockfile}",
+                        f"index promote {row.gen_id}",
+                        "backup run --full",
+                    ]
+                    if not has_ids:
+                        commands.insert(0, "host provision")
                     self.assertEqual(
                         [line for line in out.getvalue().splitlines() if line.startswith("Next:")],
-                        [expected],
+                        [f"Next: {command} {path}" for path in commands],
                     )
                     if installed:
                         self.assertNotIn("python3 -m gideon", out.getvalue())
@@ -357,10 +369,10 @@ class BackupForms(test_restore.RenderedRestoreCase):
                     if installed:
                         self.assertNotIn("python3 -m gideon", output)
 
-    def test_select_refusal_and_both_next_lines_follow_the_form(self) -> None:
+    def test_select_refusal_and_next_steps_follow_the_command_form(self) -> None:
         for installed in (False, True):
             report.set_installed_form(installed)
-            command = "gideon" if installed else "sudo python3 -m gideon"
+            command = COMMAND_PREFIXES[installed]
             with self.subTest(installed=installed, row="select"):
                 fake = test_restore.make_host()
                 out = io.StringIO()
@@ -390,14 +402,15 @@ class BackupForms(test_restore.RenderedRestoreCase):
                             now=test_restore.NOW,
                         )
                     self.assertEqual(code, 0, out.getvalue())
-                    next_lines = [line for line in out.getvalue().splitlines() if line.startswith("Next:")]
-                    expected = (
-                        f"Next: {command} apply, then {command} backup run --full"
-                        if has_ids else
-                        f"Next: {command} host provision (the first provision's mode flags), because this set records no gideon ids, then {command} apply, then {command} backup run --full"
+                    output = out.getvalue()
+                    commands = ["apply", "backup run --full"]
+                    if not has_ids:
+                        commands.insert(0, "host provision")
+                    self.assertEqual(
+                        [line for line in output.splitlines() if line.startswith("Next:")],
+                        [f"Next: {command} {path}" for path in commands],
                     )
-                    self.assertEqual(next_lines, [expected])
                     if installed:
-                        self.assertNotIn("python3 -m gideon", out.getvalue())
+                        self.assertNotIn("python3 -m gideon", output)
                     else:
-                        self.assertIn("sudo python3 -m gideon", out.getvalue())
+                        self.assertIn("sudo python3 -m gideon", output)

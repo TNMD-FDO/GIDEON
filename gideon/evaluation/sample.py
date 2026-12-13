@@ -1,4 +1,4 @@
-"""Load the eval set's gold documents and build their sample on the CI sibling."""
+"""Collect eval gold and cited clusters for the sample build on the CI sibling."""
 
 import argparse
 from collections.abc import Iterator, Mapping
@@ -49,8 +49,31 @@ def gold_documents(loaded: evalset.LoadedSet) -> tuple[sample.GoldDocument, ...]
     return tuple(documents[identifier] for identifier in sorted(documents))
 
 
+def cited_clusters(loaded: evalset.LoadedSet) -> tuple[int, ...]:
+    """Collect sorted, distinct clusters cited by active, undisputed treatment cases."""
+
+    clusters: set[int] = set()
+    for case_id in loaded.active_ids:
+        if case_id in loaded.disputed_ids:
+            continue
+        case = loaded.cases_by_id[case_id]
+        if (case["suite"], case["category"]) != ("research-qa", "treatment"):
+            continue
+        expected = case["expected"]
+        assert isinstance(expected, Mapping)
+        relation = expected["relation"]
+        assert isinstance(relation, Mapping)
+        cited = relation["cited"]
+        assert type(cited) is int
+        clusters.add(cited)
+    return tuple(sorted(clusters))
+
+
 def gold_hashes(loaded: evalset.LoadedSet) -> Mapping[str, frozenset[str]]:
-    """Collect sorted gold ids and every judged or case-gold hash, empty for must-cite-only ids."""
+    """Collect sorted gold ids and every judged or case-gold hash, empty for must-cite-only ids.
+
+    The gold-drop gate reads this gold alone. Treatment relations supply cited clusters separately.
+    """
 
     hashes: dict[str, set[str]] = {}
     for identifier, sha256 in _gold_sources(loaded):
@@ -61,7 +84,7 @@ def gold_hashes(loaded: evalset.LoadedSet) -> Mapping[str, frozenset[str]]:
 
 
 def run_sample_build(args: argparse.Namespace, *, header: str | None = context_header.RELEASE_HEADER) -> int:
-    """Refuse eval-set findings before passing gold and fill inputs to the build."""
+    """Refuse eval-set findings before passing gold, cited clusters, and fill to the build."""
 
     root = Path(__file__).parents[2]
     result = evalset.load_set(root / evalset.SET_ROOT)
@@ -71,5 +94,6 @@ def run_sample_build(args: argparse.Namespace, *, header: str | None = context_h
     assert result.loaded is not None
     selection = sample.SampleInputs(
         gold_documents(result.loaded), sample.SAMPLE_FILL_PER_MILLION, result.loaded.version,
+        cited_clusters=cited_clusters(result.loaded),
     )
     return build.run_index_build(args, sample=selection, header=header)

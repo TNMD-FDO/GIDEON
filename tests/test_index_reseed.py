@@ -21,6 +21,7 @@ from derivedstores_fake import (
     opensearch_authinfo_result,
     opensearch_snapshot_entry,
 )
+from forms_harness import assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_derivedstores import OS_PASSWORD, TURN_PASSWORD, os_reply
 from test_host_import_boundary import REPO_ROOT, absolute_targets, iter_imports
@@ -49,6 +50,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_TURN_USER,
     OPENSEARCH_USER,
 )
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import LEXICAL_QUEUE
 from gideon.host.steps.disk import opensearch_data_root_permissions
 from gideon.host.sysio import Command, PathLike
@@ -478,7 +480,7 @@ class ReseedTestCase(unittest.TestCase):
                 self.assertNotIn(form, out.getvalue() + err.getvalue())
                 for argv, _ in host.calls:
                     self.assertNotIn(form, " ".join(argv))
-        rows = [line for line in out.getvalue().splitlines() if not line.startswith("Next: ")]
+        rows = [line for line in out.getvalue().splitlines() if not line.startswith(report.NEXT_LABEL)]
         for line in rows:
             self.assertRegex(line.partition(" Fix: ")[0], r"\(\d+\.\d s\)$")
         return code, out.getvalue(), err.getvalue()
@@ -548,7 +550,7 @@ class ReseedTestCase(unittest.TestCase):
         [row] = refusals
         self.assertTrue(row.startswith(f"{stage}: refuse — interrupted"), out)
         self.assertEqual(sum(line.startswith("clear: ok — ") for line in rows), int(clear), out)
-        self.assertNotIn("Next:", out)
+        self.assertNotIn(report.NEXT_LABEL, out)
         detail, _, fix = row.partition(" Fix: ")
         command = report.command("index reseed --rollback" if rollback_fix else "index reseed")
         self.assertIn(command, fix)
@@ -638,16 +640,23 @@ class ForwardReseed(ReseedTestCase):
         self.assertEqual(self.host.events, ["job"])
 
     def test_missing_service_and_unhealthy_store_refuse_in_preconditions(self) -> None:
-        self.host.files[self.host.compose] = "services: {}\n"
-        _, fix = self.refuse_without_stopping("preconditions", "declares no OpenSearch service")
-        self.assertIn(report.command("apply"), fix)
-        self.assertEqual(self.host.requests, [])
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                self.host = FakeHost(self.root)
+                self.host.files[self.host.compose] = "services: {}\n"
+                _, fix = self.refuse_without_stopping("preconditions", "declares no OpenSearch service")
+                self.assertIn(report.command("apply"), fix)
+                self.assertEqual(self.host.requests, [])
 
-        self.host = FakeHost(self.root)
-        self.host.health = "unhealthy"
-        _, fix = self.refuse_without_stopping("preconditions", "not healthy")
-        self.assertIn(stack.logs_fix(self.host.rendered, OPENSEARCH_SERVICE_NAME), fix)
-        self.assertEqual(self.host.requests, [])
+                self.host = FakeHost(self.root)
+                self.host.health = "unhealthy"
+                _, fix = self.refuse_without_stopping("preconditions", "not healthy")
+                prefix = "Check Docker Compose access and run "
+                self.assertTrue(fix.startswith(prefix), fix)
+                read, separator, tail = fix.removeprefix(prefix).partition(".")
+                self.assertEqual(separator + tail, f". Run {report.command('index reseed')} again.")
+                assert_logs_fix(self, read, (OPENSEARCH_SERVICE_NAME,), PRODUCTION_STACK)
+                self.assertEqual(self.host.requests, [])
 
     def test_each_missing_secret_names_apply_before_store_requests(self) -> None:
         for secret in (OPENSEARCH_PASSWORD_SECRET_NAME, OPENSEARCH_TURN_SECRET_NAME):
@@ -702,7 +711,7 @@ class ForwardReseed(ReseedTestCase):
         rows = out.splitlines()
         self.assertEqual([row.split(":", 1)[0] for row in rows[:-1]], list(STAGES))
         self.assertTrue(all(": ok — " in row for row in rows[:-1]), out)
-        self.assertEqual(rows[-1], f"Next: {report.command('apply')}")
+        self.assertEqual(rows[-1], report.next_step("apply"))
         self.assertEqual(host.releases, [backuplock.UNAVAILABLE_LOCK.path, *(lock.path for lock in reversed(LOCKS))])
         self.assertEqual(host.events.count("df"), 2)
         self.assertEqual(host.events.count("ps-new"), 2)
@@ -1075,7 +1084,7 @@ class RollbackReseed(ReseedTestCase):
         rows = out.splitlines()
         self.assertEqual([row.split(":", 1)[0] for row in rows[:-1]], list(stages))
         self.assertTrue(all(": ok — " in row for row in rows[:-1]), out)
-        self.assertEqual(rows[-1], f"Next: {report.command('index reseed')}")
+        self.assertEqual(rows[-1], report.next_step("index reseed"))
         verify = next(row for row in rows if row.startswith("verify: "))
         self.assertIn("service user signed in", verify)
         for name, count in inventory.counts.items():
@@ -1111,7 +1120,7 @@ class RollbackReseed(ReseedTestCase):
         self.assertTrue(detail.startswith(f"{stage}: refuse — "), detail)
         self.assertIn(problem, detail)
         self.assertIn(report.command("index reseed --rollback"), fix)
-        self.assertNotIn("Next: ", out)
+        self.assertNotIn(report.NEXT_LABEL, out)
         return detail
 
     def test_rollback_requires_root_site_all_locks_idle_queue_and_declared_service(self) -> None:

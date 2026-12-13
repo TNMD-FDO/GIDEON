@@ -6,8 +6,11 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.host import agreement, report, stack, staging, worker
 from gideon.host.render import worker as identity
+from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike, RealHost
 
 RENDERED = "/rendered"
@@ -171,6 +174,23 @@ class AgreementHost(unittest.TestCase):
                 agreement.read_record(self.host, LABEL, SNAPSHOT, COURT, work_root=WORK_ROOT),
                 report.Problem,
             )
+
+    def test_read_record_fix_uses_the_run_form_and_rendered_stack(self) -> None:
+        self.host.files[self.figure_path] = "{}"
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                retry = f", then run {report.command(agreement.COMMAND_PATH)} again."
+                for root, stack_name in (("/etc/gideon/rendered", PRODUCTION_STACK), (CI_ROOT, CI_STACK)):
+                    with self.subTest(stack=stack_name):
+                        result = agreement.read_record(
+                            self.host, LABEL, SNAPSHOT, COURT, work_root=WORK_ROOT, rendered_dir=root,
+                        )
+                        assert isinstance(result, report.Problem)
+                        self.assertEqual(result.problem, "agreement record file is invalid")
+                        self.assertTrue(result.fix.startswith("Run "))
+                        command, separator, tail = result.fix.removeprefix("Run ").partition(", ")
+                        self.assertEqual(separator + tail, retry)
+                        assert_logs_fix(self, command, (identity.WORKER_SERVICE_NAME,), stack_name)
 
     def test_read_outcomes_and_stale_figure(self) -> None:
         for status in ("todo", "doing"):

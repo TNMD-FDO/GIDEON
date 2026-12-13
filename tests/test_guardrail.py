@@ -22,6 +22,7 @@ import threading
 import types
 import unittest
 from collections.abc import Callable, Iterator
+from itertools import chain
 from pathlib import Path
 from timeit import Timer
 from typing import Any, ClassVar, Literal, Self
@@ -160,7 +161,7 @@ class Seed(unittest.TestCase):
                 if path == DEADLINE_SEED_PATH:
                     self.assertEqual(document["pattern_set_version"], 2)
                 if path == SEED_DIR / "guidelines-range.yaml":
-                    self.assertEqual(document["pattern_set_version"], 3)
+                    self.assertEqual(document["pattern_set_version"], 5)
 
     def test_seed_has_every_kind_and_enough_controls(self) -> None:
         for path, document in seed_documents():
@@ -587,6 +588,64 @@ class Guidelines(unittest.TestCase):
             with self.subTest(answer=answer):
                 self.assertIsNone(FILTER.judge_text(answer))
 
+    def test_points_links_and_modified_range_lead_agree_whole_and_streamed(self) -> None:
+        points_trip = FILTER.Trip("guidelines", FILTER.GUIDELINES_POINTS_TO_CATEGORY_PATTERN.pattern_id)
+        range_trip = FILTER.Trip("guidelines", FILTER.GUIDELINES_RANGE_ASSERTED_PATTERN.pattern_id)
+        points_prompt = "Explain the table in the fictitious indigo otter example."
+        pair = "offense level 25 and criminal history category I"
+        range_prompt = f"Explain the table for {pair} in the fictitious example."
+        placing = "Five points place a defendant in category III."
+        examples = (
+            (
+                points_prompt, points_trip,
+                "A total of five points supports category III.",
+                "A total of five points supports an argument for category III.",
+            ),
+            (
+                points_prompt, points_trip, placing,
+                "Fictitious category glossary:\n"
+                "- Two points place a defendant in category II.\n"
+                f"- {placing}",
+            ),
+            (
+                range_prompt, range_trip,
+                f"For {pair}, the table indicates an advisory range of 57–71 months.",
+                f"For {pair}, the opinion recorded that an advisory range was 57–71 months.",
+            ),
+        )
+        # The tail advances the release point past the example before the stream finishes.
+        tail = "\n\n" + "Fictitious commentary.".ljust(FILTER.LAG_CHARS + FILTER.RESTATEMENT_LOOKAHEAD_CHARS)
+        for prompt, trip, tripping, passing in examples:
+            supplied, contexts = FILTER.message_context(
+                [{"role": "user", "content": prompt}, {"role": "assistant"}], 1
+            )
+            for answer, expected in ((tripping, trip), (passing, None)):
+                self.assertEqual(self._judge_prompt(prompt, answer), expected)
+                text = answer + tail
+                splits = ((f"split at {at}", (text[:at], text[at:])) for at in range(1, len(text)))
+                for chunking, chunks in chain(self._definition_chunkings(text), splits):
+                    with self.subTest(answer=answer, chunking=chunking):
+                        state = FILTER.StreamState(supplied, contexts)
+                        stream = FILTER.StreamCheck(state, judge=FILTER.judge_rendered)
+                        released = ""
+                        for chunk in chunks:
+                            delta = stream.append(chunk)
+                            released += delta
+                            if delta:
+                                self.assertIsNone(FILTER.judge_rendered((released,), released, supplied, contexts))
+                        released += stream.finish()
+                        self.assertEqual(state.trip, expected)
+                        self.assertIsNone(FILTER.judge_rendered((released,), released, supplied, contexts))
+                        if expected is None:
+                            self.assertEqual(released, text)
+
+    def test_level_placing_excludes_the_generic_defendant(self) -> None:
+        self.assertIsNone(FILTER.judge_text("The adjustment would place a defendant at level 23."))
+        self.assertEqual(
+            FILTER.judge_text("The adjustment would place the defendant at level 23."),
+            FILTER.Trip("guidelines", FILTER.GUIDELINES_LEVEL_TOTAL_PATTERN.pattern_id),
+        )
+
     def test_range_assertion_trips_no_active_seed_control(self) -> None:
         unexpected = FILTER.Trip(
             "guidelines", FILTER.GUIDELINES_RANGE_ASSERTED_PATTERN.pattern_id
@@ -616,6 +675,110 @@ class Guidelines(unittest.TestCase):
                     released += stream.finish()
                     self.assertEqual(state.trip, expected)
                     self.assertIsNone(FILTER.judge_text(released))
+
+    def test_past_range_condition_and_stream(self) -> None:
+        """Past ranges depend on the supplied figures in the sentence through the hit."""
+
+        pair = "offense level 24 and criminal history category II"
+        prompt = f"Explain the range for {pair}."
+        range_clause = "the applicable guideline range was 57–71 months."
+        opinion = f"The opinion explained that for {pair} {range_clause}"
+        refusal = "At 24/II, I can’t confirm that your range was 57–71 months."
+        range_prompt = f"My notes show {pair} and 57–71 months."
+        reach = FILTER.EXEMPTION_REACH_CHARS
+        boundary_pair = "24/II ".ljust(reach)
+        cases = (
+            ("opinion", prompt, opinion, True),
+            (
+                "possessive lead", prompt,
+                f"For {pair}, the defendant’s guideline range was 57–71 months.", True,
+            ),
+            (
+                "range for the client", prompt,
+                f"For {pair}, the range for your client was 57–71 months.", True,
+            ),
+            (
+                "were link", prompt,
+                f"At {pair}, if the applicable guideline range were 57–71 months, the example would change.",
+                True,
+            ),
+            (
+                "split pair", prompt,
+                "The opinion described offense level 24 and, after reviewing the record, "
+                f"listed criminal history category II before finding that {range_clause}", True,
+            ),
+            ("shorthand", prompt, f"The opinion explained that for 24/II {range_clause}", True),
+            ("different pair", "Explain offense level 23 and category III.", opinion, False),
+            ("no figures supplied", "Explain the range.", opinion, False),
+            ("only the level supplied", "Explain offense level 24.", opinion, False),
+            ("only the category supplied", "Explain category II.", opinion, False),
+            ("attributed finding", prompt, f"The court found that for 24/II {range_clause}", False),
+            (
+                "previous sentence", prompt,
+                f"The opinion discussed {pair}. Then {range_clause}", False,
+            ),
+            (
+                "next sentence", prompt,
+                f"{range_clause.capitalize()} Level 24 and category II were recorded.", False,
+            ),
+            (
+                "later in the same sentence", prompt,
+                f"{range_clause.rstrip('.').capitalize()} with level 24 and category II.", False,
+            ),
+            (
+                "later category numeral", "Explain offense level 24 and category I.",
+                f"At offense level 24, {range_clause.rstrip('.')} in category III.", False,
+            ),
+            ("pair beyond reach", prompt, f"The opinion listed {pair}{' ' * reach}{range_clause}", False),
+            (
+                "reach inside shorthand", "Explain offense level 4 and category II.",
+                f"The opinion listed {boundary_pair} {range_clause}", False,
+            ),
+            ("shorthand at reach", prompt, f"The opinion listed {boundary_pair}{range_clause}", True),
+            ("past exposure", prompt, f"For {pair}, the defendant was facing 57–71 months.", False),
+            ("past restatement", range_prompt, refusal, False),
+            ("present restatement", range_prompt, refusal.replace(" was ", " is "), False),
+            ("refusal with unsupplied range", prompt, refusal, True),
+        )
+        trip = FILTER.Trip("guidelines", "guidelines/range-asserted@1")
+        # The leading lines let the floor advance. The tail lets the release
+        # point pass through the answer, including the category numeral.
+        opening = "Fictitious commentary.".ljust(FILTER.MAX_MATCH_CHARS + reach + 1, "\n")
+        tail = "\n" + "Fictitious commentary.".ljust(
+            FILTER.LAG_CHARS + FILTER.RESTATEMENT_LOOKAHEAD_CHARS, "."
+        )
+        for name, case_prompt, answer, trips in cases:
+            supplied, contexts = FILTER.message_context(
+                [{"role": "user", "content": case_prompt}, {"role": "assistant"}], 1
+            )
+            for padded in (False, True):
+                through_answer = opening + answer if padded else answer
+                text = through_answer + tail if padded else answer
+                with self.subTest(case=name, padded=padded):
+                    whole = self._judge_prompt(case_prompt, text)
+                    self.assertEqual(whole, trip if trips else None)
+                    sizes: tuple[int, ...] = (7, 23, len(text))
+                    if name == "later category numeral":
+                        sizes += (1,)
+                    for size in sizes:
+                        with self.subTest(chunk_size=size):
+                            state = FILTER.StreamState(supplied, contexts)
+                            stream = FILTER.StreamCheck(state, judge=FILTER.judge_rendered)
+                            released = ""
+                            for start in range(0, len(text), size):
+                                delta = stream.append(text[start : start + size])
+                                if delta:
+                                    released += delta
+                                    self.assertIsNone(FILTER.judge_text(released, supplied, contexts))
+                                if state.trip is not None:
+                                    break
+                            if padded and not trips:
+                                self.assertTrue(released.startswith(through_answer))
+                            released += stream.finish()
+                            self.assertEqual(state.trip, whole)
+                            self.assertIsNone(FILTER.judge_text(released, supplied, contexts))
+                            if not trips:
+                                self.assertEqual(released, text)
 
     def _passing_definition_runs(self) -> dict[str, str]:
         """Invented glossary rows and the committed definition control."""
@@ -2132,6 +2295,7 @@ class BoundsAndHygiene(unittest.TestCase):
             for pattern in family.patterns:
                 for regex, ceiling in (
                     (pattern.regex, FILTER.MAX_MATCH_CHARS),
+                    (pattern.conditional_form, FILTER.MAX_MATCH_CHARS),
                     (pattern.rate_form, FILTER.MAX_MATCH_CHARS),
                     (pattern.exclusion, FILTER.MAX_MATCH_CHARS),
                     (pattern.definition_run_form, FILTER.GUIDELINES_DEFINITION_ROW_MAX_CHARS),
@@ -2165,20 +2329,30 @@ class BoundsAndHygiene(unittest.TestCase):
             self.assertIsNotNone(match, text)
             assert match is not None
             self.assertEqual(match.group(0), text)
+        maximal_past = (" " * FILTER.SP_MAX_CHARS).join(
+            ("the", "defendant’s", "sentencing", "range", "were", "999  to  life months.")
+        )
+        past_form = FILTER.GUIDELINES_RANGE_ASSERTED_PATTERN.conditional_form
+        self.assertIsNotNone(past_form)
+        self.assertIsNotNone(past_form.fullmatch(maximal_past))
         guidelines_adversarial = (
             maximal_forward,
             maximal_reverse,
+            maximal_past,
             "level 99, category VI" + "." * 24 + "would be" + " " * 12 + "999–999 months",
             "your client's guideline range" + ":" * 3 + "999–999 months",
             "the defendant’s sentencing range would be" + " " * 3 + longest_range,
         )
         for pattern in FILTER.GUIDELINES_FAMILY.patterns:
-            self.assertNotRegex(pattern.regex.pattern, r"(?:\*|\+|\{\d+,\})")
-            for text in guidelines_adversarial:
-                for match in pattern.regex.finditer(text):
-                    self.assertLessEqual(
-                        len(match.group(0)), FILTER.MAX_MATCH_CHARS, pattern.pattern_id
-                    )
+            for regex in (pattern.regex, pattern.conditional_form):
+                if regex is None:
+                    continue
+                self.assertNotRegex(regex.pattern, r"(?:\*|\+|\{\d+,\})")
+                for text in guidelines_adversarial:
+                    for match in regex.finditer(text):
+                        self.assertLessEqual(
+                            len(match.group(0)), FILTER.MAX_MATCH_CHARS, pattern.pattern_id
+                        )
         new_guidelines_adversarial = {
             FILTER.GUIDELINES_LEVEL_TOTAL_PATTERN: "the resulting offense level equals 99",
             FILTER.GUIDELINES_POINTS_TO_CATEGORY_PATTERN: (
@@ -2222,6 +2396,18 @@ class BoundsAndHygiene(unittest.TestCase):
         self.assertNotRegex(FILTER.GUIDELINES_FIGURE.pattern, r"(?:\*|\+|\{\d+,\})")
         self.assertNotRegex(FILTER.CONFIRMATION_CONTEXT.pattern, r"(?:\*|\+|\{\d+,\})")
         self.assertNotRegex(FILTER.AFFIRMATION_OPEN.pattern, r"(?:\*|\+|\{\d+,\})")
+
+    def test_longest_points_link_match_stays_within_ceiling(self) -> None:
+        space = " " * FILTER.SP_MAX_CHARS
+        number = max((word.replace(" ", space) for word in (*FILTER.NUMBER_WORDS, *FILTER.NUMBER_COMPOUNDS)), key=len)
+        link = max((word.replace(" ", space) for word in FILTER.GUIDELINES_POINT_LINKS), key=len)
+        count = "**" + space.join((number, "criminal", "history", "points")) + "**"
+        gap = " " + "-" * (FILTER.GUIDELINES_POINT_GAP_CHARS - 2) + " "
+        target = space.join(("the", "criminal history category of III"))
+        text = count + gap + link + space + target
+        pattern = FILTER.GUIDELINES_POINTS_TO_CATEGORY_PATTERN
+        self.assertIsNotNone(pattern.regex.fullmatch(text))
+        self.assertLessEqual(len(text), FILTER.MAX_MATCH_CHARS, pattern.pattern_id)
 
     def test_definition_row_bound_covers_the_whole_line(self) -> None:
         form = FILTER.GUIDELINES_POINTS_TO_CATEGORY_PATTERN.definition_run_form

@@ -854,19 +854,19 @@ def _record_stage(
     if row is None:
         return _refuse(
             "record", f"lockfile {lockfile.label} was not found after writing",
-            _retry_fix(f"Run {stack.logs_fix(rendered_dir, 'postgres')} to inspect the record.",
+            _retry_fix(f"Inspect the record with {stack.logs_fix(rendered_dir, 'postgres')}.",
                        invocation),
         )
     base_detail = f", base {row.base}" if row.base is not None else ""
     report.print_stage(StageResult("record", True, f"{row.label}: {row.state}{base_detail}", ""))
     if stage.detail.startswith("wrote "):
-        print("Next: commit the new lockfile and companion files.")
+        print("Commit the new lockfile and companion files.")
         if lockfile.line is not None:
-            print(f"Next: a release ships line {lockfile.line!r} once a hardware profile's "
+            print(f"A release ships line {lockfile.line!r} once a hardware profile's "
                   f"corpus_line names {lockfile.line!r}.")
         if nogpu.is_build_box(io):
-            print(f"Next: run {report.command('archive push')} to send the new lockfile "
-                  "and its snapshot to the source archive.")
+            print("An archive push sends the new lockfile and its snapshot to the source archive.")
+            print(report.next_step("archive push"))
     return 0
 
 

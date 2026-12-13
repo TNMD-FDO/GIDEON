@@ -19,11 +19,11 @@ from gideon.host.sysio import CompletedText, Host, PathLike, RealHost
 CERT_PATH: Final = "/etc/gideon/tls/cert.pem"
 KEY_PATH: Final = "/etc/gideon/secrets/tls_key"
 CA_PATH: Final = "/etc/gideon/ca.pem"
+_RENDERED_DIR: Final = "/etc/gideon/rendered"
 _OPENSSL_FIX: Final = (
     "openssl ships with Ubuntu Server; reinstall it with apt-get install -y openssl, "
     "then re-run tls reload."
 )
-_CADDY_FIX: Final = "docker compose -f /etc/gideon/rendered/compose.yaml logs caddy"
 # Exempt operational constants: one openssl invocation's bound, one
 # handshake's timeout, and how long a just-recreated Caddy is given to bind
 # 443 before the probe gives up.
@@ -46,6 +46,10 @@ def _root_fix() -> str:
 
 def _apply_fix() -> str:
     return report.apply_fix()
+
+
+def _caddy_fix() -> str:
+    return stack.logs_fix(_RENDERED_DIR, "caddy")
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,8 +207,8 @@ def _fingerprint(stdout: str) -> str | None:
     return match.group(1).replace(":", "").lower()
 
 
-def _probe_failure(detail: str, fix: str = _CADDY_FIX) -> ProbeResult:
-    return ProbeResult(False, detail, fix)
+def _probe_failure(detail: str, fix: str | None = None) -> ProbeResult:
+    return ProbeResult(False, detail, _caddy_fix() if fix is None else fix)
 
 
 def _served_certificate(
@@ -242,11 +246,11 @@ def _served_certificate(
     if handshake.returncode != 0:
         return Problem(
             f"{HANDSHAKE_FAILED}: {command_detail(handshake)}",
-            _CADDY_FIX,
+            _caddy_fix(),
         )
     match = _CERTIFICATE_BLOCK.search(handshake.stdout)
     if match is None:
-        return Problem("HTTPS ingress probe returned no certificate", _CADDY_FIX)
+        return Problem("HTTPS ingress probe returned no certificate", _caddy_fix())
     return match.group(0)
 
 
@@ -277,11 +281,11 @@ def served_fingerprint(
     if served.returncode != 0:
         return Problem(
             f"served certificate fingerprint failed: {command_detail(served)}",
-            _CADDY_FIX,
+            _caddy_fix(),
         )
     fingerprint = _fingerprint(served.stdout)
     if fingerprint is None:
-        return Problem("served certificate returned no SHA-256 fingerprint", _CADDY_FIX)
+        return Problem("served certificate returned no SHA-256 fingerprint", _caddy_fix())
     return fingerprint
 
 
@@ -312,23 +316,23 @@ def served_expiry(
     if served.returncode != 0:
         return Problem(
             f"served certificate expiry failed: {command_detail(served)}",
-            _CADDY_FIX,
+            _caddy_fix(),
         )
     line = next(
         (line.strip() for line in served.stdout.splitlines() if line.startswith("notAfter=")),
         None,
     )
     if line is None:
-        return Problem("served certificate returned no expiry date", _CADDY_FIX)
+        return Problem("served certificate returned no expiry date", _caddy_fix())
     date_text = line.removeprefix("notAfter=")
     if not date_text.endswith(" GMT"):
-        return Problem("served certificate returned an invalid expiry date", _CADDY_FIX)
+        return Problem("served certificate returned an invalid expiry date", _caddy_fix())
     try:
         expiry = datetime.strptime(
             date_text.removesuffix(" GMT") + " +0000", "%b %d %H:%M:%S %Y %z"
         )
     except ValueError:
-        return Problem("served certificate returned an invalid expiry date", _CADDY_FIX)
+        return Problem("served certificate returned an invalid expiry date", _caddy_fix())
     return expiry.astimezone(UTC)
 
 
@@ -353,7 +357,7 @@ def file_fingerprint(host: Host, path: PathLike) -> str | Problem:
         )
     fingerprint = _fingerprint(result.stdout)
     if fingerprint is None:
-        return Problem("placed certificate returned no SHA-256 fingerprint", _CADDY_FIX)
+        return Problem("placed certificate returned no SHA-256 fingerprint", _caddy_fix())
     return fingerprint
 
 
@@ -410,7 +414,7 @@ def run_tls_reload(
     *,
     host: Host | None = None,
     site_path: PathLike = "/etc/gideon/site.yaml",
-    rendered_dir: PathLike = "/etc/gideon/rendered",
+    rendered_dir: PathLike = _RENDERED_DIR,
 ) -> int:
     """Validate TLS, recreate Caddy, and verify the local HTTPS ingress."""
 
@@ -443,14 +447,14 @@ def run_tls_reload(
         recreated = stack.force_recreate(io, rendered_dir, "caddy")
     except OSError as exc:
         print(
-            f"recreate: refuse — Caddy recreate failed: {exc}. Fix: {_CADDY_FIX}",
+            f"recreate: refuse — Caddy recreate failed: {exc}. Fix: {_caddy_fix()}",
             file=sys.stdout,
         )
         return 1
     if recreated.returncode != 0:
         print(
             f"recreate: refuse — Caddy recreate failed: {command_detail(recreated)}. "
-            f"Fix: {_CADDY_FIX}",
+            f"Fix: {_caddy_fix()}",
             file=sys.stdout,
         )
         return 1

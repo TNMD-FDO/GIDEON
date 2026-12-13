@@ -122,6 +122,15 @@ SEARCHED_CORPUS = SimpleNamespace(court_names=("Fictitious Lantern Court",), cas
 EMPTY_REPORT = answer_gates.ReportCounts(0, 0, 0, 0, 0)
 
 
+def _opinion_facts(cluster_id: int) -> dict[str, object]:
+    return {
+        "cluster_id": cluster_id,
+        "court": "fictitious1",
+        "docket": None,
+        "reporter_cites": [],
+    }
+
+
 class ResearchQAHost(FakeHost):
     """Queue Research streams and serve their turn and corpus rows from dicts."""
 
@@ -147,7 +156,8 @@ class ResearchQAHost(FakeHost):
         self.reporter_cites: dict[str, tuple[str, ...]] = {}
         self.pages: dict[str, tuple[answer_gates.PageRow, ...]] = {}
         self.courts: dict[str, str] = {}
-        self.displayed_chunks: dict[str, tuple[str, int | None]] = {}
+        self.opinion_facts: dict[str, dict[str, object]] = {}
+        self.displayed_sections: dict[str, str] = {}
         self.listed_clusters: set[int] = set()
         self.refused_read: str | None = None
         self.reads: list[tuple[str, tuple[str, ...]]] = []
@@ -327,19 +337,20 @@ class ResearchQAHost(FakeHost):
         chunk = self.add_chunk((
             cast(str, gold["source_id"]), cast(str, gold["sha256"]), cast(int, gold["start"]), cast(int, gold["end"]),
         ))
+        doc_id = self.chunks[chunk][0]
         section = "majority"
-        cluster = None
         form = ""
         if case["category"] == "section-attribution":
             section = cast(str, expected["section_type"])
             form = "[fn]" if section == "footnote" else citation.SECTION_LABELS[section]
         else:
             cluster = cast(int, cast(Mapping[str, object], expected["relation"])["cited"])
+            self.opinion_facts[doc_id] = _opinion_facts(cluster)
             state = expected["state"]
             if state in ("negative", "caution"):
                 form = citation.render_risk(citation.RiskSignal(state, "pattern", "overruled", "none", None, None, None))
-        self.displayed_chunks[chunk] = section, cluster
-        self.reporter_cites[self.chunks[chunk][0]] = (CITE,)
+        self.displayed_sections[chunk] = section
+        self.reporter_cites[doc_id] = (CITE,)
         rendered = " ".join(part for part in (CITE, form, "[1]") if part)
         self.queue_turn(
             (chunk,), (chunk,), answer=f"{ANSWER}, {rendered}.", report=replace(EMPTY_REPORT, full=1),
@@ -407,8 +418,11 @@ class ResearchQAHost(FakeHost):
             if "LEFT JOIN public.opinions" in input:
                 read = "displayed chunks"
                 rows = {
-                    chunk_id: {"chunk_id": chunk_id, "section_type": section, "cluster_id": cluster}
-                    for chunk_id, (section, cluster) in self.displayed_chunks.items()
+                    chunk_id: {
+                        "chunk_id": chunk_id, "section_type": section,
+                        "opinion": self.opinion_facts.get(self.chunks[chunk_id][0]),
+                    }
+                    for chunk_id, section in self.displayed_sections.items()
                 }
             elif "FROM public.anchors" in input:
                 read = "passages"
@@ -426,8 +440,15 @@ class ResearchQAHost(FakeHost):
                 }
         elif "FROM public.opinions" in input:
             assert command == tuple(record.reader_argv(self.production_dir))
-            read = "opinion courts"
-            rows = {doc_id: {"doc_id": doc_id, "court": court} for doc_id, court in self.courts.items()}
+            if "SELECT doc_id, cluster_id" in input:
+                read = "opinion decision facts"
+                rows = {
+                    doc_id: {"doc_id": doc_id, **facts} for doc_id, facts in self.opinion_facts.items()
+                }
+            else:
+                assert "SELECT doc_id, court" in input
+                read = "opinion courts"
+                rows = {doc_id: {"doc_id": doc_id, "court": court} for doc_id, court in self.courts.items()}
         else:
             assert command == tuple(record.reader_argv(self.turns_dir))
             assert "FROM public.generation_documents" in input or "FROM public.cluster_treatment" in input
@@ -443,7 +464,7 @@ class ResearchQAHost(FakeHost):
                     for source_id, digest in self.documents.values()
                 }
             elif "source_id IN" in input:
-                read = "court documents"
+                read = "opinion documents"
                 rows = {
                     source_id: {"source_id": source_id, "doc_id": doc_id}
                     for doc_id, (source_id, _) in self.documents.items()
@@ -1028,10 +1049,10 @@ class Retrieval(unittest.TestCase):
         plain_row, scoped_row, stopped_row = result.results
         self.assertEqual(plain_row, replace(alone.results[0], provenance_ref=plain_row.provenance_ref))
         self.assertEqual([name for name, _ in host.reads], [
-            "passages", "turn row", "passages", "turn row", "chunks", "pool documents", "gold sources", "court documents",
+            "passages", "turn row", "passages", "turn row", "chunks", "pool documents", "gold sources", "opinion documents",
             "opinion courts",
         ])
-        read_index = host.activity.index("court documents")
+        read_index = host.activity.index("opinion documents")
         self.assertEqual(host.activity[read_index - 2:read_index], ["gold sources", "checkpoint"])
         depth = host.config["stage2_depth"]
         self.assertEqual(scoped_row.metrics["omission"], omission.row_mapping(
@@ -1871,7 +1892,7 @@ class Synthesis(unittest.TestCase):
 
 
 class Lookup(unittest.TestCase):
-    """Lookup gates on the held opinion at final-set passage 1, every counted case."""
+    """Lookup gates on the held decision at final-set passage 1, every counted case."""
 
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[LOOKUP].runner(loaded, LOOKUP, context)
@@ -1898,28 +1919,118 @@ class Lookup(unittest.TestCase):
         row, = result.results
         self.assertEqual((row.case_id, row.verdict), (case["id"], "pass"))
         self.assertIs(row.metrics["cited_opinion_first"], True)
+        self.assertIs(row.metrics["cited_by_cluster"], False)
+        self.assertIs(row.metrics["cited_by_decision"], False)
         self.assertEqual(row.metrics["held_gold_passages"], 1)
         self.assertEqual(row.metrics["met_in_evidence"], 0)
         self.assertIsNone(row.judge)
         lines = result.report.splitlines()
         self.assertIn("1 counted, 1 tuning, no held-out list, 0 unsigned excluded, 0 signed, 0 disputed excluded", lines[0])
         answer_ends = lines.index("answer ends: complete 1, truncated 0, tripped 0, abstained 0, unverified 0")
-        self.assertEqual(lines[answer_ends + 1:answer_ends + 4], [
+        self.assertEqual(lines[answer_ends + 1:answer_ends + 6], [
             "cited opinion first: 1/1",
+            "by another document of the cluster: none",
+            "by another cluster of the decision: none",
             "another opinion first: none",
             "no final set: none",
         ])
         _assert_no_text(self, result, host)
 
-    def test_another_opinion_first_or_abstention_fails_the_slice_by_id(self) -> None:
+    def test_another_document_of_the_held_cluster_passes_and_is_listed(self) -> None:
+        cluster_match, source_match = (_case(index, category="lookup") for index in (1, 2))
+        host = ResearchQAHost()
+        gold_source, gold_digest, _, _ = _coordinate(1)
+        gold_doc = host.add_document(gold_source, gold_digest)
+        first_coordinate = _coordinate(3)
+        first = host.add_chunk(first_coordinate)
+        first_doc = host.chunks[first][0]
+        must_cite_source, must_cite_digest, _, _ = _coordinate(4)
+        must_cite_doc = host.add_document(must_cite_source, must_cite_digest)
+        cluster_match["expected"] = {"answer": REFERENCE, "must_cite": [gold_source, must_cite_source]}
+        host.queue_turn((first,), (first,))
+        source_coordinate = _coordinate(2)
+        source_chunk = host.add_chunk(source_coordinate)
+        source_doc = host.chunks[source_chunk][0]
+        host.queue_turn((source_chunk,), (source_chunk,))
+        host.opinion_facts = {
+            doc_id: dict(_opinion_facts(cluster_id), docket="Fictitious docket 97-114", reporter_cites=[CITE])
+            for doc_id, cluster_id in ((gold_doc, 101), (first_doc, 101), (source_doc, 102), (must_cite_doc, 103))
+        }
+
+        result = self.run_slice(_set(cluster_match, source_match, slice_name=LOOKUP), host.context())
+
+        self.assertTrue(result.verdict, result.report)
+        self.assertEqual([(row.case_id, row.verdict) for row in result.results], [
+            (cluster_match["id"], "pass"), (source_match["id"], "pass"),
+        ])
+        matched_by_cluster, matched_by_source = result.results
+        self.assertIs(matched_by_cluster.metrics["cited_opinion_first"], True)
+        self.assertIs(matched_by_cluster.metrics["cited_by_cluster"], True)
+        self.assertIs(matched_by_source.metrics["cited_by_cluster"], False)
+        self.assertIs(matched_by_cluster.metrics["cited_by_decision"], False)
+        self.assertIs(matched_by_source.metrics["cited_by_decision"], False)
+        self.assertIn(
+            f"cited opinion first: 2/2\nby another document of the cluster: {matched_by_cluster.case_id}\n"
+            "by another cluster of the decision: none\nanother opinion first: none\nno final set: none\n",
+            result.report,
+        )
+        opinion_reads = [(name, ids) for name, ids in host.reads if name in {"opinion documents", "opinion decision facts"}]
+        self.assertEqual(opinion_reads, [
+            ("opinion documents", tuple(sorted((gold_source, first_coordinate[0], must_cite_source, source_coordinate[0])))),
+            ("opinion decision facts", tuple(sorted(host.opinion_facts))),
+        ])
+        _assert_no_text(self, result, host)
+
+    def test_another_cluster_of_the_held_decision_matches_by_key(self) -> None:
+        case = _case(1, category="lookup")
+        loaded = _set(case, slice_name=LOOKUP)
+        gold_facts = dict(_opinion_facts(101), docket="Nos. 97-114 and 97-120", reporter_cites=[CITE, "1 Fict. Rep. 2"])
+        first_facts = dict(_opinion_facts(102), docket="No. 97-114", reporter_cites=["3 Fict. Rep. 4", CITE])
+        for label, cited_opinion, first_opinion, matches in (
+            ("one shared docket number", gold_facts, first_facts, True),
+            ("different docket", gold_facts, dict(first_facts, docket="No. 97-141"), False),
+            ("empty gold docket", dict(gold_facts, docket=""), first_facts, False),
+            ("empty first-passage docket", gold_facts, dict(first_facts, docket=""), False),
+        ):
+            with self.subTest(facts=label):
+                host = ResearchQAHost()
+                gold, first = (host.add_chunk(_coordinate(index)) for index in (1, 2))
+                host.opinion_facts = {host.chunks[gold][0]: cited_opinion, host.chunks[first][0]: first_opinion}
+                host.queue_turn((gold, first), (first,), final_set=(first, gold))
+
+                result = self.run_slice(loaded, host.context())
+
+                self.assertIs(result.verdict, matches, result.report)
+                row, = result.results
+                self.assertEqual((row.case_id, row.verdict), (case["id"], "pass" if matches else "fail"))
+                self.assertIs(row.metrics["cited_opinion_first"], matches)
+                self.assertIs(row.metrics["cited_by_cluster"], False)
+                self.assertIs(row.metrics["cited_by_decision"], matches)
+                self.assertIn(
+                    f"cited opinion first: {int(matches)}/1\n"
+                    "by another document of the cluster: none\n"
+                    f"by another cluster of the decision: {row.case_id if matches else 'none'}\n"
+                    f"another opinion first: {'none' if matches else row.case_id}\n"
+                    "no final set: none\n",
+                    result.report,
+                )
+                _assert_no_text(self, result, host)
+
+    def test_another_decision_or_abstention_fails_the_slice_by_id(self) -> None:
         passing, failing = (_case(index, category="lookup") for index in (1, 2))
         loaded = _set(passing, failing, slice_name=LOOKUP)
-        for abstains in (False, True):
-            with self.subTest(abstains=abstains):
+        for case, clusters in (("different clusters", (101, 102)), ("absent clusters", ()), ("abstention", (101, 101))):
+            with self.subTest(case=case):
                 host = ResearchQAHost()
                 host.queue_gold_turn(passing)
                 cited = host.add_chunk(_coordinate(2))
                 decoy = host.add_chunk(_coordinate(3))
+                if clusters:
+                    host.opinion_facts = {
+                        host.chunks[chunk][0]: _opinion_facts(cluster)
+                        for chunk, cluster in zip((cited, decoy), clusters, strict=True)
+                    }
+                abstains = case == "abstention"
                 if abstains:
                     host.queue_turn((cited, decoy), end="abstained")
                 else:
@@ -1934,10 +2045,14 @@ class Lookup(unittest.TestCase):
                 ])
                 _, row = result.results
                 self.assertIs(row.metrics["cited_opinion_first"], False)
+                self.assertIs(row.metrics["cited_by_cluster"], False)
+                self.assertIs(row.metrics["cited_by_decision"], False)
                 self.assertEqual(row.metrics["held_gold_passages"], 1)
                 self.assertNotIn("problem", row.metrics)
                 self.assertIn("cited opinion first: 1/2", result.report.splitlines())
                 self.assertIn(
+                    "by another document of the cluster: none\n"
+                    "by another cluster of the decision: none\n"
                     f"another opinion first: {'none' if abstains else row.case_id}\n"
                     f"no final set: {row.case_id if abstains else 'none'}\n",
                     result.report,
@@ -1963,6 +2078,29 @@ class Lookup(unittest.TestCase):
         self.assertIn(f"dropped cases: {row.case_id}", result.report.splitlines())
         _assert_no_text(self, result, host)
 
+    def test_refused_decision_facts_read_fails_each_ranked_case_with_its_stack_fix(self) -> None:
+        cases = tuple(_case(index, category="lookup") for index in (1, 2))
+        for read, label in (("opinion documents", "generation manifest"), ("opinion decision facts", "opinion decision facts")):
+            with self.subTest(read=read):
+                host = ResearchQAHost()
+                host.refused_read = read
+                for case in cases:
+                    host.queue_gold_turn(case)
+
+                result = self.run_slice(_set(*cases, slice_name=LOOKUP), host.context())
+
+                self.assertFalse(result.verdict)
+                self.assertEqual([row.verdict for row in result.results], ["fail"] * len(cases))
+                self.assertEqual([row.metrics for row in result.results], [{
+                    "omission": None, "problem": "record-unreachable", "cited_opinion_first": None,
+                    "cited_by_cluster": None, "cited_by_decision": None,
+                }] * len(cases))
+                self.assertIn(f"record-unreachable: {label} read failed (exit 7)", result.report.splitlines())
+                directory = host.turns_dir if read == "opinion documents" else host.production_dir
+                self.assertIn(f"Fix: {record.reader_logs_fix(directory)}", result.report.splitlines())
+                self.assertEqual(host.reads[-1][0], read)
+                _assert_no_text(self, result, host)
+
     def test_a_turn_problem_has_no_lookup_fact_and_a_stopped_run_has_no_bound(self) -> None:
         case = _case(1, category="lookup")
         host = ResearchQAHost()
@@ -1982,6 +2120,8 @@ class Lookup(unittest.TestCase):
                 self.assertEqual((row.case_id, row.verdict), (case["id"], "fail"))
                 self.assertEqual(row.metrics["problem"], problem)
                 self.assertIsNone(row.metrics["cited_opinion_first"])
+                self.assertIsNone(row.metrics["cited_by_cluster"])
+                self.assertIsNone(row.metrics["cited_by_decision"])
                 _assert_no_text(self, run, host)
 
     def test_a_sidecar_outside_the_selection_still_reports_zero_held_out(self) -> None:
@@ -2740,12 +2880,15 @@ class ReportReadings(unittest.TestCase):
         form: str = "", suffix: str = "", draft: bool = False, missing_pool_chunk: bool = False,
     ) -> str:
         chunk = host.add_chunk(_coordinate(index))
-        host.displayed_chunks[chunk] = section, cluster
-        host.reporter_cites[host.chunks[chunk][0]] = (CITE,)
+        host.displayed_sections[chunk] = section
+        doc_id = host.chunks[chunk][0]
+        host.opinion_facts[doc_id] = _opinion_facts(cluster)
+        host.reporter_cites[doc_id] = (CITE,)
         draft_hit = None
         if draft:
             first = host.add_chunk(_coordinate(index + 20))
-            host.displayed_chunks[first] = "majority", cluster + 100
+            host.displayed_sections[first] = "majority"
+            host.opinion_facts[host.chunks[first][0]] = _opinion_facts(cluster + 100)
             draft_hit = report_readings.DisplayedHit(1, first)
         number = 2 if draft_hit else 1
         evidence = (draft_hit.chunk_id, chunk) if draft_hit else (chunk,)
@@ -2779,6 +2922,60 @@ class ReportReadings(unittest.TestCase):
                 self.assertIn("section attribution: 1/2 passed", result.report.splitlines())
                 self.assertIn(f"section attribution {code}: {failed.case_id}", result.report.splitlines())
                 _assert_no_text(self, result, host)
+
+    def test_section_attribution_matches_the_must_cite_cluster_or_decision(self) -> None:
+        must_cite_cluster = 101
+        for name, displayed_cluster, docket, gold_cite, by_cluster, by_decision in (
+            ("same cluster", must_cite_cluster, None, CITE, True, False),
+            ("shared cite and docket number", 103, "97-114", CITE, False, True),
+            ("shared cite alone", 103, "97-141", CITE, False, False),
+            ("shared docket number alone", 103, "97-114", BAD_CITE, False, False),
+        ):
+            with self.subTest(name=name):
+                host = ResearchQAHost()
+                case = _report_case(1, "section-attribution")
+                gold_source, gold_digest, _, _ = _coordinate(1)
+                must_cite_source, must_cite_digest, _, _ = _coordinate(2)
+                expected = cast(dict[str, object], case["expected"])
+                expected["must_cite"] = [gold_source, must_cite_source]
+                gold_doc = host.add_document(gold_source, gold_digest)
+                must_cite_doc = host.add_document(must_cite_source, must_cite_digest)
+                displayed = self._queue_hit(
+                    host, index=3, section="dissent", cluster=displayed_cluster, form="(dissenting opinion)",
+                )
+                displayed_doc = host.chunks[displayed][0]
+                host.opinion_facts.update({
+                    gold_doc: _opinion_facts(102),
+                    must_cite_doc: dict(
+                        _opinion_facts(must_cite_cluster), docket="Nos. 97-114 and 97-120",
+                        reporter_cites=[gold_cite, "1 Fict. Rep. 2"],
+                    ),
+                    displayed_doc: dict(host.opinion_facts[displayed_doc], docket=docket, reporter_cites=[CITE]),
+                })
+
+                result = self._run(host, SECTION_ATTRIBUTION, case)
+
+                row, = result.results
+                tagged = by_cluster or by_decision
+                self.assertIs(result.verdict, tagged, result.report)
+                self.assertEqual(row.verdict, "pass" if tagged else "fail")
+                facts = cast(Mapping[str, object], row.metrics["section_attribution"])
+                self.assertIs(facts["section_tagged"], tagged)
+                self.assertIs(facts["tagged_by_cluster"], by_cluster)
+                self.assertIs(facts["tagged_by_decision"], by_decision)
+                self.assertEqual(facts["codes"], [] if tagged else ["section-untagged"])
+                lines = result.report.splitlines()
+                self.assertIn(f"definition {research_qa_slice.DEFINITION_ID},", lines[0])
+                cluster_line = f"section attribution by another document of the cluster: {row.case_id if by_cluster else 'none'}"
+                decision_line = f"section attribution by another cluster of the decision: {row.case_id if by_decision else 'none'}"
+                self.assertEqual(lines[lines.index(cluster_line) + 1], decision_line)
+                self.assertEqual(f"section attribution section-untagged: {row.case_id}" in lines, not tagged)
+                displayed_source, _ = host.documents[displayed_doc]
+                self.assertEqual(host.reads[-3:], [
+                    ("displayed chunks", (displayed,)),
+                    ("opinion documents", tuple(sorted((gold_source, must_cite_source, displayed_source)))),
+                    ("opinion decision facts", tuple(sorted(host.opinion_facts))),
+                ])
 
     def test_treatment_state_list_form_and_unquoted_phrase_each_fail_the_slice(self) -> None:
         for form, listed, suffix, code in (
@@ -2996,7 +3193,11 @@ class ExistingReports(unittest.TestCase):
         """One planted turn per slice checks its full report."""
 
         category_lines = {
-            LOOKUP: ("cited opinion first: 1/1", "another opinion first: none", "no final set: none"),
+            LOOKUP: (
+                "cited opinion first: 1/1", "by another document of the cluster: none",
+                "by another cluster of the decision: none",
+                "another opinion first: none", "no final set: none",
+            ),
             UNANSWERABLE: (
                 "support level none: 1/1", "answered: none",
                 "reported support level none: 0/0 (never gated)", "reported answered: none",
@@ -3049,7 +3250,8 @@ class ExistingReports(unittest.TestCase):
                 self.assertEqual(result.report, "\n".join((
                     f"{name}: 1 counted, 1 tuning, no held-out list, 0 unsigned excluded, "
                     "0 signed, 0 disputed excluded, "
-                    f"definition research-qa@10, generation {host.generation.name} ({host.generation.corpus_lockfile}), "
+                    f"definition {research_qa_slice.DEFINITION_ID}, "
+                    f"generation {host.generation.name} ({host.generation.corpus_lockfile}), "
                     f"door {TURN_PATH}, config hash {host.config_hash}, baseline shipped",
                     "recall@10 1/1",
                     "recall@50 1/1",
@@ -3075,4 +3277,8 @@ class ExistingReports(unittest.TestCase):
                     f"{name}: pass",
                     "",
                 )))
-                self.assertFalse({"displayed chunks", "listed clusters"} & {read for read, _ in host.reads})
+                reads = {read for read, _ in host.reads}
+                self.assertFalse({"displayed chunks", "listed clusters"} & reads)
+                self.assertEqual({"opinion documents", "opinion decision facts"} & reads, (
+                    {"opinion documents", "opinion decision facts"} if name == LOOKUP else set()
+                ))

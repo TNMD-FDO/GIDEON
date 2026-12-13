@@ -38,7 +38,7 @@ from gideon.evaluation import (
     record,
     self_agreement,
 )
-from gideon.host import report
+from gideon.host import report, stack
 from gideon.host.index.sample import source_id
 from gideon.host.render.worker import PRECEDENTIAL_VALUES
 from gideon.host.sysio import Command, PathLike
@@ -1988,7 +1988,8 @@ class RoundTrip(KitTestCase):
         fixture.host.fail_write = True
         before = len(fixture.host.events)
         result = fixture.take(grades)
-        self.assert_refusal(result, "write: refused — panel write failed (exit 3)", "Run docker compose")
+        fix = f"Run {stack.logs_fix(RENDERED, record.POSTGRES_SERVICE)}, then retry."
+        self.assert_refusal(result, "write: refused — panel write failed (exit 3)", fix)
         self.assertEqual(fixture.host.events[before:], ["run", "sitting", "regrades", "write", "sitting"])
         self.assertEqual(fixture.host.rows, [])
 

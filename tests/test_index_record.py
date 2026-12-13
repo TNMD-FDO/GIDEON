@@ -3,7 +3,7 @@
 Writes and reads bind on stdin by name or by inputs: absent, foreign, malformed, and
 failed reads; created, found, and appended outcomes; the parser's refusals and the
 reason union; ordered and promoted reads; the requested and whole manifest reads and
-their invalid rows; footprint bindings, halves and total, and older-row backfill; the
+their invalid rows; cited opinions; footprint bindings, halves and total, and older-row backfill; the
 promotion's, demotion's, and retirement's statements, their outcomes, the no-row abort, the
 demotion's halves and no-flag refusal, and invalid replies; and the given-gold write's
 bindings, empty list, and refusals.
@@ -15,6 +15,8 @@ import unittest
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 
+# Imported first: render, then caselaw, since caselaw first meets the cycle through index.generations.
+import gideon.host.render  # noqa: F401  # isort: skip
 from gideon.host import caselaw, report, stack, worker
 from gideon.host.corpus.record import database_fix
 from gideon.host.index.generations import GenerationInputs, generation_name
@@ -27,6 +29,7 @@ from gideon.host.index.record import (
     RetirementOutcome,
     demote_generation,
     promote_generation,
+    read_cited_opinions,
     read_generation,
     read_generation_by_inputs,
     read_generations,
@@ -888,6 +891,81 @@ class ManifestReader(unittest.TestCase):
                     self.assertIn("Restore Docker Compose and psql", result.fix)
                 self.assertNotIn(host.stderr, result.problem + result.fix)
                 self.assertIn(report.command("index build caselaw --sample"), result.fix)
+                self.assertEqual(len(host.calls), 1)
+
+
+class CitedOpinionsReader(unittest.TestCase):
+    def test_query_joins_documents_and_returns_sorted_opinions_for_each_cluster(self) -> None:
+        clusters = (901, 902, 903)
+        rows = [
+            {"cluster_id": clusters[1], "opinion_id": 17, "source": "fictitious-a"},
+            {"cluster_id": clusters[0], "opinion_id": 29, "source": "fictitious-z"},
+            {"cluster_id": clusters[0], "opinion_id": 31, "source": "fictitious-a"},
+        ]
+        host = FakeHost(stdout="\n".join(json.dumps(row) for row in rows))
+        production = "/fictitious-production-rendered"
+
+        self.assertEqual(read_cited_opinions(host, production, clusters, "index build caselaw --sample"), {
+            clusters[0]: ("fictitious-a:opinion:31", "fictitious-z:opinion:29"),
+            clusters[1]: ("fictitious-a:opinion:17",),
+        })
+        [(argv, sql)] = host.calls
+        self.assertEqual(argv, worker.psql_argv(production))
+        assert sql is not None
+        self.assertEqual(sql.splitlines()[0], worker.bind(
+            "v_cluster_ids", json.dumps(clusters, separators=(",", ":")),
+        ))
+        self.assertIn("SELECT o.cluster_id, o.opinion_id, d.source", sql)
+        self.assertIn("FROM public.opinions AS o", sql)
+        self.assertIn("JOIN public.documents AS d ON d.doc_id = o.doc_id", sql)
+        self.assertIn("WHERE o.cluster_id IN (", sql)
+        self.assertIn("jsonb_array_elements_text(:'v_cluster_ids'::jsonb)", sql)
+        self.assertNotIn("v_cluster_ids", " ".join(argv))
+        for cluster in clusters:
+            self.assertNotIn(str(cluster), " ".join(argv))
+
+    def test_empty_cluster_list_runs_no_query_and_empty_reply_returns_no_clusters(self) -> None:
+        host = FakeHost()
+        self.assertEqual(read_cited_opinions(host, RENDERED, (), "index build"), {})
+        self.assertEqual(host.calls, [])
+        self.assertEqual(read_cited_opinions(host, RENDERED, (901,), "index build"), {})
+        self.assertEqual(len(host.calls), 1)
+
+    def test_invalid_or_repeated_rows_refuse_the_whole_read(self) -> None:
+        row = {"cluster_id": 901, "opinion_id": 17, "source": "fictitious-source"}
+        next_row = {**row, "opinion_id": 29}
+        invalid_rows: tuple[object, ...] = (
+            [], {"cluster_id": 901}, {**next_row, "unexpected": "fictitious"},
+            {**next_row, "cluster_id": 903}, {**next_row, "cluster_id": "901"},
+            {**next_row, "opinion_id": True}, {**next_row, "opinion_id": 29.0},
+            {**next_row, "source": None}, {**next_row, "source": ""},
+            {**next_row, "source": "FICTITIOUS PRIVATE SENTINEL"},
+            {**next_row, "source": "a" * SOURCE_ID_MAX_LENGTH},
+            row, {**row, "cluster_id": 902, "source": "fictitious-other"},
+        )
+        command = "index build caselaw --sample"
+        for line in ("FICTITIOUS INVALID JSON", *(json.dumps(value) for value in invalid_rows)):
+            with self.subTest(line=line):
+                host = FakeHost(stdout=f"{json.dumps(row)}\n{line}")
+                result = read_cited_opinions(host, RENDERED, (901, 902), command)
+                self.assertEqual(result, Problem("cited opinion row is invalid", database_fix(RENDERED, command)))
+                self.assertEqual(len(host.calls), 1)
+
+    def test_nonzero_exit_and_unavailable_tools_refuse_without_retry(self) -> None:
+        command = "index build caselaw --sample"
+        for code, error in ((3, None), (127, None), (0, FileNotFoundError()), (0, subprocess.SubprocessError())):
+            with self.subTest(code=code, error=error):
+                host = FakeHost(code=code, error=error, stdout="Fictitious database output",
+                                stderr="Fictitious database diagnostics")
+                result = read_cited_opinions(host, RENDERED, (901,), command)
+                assert isinstance(result, Problem)
+                if code == 3:
+                    self.assertEqual(result, Problem("cited opinions read failed (exit 3)", database_fix(RENDERED, command)))
+                else:
+                    self.assertIn("Restore Docker Compose and psql", result.fix)
+                self.assertIn(report.command(command), result.fix)
+                self.assertNotIn(host.stdout, result.problem + result.fix)
+                self.assertNotIn(host.stderr, result.problem + result.fix)
                 self.assertEqual(len(host.calls), 1)
 
 

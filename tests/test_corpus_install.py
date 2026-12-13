@@ -24,6 +24,7 @@ from uuid import UUID
 import test_index_treatment
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import empty_store_secrets, level_store_result
+from forms_harness import assert_logs_fix, command_form
 from test_engine_verify import models_text
 
 from gideon.host import (
@@ -66,12 +67,14 @@ from gideon.host.render.ci import CI_ROOT, CI_SECRETS_DIR
 from gideon.host.render.engine import EMBED
 from gideon.host.render.opensearch import OPENSEARCH_SERVICE_NAME
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME, QDRANT_SERVICE_NAME
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike, RealHost
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/rendered"
 MANIFEST_PATH = Path(RENDERED) / "open-webui/manifest.yaml"
 NO_LEGAL_ROW = "coverage: ok — this host has no Legal record; nothing was written"
+PROMOTION_SENTENCE = "A built generation serves nothing until it is promoted."
 NOW = datetime(2099, 1, 5, 4, 5, 6, tzinfo=UTC)
 FILE_PATH = "objects/fictitious.txt"
 SITE_PATH = "/etc/gideon/site.yaml"
@@ -229,6 +232,7 @@ class FakeHost(RealHost):
         self.identity_checked = False
         self.sibling_lockfiles: dict[str, dict[str, Any]] = {}
         self.given_gold: dict[str, set[str]] = {}
+        self.cited_opinions: dict[int, tuple[tuple[str, int], ...]] = {}
         self.manifest_hashes: dict[str, str] = {}
         self.manifest_rows: tuple[tuple[str, str, str], ...] = ()
         self.smoke_row: dict[str, object] | None = {
@@ -645,6 +649,18 @@ class FakeHost(RealHost):
             assert input is not None
             statement_dir = RENDERED if command == worker.psql_argv(RENDERED) else str(CI_ROOT)
             self.statement_directories.append((statement_dir, input))
+            if input.startswith("\\set v_cluster_ids "):
+                self.statements.append(input)
+                if self.interrupt_phase == "cited-read":
+                    raise KeyboardInterrupt
+                if self.fail_phase == "cited-read":
+                    return subprocess.CompletedProcess(command, 3, "", "private diagnostic")
+                clusters = json.loads(self._bound(input, "v_cluster_ids"))
+                return subprocess.CompletedProcess(command, 0, "\n".join(
+                    json.dumps({"cluster_id": cluster, "source": source, "opinion_id": opinion})
+                    for cluster in clusters
+                    for source, opinion in self.cited_opinions.get(cluster, ())
+                ), "")
             if "DO $stage_counts$" in input or "FROM public.stage_counts" in input:
                 self.statements.append(input)
                 phase = "stage-counts-write" if "DO $stage_counts$" in input else "stage-counts-read"
@@ -1455,7 +1471,8 @@ class Install(unittest.TestCase):
             f"clean: ok — removed {self.work / lockfile.label}",
             f"retain: ok — 1 kept ({lockfile.label}), 0 removed, 1 unpinned",
             NO_LEGAL_ROW,
-            f"Next: run {report.command(f'index promote {name}')} to serve it.",
+            PROMOTION_SENTENCE,
+            report.next_step(f"index promote {name}"),
         ])
 
     def test_smoke_refusal_leaves_the_label_installing_without_a_generation(self) -> None:
@@ -1657,9 +1674,9 @@ class Install(unittest.TestCase):
             code, out, err = self.run_install(client_factory=unexpected_client)
 
         self.assertEqual((code, err), (0, ""), out)
-        self.assertIn(NO_LEGAL_ROW, out)
         self.assertLess(out.index("retain: ok"), out.index(NO_LEGAL_ROW))
-        self.assertLess(out.index(NO_LEGAL_ROW), out.index("Next:"))
+        name, = self.host.generations
+        self.assertEqual(out.splitlines()[-3:], [NO_LEGAL_ROW, PROMOTION_SENTENCE, report.next_step(f"index promote {name}")])
         self.assertNotIn(backuplock.MODEL_RECORDS_LOCK.path, self.host.lock_paths)
         self.assertNotIn(str(secrets.secret_path("gideon_admin_api_key")), self.host.secret_reads)
         read.assert_not_called()
@@ -2297,16 +2314,22 @@ class Install(unittest.TestCase):
     def test_database_disk_full_agreement_job_refuses_with_postgres_logs_fix(self) -> None:
         self._enable_stage()
         self._seed_complete_stage()
-        self.host.agreement_failure = "database"
-        self.host.agreement_failure_error = "DiskFull"
-        code, out, err = self.run_install()
-        self.assertEqual(code, 1, out + err)
-        self.assertIn("agreement: refuse — ca6: agreement database failure (DiskFull)", out)
-        self.assertIn(stack.logs_fix(RENDERED, "postgres"), out)
-        self.assertIn("/dev/shm", out)
-        self.assertIn(report.command("corpus install"), out)
-        self.assertNotIn("host provision", out)
-        self.assertNotIn("retain: ok", out)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                self.host.agreement_failure = "database"
+                self.host.agreement_failure_error = "DiskFull"
+                code, out, err = self.run_install()
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("agreement: refuse — ca6: agreement database failure (DiskFull)", out)
+                row = next(line for line in out.splitlines() if line.startswith("agreement: refuse"))
+                read, separator, tail = row.partition(" Fix: Run ")[2].partition("; ")
+                self.assertTrue(separator, row)
+                self.assertIn("/dev/shm", tail)
+                assert_logs_fix(self, read, ("postgres",), PRODUCTION_STACK)
+                self.assertIn("/dev/shm", out)
+                self.assertIn(report.command("corpus install"), out)
+                self.assertNotIn("host provision", out)
+                self.assertNotIn("retain: ok", out)
 
     def test_agreement_problem_refuses_with_its_fix(self) -> None:
         self._enable_stage()

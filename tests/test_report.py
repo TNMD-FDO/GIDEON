@@ -1,4 +1,4 @@
-"""The shared refusal shape, detail, and fix sentences."""
+"""Shared command forms, next steps, refusal shapes, and fix sentences."""
 
 import os
 import shlex
@@ -138,6 +138,24 @@ class FailureLines(unittest.TestCase):
             failure_lines("Repair\nthis", "Problem\nline"),
             ("Problem\nline", "Fix: Repair\nthis"),
         )
+
+
+class NextStep(unittest.TestCase):
+    def test_next_step_shape_and_reader_in_both_command_forms(self) -> None:
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        for installed, command in (
+            (False, "sudo python3 -m gideon backup run --full"),
+            (True, "gideon backup run --full"),
+        ):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                line = f"Next: {command}"
+                self.assertEqual(report.next_step("backup run --full"), line)
+                self.assertEqual(report.next_step_command(line), command)
+                self.assertEqual(report.next_step_command(line + " \t\n"), command)
+                self.assertIsNone(report.next_step_command(f"Fixture output. {line}"))
+                self.assertIsNone(report.next_step_command(f"fixture: refuse — try again. Fix: Run {command}."))
+                self.assertIsNone(report.next_step_command("Next: \n"))
 
 
 class TimeoutProblem(unittest.TestCase):

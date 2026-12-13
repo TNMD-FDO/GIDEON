@@ -7,9 +7,25 @@ loose prose do not count. A label in a tail counts even when the marker is
 within a quotation. A parenthetical containing another parenthesis is unread.
 
 A case passes when its report is present, every non-body section has at least
-as many labels as the report counts, and a displayed hit belongs to a must-cite
-source and has the requested section type. Surplus labels are recorded and do
-not fail a case.
+as many labels as the report counts, and a displayed hit of the requested
+section type belongs to a must-cite source by source id, to another document of
+its recorded cluster, or to a document of another cluster that is the same
+decision by the key below. A document without a key matches by source id or
+cluster alone, and one without a recorded cluster by source id or key. The row
+records tagging by the cluster alone and by the key alone, and the report lists
+passing cases tagged each way by id. Surplus labels are recorded and do not
+fail a case.
+
+An opinion row has a decision key when its docket contains an ASCII digit
+and it has at least one non-blank reporter cite. The key holds the court,
+the docket digits, the set of docket numbers, and the set of non-blank
+reporter cites as recorded. The docket digits are its ASCII digits in order,
+with every other character dropped. A docket number is a maximal sequence of
+ASCII digit runs joined by one or more ASCII hyphens and kept as written.
+A bare digit run is never a docket number. Two keys are the same decision
+when their courts are equal, they share a reporter cite, and either their
+docket digits are equal or they share a docket number. Decided dates and
+their approximate flags play no part, and a missing key matches nothing.
 
 Treatment reads the tails of all displayed hits belonging to the cited
 cluster. Any such hit makes the case reached. A reached negative or caution
@@ -37,7 +53,7 @@ retain only counts, flags, ids, and codes.
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -82,10 +98,55 @@ _GOOD_LAW = re.compile(r"\bgood\s+law\b")
 _QUOTE_EVENT = re.compile(r'[“”"]|\r?\n[^\S\r\n]*\r?\n')
 _QUOTE_LEADS: Final = "([{‐‑‒–—−-"
 _QUOTE_TRAILS: Final = ".,;:!?)]}"
+_DOCKET_NUMBER = re.compile(r"[0-9]+(?:-+[0-9]+)+")
 
 type SectionAttributionCode = Literal["no-report", "label-missing", "section-untagged"]
 type TreatmentCode = Literal["no-report", "state-differs", "by-form-missing", "good-law-unquoted"]
 type TreatmentState = Literal["negative", "caution", "none"]
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionKey:
+    """The recorded facts used to match opinions of the same decision."""
+
+    court: str
+    docket_digits: str = field(repr=False)
+    docket_numbers: frozenset[str] = field(repr=False)
+    reporter_cites: frozenset[str] = field(repr=False)
+
+
+def decision_key(
+    court: str,
+    docket: str | None,
+    reporter_cites: Iterable[str],
+) -> DecisionKey | None:
+    """Build a key when the opinion has the required facts."""
+
+    if docket is None:
+        return None
+    docket_digits = "".join(character for character in docket if "0" <= character <= "9")
+    if not docket_digits:
+        return None
+    cites = frozenset(cite for cite in reporter_cites if cite.strip())
+    if not cites:
+        return None
+    docket_numbers = frozenset(_DOCKET_NUMBER.findall(docket))
+    return DecisionKey(court, docket_digits, docket_numbers, cites)
+
+
+def same_decision(left: DecisionKey | None, right: DecisionKey | None) -> bool:
+    """Compare two opinions by their decision keys."""
+
+    return (
+        left is not None
+        and right is not None
+        and left.court == right.court
+        and not left.reporter_cites.isdisjoint(right.reporter_cites)
+        and (
+            left.docket_digits == right.docket_digits
+            or not left.docket_numbers.isdisjoint(right.docket_numbers)
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,11 +188,12 @@ class ReportFacts:
 
 @dataclass(frozen=True, slots=True)
 class DisplayedChunk:
-    """A displayed chunk's pool source, section type, and optional opinion cluster."""
+    """A displayed chunk's pool source, section type, opinion cluster, and decision key."""
 
     source_id: str | None
     section_type: str
     cluster_id: int | None
+    key: DecisionKey | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +302,8 @@ def section_attribution(
     report: ReportFacts | None,
     chunks: Mapping[str, DisplayedChunk],
     must_cite: Set[str],
+    must_cite_cluster_ids: Set[int],
+    must_cite_keys: Set[DecisionKey],
     section_type: str,
 ) -> SectionAttribution:
     """Check the displayed labels and the requested section's attribution."""
@@ -248,17 +312,29 @@ def section_attribution(
         "label_counts": dict(text.label_counts),
         "required_labels": None,
         "section_tagged": None,
+        "tagged_by_cluster": None,
+        "tagged_by_decision": None,
     }
     if report is None:
         return SectionAttribution(False, metrics, ("no-report",))
 
     required = {section: count for section, count in report.sections.items() if section != "majority"}
-    tagged = any(
-        (chunk := chunks.get(hit.chunk_id)) is not None
-        and chunk.source_id in must_cite and chunk.section_type == section_type
-        for hit in report.displayed_hits
+    requested_chunks = tuple(
+        chunk for hit in report.displayed_hits
+        if (chunk := chunks.get(hit.chunk_id)) is not None and chunk.section_type == section_type
     )
-    metrics.update(required_labels=required, section_tagged=tagged)
+    tagged_by_source = any(chunk.source_id in must_cite for chunk in requested_chunks)
+    tagged_by_cluster = not tagged_by_source and any(
+        chunk.cluster_id is not None and chunk.cluster_id in must_cite_cluster_ids for chunk in requested_chunks
+    )
+    tagged_by_decision = not tagged_by_source and not tagged_by_cluster and any(
+        same_decision(chunk.key, key) for chunk in requested_chunks for key in must_cite_keys
+    )
+    tagged = tagged_by_source or tagged_by_cluster or tagged_by_decision
+    metrics.update(
+        required_labels=required, section_tagged=tagged,
+        tagged_by_cluster=tagged_by_cluster, tagged_by_decision=tagged_by_decision,
+    )
     codes: list[SectionAttributionCode] = []
     if any(text.label_counts.get(section, 0) < count for section, count in required.items()):
         codes.append("label-missing")
@@ -312,21 +388,29 @@ def treatment(
     return Treatment(reached, not codes, metrics, tuple(codes))
 
 
-def section_attribution_lines(cases: Iterable[tuple[str, bool, Sequence[str]]]) -> tuple[str, ...]:
-    """Summarize counted verdicts and group failing case ids by code."""
+def section_attribution_lines(cases: Iterable[tuple[str, bool, Sequence[str], bool, bool]]) -> tuple[str, ...]:
+    """Summarize verdicts, group failures by code, and list passes by cluster or decision key."""
 
     counted = passed = 0
     failures: dict[str, list[str]] = {}
-    for case_id, ok, codes in cases:
+    by_cluster: list[str] = []
+    by_decision: list[str] = []
+    for case_id, ok, codes, tagged_by_cluster, tagged_by_decision in cases:
         counted += 1
         if ok:
             passed += 1
+            if tagged_by_cluster:
+                by_cluster.append(case_id)
+            if tagged_by_decision:
+                by_decision.append(case_id)
         else:
             for code in codes:
                 failures.setdefault(code, []).append(case_id)
     return (
         f"section attribution: {passed}/{counted} passed",
         *(f"section attribution {code}: {' '.join(sorted(ids))}" for code, ids in sorted(failures.items())),
+        f"section attribution by another document of the cluster: {' '.join(sorted(by_cluster)) or 'none'}",
+        f"section attribution by another cluster of the decision: {' '.join(sorted(by_decision)) or 'none'}",
     )
 
 

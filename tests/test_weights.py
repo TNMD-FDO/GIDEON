@@ -1315,6 +1315,8 @@ class CandidateReconciliation(unittest.TestCase):
 
 
 class ArchiveNextStep(unittest.TestCase):
+    archive_sentence = "An archive push sends the fetched revision to the source archive."
+
     def setUp(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
 
@@ -1355,27 +1357,22 @@ class ArchiveNextStep(unittest.TestCase):
                         row_name = candidate or FICTITIOUS_PIN.role
                         self.assertIn(f"{row_name}: ok — fetched ", out)
                         prefix = "gideon" if installed else "sudo python3 -m gideon"
-                        expected = (
-                            f"Next: run {prefix} archive push to send the fetched revision "
-                            "to the source archive."
-                        )
                         lines = out.splitlines()
+                        expected = [self.archive_sentence, report.next_step("archive push")] if build_box else []
                         self.assertEqual(
-                            [line for line in lines if line.startswith("Next:")],
-                            [expected] if build_box else [],
+                            [line for line in lines if line == self.archive_sentence or line.startswith(report.NEXT_LABEL)],
+                            expected,
                         )
                         if build_box:
-                            self.assertEqual(lines[-1], expected)
-                            self.assertLess(
-                                next(index for index, line in enumerate(lines) if line.startswith(f"{row_name}: ok")),
-                                lines.index(expected),
-                            )
+                            self.assertEqual(lines[-2:], expected)
+                            self.assertEqual(report.next_step_command(lines[-1]), f"{prefix} archive push")
                         downloads = [command for command in host.runs if command[0] == "wget"]
                         self.assertTrue(downloads)
                         code, out, err = self.run_pull(host, installed=installed, candidate=candidate)
                         self.assertEqual(code, 0, out + err)
                         self.assertIn(f"{row_name}: ok — present:", out)
-                        self.assertNotIn("Next:", out)
+                        self.assertNotIn(self.archive_sentence, out.splitlines())
+                        self.assertNotIn(report.NEXT_LABEL, out)
                         self.assertEqual([command for command in host.runs if command[0] == "wget"], downloads)
 
     def test_a_failed_pull_after_a_fetched_row_never_prints_the_archive_next_step(self) -> None:
@@ -1398,7 +1395,8 @@ class ArchiveNextStep(unittest.TestCase):
                         code, out, err = self.run_pull(host, installed=installed, candidate=candidate)
                     self.assertEqual(code, 1, out + err)
                     self.assertIn("fetched", out)
-                    self.assertNotIn("Next:", out)
+                    self.assertNotIn(self.archive_sentence, out.splitlines())
+                    self.assertNotIn(report.NEXT_LABEL, out)
 
 
 class PullProfileContracts(unittest.TestCase):

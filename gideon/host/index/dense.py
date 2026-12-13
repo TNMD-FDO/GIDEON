@@ -96,7 +96,7 @@ def _failure_problem(reason: str, name: str, rendered_dir: PathLike, command_pat
                        f"{report.command('apply')}, then run {retry} again.")
     if reason == "embed":
         return Problem("dense embedding server failed",
-                       f"Run {stack.logs_fix(rendered_dir, EMBED_SERVICE_NAME)}, then "
+                       f"Run {stack.production_logs_fix(EMBED_SERVICE_NAME)}, then "
                        f"{report.command('engine verify')}, then run {retry} again.")
     if reason == "config-mismatch":
         script = (

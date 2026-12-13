@@ -289,8 +289,12 @@ def run_index_promote(
         if is_sample:
             report.print_stage(StageResult(active_stage, True, "the sibling's stores are outside every backup set", ""))
         else:
-            report.print_stage(StageResult(active_stage, True, f"{name}: serving generation promoted", ""))
-            print(f"Next: run {report.command('backup run --full')} to snapshot both stores with the promoted generation.")
+            report.print_stage(StageResult(
+                active_stage, True,
+                f"{name}: serving generation promoted; a full backup run snapshots both stores with the promoted generation",
+                "",
+            ))
+            print(report.next_step("backup run --full"))
         return 0
     except KeyboardInterrupt:
         if flipped:

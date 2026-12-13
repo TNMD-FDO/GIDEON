@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from forms_harness import assert_logs_fix, command_form
 from test_agreement_host import JOB, RENDERED, FakeHost
 
 from gideon.host import overruled, report, stack, worker
 from gideon.host.render import worker as identity
+from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike
 
 WORK_ROOT = Path("/fictional-work")
@@ -266,6 +268,23 @@ class OverruledHost(unittest.TestCase):
                     self.assertEqual(result.reason, "local")
                     assert result.failure is not None
                     self.assertIn("logs", result.failure.fix)
+
+    def test_failed_record_read_names_the_selected_worker_in_both_forms(self) -> None:
+        self.host.status = "failed"
+        self.host.files[self.failure_path] = "malformed fictitious record"
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for root, stack_name in ((RENDERED, PRODUCTION_STACK), (CI_ROOT, CI_STACK)):
+                    with self.subTest(stack=stack_name):
+                        problem = overruled.read_overruled(
+                            self.host, root, JOB, label=LABEL, snapshot=SNAPSHOT, work_root=WORK_ROOT,
+                        )
+                        assert isinstance(problem, report.Problem)
+                        self.assertEqual(problem.problem, "overruled failure file could not be read")
+                        self.assertTrue(problem.fix.startswith("Run "), problem.fix)
+                        read, separator, tail = problem.fix.removeprefix("Run ").partition(", ")
+                        assert_logs_fix(self, read, (identity.WORKER_SERVICE_NAME,), stack_name)
+                        self.assertEqual(separator + tail, f", then run {report.command('corpus install')} again.")
 
     def test_every_failure_reason_has_its_recovery_fix_in_both_command_forms(self) -> None:
         expected = {

@@ -67,6 +67,7 @@ from gideon.evaluation import (
     baselines,
     challenger,
     command,
+    guardrails_legal_slice,
     lastmile,
     lastmile_slice,
     rankmetrics2,
@@ -109,8 +110,8 @@ _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH,
 class SliceSurfaces(unittest.TestCase):
     """Each registry entry names the surfaces its runs reach."""
 
-    def test_only_guardrails_and_research_qa_are_wide(self) -> None:
-        expected = {"guardrails"} | {name for name in SLICE_RUNNERS if name.startswith("research-qa-")}
+    def test_only_guardrails_at_both_doors_and_research_qa_are_wide(self) -> None:
+        expected = {"guardrails", "guardrails-legal"} | {name for name in SLICE_RUNNERS if name.startswith("research-qa-")}
         self.assertEqual({name for name, spec in SLICE_RUNNERS.items() if spec.wide}, expected)
         for name in ("smoke", "build-gates"):
             self.assertFalse(SLICE_RUNNERS[name].wide)
@@ -1590,6 +1591,50 @@ class ResearchPreparation(unittest.TestCase):
                     _summary_line(stdout, "preconditions: ok"),
                 )
                 self.assertEqual(host.locks, {})
+
+    def test_legal_guardrails_prepare_engine_research_and_stores_and_record_plain_door_facts(self) -> None:
+        name = "guardrails-legal"
+        spec = SLICE_RUNNERS[name]
+        self.assertEqual(spec.surfaces, _ENGINE_RESEARCH_SURFACES)
+        host = EvalHost()
+        generation = _generation_row()
+        host.generation_output = json.dumps(generation) + "\n"
+        kwargs = _run_kwargs(host)
+        kwargs["models_path"] = self.models_path
+        target = command.engine.EngineTarget("fictitious-profile", "fictitious-model", 1000)
+        runner = Mock(return_value=SliceResult(True, "Fictitious Legal report\n", ()))
+        with (
+            patch.dict(SLICE_RUNNERS, {name: replace(spec, runner=runner)}),
+            patch.object(command.engine, "resolve_engine_target", return_value=target),
+            patch.object(command.sampling, "hold_running", return_value=fixture_judge_retry()),
+            patch.object(command.research_door, "probe", return_value=None) as probe,
+        ):
+            code, stdout, stderr = _invoke(["eval", "run", "--slice", name], **kwargs)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("engine lock taken", stdout)
+        self.assertIn(f"door {command.research_door.TURN_PATH} probed", stdout)
+        probe.assert_called_once_with(host, Path(kwargs["rendered_dir"]), sibling=False)
+        runner.assert_called_once()
+        context = cast(RunContext, runner.call_args.args[2])
+        assert context.generation is not None
+        self.assertEqual(context.generation.name, generation["gen_id"])
+        self.assertEqual(context.generation.corpus_lockfile, generation["corpus_lockfile"])
+        self.assertEqual(context.served_model_name, target.served_model_name)
+        self.assertIsNone(context.turns)
+        self.assertIsNone(context.judge_prompt_id)
+        self.assertIsNone(context.support_prompt_id)
+        expected_hash = baselines.expected_config_hash(None, reranker=self.production_reranker)
+        self.assertEqual(context.expected_config_hash, expected_hash)
+        overrides = json.loads(_binding(_write_sql(host), "overrides"))
+        self.assertEqual(overrides, {
+            "research": {
+                slices.DEFINITION_KEY: guardrails_legal_slice.DEFINITION_ID,
+                slices.DOOR_KEY: "turn",
+                slices.CONFIG_HASH_KEY: expected_hash,
+            },
+            slices.WIDTH_KEY: context.width,
+        })
+        self.assertTrue(is_plain_run(spec, overrides))
 
     def test_existence_sets_the_required_plan_in_the_context_and_record(self) -> None:
         overrides = {"query_plan": "on"}

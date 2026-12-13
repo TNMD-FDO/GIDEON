@@ -12,8 +12,11 @@ from gideon.host.report import Problem, one_line
 from gideon.status.glance import age_text
 
 PAGE_CLASS: Final[str] = "page"
-_GRAFANA_FIX: Final[str] = stack.logs_fix("/etc/gideon/rendered", "grafana")
 _LONG_FRACTION: Final[re.Pattern[str]] = re.compile(r"(\.\d{6})\d+(?=Z|[+-]\d{2}:\d{2}$)")
+
+
+def _grafana_fix() -> str:
+    return stack.logs_fix("/etc/gideon/rendered", "grafana")
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +90,7 @@ def read_pages(connect: Callable[[], grafana.Client]) -> tuple[Page, ...] | Prob
     try:
         alerts = connect().get_alerts()
     except grafana.GrafanaError as exc:
-        return Problem(exc.problem, grafana.failure_fix(exc, _GRAFANA_FIX))
+        return Problem(exc.problem, grafana.failure_fix(exc, _grafana_fix()))
     except OSError:
-        return Problem("Grafana request failed.", _GRAFANA_FIX)
+        return Problem("Grafana request failed.", _grafana_fix())
     return pages(alerts)

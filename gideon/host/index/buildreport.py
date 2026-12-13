@@ -396,7 +396,7 @@ def gather(
             return anchors
         figure = agreement.read_record(
             host, inputs.label, inputs.snapshot, court,
-            work_root=work_root, command_path=command_path,
+            work_root=work_root, command_path=command_path, rendered_dir=corpus_dir,
         )
         if isinstance(figure, Problem):
             return figure

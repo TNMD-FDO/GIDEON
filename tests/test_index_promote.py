@@ -17,6 +17,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 from derivedstores_fake import empty_store_secrets
+from forms_harness import assert_logs_fix, command_form
 from test_corpus_install import NOW, ROOT, SITE_PATH
 from test_derivedstores import os_reply, q_reply
 from test_engine_verify import models_text
@@ -559,21 +560,25 @@ class Promote(unittest.TestCase):
                 self.assert_untouched(before)
 
     def test_multiple_live_rows_refuse_on_both_stacks(self) -> None:
-        for sibling in (False, True):
-            with self.subTest(sibling=sibling):
-                self.host = FakeHost(sibling=sibling)
-                extra = self.host.old.replace("2099-01-01", "2098-01-01")
-                self.host.rows[extra] = replace(self.host.rows[self.host.old], gen_id=extra)
-                before = copy.deepcopy((self.host.rows, self.host.targets))
-                collection = self.host.rows[self.host.name].collection
-                detail = f"collection {collection} has multiple live generations"
-                out = self.refuse("candidate", detail)
-                fix = (
-                    f"Run {stack.logs_fix(self.host.directory, 'postgres')}, "
-                    f"then run {report.command(f'index promote {self.host.name}')} again."
-                )
-                self.assertIn(report.stage_line(StageResult("candidate", False, detail, fix)), out.splitlines())
-                self.assert_untouched(before)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for sibling in (False, True):
+                    with self.subTest(sibling=sibling):
+                        self.host = FakeHost(sibling=sibling)
+                        extra = self.host.old.replace("2099-01-01", "2098-01-01")
+                        self.host.rows[extra] = replace(self.host.rows[self.host.old], gen_id=extra)
+                        before = copy.deepcopy((self.host.rows, self.host.targets))
+                        collection = self.host.rows[self.host.name].collection
+                        detail = f"collection {collection} has multiple live generations"
+                        out = self.refuse("candidate", detail)
+                        row = next(line for line in out.splitlines() if line.startswith("candidate: refuse"))
+                        problem, separator, fix = row.partition(" Fix: Run ")
+                        self.assertEqual(problem + separator, f"candidate: refuse — {detail} Fix: Run ")
+                        read, separator, tail = fix.partition(", ")
+                        command = report.command(f"index promote {self.host.name}")
+                        self.assertEqual(separator + tail, f", then run {command} again.")
+                        assert_logs_fix(self, read, ("postgres",), CI_STACK if sibling else PRODUCTION_STACK)
+                        self.assert_untouched(before)
 
     def test_interrupted_rebuild_under_each_lock_refuses_before_candidate_on_production(self) -> None:
         for prefix, subject in (("index-", "lexical"), (DENSE_LOCK_PREFIX, "dense"), (DUPES_LOCK_PREFIX, "clustering")):
@@ -649,7 +654,7 @@ class Promote(unittest.TestCase):
         self.assertFalse(any(method == "POST" and not path.endswith("/points/count")
                              for _, method, path, _ in self.host.requests))
         self.assertIn(self.run_ids[0], out)
-        self.assertNotIn("Next:", out)
+        self.assertNotIn(report.NEXT_LABEL, out)
 
     def test_passing_suite_flips_record_before_both_aliases_and_names_backup(self) -> None:
         before = copy.deepcopy((self.host.rows, self.host.targets))
@@ -661,7 +666,8 @@ class Promote(unittest.TestCase):
         self.assertEqual(self.run_ids, [str(minted)])
         self.assertIn(f"gates: ok — build-gates run {minted} passed", out)
         self.assertEqual(self.snapshots, [before])
-        rows = [line.split(":", 1)[0] for line in out.splitlines() if not line.startswith("Next:")]
+        lines = out.splitlines()
+        rows = [line.split(":", 1)[0] for line in lines[:-1]]
         self.assertEqual(rows, [*STAGES[:4], "suite-part", *STAGES[4:]])
         self.assertEqual(self.host.rows[NAME].state, "live")
         self.assertEqual(self.host.rows[NAME].promoted_at, NOW.isoformat())
@@ -678,7 +684,10 @@ class Promote(unittest.TestCase):
         self.assertIn(self.host.build_report.written_at, candidate)
         self.assertIn(f"flip: ok — {NAME}: promoted at {NOW.isoformat()}; retired {OLD}", out)
         self.assertIn("kept seven days, dropped by index gc", out)
-        self.assertIn(f"Next: run {report.command('backup run --full')} to snapshot both stores with the promoted generation.", out)
+        self.assertEqual(lines[-2:], [
+            f"next: ok — {NAME}: serving generation promoted; a full backup run snapshots both stores with the promoted generation",
+            report.next_step("backup run --full"),
+        ])
         self.assertEqual(self.host.lock_paths, [backuplock.CORPUS_LOCK.path])
         self.assertEqual(self.gates[0].stack, PRODUCTION_STACK)
         self.assertEqual(vars(self.gates[0]), {
@@ -707,8 +716,8 @@ class Promote(unittest.TestCase):
         self.assertTrue(all(str(CI_ROOT) in " ".join(argv) for argv, _ in self.host.calls))
         self.assertIn(f"retiring {self.host.old}", out)
         self.assertEqual(self.host.rows[self.host.old].state, "retired")
-        self.assertIn("outside every backup set", out)
-        self.assertNotIn("Next:", out)
+        self.assertEqual(out.splitlines()[-1], "next: ok — the sibling's stores are outside every backup set")
+        self.assertNotIn(report.NEXT_LABEL, out)
 
     def test_unfinished_reseed_refuses_promotion_under_the_corpus_lock_before_any_flip(self) -> None:
         marker = derivedstores.OPENSEARCH_RESEED_ASIDE

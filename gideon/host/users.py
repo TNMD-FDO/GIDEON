@@ -25,8 +25,6 @@ _LDAP_FIX: Final[str] = (
     "Fix the LDAP bind account and group distinguished names per "
     "docs/runbooks/office-services-setup.md §1, then retry."
 )
-_AUDIT_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "postgres")
-_FRONTEND_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "open-webui")
 # Exempt operational constant: how long a reboot catch-up run waits for the
 # frontend (attempts × the readiness wait's 5 s) before refusing.
 _READY_ATTEMPTS: Final[int] = 12
@@ -38,6 +36,14 @@ def _root_fix() -> str:
 
 def _admin_key_fix() -> str:
     return report.apply_fix()
+
+
+def _audit_fix() -> str:
+    return stack.logs_fix(_RENDERED_DIR, "postgres")
+
+
+def _frontend_fix() -> str:
+    return stack.logs_fix(_RENDERED_DIR, "open-webui")
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,8 +121,8 @@ def _refuse(problem: str, fix: str) -> int:
 
 def _frontend_failure(error: Exception) -> tuple[str, str]:
     if isinstance(error, owui.OwuiError):
-        return error.problem, error.fix or _FRONTEND_FIX
-    return "Open WebUI request failed.", _FRONTEND_FIX
+        return error.problem, error.fix or _frontend_fix()
+    return "Open WebUI request failed.", _frontend_fix()
 
 
 def _read_directory_group(
@@ -302,7 +308,7 @@ def _write_audit_rows(
     problem = audit.write_rows(io, rendered_dir, rows)
     if problem is None:
         return None
-    return (f"{description}: {problem}", _AUDIT_FIX)
+    return (f"{description}: {problem}", _audit_fix())
 
 
 def run_reconcile(
@@ -344,13 +350,13 @@ def run_reconcile(
         problem, fix = _frontend_failure(exc)
         return _refuse(problem, fix)
     if not ready.ok:
-        return _refuse(ready.problem or "Open WebUI is not ready.", _FRONTEND_FIX)
+        return _refuse(ready.problem or "Open WebUI is not ready.", _frontend_fix())
 
     enforce = bool(getattr(args, "now", False))
     if enforce:
         audit_problem = audit.probe(io, rendered_dir)
         if audit_problem is not None:
-            return _refuse(f"audit writer is unavailable: {audit_problem}", _AUDIT_FIX)
+            return _refuse(f"audit writer is unavailable: {audit_problem}", _audit_fix())
 
     directory_groups = _directory_groups(io, config.auth.ldap)
     if isinstance(directory_groups, _DirectoryFailure):

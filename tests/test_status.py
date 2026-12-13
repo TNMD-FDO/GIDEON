@@ -19,6 +19,7 @@ from typing import Any, NoReturn, cast
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from forms_harness import assert_logs_fix, command_form
 from test_grafana import canned_grafana_connection
 from test_improvement_feedback import FakeClient, _rated_item, _response
 from test_improvement_shape import KEPT_SITE_TEXT, shape_reply_line
@@ -42,6 +43,7 @@ from gideon.host.owuifeedbackshapes import page_path
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.render.owui import LEGAL_PIPE_ID
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
@@ -1129,27 +1131,25 @@ class Status(unittest.TestCase):
                     self.assertTrue(stdout.rstrip().endswith("status: could not check"))
 
     def test_other_grafana_failures_show_the_logs_fix(self) -> None:
-        self.addCleanup(report.set_form_from_environment, os.environ.copy())
         factory = partial(grafana.Client, "http://127.0.0.1/grafana")
-        fix = stack.logs_fix("/etc/gideon/rendered", "grafana")
         for installed in (False, True):
-            report.set_installed_form(installed)
-            for failure in (
-                (500, {"message": "Fictitious server failure."}),
-                ConnectionRefusedError("Fictitious refused connection."),
-                grafana.GrafanaError("fictional Grafana failure", "Repair the fictitious server."),
-            ):
-                with self.subTest(installed=installed, failure=failure):
-                    host = self.make_host()
-                    if isinstance(failure, grafana.GrafanaError):
-                        code, stdout, stderr, _ = self.run_status(host, FakeGrafana(error=failure))
-                    else:
-                        connection = failure if isinstance(failure, OSError) else canned_grafana_connection(*failure)
-                        with patch.object(grafana.Client, "_connection", side_effect=[connection]):
-                            code, stdout, stderr, _ = self.run_status(host, client_factory=factory)
-                    self.assertEqual((code, stderr), (2, ""))
-                    row = next(line for line in stdout.splitlines() if line.startswith("could not check —"))
-                    self.assertEqual(row.split(" Fix: ", 1)[1], fix)
+            with self.subTest(installed=installed), command_form(installed):
+                for failure in (
+                    (500, {"message": "Fictitious server failure."}),
+                    ConnectionRefusedError("Fictitious refused connection."),
+                    grafana.GrafanaError("fictional Grafana failure", "Repair the fictitious server."),
+                ):
+                    with self.subTest(failure=failure):
+                        host = self.make_host()
+                        if isinstance(failure, grafana.GrafanaError):
+                            code, stdout, stderr, _ = self.run_status(host, FakeGrafana(error=failure))
+                        else:
+                            connection = failure if isinstance(failure, OSError) else canned_grafana_connection(*failure)
+                            with patch.object(grafana.Client, "_connection", side_effect=[connection]):
+                                code, stdout, stderr, _ = self.run_status(host, client_factory=factory)
+                        self.assertEqual((code, stderr), (2, ""))
+                        row = next(line for line in stdout.splitlines() if line.startswith("could not check —"))
+                        assert_logs_fix(self, row.partition(" Fix: ")[2], ("grafana",), PRODUCTION_STACK)
 
     def test_empty_grafana_secret_refuses_before_opening_client(self) -> None:
         host = self.make_host()

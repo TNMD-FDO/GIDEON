@@ -63,6 +63,7 @@ from gideon.evaluation import (
     research_qa_slice,
     sampling,
     self_agreement,
+    slices,
     smoke_slice,
     span_grounding,
 )
@@ -93,7 +94,7 @@ from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE_ATTRIBUTES: frozenset[str] = frozenset(
-    {"verdict", "gated_cases", "gate_pass", "gate_fail", "gate_fix"}
+    {"verdict", "gated_cases", "gate_pass", "gate_fail", "gate_fix", "gate_log"}
 )
 REFERENCE_GATE_ATTRIBUTES: frozenset[str] = GATE_ATTRIBUTES | frozenset(
     {
@@ -128,6 +129,9 @@ GATE_FUNCTIONS: tuple[tuple[ModuleType, str, frozenset[str]], ...] = (
     (command, "_decision_gate", DECISION_GATE_ATTRIBUTES),
     (command, "_reference_detail", REFERENCE_GATE_ATTRIBUTES),
     (command, "_reference_fix", REFERENCE_GATE_ATTRIBUTES),
+    (slices, "render_gate_fix", frozenset({
+        "gate_fix", "gate_log", "production_logs_fix", "service_name", "logs_fix", "format",
+    })),
 )
 """Every function that prints a gate row, and every helper a gate reads through,
 with the attributes it may read. A ticket whose gate reads something new adds

@@ -28,7 +28,7 @@ from gideon.host import menu, report, startscreen
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, STACKS
-from gideon.host.render.drill import DRILL_STACK
+from gideon.host.render.stackroots import DRILL_STACK
 from gideon.host.secrets import RotationClass, rotatable_names_by_class
 
 # The eval run's named baselines, held equal to the evaluation registry by the CLI

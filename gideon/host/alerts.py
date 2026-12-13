@@ -15,8 +15,14 @@ from gideon.host.sysio import Host, PathLike, RealHost
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 _READY_ATTEMPTS: Final[int] = 12
-_AUDIT_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "postgres")
-_GRAFANA_FIX: Final[str] = stack.logs_fix(_RENDERED_DIR, "grafana")
+
+
+def _audit_fix() -> str:
+    return stack.logs_fix(_RENDERED_DIR, "postgres")
+
+
+def _grafana_fix() -> str:
+    return stack.logs_fix(_RENDERED_DIR, "grafana")
 
 
 def _root_fix() -> str:
@@ -35,7 +41,7 @@ def _ready_failure(result: grafana.ReadyResult) -> StageResult:
     return _failed(
         "grafana",
         result.problem or "Grafana is not ready.",
-        _GRAFANA_FIX,
+        _grafana_fix(),
     )
 
 
@@ -111,7 +117,7 @@ def run_alerts_test(
             _failed(
                 "preconditions",
                 f"audit writer is unavailable: {audit_problem}",
-                _AUDIT_FIX,
+                _audit_fix(),
             )
         )
         return 1
@@ -130,7 +136,7 @@ def run_alerts_test(
             admin.factory(), attempts=_READY_ATTEMPTS, sleep=sleep
         )
     except (grafana.GrafanaError, OSError):
-        ready = grafana.ReadyResult(False, "Grafana readiness request failed.", _GRAFANA_FIX)
+        ready = grafana.ReadyResult(False, "Grafana readiness request failed.", _grafana_fix())
     if not ready.ok:
         print_stage(_ready_failure(ready))
         return 1
@@ -185,11 +191,11 @@ def run_alerts_test(
             False,
             0,
             str(exc),
-            grafana.failure_fix(exc, _GRAFANA_FIX),
+            grafana.failure_fix(exc, _grafana_fix()),
         )
     except OSError:
         send_result = grafana.TestResult(
-            False, 0, "Grafana contact-point test failed.", _GRAFANA_FIX
+            False, 0, "Grafana contact-point test failed.", _grafana_fix()
         )
 
     send_detail = (
@@ -227,7 +233,7 @@ def run_alerts_test(
         audit_result = _failed(
             "audit",
             f"alerts_test audit write failed: {audit_write_problem}",
-            _AUDIT_FIX,
+            _audit_fix(),
         )
     print_stage(audit_result)
     print("check the inbox")

@@ -433,7 +433,7 @@ def _rotate_seeded(
         print_stage(result)
         if not result.ok:
             return 1
-    print(f"Next: copy the new value from {secret_path(name)} into the office password manager.")
+    print(f"Copy the new value from {secret_path(name)} into the office password manager.")
     return 0
 
 
@@ -451,7 +451,7 @@ def _recreate(
             "recreate",
             False,
             failure.detail,
-            f"sudo {failure.fix}, then {_apply_command()}, then {_rotate_command()} {name} again.",
+            f"Run {failure.fix}, then {_apply_command()}, then {_rotate_command()} {name} again.",
         )
     if not mounts:
         return StageResult("recreate", True, f"no service mounts {name}", "")

@@ -3,13 +3,17 @@
 import http.client
 import unittest
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.host import owui, owuiturn, stack
 from gideon.host.owui import OwuiError, OwuiTimeout, Response
 from gideon.host.render.api import API_SERVICE_NAME
+from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.report import Problem, Timeout
 
 PASSWORD = "fixture-password"
@@ -276,6 +280,27 @@ class ManagedTurnTests(unittest.TestCase):
                 self.assertTrue(problem.fix)
                 self.assertNotIn(PASSWORD, problem.problem)
                 self.assertNotIn(PASSWORD, repr(problem))
+
+    def test_managed_turn_timeout_log_reads_follow_the_form_and_root(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for stack_name, root, send in (
+                    (PRODUCTION_STACK, owuiturn.PRODUCTION_RENDERED_DIR, owuiturn.managed_turn),
+                    (CI_STACK, CI_ROOT, partial(owuiturn.managed_turn, rendered_dir=CI_ROOT)),
+                ):
+                    with self.subTest(stack=stack_name):
+                        client = FakeClient({
+                            ("POST", owuiturn.COMPLETIONS_PATH): OwuiTimeout("fixture request bound expired"),
+                        })
+                        problem = send(
+                            client, listed_model=self.listed_model, prompt="fixture prompt", user_id=USER_ID,
+                            assistant_id=ASSISTANT_ID, timestamp=123456,
+                        )
+                        self.assertIsInstance(problem, Timeout)
+                        assert isinstance(problem, Timeout)
+                        self.assertEqual(problem.problem, "fixture request bound expired")
+                        assert_logs_fix(self, problem.fix, ("open-webui",), stack_name)
+                        assert_logs_fix(self, owuiturn.logs_fix(root), ("open-webui",), stack_name)
 
     def test_managed_turn_carries_the_optional_feature_mapping(self) -> None:
         client = FakeClient({("POST", owuiturn.COMPLETIONS_PATH): Response(200, None)})

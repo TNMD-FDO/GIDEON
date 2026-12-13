@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from derivedstores_fake import empty_store_secrets
+from forms_harness import assert_logs_fix, command_form
 from test_derivedstores import os_reply, q_reply
 from test_index_record import RENDERED, SPACE, row_for
 
@@ -409,24 +410,29 @@ class Sweep(unittest.TestCase):
                     self.assertIn(f"{store}: ok — dropped: none; absent: {self.host.expired}", out)
 
     def test_off_shape_success_replies_refuse_with_store_logs(self) -> None:
-        for sibling in (False, True):
-            for store, field, service in (
-                ("lexical", "acknowledged", OPENSEARCH_SERVICE_NAME),
-                ("dense", "result", QDRANT_SERVICE_NAME),
-            ):
-                replies: tuple[object, ...] = (None, [], {}, {field: 1}, {field: "true"})
-                if store == "lexical":
-                    replies += ({field: False},)
-                for data in replies:
-                    with self.subTest(sibling=sibling, store=store, data=data):
-                        self.host = FakeHost(sibling=sibling)
-                        path = f"/{self.host.expired}" if store == "lexical" else f"/collections/{self.host.expired}"
-                        self.host.replies[f"{store}-delete:{path}"] = (200, data)
-                        out = self.refuse(store, "invalid delete reply")
-                        self.assertIn(stack.logs_fix(self.host.directory, service), out)
-                        self.assertIn(self.host.expired, self.host.objects[store])
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for sibling in (False, True):
+                    for store, field, service in (
+                        ("lexical", "acknowledged", OPENSEARCH_SERVICE_NAME),
+                        ("dense", "result", QDRANT_SERVICE_NAME),
+                    ):
+                        replies: tuple[object, ...] = (None, [], {}, {field: 1}, {field: "true"})
                         if store == "lexical":
-                            self.assertFalse(any(request[0] == "dense" and request[1] == "DELETE" for request in self.host.requests))
+                            replies += ({field: False},)
+                        for data in replies:
+                            with self.subTest(sibling=sibling, store=store, data=data):
+                                self.host = FakeHost(sibling=sibling)
+                                path = f"/{self.host.expired}" if store == "lexical" else f"/collections/{self.host.expired}"
+                                self.host.replies[f"{store}-delete:{path}"] = (200, data)
+                                out = self.refuse(store, "invalid delete reply")
+                                row = next(line for line in out.splitlines() if line.startswith(f"{store}: refuse"))
+                                read, separator, tail = row.partition(" Fix: Run ")[2].partition(", ")
+                                self.assertEqual(separator + tail, f", then run {self.retry()} again.")
+                                assert_logs_fix(self, read, (service,), CI_STACK if sibling else PRODUCTION_STACK)
+                                self.assertIn(self.host.expired, self.host.objects[store])
+                                if store == "lexical":
+                                    self.assertFalse(any(request[0] == "dense" and request[1] == "DELETE" for request in self.host.requests))
 
     def test_alias_targets_guard_both_stores_before_any_delete(self) -> None:
         for sibling in (False, True):

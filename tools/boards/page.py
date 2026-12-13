@@ -14,9 +14,10 @@ from typing import Final, Literal, Protocol
 from urllib.parse import quote, urlsplit
 
 from gideon.evaluation.turns.browser import PageError
-from gideon.host import grafana, secrets
+from gideon.host import grafana, secrets, stack
 from gideon.host.render.grafana import GRAFANA_SUB_PATH
 from gideon.host.report import Problem, one_line
+from tools.boards import inventory
 from tools.boards.inventory import Board, CollapsedRow, ExpectedPanel
 
 # Research note section 1, Sign-in: the local form.
@@ -142,7 +143,8 @@ class SignInOutcome:
     attempts: int
 
 
-_PAGE_FIX: Final = "Check the Grafana ingress and browser request log, then retry."
+def _page_fix() -> str:
+    return f"Run {stack.logs_fix(inventory.RENDERED_ROOT, 'caddy', 'grafana')}, then retry."
 
 
 def _signin_fix() -> str:
@@ -158,11 +160,14 @@ def _signin_fix() -> str:
 _LOCKOUT_FIX: Final = (
     "Wait five minutes for Grafana's login lockout, then rerun the board check."
 )
-_TRANSIENT_FIX: Final = (
-    "Grafana may still be starting: wait about a minute after its container's start, "
-    "then rerun the board check. If it refuses again, read Grafana's container log "
-    "for the POST /login line."
-)
+
+
+def _transient_fix() -> str:
+    return (
+        "Grafana may still be starting: wait about a minute after its container's start, "
+        "then rerun the board check. If it refuses again, read Grafana's container log with "
+        f"{stack.logs_fix(inventory.RENDERED_ROOT, 'grafana')}. Look for the POST /login line."
+    )
 
 
 def _login_page(page: BoardPage) -> bool:
@@ -198,7 +203,7 @@ def sign_in(
                 timeout,
             ):
                 return SignInOutcome(
-                    Problem("Grafana sign-in form did not appear", _PAGE_FIX), attempts
+                    Problem("Grafana sign-in form did not appear", _page_fix()), attempts
                 )
             attempts += 1
             page.fill(USERNAME_SELECTOR, username)
@@ -226,7 +231,7 @@ def sign_in(
             if text is not None
             else "Grafana sign-in did not finish twice"
         )
-        return SignInOutcome(Problem(detail, _TRANSIENT_FIX), attempts)
+        return SignInOutcome(Problem(detail, _transient_fix()), attempts)
     except PageError as exc:
         if exc.certificate:
             return SignInOutcome(
@@ -237,7 +242,7 @@ def sign_in(
                 attempts,
             )
         return SignInOutcome(
-            Problem("Grafana sign-in page could not be read", _PAGE_FIX), attempts
+            Problem("Grafana sign-in page could not be read", _page_fix()), attempts
         )
 
 
@@ -458,4 +463,4 @@ def check_board(
         )
         return BoardReadings(panels, capture_height)
     except PageError:
-        return Problem("Grafana board could not be read", _PAGE_FIX)
+        return Problem("Grafana board could not be read", _page_fix())

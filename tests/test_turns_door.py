@@ -22,6 +22,7 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 import yaml  # type: ignore[import-untyped]
+from forms_harness import assert_logs_fix, command_form
 
 from gideon import guardrail
 from gideon.api import progress
@@ -32,12 +33,14 @@ from gideon.host import backuplock, models, report, secrets, site
 from gideon.host.render.api import (
     API_CHAT_HEADER,
     API_SECRET_NAME,
+    API_SERVICE_NAME,
     API_USER_EMAIL_HEADER,
     API_USER_NAME_HEADER,
     API_USER_ROLE_HEADER,
 )
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
+from gideon.host.render.stackroots import CI_STACK, PRODUCTION_STACK
 from gideon.host.report import Problem, Timeout
 from gideon.host.sysio import Command, Host, PathLike
 from gideon.turn import events
@@ -924,27 +927,54 @@ class ServiceDoor(unittest.TestCase):
         self.assertNotIn(KEY_VALUE, command_text)
         self.assertNotIn(KEY_VALUE, stdout)
 
-    def test_timeout_failure_record_marks_the_service_row_as_cut(self) -> None:
+    def test_door_log_reads_before_send_and_after_timeout_follow_form_and_stack(self) -> None:
+        original_directory = secrets.current_directory()
+        self.addCleanup(secrets.select_directory, original_directory)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for stack_name in (PRODUCTION_STACK, CI_STACK):
+                    with self.subTest(stack=stack_name):
+                        self._check_door_log_reads(stack_name)
+
+    def _check_door_log_reads(self, stack_name: str) -> None:
+        arguments = ("--stack", stack_name, "--service")
         with tempfile.TemporaryDirectory() as directory:
             cases_path = Path(directory) / "cases.yaml"
             output = Path(directory) / "out"
-            _case_file(
-                cases_path,
-                [{"id": "cut", "prompt": "plain", "expect": "answered"}],
-            )
+            _case_file(cases_path, [{"id": "cut", "prompt": "plain", "expect": "answered"}])
+
+            probe_host = FakeHost(fail_probe=True)
+            if stack_name == CI_STACK:
+                probe_host.files[f"{CI_ROOT}/compose.yaml"] = "ci-rendered"
+            code, stdout, stderr = _run_service(probe_host, cases_path, arguments=arguments)
+            self.assertEqual((code, stderr), (1, ""))
+            refusal = next(line for line in stdout.splitlines() if line.startswith("door: refuse"))
+            probe_fix = refusal.partition(" Fix: ")[2]
+            probe_request, = probe_host.requests
+            self.assertIsNone(probe_request["body"])
+
             host = FakeHost(failure_exception="TimeoutError")
-            code, stdout, stderr = _run_service(host, cases_path, output=output)
+            if stack_name == CI_STACK:
+                host.files[f"{CI_ROOT}/compose.yaml"] = "ci-rendered"
+            code, stdout, stderr = _run_service(host, cases_path, arguments=arguments, output=output)
             row = json.loads(host.files[str(output / "cut.json")])
 
-        self.assertEqual(code, 1)
-        self.assertEqual(stderr, "")
+        self.assertEqual((code, stderr), (1, ""))
         self.assertIn(
             "cut: refuse — turn cut at 1200 s: door client failed: TimeoutError",
             stdout,
         )
         self.assertTrue(row["cut"])
         self.assertIsNone(row["elapsed"])
-        self.assertIn("cut", row)
+        self.assertEqual(row["problem"]["problem"], "door client failed: TimeoutError")
+        probe_request, completion = host.requests
+        self.assertIsNone(probe_request["body"])
+        self.assertIsNotNone(completion["body"])
+        for fix in (probe_fix, row["problem"]["fix"]):
+            self.assertTrue(fix.startswith("Run "), fix)
+            read, separator, retry = fix.removeprefix("Run ").partition(", ")
+            assert_logs_fix(self, read, (API_SERVICE_NAME,), stack_name)
+            self.assertEqual(separator + retry, f", then run {report.command('apply')}, then retry.")
 
     def test_service_guard_counts_stream_as_one_call_per_case(self) -> None:
         # The door makes one call per case whichever way the answer is

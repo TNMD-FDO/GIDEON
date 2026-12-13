@@ -41,7 +41,7 @@ Use `docs/runbooks/observability.md` §5 for the two planned silences: `Engine d
 ## 5. The comparand
 
 Who: The developer.\
-Command: `journalctl -u gideon-eval-nightly.service` to find the run id; if needed, `gideon eval run --slice guardrails` before the window.\
+Command: `gideon logs eval-nightly` to find the run id. If needed, run `gideon eval run --slice guardrails` before the window.\
 Failure: Without a complete recorded comparand, do not swap.
 
 Before the swap, find a complete `guardrails` run under the outgoing model for the release's eval-set version. The nightly service's journal prints its `record` row, `run <run id> recorded (…)`; the Eval board also shows the newest run by suite and kind (`docs/runbooks/observability.md` §3). Record that id. If none qualifies, run the plain command on a night before the announced window and take the id from its `record` row. Check that the run is complete and recorded, not merely that its command exited.

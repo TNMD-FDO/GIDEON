@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import unittest
@@ -17,6 +18,7 @@ from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import opensearch_authinfo_result
+from forms_harness import assert_logs_fix, command_form
 from regenerate_render_fixtures import fixture_lockfile_inputs
 from test_owui import Frontend, factory_for
 from test_render import artifact_source_files, trial_inputs
@@ -39,6 +41,7 @@ from gideon.host.render.ci import (
     CI_ROOT,
     CI_SECRETS_DIR,
     CI_SKIPPED_SECRETS,
+    CI_STACK,
     CI_WIPE_PATHS,
     CI_WORK_ROOT,
     EMBED_RELAY_SERVICE_NAME,
@@ -883,34 +886,38 @@ class SmokeCommand(unittest.TestCase):
 
     def test_failed_live_job_read_refuses_up_and_smoke_before_touching_the_sibling(self) -> None:
         """An unreadable queue cannot show that a convergence is safe."""
-        for verb in ("up", "smoke"):
-            with self.subTest(verb=verb):
-                host = FakeHost()
-                host.files[f"{CI_ROOT}/compose.yaml"] = "services: {}\n"
-                host.job_returncode = 2
-                before_files = host.files.copy()
-                before_directories = host.directories.copy()
-                output = io.StringIO()
-                action = cistack_run.up if verb == "up" else cistack_run.smoke
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for verb in ("up", "smoke"):
+                    with self.subTest(verb=verb):
+                        host = FakeHost()
+                        host.files[f"{CI_ROOT}/compose.yaml"] = "services: {}\n"
+                        host.job_returncode = 2
+                        before_files = host.files.copy()
+                        before_directories = host.directories.copy()
+                        output = io.StringIO()
+                        action = cistack_run.up if verb == "up" else cistack_run.smoke
 
-                with contextlib.redirect_stdout(output):
-                    code = action(ci_stack(), host, site_path=SITE_PATH, sleep=lambda _: None)
+                        with contextlib.redirect_stdout(output):
+                            code = action(ci_stack(), host, site_path=SITE_PATH, sleep=lambda _: None)
 
-                self.assertEqual(code, 1)
-                detail, fix = output.getvalue().strip().split(" Fix: ")
-                self.assertEqual(detail, "preconditions: refuse — index job query failed (exit 2)")
-                self.assertIn(host_stack.logs_fix(CI_ROOT, "postgres"), fix)
-                self.assertIn(f"sudo python3 -m tools.cistack {verb}", fix)
-                self.assertEqual(host.job_read_locks, [True])
-                lock_path = cistack_run.backuplock.ENGINE_LOCK.path
-                self.assertEqual(
-                    [event for event in host.events if event[1] != cistack_run.backuplock.LOCK_DIR],
-                    [("take-lock", lock_path), ("read-job", ""), ("release-lock", lock_path)],
-                )
-                self.assertEqual(host.files, before_files)
-                self.assertEqual(host.directories, before_directories)
-                self.assertEqual(len(host.commands), 1)
-                self.assertNotIn(lock_path, host.locks)
+                        self.assertEqual(code, 1)
+                        detail, _, fix = output.getvalue().strip().partition(" Fix: ")
+                        self.assertEqual(detail, "preconditions: refuse — index job query failed (exit 2)")
+                        self.assertTrue(fix.startswith("Run "), fix)
+                        read, separator, tail = fix.removeprefix("Run ").partition(", ")
+                        assert_logs_fix(self, read, ("postgres",), CI_STACK)
+                        self.assertEqual(separator + tail, f", then run sudo python3 -m tools.cistack {verb} again.")
+                        self.assertEqual(host.job_read_locks, [True])
+                        lock_path = cistack_run.backuplock.ENGINE_LOCK.path
+                        self.assertEqual(
+                            [event for event in host.events if event[1] != cistack_run.backuplock.LOCK_DIR],
+                            [("take-lock", lock_path), ("read-job", ""), ("release-lock", lock_path)],
+                        )
+                        self.assertEqual(host.files, before_files)
+                        self.assertEqual(host.directories, before_directories)
+                        self.assertEqual(len(host.commands), 1)
+                        self.assertNotIn(lock_path, host.locks)
 
     def test_smoke_converges_then_calls_eval_with_selected_checkout(self) -> None:
         host = FakeHost()
@@ -1236,6 +1243,18 @@ class VerifyListing(unittest.TestCase):
         self.assertEqual(self.frontend.calls, [("GET", "/ready"), ("GET", "/api/models"), ("GET", "/api/models")])
         self.assertEqual(self.sleeps, [2.0])
 
+    def test_verify_names_the_listing_for_an_undeclared_service(self) -> None:
+        detail = "unexpected service(s): fictitious-stray"
+        with patch.object(cistack_run.apply, "wait_for_services", return_value=(False, detail, "fictitious-stray")):
+            result = self.verify()
+
+        listing = shlex.join(host_stack.compose_argv(self.sibling.project_dir, "ps", "--all"))
+        self.assertEqual(result, StageResult(
+            "verify", False, detail,
+            f"Run sudo {listing} to find the fictitious-stray container this render does not declare.",
+        ))
+        self.assertEqual(self.frontend.calls, [])
+
     def test_verify_refuses_when_general_never_appears(self) -> None:
         self.frontend.models = self.legal_only
 
@@ -1246,7 +1265,7 @@ class VerifyListing(unittest.TestCase):
             result.detail,
             f"Open WebUI live model listing /api/models did not show {GENERAL_MODEL_ID} after 30 readings.",
         )
-        self.assertEqual(result.fix, f"docker compose -f {self.sibling.project_dir}/compose.yaml logs open-webui")
+        self.assertEqual(result.fix, host_stack.logs_fix(self.sibling.project_dir, "open-webui"))
         self.assertEqual(self.frontend.calls, [("GET", "/ready")] + [("GET", "/api/models")] * 30)
         self.assertEqual(sum(self.sleeps), 60.0)
 

@@ -10,8 +10,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.host import backupset, report, stack, staging, worker
 from gideon.host.render import worker as identity
+from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike, RealHost
 
 RENDERED = "/rendered"
@@ -212,6 +215,23 @@ class StagingHost(unittest.TestCase):
         self.assertIsInstance(result, staging.StageRecord)
         assert isinstance(result, staging.StageRecord)
         self.assertEqual(asdict(result), expected)
+
+    def test_read_record_fix_uses_the_run_form_and_rendered_stack(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                retry = f"Then run {report.command(staging.COMMAND_PATH)} again."
+                for root, stack_name in (("/etc/gideon/rendered", PRODUCTION_STACK), (CI_ROOT, CI_STACK)):
+                    for content, target in (("fictitious non-JSON record", "stage file"), ("{}", "stage record")):
+                        with self.subTest(stack=stack_name, target=target):
+                            self.host.files[self.record_path] = content
+                            result = staging.read_record(
+                                self.host, LABEL, SOURCE, work_root=WORK_ROOT, rendered_dir=root,
+                            )
+                            assert isinstance(result, report.Problem)
+                            self.assertTrue(result.fix.startswith("Run "))
+                            command, separator, tail = result.fix.removeprefix("Run ").partition(" and inspect ")
+                            self.assertEqual(separator + tail, f" and inspect the {target}. {retry}")
+                            assert_logs_fix(self, command, (identity.WORKER_SERVICE_NAME,), stack_name)
 
     def test_read_record_refuses_every_field_outside_its_schema(self) -> None:
         """The host rejects malformed field types, names, maps, and times."""

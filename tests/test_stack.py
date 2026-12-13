@@ -1,19 +1,32 @@
-"""Compose command shapes and rendered service image references."""
+"""Compose command shapes, rendered service image references, and log fixes."""
 
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from forms_harness import assert_logs_fix
 from test_images_lock import FakeHost
 
 from gideon.host import report
-from gideon.host.render.api import API_MOUNT_TARGET, API_WORKING_DIRECTORY
+from gideon.host.render.api import (
+    API_MOUNT_TARGET,
+    API_SERVICE_NAME,
+    API_WORKING_DIRECTORY,
+)
+from gideon.host.render.ci import CI_ROOT, CI_STACK, PRODUCTION_STACK
+from gideon.host.render.engine import ENGINE_SERVICE_NAME
+from gideon.host.render.services.postgres import PostgresService
+from gideon.host.render.stackroots import DRILL_ROOT, DRILL_STACK
 from gideon.host.report import Problem
 from gideon.host.stack import (
     compose_project_argv,
     container_remove_argv,
     image_present_argv,
     image_run_argv,
+    logs_fix,
+    production_logs_fix,
     service_image,
+    stack_for_root,
 )
 
 
@@ -86,3 +99,45 @@ class ServiceImage(unittest.TestCase):
         assert isinstance(result, Problem)
         self.assertIn("rendered Compose file is unavailable:", result.problem)
         self.assertEqual(result.fix, f"Run {report.command('apply')}, then retry.")
+
+
+class LogsFix(unittest.TestCase):
+    def test_renders_ordered_names_in_both_forms_for_each_stack(self) -> None:
+        names = (PostgresService.name, API_SERVICE_NAME)
+        for root, expected_stack in (
+            (f"{CI_ROOT}/.", CI_STACK),
+            (Path(DRILL_ROOT), DRILL_STACK),
+            (Path("/fictitious-rendered"), PRODUCTION_STACK),
+        ):
+            self.assertEqual(stack_for_root(root), expected_stack)
+            for installed in (False, True):
+                with (
+                    self.subTest(root=root, installed=installed),
+                    patch.object(report, "_installed_form", installed),
+                ):
+                    assert_logs_fix(self, logs_fix(root, *names), names, expected_stack)
+
+    def test_production_fix_in_both_forms(self) -> None:
+        names = (ENGINE_SERVICE_NAME, API_SERVICE_NAME)
+        for installed in (False, True):
+            with self.subTest(installed=installed), patch.object(report, "_installed_form", installed):
+                assert_logs_fix(self, production_logs_fix(*names), names, PRODUCTION_STACK)
+
+    def test_fix_requires_a_name(self) -> None:
+        with self.assertRaisesRegex(ValueError, "At least one log source name"):
+            logs_fix(CI_ROOT)
+        with self.assertRaisesRegex(ValueError, "At least one log source name"):
+            production_logs_fix()
+
+    def test_root_selection_and_rendering_do_not_read_the_filesystem(self) -> None:
+        forbidden = AssertionError("unexpected filesystem access")
+        with (
+            patch("os.stat", side_effect=forbidden),
+            patch("os.lstat", side_effect=forbidden),
+            patch("builtins.open", side_effect=forbidden),
+            patch("io.open", side_effect=forbidden),
+        ):
+            selected_stack = stack_for_root(CI_ROOT)
+            fix = logs_fix(CI_ROOT, API_SERVICE_NAME)
+        self.assertEqual(selected_stack, CI_STACK)
+        assert_logs_fix(self, fix, (API_SERVICE_NAME,), CI_STACK)

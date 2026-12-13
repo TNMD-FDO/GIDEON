@@ -1,7 +1,8 @@
-"""Section attribution and treatment over invented citation tails and report facts."""
+"""Report readings over invented opinion facts, citation tails, and reports."""
 
 import ast
 import sys
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from typing import Literal, cast
@@ -17,6 +18,72 @@ HIT = readings.DisplayedHit(1, "fictitious-first-chunk")
 LATER = readings.DisplayedHit(2, "fictitious-later-chunk")
 SOURCE = "fictional/opinion-17"
 CLUSTER = 91
+
+
+class DecisionKeys(TestCase):
+    def test_key_requires_ascii_docket_digits_and_reporter_cites(self) -> None:
+        court = "fictitious-court"
+        cites = ("1 Fict. Rep. 2", "3 Fict. Rep. 4")
+        expected = readings.DecisionKey(court, "079215", frozenset({"07-9215"}), frozenset(cites))
+        cases = (
+            ("all facts", "No. 07-9215", cites, expected),
+            ("different form", "07 92-15", cites, replace(expected, docket_numbers=frozenset({"92-15"}))),
+            ("mixed digits", "No. 07٢-92²15", cites, replace(expected, docket_numbers=frozenset())),
+            ("null docket", None, cites, None),
+            ("blank docket", "  ", cites, None),
+            ("no digits", "Fictitious docket", cites, None),
+            ("non-ASCII digits only", "No. ٢-²", cites, None),
+            ("no cites", "No. 07-9215", (), None),
+            ("blank cites only", "No. 07-9215", ("", "  "), None),
+            ("blank cite beside cites", "No. 07-9215", (*cites, " "), expected),
+        )
+        for name, docket, reporter_cites, key in cases:
+            with self.subTest(name=name):
+                result = readings.decision_key(court, docket, reporter_cites)
+                self.assertEqual(result, key)
+                if key is not None:
+                    for fact in (key.docket_digits, *key.docket_numbers, *key.reporter_cites):
+                        self.assertNotIn(fact, repr(result))
+
+    def test_docket_numbers_are_maximal_hyphenated_ascii_digit_runs(self) -> None:
+        cases: tuple[tuple[str, set[str]], ...] = (
+            ("No. 07-9215", {"07-9215"}),
+            ("Nos. 07-9215 and 08-0193", {"07-9215", "08-0193"}),
+            ("No. 07-92-15", {"07-92-15"}),
+            ("No. 07--9215", {"07--9215"}),
+            ("No. 079215", set()),
+            ("No. 07-CV-9215", set()),
+            ("No. 07-9215/9216", {"07-9215"}),
+            ("No. 07–9215", set()),
+        )
+        for docket, numbers in cases:
+            with self.subTest(docket=docket):
+                key = readings.decision_key("fictitious-court", docket, ("1 Fict. Rep. 2",))
+                assert key is not None
+                self.assertEqual(key.docket_numbers, frozenset(numbers))
+
+    def test_same_decision_requires_same_court_a_shared_cite_and_a_docket_match(self) -> None:
+        court = "fictitious-court"
+        cites = ("1 Fict. Rep. 2", "3 Fict. Rep. 4")
+        key = readings.decision_key(court, "No. 07-9215", cites)
+        abbreviated = readings.decision_key(court, "No. 07-9215/9216", cites)
+        cases = (
+            ("equal keys", key, key, True),
+            ("equal digits without a shared number", key, readings.decision_key(court, "07 9215", cites), True),
+            ("one shared number", key, readings.decision_key(court, "07-9215 and 08-0193", cites), True),
+            ("abbreviated docket's number", abbreviated, key, True),
+            ("abbreviated docket's tail", abbreviated, readings.decision_key(court, "07-9216", cites), False),
+            ("one shared cite", key, readings.decision_key(court, "07-9215", (cites[0], "5 Fict. Rep. 6")), True),
+            ("no shared number or digits", key, readings.decision_key(court, "07-09215", cites), False),
+            ("no shared cite", key, readings.decision_key(court, "07-9215 and 08-0193", ("5 Fict. Rep. 6",)), False),
+            ("different court", key, readings.decision_key("other-fictitious-court", "07-9215", cites), False),
+            ("missing left", None, key, False),
+            ("missing right", key, None, False),
+            ("both missing", None, None, False),
+        )
+        for name, left, right, expected in cases:
+            with self.subTest(name=name):
+                self.assertIs(readings.same_decision(left, right), expected)
 
 
 class TextReader(TestCase):
@@ -98,28 +165,95 @@ class Rules(TestCase):
     """Only displayed hits and content-free findings decide the case."""
 
     def test_section_codes_and_surplus_labels(self) -> None:
-        chunks = {HIT.chunk_id: readings.DisplayedChunk(SOURCE, "dissent", CLUSTER)}
-        report = readings.ReportFacts({"dissent": 1, "majority": 3}, (HIT,))
-        text = readings.read_text(f"{SENTINEL} (dissenting opinion) [1]; (dissenting opinion) [2].")
-        cases = (
-            (text, report, {SOURCE}, True, ()),
-            (text, None, {SOURCE}, False, ("no-report",)),
-            (readings.read_text(SENTINEL), report, {SOURCE}, False, ("label-missing",)),
-            (text, report, {"fictional/different-opinion"}, False, ("section-untagged",)),
+        unclustered = readings.DisplayedHit(3, "fictitious-unclustered-chunk")
+        outside_pool = readings.DisplayedHit(4, "fictitious-outside-pool-chunk")
+        majority = readings.DisplayedHit(5, "fictitious-majority-chunk")
+        same_decision, wrong_section, cite_alone, docket_alone, empty_docket = (
+            readings.DisplayedHit(number, f"fictitious-decision-chunk-{number}") for number in range(6, 11)
         )
-        for facts, recorded, must_cite, passed, codes in cases:
-            with self.subTest(codes=codes):
-                result = readings.section_attribution(facts, recorded, chunks, must_cite, "dissent")
-                self.assertEqual((result.passed, result.codes), (passed, codes))
+        other_source = "fictional/different-opinion"
+        court = "fictitious1"
+        shared_cite = "1 Fict. Rep. 2"
+        key = readings.decision_key(court, "Nos. 97-114 and 97-120", (shared_cite, "3 Fict. Rep. 4"))
+        assert key is not None
+        other_key = readings.decision_key(court, "No. 97-114", (shared_cite, "5 Fict. Rep. 6"))
+        chunks = {
+            HIT.chunk_id: readings.DisplayedChunk(other_source, "dissent", CLUSTER),
+            LATER.chunk_id: readings.DisplayedChunk(SOURCE, "dissent", CLUSTER),
+            unclustered.chunk_id: readings.DisplayedChunk(other_source, "dissent", None),
+            outside_pool.chunk_id: readings.DisplayedChunk(None, "dissent", CLUSTER),
+            majority.chunk_id: readings.DisplayedChunk(other_source, "majority", CLUSTER),
+            same_decision.chunk_id: readings.DisplayedChunk(other_source, "dissent", CLUSTER + 1, other_key),
+            wrong_section.chunk_id: readings.DisplayedChunk(other_source, "majority", CLUSTER + 1, other_key),
+            cite_alone.chunk_id: readings.DisplayedChunk(
+                other_source, "dissent", CLUSTER + 1, readings.decision_key(court, "No. 97-141", (shared_cite,)),
+            ),
+            docket_alone.chunk_id: readings.DisplayedChunk(
+                other_source, "dissent", CLUSTER + 1, readings.decision_key(court, "No. 97-114", ("5 Fict. Rep. 6",)),
+            ),
+            empty_docket.chunk_id: readings.DisplayedChunk(
+                other_source, "dissent", CLUSTER + 1, readings.decision_key(court, "", (shared_cite,)),
+            ),
+        }
+        text = readings.read_text(f"{SENTINEL} (dissenting opinion) [1]; (dissenting opinion) [2].")
+        missing_label = readings.read_text(SENTINEL)
+        no_clusters: set[int] = set()
+        untagged = ("section-untagged",)
+        unlabeled = ("label-missing",)
+        cases = (
+            ("source only", text, (LATER,), no_clusters, True, False, False, ()),
+            ("source and cluster", text, (HIT, LATER), {CLUSTER}, True, False, False, ()),
+            ("same cluster", text, (HIT,), {CLUSTER}, True, True, False, ()),
+            ("same cluster outside pool", text, (outside_pool,), {CLUSTER}, True, True, False, ()),
+            ("different cluster", text, (HIT,), {CLUSTER + 1}, False, False, False, untagged),
+            ("missing cluster", text, (unclustered,), {CLUSTER}, False, False, False, untagged),
+            ("different section", text, (majority,), {CLUSTER}, False, False, False, untagged),
+            ("no report", text, None, {CLUSTER}, None, None, None, ("no-report",)),
+            ("source without label", missing_label, (LATER,), no_clusters, True, False, False, unlabeled),
+            ("cluster without label", missing_label, (HIT,), {CLUSTER}, True, True, False, unlabeled),
+            ("same decision", text, (same_decision,), {CLUSTER}, True, False, True, ()),
+            ("same decision in another section", text, (wrong_section,), {CLUSTER}, False, False, False, untagged),
+            ("shared cite alone", text, (cite_alone,), {CLUSTER}, False, False, False, untagged),
+            ("shared docket number alone", text, (docket_alone,), {CLUSTER}, False, False, False, untagged),
+            ("empty docket", text, (empty_docket,), {CLUSTER}, False, False, False, untagged),
+            ("decision and source", text, (same_decision, LATER), no_clusters, True, False, False, ()),
+            ("decision and cluster", text, (same_decision, HIT), {CLUSTER}, True, True, False, ()),
+            ("decision without label", missing_label, (same_decision,), {CLUSTER}, True, False, True, unlabeled),
+        )
+        for name, facts, hits, must_cite_clusters, tagged, tagged_by_cluster, tagged_by_decision, codes in cases:
+            with self.subTest(name=name):
+                report = None if hits is None else readings.ReportFacts({"dissent": 1, "majority": 3}, hits)
+                result = readings.section_attribution(facts, report, chunks, {SOURCE}, must_cite_clusters, {key}, "dissent")
+                self.assertEqual((result.passed, result.codes), (not codes, codes))
                 self.assertEqual(result.metrics["label_counts"], facts.label_counts)
-                self.assertNotIn(SENTINEL, repr((facts, recorded, chunks, result)))
+                self.assertIs(result.metrics["section_tagged"], tagged)
+                self.assertIs(result.metrics["tagged_by_cluster"], tagged_by_cluster)
+                self.assertIs(result.metrics["tagged_by_decision"], tagged_by_decision)
+                self.assertNotIn(SENTINEL, repr((facts, report, chunks, result)))
+
+    def test_section_lines_list_cluster_and_decision_passes_by_id_after_failure_codes(self) -> None:
         self.assertEqual(readings.section_attribution_lines((
-            ("fictitious-pass", True, ()),
-            ("fictitious-fail", False, ("label-missing", "section-untagged")),
+            ("fictitious-cluster-z", True, (), True, False),
+            ("fictitious-source", True, (), False, False),
+            ("fictitious-fail", False, ("label-missing",), True, False),
+            ("fictitious-untagged", False, ("section-untagged",), False, False),
+            ("fictitious-cluster-a", True, (), True, False),
+            ("fictitious-decision-z", True, (), False, True),
+            ("fictitious-decision-fail", False, ("label-missing",), False, True),
+            ("fictitious-decision-a", True, (), False, True),
         )), (
-            "section attribution: 1/2 passed",
-            "section attribution label-missing: fictitious-fail",
-            "section attribution section-untagged: fictitious-fail",
+            "section attribution: 5/8 passed",
+            "section attribution label-missing: fictitious-decision-fail fictitious-fail",
+            "section attribution section-untagged: fictitious-untagged",
+            "section attribution by another document of the cluster: fictitious-cluster-a fictitious-cluster-z",
+            "section attribution by another cluster of the decision: fictitious-decision-a fictitious-decision-z",
+        ))
+        self.assertEqual(readings.section_attribution_lines((
+            ("fictitious-source", True, (), False, False),
+        )), (
+            "section attribution: 1/1 passed",
+            "section attribution by another document of the cluster: none",
+            "section attribution by another cluster of the decision: none",
         ))
 
     def test_treatment_reach_state_list_form_and_phrase_codes(self) -> None:

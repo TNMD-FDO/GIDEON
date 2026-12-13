@@ -1,4 +1,4 @@
-"""Gold document intake and sample command loading over fictitious eval sets."""
+"""Gold and cited case intake and sample command loading over fictitious eval sets."""
 
 import argparse
 import contextlib
@@ -31,6 +31,19 @@ from gideon.host.index.sample import SAMPLE_FILL_PER_MILLION, GoldDocument, Samp
 from gideon.host.render.ci import CI_ROOT
 
 PRIVATE = "FICTITIOUS PRIVATE QUESTION AND ANSWER SENTINEL"
+
+
+def _treatment_case(number: int, cited: int) -> dict[str, object]:
+    case = _synthetic_case(f"research-qa-treatment-{number:03}", category="treatment")
+    identifier = f"fictitious-treatment:opinion:{number}"
+    case["cluster_id"] = identifier
+    gold = cast(list[dict[str, object]], case["gold"])
+    gold[0].update(source_id=identifier, cluster=cited)
+    expected = cast(dict[str, object], case["expected"])
+    expected["must_cite"] = [identifier]
+    relation = cast(dict[str, object], expected["relation"])
+    relation.update(citing=identifier, cited=cited, actor=identifier)
+    return case
 
 
 class GoldIntake(unittest.TestCase):
@@ -95,7 +108,48 @@ class GoldIntake(unittest.TestCase):
             source_id: frozenset() for source_id in sorted(self.signed.must_cite)
         })
 
+    def test_cited_clusters_include_tuning_and_held_out_cases_and_skip_retired_and_disputed(self) -> None:
+        retired = _treatment_case(1, 133)
+        tuning = _treatment_case(2, 122)
+        tuning["supersedes"] = retired["id"]
+        held = _treatment_case(3, 111)
+        shared = _treatment_case(4, 122)
+        disputed = _treatment_case(5, 144)
+        _write_research_cases(self.root, (
+            _research_qa_case(question=PRIVATE), retired, tuning, held, shared, disputed,
+            _synthetic_case(),
+        ))
+        _write(self.root, "research-qa/cases.held-out.ids", str(held["id"]))
+
+        loaded = self.load()
+
+        self.assertEqual(loaded.held_out_ids, {held["id"]})
+        self.assertNotIn(retired["id"], loaded.active_ids)
+        self.assertEqual(sample.cited_clusters(loaded), (111, 122, 144))
+        # The sign-off file accepts disputes for synthesis. Exercise a treatment
+        # dispute at the loaded-set boundary.
+        disputed_set = replace(loaded, disputed_ids=frozenset({str(disputed["id"])}))
+        self.assertEqual(sample.cited_clusters(disputed_set), (111, 122))
+
+    def test_treatment_cited_cluster_leaves_both_gold_views_equal(self) -> None:
+        harvest = _research_qa_case(question=PRIVATE)
+        lookup = _synthetic_case()
+        _write_research_cases(self.root, (harvest, lookup))
+        without_cited = self.load()
+        treatment = _synthetic_case(category="treatment")
+        _write_research_cases(self.root, (harvest, treatment))
+        with_cited = self.load()
+
+        expected = cast(dict[str, object], treatment["expected"])
+        relation = cast(dict[str, object], expected["relation"])
+        self.assertEqual(sample.cited_clusters(without_cited), ())
+        self.assertEqual(sample.cited_clusters(with_cited), (relation["cited"],))
+        self.assertEqual(sample.gold_documents(with_cited), sample.gold_documents(without_cited))
+        self.assertEqual(sample.gold_hashes(with_cited), sample.gold_hashes(without_cited))
+
     def test_sample_command_loads_the_release_set_and_passes_inputs_and_exit_code(self) -> None:
+        cited = 111
+        _write_research_cases(self.root, (_research_qa_case(question=PRIVATE), _treatment_case(1, cited)))
         loaded = self.load()
         output, errors = io.StringIO(), io.StringIO()
         with (
@@ -106,6 +160,7 @@ class GoldIntake(unittest.TestCase):
             self.assertEqual(sample.run_sample_build(self.args), 3)
         build.assert_called_once_with(self.args, header=None, sample=SampleInputs(
             sample.gold_documents(loaded), SAMPLE_FILL_PER_MILLION, loaded.version,
+            cited_clusters=(cited,),
         ))
         self.assertEqual((output.getvalue(), errors.getvalue()), ("", ""))
         self.assertNotIn(PRIVATE, repr(build.call_args))

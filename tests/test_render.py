@@ -1682,6 +1682,7 @@ class Core(unittest.TestCase):
             "general-smoke",
             "guardrails",
             "pipe-last-mile",
+            "guardrails-legal",
             "research-qa-lookup",
             "research-qa-unanswerable",
             "research-qa-section-attribution",
@@ -1841,7 +1842,8 @@ class Core(unittest.TestCase):
         argv = shlex.split(exec_line.removeprefix("ExecStart="))
         suites = [value for flag, value in zip(argv, argv[1:], strict=False) if flag == "--slice"]
         self.assertEqual(suites, list(systemd.NIGHTLY_SUITES[:-1]))
-        self.assertEqual(len(suites), 8)
+        self.assertEqual(len(suites), 9)
+        self.assertEqual(suites[3], "guardrails-legal")
         self.assertEqual(argv[-3:], ["research-qa-existence", "--kind", "nightly"])
 
         rules = yaml.safe_load(rendered.by_path[GrafanaRulesArtifact.relative_path].content)
@@ -1852,6 +1854,7 @@ class Core(unittest.TestCase):
         }
         self.assertEqual(set(nightly), {f"gideon-nightly-run-{name}" for name in ("failed", "aborted", "overdue")})
         marks = [(suite, "true" if suite in systemd.NIGHTLY_GENERATION_SUITES else "false") for suite in suites]
+        self.assertIn(("guardrails-legal", "true"), marks)
         for uid, sql in nightly.items():
             with self.subTest(rule=uid):
                 self.assertEqual(re.findall(r"\('([^']+)', (true|false)\)", sql), marks)

@@ -456,7 +456,7 @@ class SentinelStack:
 
     def logs(self, service: str) -> str:
         result = self.compose("logs", "--no-color", service)
-        self.require_success(result, f"docker compose logs {service}")
+        self.require_success(result, f"read logs for {service}")
         return f"{result.stdout}\n{result.stderr}"
 
     def audit(self, path: str) -> str:

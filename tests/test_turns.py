@@ -25,6 +25,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
+from forms_harness import assert_logs_fix, command_form
 from test_research_door import envelope, stream_envelope, turn_pool_reply
 from test_turns_legal import citation_span, render_stored
 
@@ -50,10 +51,10 @@ from gideon.host.render.api import API_CHAT_HEADER, API_SERVICE_NAME
 from gideon.host.render.ci import CI_PORT, CI_ROOT, CI_SECRETS_DIR
 from gideon.host.render.engine import GENERATOR
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
+from gideon.host.render.stackroots import CI_STACK, PRODUCTION_STACK
 from gideon.host.report import Problem, StageResult
 from gideon.host.secrets import secret_path
-from gideon.host.stack import logs_fix
-from gideon.host.sysio import Host, LockingHost
+from gideon.host.sysio import Host, LockingHost, PathLike
 from gideon.turn import events
 from gideon.turn.states import State, TurnFailure
 from tools.turns import cli
@@ -1736,9 +1737,17 @@ class TurnHarness(TestCase):
             "Fix: Select cases without search or use --model general, then retry.\n",
         )
 
-    def test_model_listing_refusals_do_not_send_and_name_the_ci_stack_fix(self) -> None:
+    def test_turn_log_reads_before_send_and_after_timeout_follow_form_and_stack(self) -> None:
         original_directory = secrets.current_directory()
         self.addCleanup(secrets.select_directory, original_directory)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for stack_name in (PRODUCTION_STACK, CI_STACK):
+                    with self.subTest(stack=stack_name):
+                        self._check_turn_log_reads(stack_name)
+
+    def _check_turn_log_reads(self, stack_name: str) -> None:
+        args = ["--stack", stack_name]
         for listing, detail, service in (
             (Response(200, {"data": []}), f"did not show {GENERAL_MODEL_ID}", API_SERVICE_NAME),
             (Response(503), "HTTP 503", "open-webui"),
@@ -1747,14 +1756,19 @@ class TurnHarness(TestCase):
                 frontend = Frontend(self.guardrail, {})
                 frontend.model_listings.append(listing)
                 with patch.object(run._in_flight, "register", wraps=run._in_flight.register) as register:
-                    code, stdout, _ = _run_file(frontend, _cases_file("one"), args=["--stack", "ci"])
+                    code, stdout, stderr = _run_file(frontend, _cases_file("one"), args=args)
 
-                self.assertEqual(code, 1)
+                self.assertEqual((code, stderr), (1, ""))
                 row = next(line for line in stdout.splitlines() if line.startswith("one:"))
                 self.assertTrue(row.startswith("one: refuse — turn not sent: "), row)
                 self.assertIn("/api/models", row)
                 self.assertIn(detail, row)
-                self.assertIn(logs_fix(CI_ROOT, service), row)
+                read = row.partition(" Fix: ")[2]
+                if service == API_SERVICE_NAME:
+                    self.assertTrue(read.startswith("Run "), row)
+                    read, separator, retry = read.removeprefix("Run ").partition(", ")
+                    self.assertEqual(separator + retry, ", then retry.")
+                assert_logs_fix(self, read, (service,), stack_name)
                 self.assertNotIn(str(Path(run.PRODUCTION_RENDERED_DIR) / "compose.yaml"), row)
                 self.assertIn("cleanup: ok — 0 chats deleted", stdout)
                 self.assertNotIn(SENTINEL_FIX, stdout)
@@ -1768,6 +1782,26 @@ class TurnHarness(TestCase):
                         ("GET", "/api/models"),
                     ],
                 )
+
+        frontend = Frontend(self.guardrail, {"one": "turn-timeout"})
+        host = FakeHost()
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            code, stdout, stderr = _run_file(
+                frontend, _cases_file("one"), host=host, args=[*args, "--out", str(output)],
+            )
+            record = json.loads(host.files[str(output / "one.json")])
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("one: refuse — turn cut at 1200 s:", stdout)
+        self.assertTrue(record["cut"])
+        self.assertEqual(
+            record["problem"]["problem"],
+            f"Open WebUI request for {owuiturn.COMPLETIONS_PATH} timed out after 0.05 seconds.",
+        )
+        assert_logs_fix(self, record["problem"]["fix"], ("open-webui",), stack_name)
+        self.assertEqual([(method, path) for method, path, _ in frontend.calls].count(
+            ("POST", owuiturn.COMPLETIONS_PATH),
+        ), 1)
 
     def test_chat_read_before_the_post_fails_as_not_sent(self) -> None:
         frontend = Frontend(self.guardrail, {})
@@ -5539,7 +5573,7 @@ class Stopping(TestCase):
             if not sweep_threads:
                 sweep_threads.append(threading.current_thread())
 
-        def delete(client: Client, chat_id: str) -> Problem | None:
+        def delete(client: Client, chat_id: str, *, rendered_dir: PathLike) -> Problem | None:
             sweeping = bool(sweep_threads and threading.current_thread() is sweep_threads[0])
             deletion_attempts.append((sweeping, chat_id))
             if sweeping and chat_id == target:
@@ -5548,7 +5582,7 @@ class Stopping(TestCase):
                 posts = [call for call in frontend.calls if call[1] == owuiturn.COMPLETIONS_PATH]
                 self.assertEqual(len(posts), 2, "a new completion escaped the stop snapshot")
                 self.assertFalse(run._in_flight._admission.is_set())
-            return original_delete(client, chat_id)
+            return original_delete(client, chat_id, rendered_dir=rendered_dir)
 
         def result(future: Any, *args: Any, **kwargs: Any) -> Any:
             nonlocal target, signalled

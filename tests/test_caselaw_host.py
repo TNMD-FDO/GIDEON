@@ -7,8 +7,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import patch
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.host import caselaw, courts, report, stack, staging, worker
 from gideon.host.render import worker as identity
+from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike, RealHost
 
 RENDERED = "/rendered"
@@ -267,6 +270,24 @@ class CaselawHost(unittest.TestCase):
                 self.assertEqual(result.done, status == "succeeded")
                 self.assertIsNone(result.failure)
                 self.assertIsNone(result.reason)
+
+    def test_failed_record_read_names_the_selected_worker_in_both_forms(self) -> None:
+        self.host.status = "failed"
+        self.host.files[self.failure_path] = "malformed fictitious record"
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for root, stack_name in ((RENDERED, PRODUCTION_STACK), (CI_ROOT, CI_STACK)):
+                    with self.subTest(stack=stack_name):
+                        problem = caselaw.read_caselaw(
+                            self.host, root, JOB_ID, label=LABEL, snapshot=SNAPSHOT,
+                            court=COURT, work_root=WORK_ROOT,
+                        )
+                        assert isinstance(problem, report.Problem)
+                        self.assertEqual(problem.problem, "caselaw failure file could not be read")
+                        self.assertTrue(problem.fix.startswith("Run "), problem.fix)
+                        read, separator, tail = problem.fix.removeprefix("Run ").partition(", ")
+                        assert_logs_fix(self, read, (identity.WORKER_SERVICE_NAME,), stack_name)
+                        self.assertEqual(separator + tail, f", then run {report.command('corpus install')} again.")
 
     def test_each_filed_reason_has_its_specific_fix(self) -> None:
         self.host.status = "failed"

@@ -42,7 +42,6 @@ from gideon.host.apply import applied_units, disable_unit
 from gideon.host.checks import PreflightCheck, Severity
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.render.command import read_applied_manifest
-from gideon.host.render.engine import ENGINE_SERVICE_NAME
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.stages import aware_now, site_problem
 from gideon.host.steps import Step
@@ -1833,10 +1832,11 @@ def _run_rollback(
                 checkout=plan.checkout,
                 name="engine-verify",
                 arguments=("engine", "verify"),
+                # The restored tree's command may predate the logs command, so the
+                # read is the failed check's own fix, printed by that tree.
                 fix=(
-                    "Do not go live on this engine. Run "
-                    f"{stack.logs_fix(rendered_dir, ENGINE_SERVICE_NAME)}, correct the engine or driver, "
-                    f"then run {report.command('engine verify')} by hand."
+                    "Do not go live on this engine. Follow the fix on engine verify's failed row above, "
+                    f"correct the engine or driver, then run {report.command('engine verify')} by hand."
                 ),
             )
         print_stage(engine_verify_result)

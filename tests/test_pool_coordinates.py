@@ -1,11 +1,11 @@
-"""Pool coordinates, passage facts, and courts resolve through metrics-role record reads."""
+"""Pool coordinates, passage facts, courts, and decision facts resolve through metrics-role reads."""
 
 import hashlib
 import json
 import subprocess
 import unittest
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -27,10 +27,17 @@ from gideon.worker import lexical
 PRODUCTION = Path("/fictitious/production-rendered")
 SIBLING = Path("/fictitious/sibling-rendered")
 SENTINEL = "Fictitious record diagnostic text"
+DECISION_FACTS = pool_coordinates.DecisionFacts(
+    2, "fictitious1", "Fictitious docket 97-112", ("1 Fict. Rep. 2", "3 Fict. Rep. 4"),
+)
 
 
 def completed(*rows: object, returncode: int = 0) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(("fixture",), returncode, "\n".join(map(json.dumps, rows)), SENTINEL)
+
+
+def _decision_row(doc_id: str, facts: pool_coordinates.DecisionFacts) -> dict[str, object]:
+    return {"doc_id": doc_id, **asdict(facts)}
 
 
 class CoordinateReads(unittest.TestCase):
@@ -367,6 +374,146 @@ SELECT row_to_json(opinion) FROM (
             result = pool_coordinates.read_courts(SENTINEL, {"fictitious:source"}, self.context)
         run.assert_not_called()
         self.assertEqual(result, Problem("generation name is invalid", "Select a recorded generation, then retry."))
+
+    def test_read_decision_facts_keeps_both_scripts_byte_stable(self) -> None:
+        source_id, doc_id = "fictitious:source", "a" * 64
+        facts = replace(DECISION_FACTS, cluster_id=2**63 - 1)
+        with patch.object(self.host, "run", side_effect=(
+            completed({"source_id": source_id, "doc_id": doc_id}),
+            completed(_decision_row(doc_id, facts)),
+        )) as run:
+            result = pool_coordinates.read_decision_facts(self.name, {source_id}, self.context)
+
+        self.assertEqual(result, {source_id: facts})
+        manifest, opinions = run.call_args_list
+        self.assertEqual(manifest.args[0], record.reader_argv(SIBLING))
+        self.assertEqual(opinions.args[0], record.reader_argv(PRODUCTION))
+        self.assertEqual(manifest.kwargs["input"], f"""\\set v_name '{self.name}'
+\\set v_ids '["{source_id}"]'
+SELECT row_to_json(manifest) FROM (
+    SELECT source_id, doc_id FROM public.generation_documents
+    WHERE gen_id = :'v_name' AND source_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY source_id
+) AS manifest;
+""")
+        self.assertEqual(opinions.kwargs["input"], f"""\\set v_ids '["{doc_id}"]'
+SELECT row_to_json(opinion) FROM (
+    SELECT doc_id, cluster_id, court, docket, reporter_cites
+    FROM public.opinions
+    WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY doc_id
+) AS opinion;
+""")
+
+    def test_decision_facts_read_turns_manifest_then_production_opinions_in_bounded_batches(self) -> None:
+        known, shared, other, no_opinion, no_document = (f"fictitious:source-{index}" for index in range(5))
+        known_doc, other_doc, missing_doc = "a" * 64, "b" * 64, "c" * 64
+        other_facts = replace(DECISION_FACTS, cluster_id=3, docket=None)
+        documents = {known: known_doc, shared: known_doc, other: other_doc, no_opinion: missing_doc}
+        source_ids = set(documents) | {no_document}
+        with (
+            patch.object(pool_coordinates, "BATCH_SIZE", 1),
+            patch.object(self.host, "run", side_effect=(
+                completed(*({"source_id": source, "doc_id": doc} for source, doc in documents.items())),
+                completed(
+                    _decision_row(known_doc, DECISION_FACTS),
+                    _decision_row(other_doc, other_facts),
+                ),
+            )) as run,
+        ):
+            result = pool_coordinates.read_decision_facts(self.name, source_ids, self.context)
+
+        self.assertEqual(result, {known: DECISION_FACTS, shared: DECISION_FACTS, other: other_facts})
+        reads = ((SIBLING, source_ids), (PRODUCTION, set(documents.values())))
+        for call, (directory, ids) in zip(run.call_args_list, reads, strict=True):
+            self.assertEqual(call.args[0], record.reader_argv(directory))
+            self.assertNotIn(self.name, call.args[0])
+            self.assertFalse(ids.intersection(call.args[0]))
+            sql = call.kwargs["input"]
+            batches = [
+                json.loads(read_psql_set(line, "v_ids"))
+                for line in sql.splitlines() if line.startswith("\\set v_ids ")
+            ]
+            self.assertEqual(batches, [[identifier] for identifier in sorted(ids)])
+            self.assertEqual(sql.count("jsonb_array_elements_text(:'v_ids'::jsonb)"), len(batches))
+
+    def test_decision_facts_skip_reads_without_source_or_document_ids(self) -> None:
+        with patch.object(self.host, "run", return_value=completed()) as run:
+            self.assertEqual(pool_coordinates.read_decision_facts(self.name, set(), self.context), {})
+            run.assert_not_called()
+            self.assertEqual(pool_coordinates.read_decision_facts(self.name, {"fictitious:missing"}, self.context), {})
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], record.reader_argv(SIBLING))
+
+    def test_decision_facts_refuse_invalid_generation_before_any_read(self) -> None:
+        with patch.object(self.host, "run") as run:
+            result = pool_coordinates.read_decision_facts(SENTINEL, {"fictitious:source"}, self.context)
+        run.assert_not_called()
+        self.assertEqual(result, Problem("generation name is invalid", "Select a recorded generation, then retry."))
+
+    def test_decision_facts_refuse_malformed_duplicate_and_unrequested_rows_on_both_stacks(self) -> None:
+        source_id, doc_id, other_doc = "fictitious:source", "a" * 64, "b" * 64
+        document = {"source_id": source_id, "doc_id": doc_id}
+        opinion = _decision_row(doc_id, DECISION_FACTS)
+        invalid_fields = {
+            "cluster_id": (None, True, "2", 2.0, 0, -1, 2**63),
+            "court": (SENTINEL, 1),
+            "docket": (7,),
+            "reporter_cites": ("1 Fict. Rep. 2", [1]),
+        }
+        cases = (
+            ((), SIBLING, "generation manifest", (
+                completed({"source_id": source_id}),
+                completed({**document, "source_id": SENTINEL}),
+                completed({**document, "doc_id": SENTINEL}),
+                completed({**document, "doc_id": None}),
+                completed({**document, "doc_id": True}),
+                completed({**document, "extra": SENTINEL}),
+                completed({**document, "source_id": "fictitious:unrequested"}),
+                completed(document, {**document, "doc_id": other_doc}),
+            )),
+            ((completed(document),), PRODUCTION, "opinion decision facts", (
+                completed({"doc_id": doc_id}),
+                completed({**opinion, "doc_id": SENTINEL}),
+                completed({**opinion, "extra": SENTINEL}),
+                completed({**opinion, "decided_date": "2097-04-13"}),
+                completed({**opinion, "decided_date_is_approximate": False}),
+                completed({**opinion, "doc_id": other_doc}),
+                completed(opinion, opinion),
+                *(completed({key: value for key, value in opinion.items() if key != missing}) for missing in opinion),
+                *(completed({**opinion, field: value}) for field, values in invalid_fields.items() for value in values),
+            )),
+        )
+        for preceding, directory, label, outputs in cases:
+            for index, output in enumerate(outputs):
+                with (
+                    self.subTest(label=label, index=index),
+                    patch.object(self.host, "run", side_effect=(*preceding, output)) as run,
+                ):
+                    result = pool_coordinates.read_decision_facts(self.name, {source_id}, self.context)
+                    self.assert_problem(result, directory, f"{label} row is invalid")
+                    self.assertEqual(run.call_count, len(preceding) + 1)
+
+    def test_failed_decision_facts_reads_refuse_with_the_fix_for_the_queried_stack(self) -> None:
+        source_id, doc_id = "fictitious:source", "a" * 64
+        document = {"source_id": source_id, "doc_id": doc_id}
+        opinion = _decision_row(doc_id, DECISION_FACTS)
+        exit_code = 23
+        for preceding, directory, label, row in (
+            ((), SIBLING, "generation manifest", document),
+            ((completed(document),), PRODUCTION, "opinion decision facts", opinion),
+        ):
+            for output, detail in (
+                (OSError(SENTINEL), "could not run"),
+                (completed(row, returncode=exit_code), f"failed (exit {exit_code})"),
+            ):
+                with (
+                    self.subTest(label=label, detail=detail),
+                    patch.object(self.host, "run", side_effect=(*preceding, output)) as run,
+                ):
+                    result = pool_coordinates.read_decision_facts(self.name, {source_id}, self.context)
+                    self.assert_problem(result, directory, f"{label} read {detail}")
+                    self.assertEqual(run.call_count, len(preceding) + 1)
 
     def test_imports_stay_within_record_coordinates_context_and_host_seams(self) -> None:
         assert_import_boundary(self, pool_coordinates, {

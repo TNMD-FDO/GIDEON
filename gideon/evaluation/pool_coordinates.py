@@ -1,8 +1,8 @@
-"""Resolve pool coordinates, passage facts, and gold documents' courts from the record."""
+"""Resolve pool coordinates, passage facts, and documents' courts and decision facts."""
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Final, TypeGuard
@@ -44,6 +44,12 @@ _COURTS_SQL: Final = """SELECT row_to_json(opinion) FROM (
     WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
     ORDER BY doc_id
 ) AS opinion;"""
+_DECISION_FACTS_SQL: Final = """SELECT row_to_json(opinion) FROM (
+    SELECT doc_id, cluster_id, court, docket, reporter_cites
+    FROM public.opinions
+    WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY doc_id
+) AS opinion;"""
 _PASSAGE_OPINIONS_SQL: Final = """SELECT row_to_json(opinion) FROM (
     SELECT doc_id, case_name, reporter_cites, docket, court, decided_date FROM public.opinions
     WHERE doc_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
@@ -76,6 +82,16 @@ class PassageFacts:
     docket: str | None = field(repr=False)
     court: str = field(repr=False)
     decided_date: date = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionFacts:
+    """An opinion's recorded cluster and the facts used to build a decision key."""
+
+    cluster_id: int
+    court: str
+    docket: str | None = field(repr=False)
+    reporter_cites: tuple[str, ...] = field(repr=False)
 
 
 def caption_for(facts: PassageFacts) -> str:
@@ -153,25 +169,56 @@ def _court_row(row: dict[str, object]) -> tuple[str, str] | None:
     return doc_id, court
 
 
-def _passage_opinion_row(
-    row: dict[str, object],
-) -> tuple[str, tuple[str | None, tuple[str, ...], str | None, str, date]] | None:
-    case_name, reporter_cites, docket = row.get("case_name"), row.get("reporter_cites"), row.get("docket")
-    decided_date = row.get("decided_date")
-    court_row = _court_row({"doc_id": row.get("doc_id"), "court": row.get("court")})
+def _iso_date(value: object) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        decided = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return decided if decided.isoformat() == value else None
+
+
+def decision_facts(value: object) -> DecisionFacts | None:
+    """Parse the four opinion fields used to compare decisions."""
+
+    if not isinstance(value, Mapping) or value.keys() != {"cluster_id", "court", "docket", "reporter_cites"}:
+        return None
+    cluster_id, court = value["cluster_id"], value["court"]
+    docket, reporter_cites = value["docket"], value["reporter_cites"]
+    # Cluster ids are positive PostgreSQL bigint values.
     if (
-        row.keys() != {"doc_id", "case_name", "reporter_cites", "docket", "court", "decided_date"}
-        or court_row is None or not isinstance(decided_date, str)
-        or (case_name is not None and not isinstance(case_name, str))
+        type(cluster_id) is not int or not 0 < cluster_id < 2**63
+        or not isinstance(court, str) or re.fullmatch(COURT_PATTERN, court) is None
         or (docket is not None and not isinstance(docket, str))
         or not isinstance(reporter_cites, list) or not all(isinstance(cite, str) for cite in reporter_cites)
     ):
         return None
-    try:
-        decided = date.fromisoformat(decided_date)
-    except ValueError:
+    return DecisionFacts(cluster_id, court, docket, tuple(reporter_cites))
+
+
+def _decision_facts_row(row: dict[str, object]) -> tuple[str, DecisionFacts] | None:
+    fields = row.copy()
+    doc_id = fields.pop("doc_id", None)
+    if not _digest(doc_id):
         return None
-    if decided.isoformat() != decided_date:
+    facts = decision_facts(fields)
+    return (doc_id, facts) if facts is not None else None
+
+
+def _passage_opinion_row(
+    row: dict[str, object],
+) -> tuple[str, tuple[str | None, tuple[str, ...], str | None, str, date]] | None:
+    case_name, reporter_cites, docket = row.get("case_name"), row.get("reporter_cites"), row.get("docket")
+    decided = _iso_date(row.get("decided_date"))
+    court_row = _court_row({"doc_id": row.get("doc_id"), "court": row.get("court")})
+    if (
+        row.keys() != {"doc_id", "case_name", "reporter_cites", "docket", "court", "decided_date"}
+        or court_row is None or decided is None
+        or (case_name is not None and not isinstance(case_name, str))
+        or (docket is not None and not isinstance(docket, str))
+        or not isinstance(reporter_cites, list) or not all(isinstance(cite, str) for cite in reporter_cites)
+    ):
         return None
     doc_id, court = court_row
     return doc_id, (case_name, tuple(reporter_cites), docket, court, decided)
@@ -329,9 +376,10 @@ def _read_span_chunks(
     return rows
 
 
-def read_courts(name: str, source_ids: set[str], context: RunContext) -> dict[str, str] | Problem:
-    """Map held source ids to courts via the selected manifest and production's opinions."""
-
+def _read_opinion_facts[T](
+    name: str, source_ids: set[str], context: RunContext, *,
+    label: str, statement: str, parse: Callable[[dict[str, object]], tuple[str, T] | None],
+) -> dict[str, T] | Problem:
     if re.fullmatch(GENERATION_PATTERN, name) is None:
         return Problem("generation name is invalid", "Select a recorded generation, then retry.")
 
@@ -342,10 +390,27 @@ def read_courts(name: str, source_ids: set[str], context: RunContext) -> dict[st
     )
     if isinstance(documents, Problem):
         return documents
-    courts = record.read_keyed_rows(
+    facts = record.read_keyed_rows(
         context.host, context.production_dir, set(documents.values()),
-        label="opinion court", statement=_COURTS_SQL, parse=_court_row, batch_size=BATCH_SIZE,
+        label=label, statement=statement, parse=parse, batch_size=BATCH_SIZE,
     )
-    if isinstance(courts, Problem):
-        return courts
-    return {source_id: courts[doc_id] for source_id, doc_id in documents.items() if doc_id in courts}
+    if isinstance(facts, Problem):
+        return facts
+    return {source_id: facts[doc_id] for source_id, doc_id in documents.items() if doc_id in facts}
+
+
+def read_courts(name: str, source_ids: set[str], context: RunContext) -> dict[str, str] | Problem:
+    """Map held source ids to courts via the selected manifest and production's opinions."""
+
+    return _read_opinion_facts(
+        name, source_ids, context, label="opinion court", statement=_COURTS_SQL, parse=_court_row,
+    )
+
+
+def read_decision_facts(name: str, source_ids: set[str], context: RunContext) -> dict[str, DecisionFacts] | Problem:
+    """Map source ids to decision facts via the selected manifest and production's opinions."""
+
+    return _read_opinion_facts(
+        name, source_ids, context, label="opinion decision facts", statement=_DECISION_FACTS_SQL,
+        parse=_decision_facts_row,
+    )

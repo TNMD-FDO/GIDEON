@@ -44,7 +44,11 @@ _PASSAGES_SQL: Final = """SELECT row_to_json(passage) FROM (
     ORDER BY c.chunk_id
 ) AS passage;"""
 _DISPLAYED_CHUNKS_SQL: Final = """SELECT row_to_json(chunk) FROM (
-    SELECT c.chunk_id, c.section_type, o.cluster_id
+    SELECT c.chunk_id, c.section_type,
+        CASE WHEN o.doc_id IS NULL THEN NULL ELSE json_build_object(
+            'cluster_id', o.cluster_id, 'court', o.court,
+            'docket', o.docket, 'reporter_cites', o.reporter_cites
+        ) END AS opinion
     FROM public.chunks AS c
     LEFT JOIN public.opinions AS o ON o.doc_id = c.doc_id
     WHERE c.chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
@@ -120,10 +124,10 @@ class TurnRow:
 
 @dataclass(frozen=True, slots=True)
 class DisplayedChunkRow:
-    """A displayed chunk's section type and optional opinion cluster."""
+    """A displayed chunk's section type and optional opinion facts."""
 
     section_type: str
-    cluster_id: int | None
+    opinion: pool_coordinates.DecisionFacts | None
 
 
 def _opinion_row(row: object) -> answer_gates.OpinionFacts | None:
@@ -193,17 +197,20 @@ def read_passages(chunk_ids: Iterable[str], context: RunContext) -> dict[str, an
 
 
 def _displayed_chunk_row(row: dict[str, object]) -> tuple[str, DisplayedChunkRow] | None:
-    if row.keys() != {"chunk_id", "section_type", "cluster_id"}:
+    if row.keys() != {"chunk_id", "section_type", "opinion"}:
         return None
-    chunk_id = row["chunk_id"]
-    section_type, cluster_id = row["section_type"], row["cluster_id"]
+    chunk_id, section_type, opinion_row = row["chunk_id"], row["section_type"], row["opinion"]
     if (
         not isinstance(chunk_id, str) or DIGEST_PATTERN.fullmatch(chunk_id) is None
         or not isinstance(section_type, str) or section_type not in SECTION_TYPES
-        or (cluster_id is not None and (type(cluster_id) is not int or cluster_id <= 0))
     ):
         return None
-    return chunk_id, DisplayedChunkRow(section_type, cluster_id)
+    opinion = None
+    if opinion_row is not None:
+        opinion = pool_coordinates.decision_facts(opinion_row)
+        if opinion is None:
+            return None
+    return chunk_id, DisplayedChunkRow(section_type, opinion)
 
 
 def read_displayed_chunks(chunk_ids: Iterable[str], context: RunContext) -> dict[str, DisplayedChunkRow] | Problem:

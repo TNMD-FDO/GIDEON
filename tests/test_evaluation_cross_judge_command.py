@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 import test_evaluation_cross_judge as fixture
+from forms_harness import assert_logs_fix, command_form
 from test_engine_verify import completed, models_text, ps_output, site_text
 from test_evaluation_record import read_psql_set
 from test_judge import engine_output, valid_content
@@ -48,6 +49,7 @@ from gideon.host import (
     weights,
 )
 from gideon.host.render.engine import GENERATOR
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.sysio import Command, Host, PathLike
 
 RENDERED = Path("/fictional-cross-judge/rendered")
@@ -525,14 +527,20 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assertEqual(self.host.calls, [READER, PS, LOCATE, INSPECT, commit])
         self.assert_lock_released()
 
-        self.host = EngineHost()
-        self.host.source_reply = source_reply
-        self.host.probe_exit = 29
-        self.assert_stage_refusal(self._grade_for_record(), "preconditions", "eval writer failed: exit 29", "logs")
-        self.assertEqual(self.host.calls, [READER, PS, LOCATE, INSPECT, WRITER])
-        self.assertEqual(self.host.statements[-1], (WRITER, "SELECT 1;\n"))
-        self.conditions.assert_not_called()
-        self.assert_lock_released()
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                self.host = EngineHost()
+                self.host.source_reply = source_reply
+                self.host.probe_exit = 29
+                result = self._grade_for_record()
+                self.assert_stage_refusal(result, "preconditions", "eval writer failed: exit 29", "logs")
+                row = next(line for line in result[1].splitlines() if line.startswith("preconditions: refuse"))
+                read = row.partition(" Fix: ")[2]
+                assert_logs_fix(self, read, ("postgres",), PRODUCTION_STACK)
+                self.assertEqual(self.host.calls, [READER, PS, LOCATE, INSPECT, WRITER])
+                self.assertEqual(self.host.statements[-1], (WRITER, "SELECT 1;\n"))
+                self.conditions.assert_not_called()
+                self.assert_lock_released()
 
     def test_rehearsal_uses_the_snapshot_on_retry_and_writes_nothing(self) -> None:
         pin = kept_answers.write(self.path, self.header, self.answers)

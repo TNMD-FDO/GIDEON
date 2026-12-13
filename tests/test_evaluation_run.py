@@ -57,6 +57,7 @@ from unittest.mock import ANY, Mock, patch
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from forms_harness import assert_logs_fix
 from test_evaluation_baselines import OVERRIDE_REFUSALS
 from test_evaluation_record import read_psql_set
 from test_evaluation_sampling import REPOSITORY, REVISION
@@ -128,6 +129,7 @@ from gideon.evaluation.slices import (
     WIDTH_KEY,
     CallSurface,
     is_plain_run,
+    render_gate_fix,
 )
 from gideon.extraction import KEYED_TYPES, SECTION_TYPES, ExactObject, extract
 from gideon.extraction.scoring import MIN_RECALL
@@ -145,10 +147,11 @@ from gideon.host.corpus.lockfile import read_lockfile_directory
 from gideon.host.corpus.sources import SOURCES
 from gideon.host.index.generations import generation_name
 from gideon.host.index.sample import sample_name
-from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
-from gideon.host.render.engine import RERANK
+from gideon.host.render.api import API_SERVICE_NAME
+from gideon.host.render.engine import GENERATOR, RERANK
 from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
+from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.sysio import Host, PathLike
 from gideon.turn import config as turn_config
 from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, turn_hash
@@ -605,6 +608,7 @@ class GateBounds(unittest.TestCase):
 
     def test_all_three_gates_report_the_slice_bound_before_reference_and_decision(self) -> None:
         spec = SLICE_RUNNERS["guardrails"]
+        root = command.run.PRODUCTION_RENDERED_DIR
         assert spec.decision is not None
         paired = decision.paired_decision(
             {}, {}, {}, spec.decision, against=RUN_ID,
@@ -619,12 +623,15 @@ class GateBounds(unittest.TestCase):
                         result = SliceResult(verdict, "visibly fictitious report\n", (), gated_cases=count)
                         with patch.object(command, "print_stage") as printer:
                             if gate_name == "_gate":
-                                actual = command._gate(result, spec, partial=False)
+                                actual = command._gate(
+                                    result, spec, partial=False, turns_dir=root,
+                                )
                             elif gate_name == "_reference_gate":
                                 actual = command._reference_gate(
                                     result, spec, comparison, slice_name="guardrails",
                                     set_version="eval-v-fictitious", reference_version="",
                                     run_id=RUN_ID, written=True, record_root_fix="", partial=False,
+                                    turns_dir=root,
                                 )
                             else:
                                 actual = command._decision_gate(
@@ -632,6 +639,7 @@ class GateBounds(unittest.TestCase):
                                     command._RunRepeats(result, decision.DECISION_REPEATS, decision.DECISION_REPEATS, None),
                                     slice_name="guardrails", set_version="eval-v-fictitious",
                                     reference_version="", run_id=RUN_ID, written=True, record_root_fix="",
+                                    turns_dir=root,
                                 )
                         self.assertEqual(actual, verdict)
                         printer.assert_called_once()
@@ -3164,7 +3172,7 @@ class Stopping(unittest.TestCase):
         stop_context = command.width.stopping
         condition_wait = command.width._stop.condition.wait
 
-        def sweep(_client: object, _chat_id: str) -> None:
+        def sweep(_client: object, _chat_id: str, *, rendered_dir: PathLike) -> None:
             monotonic.return_value = start + sweep_seconds
             if releases_during_sweep:
                 release[held[0]].set()
@@ -3197,7 +3205,8 @@ class Stopping(unittest.TestCase):
                         latch.wait()
                     turn = command.run._InFlightTurn(
                         frontend.factory(), frozenset(), "fictitious-user", "fictitious-assistant",
-                        "fictitious sweep turn", "fictitious-account", chat_id="fictitious-chat",
+                        "fictitious sweep turn", "fictitious-account",
+                        rendered_dir=command.run.PRODUCTION_RENDERED_DIR, chat_id="fictitious-chat",
                     )
                     command.run._in_flight.register(turn)
                     try:
@@ -3733,7 +3742,8 @@ class SliceRegistry(unittest.TestCase):
                 self.assertTrue(spec.gate_fix.startswith(self.answer_gate_fix))
                 for phrase in ("valid turn", "different generation or configuration", "pool could not be resolved"):
                     self.assertIn(phrase, spec.gate_fail)
-                for phrase in ("failed turns", "unresolved pools", "Research service logs"):
+                self.assertEqual(spec.gate_log, "research")
+                for phrase in ("failed turns", "unresolved pools", "run {logs}"):
                     self.assertIn(phrase, spec.gate_fix)
 
     def test_nondecision_research_qa_entries_settings(self) -> None:
@@ -3741,9 +3751,9 @@ class SliceRegistry(unittest.TestCase):
         for name, category, prompt_id, gate_pass, gate_fail, gate_fix in (
             (
                 LOOKUP, "lookup", None,
-                "every counted case's turn put the cited opinion first in its final set",
-                "a turn failed or a case's first passage was from another opinion or absent",
-                "Review the case ids in the report and check the Research service logs, then retry.",
+                "every counted case's turn put the cited decision first in its final set",
+                "a turn failed or a case's first passage was from another decision or absent",
+                "Review the case ids in the report and run {logs}, then retry.",
             ),
             (
                 UNANSWERABLE, "unanswerable", None,
@@ -3757,7 +3767,7 @@ class SliceRegistry(unittest.TestCase):
                 "every counted answer labelled each cited section outside the court's majority opinion "
                 "and cited the requested section",
                 "a turn failed, a section label was missing, or the requested section was not cited",
-                "Review the failing case ids by code in the report and check the Research service logs, then retry.",
+                "Review the failing case ids by code in the report and run {logs}, then retry.",
             ),
             (
                 TREATMENT, "treatment", None,
@@ -3772,8 +3782,7 @@ class SliceRegistry(unittest.TestCase):
                 "every existence-routed complete answer carried the scope sentence",
                 "a turn failed, an existence-routed complete answer lacked the scope sentence, "
                 "or no complete answer was routed existence",
-                "Review the scope line missing and other routes lines in the report and check the "
-                "Research service logs, then retry.",
+                "Review the scope line missing and other routes lines in the report and run {logs}, then retry.",
             ),
             *(
                 (
@@ -3814,10 +3823,39 @@ class SliceRegistry(unittest.TestCase):
                 self.assertEqual((spec.gate_pass, spec.gate_fail, spec.gate_fix), (
                     gate_pass + self.answer_gate_pass, gate_fail + self.answer_gate_fail, self.answer_gate_fix + gate_fix,
                 ))
+                self.assertEqual(spec.gate_log, "research" if "{logs}" in gate_fix else "none")
 
-    def test_all_ten_research_entries_compare_and_only_five_report_regressions(self) -> None:
+    def test_gate_fix_renders_the_selected_log_in_each_form_and_stack(self) -> None:
+        production_dir = command.run.PRODUCTION_RENDERED_DIR
+        judge_trip = SLICE_RUNNERS["judge-triples"]
+        self.assertEqual(judge_trip.gate_fix, "Review the failed judge gradings and run {logs}, then retry.")
+        self.assertEqual(judge_trip.gate_log, "engine")
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        for installed in (False, True):
+            report.set_installed_form(installed)
+            for turns_dir, turns_stack in ((production_dir, PRODUCTION_STACK), (CI_ROOT, CI_STACK)):
+                for name, service, log_stack in (
+                    ("judge-triples", GENERATOR.service_name, PRODUCTION_STACK),
+                    (RETRIEVAL, API_SERVICE_NAME, turns_stack),
+                    ("judgments", API_SERVICE_NAME, turns_stack),
+                    (UNANSWERABLE, None, turns_stack),
+                ):
+                    with self.subTest(name=name, installed=installed, stack=turns_stack):
+                        spec = SLICE_RUNNERS[name]
+                        fix = render_gate_fix(spec, turns_dir=turns_dir)
+                        if service is None:
+                            self.assertEqual(fix, spec.gate_fix)
+                            continue
+                        before, marker, after = spec.gate_fix.partition("{logs}")
+                        self.assertTrue(marker)
+                        self.assertTrue(fix.startswith(before) and fix.endswith(after), fix)
+                        read = fix.removeprefix(before).removesuffix(after)
+                        assert_logs_fix(self, read, (service,), log_stack)
+                        self.assertEqual(report.command_runs(fix), report.command_runs(read))
+
+    def test_all_eleven_research_entries_compare_and_only_five_report_regressions(self) -> None:
         report_only = {"judgments", RETRIEVAL, SYNTHESIS, *REPORTED_SLICES}
-        gated = {LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT, EXISTENCE}
+        gated = {LOOKUP, UNANSWERABLE, SECTION_ATTRIBUTION, TREATMENT, EXISTENCE, "guardrails-legal"}
         self.assertEqual({
             name for name, spec in SLICE_RUNNERS.items() if spec.research_reference
         }, report_only | gated)
@@ -3833,8 +3871,8 @@ class SliceRegistry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must compare a reference"):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
-    def test_report_readings_advance_both_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@10")
+    def test_report_readings_pin_research_definition_ids(self) -> None:
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@13")
         self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@7")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
@@ -4342,7 +4380,7 @@ class NightlySuites(unittest.TestCase):
                 self.assertEqual(read_psql_set(slice_line, "slice"), other)
 
     def test_one_nightly_slice_skips_with_or_without_an_engine_surface(self) -> None:
-        for name in ("pipe-last-mile", LOOKUP, "judgments"):
+        for name in ("pipe-last-mile", LOOKUP, "judgments", "guardrails-legal"):
             with self.subTest(name=name):
                 if absent_from_export(SET_ROOT / "slices" / name, ROOT):
                     self.skipTest(f"in an export the {name} slice's lists and cases are absent")

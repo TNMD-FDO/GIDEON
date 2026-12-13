@@ -1,4 +1,7 @@
-"""Read generation records and manifests; write identities, footprints, state, and given gold."""
+"""Read generation records, manifests, and cited opinions.
+
+Write generation identities, footprints, state, and given gold.
+"""
 
 import json
 import re
@@ -10,7 +13,7 @@ from typing import Literal
 from gideon.host import report, staging, worker
 from gideon.host.corpus.record import database_fix
 from gideon.host.index.generations import GenerationInputs
-from gideon.host.index.sample import SOURCE_ID_MAX_LENGTH, SOURCE_ID_PATTERN
+from gideon.host.index.sample import SOURCE_ID_MAX_LENGTH, SOURCE_ID_PATTERN, source_id
 from gideon.host.render.worker import (
     GENERATION_FAILURE_REASONS,
     GENERATION_PATTERN,
@@ -680,6 +683,62 @@ def read_manifest(
             return Problem("generation manifest row is invalid", fix)
         hashes[value["source_id"]] = value["canonical_text_sha256"]
     return hashes
+
+
+def _parse_cited_opinion(line: str) -> tuple[int, int, str] | None:
+    """Validate a cited opinion's projection and derive its source id."""
+
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(value, dict) or set(value) != {"cluster_id", "opinion_id", "source"}:
+        return None
+    cluster_id, opinion_id, source = value["cluster_id"], value["opinion_id"], value["source"]
+    if type(cluster_id) is not int or type(opinion_id) is not int or not isinstance(source, str) or not source:
+        return None
+    identifier = source_id(source, opinion_id)
+    if len(identifier) > SOURCE_ID_MAX_LENGTH or re.fullmatch(SOURCE_ID_PATTERN, identifier) is None:
+        return None
+    return cluster_id, opinion_id, identifier
+
+
+def read_cited_opinions(
+    host: Host, rendered_dir: PathLike, cluster_ids: Sequence[int], command_path: str,
+) -> Mapping[int, tuple[str, ...]] | Problem:
+    """Read every recorded opinion for the requested clusters, omitting missing clusters."""
+
+    if not cluster_ids:
+        return {}
+    sql = worker.bind("v_cluster_ids", json.dumps(list(cluster_ids), separators=(",", ":"))) + """
+SELECT row_to_json(opinion) FROM (
+    SELECT o.cluster_id, o.opinion_id, d.source
+    FROM public.opinions AS o
+    JOIN public.documents AS d ON d.doc_id = o.doc_id
+    WHERE o.cluster_id IN (
+        SELECT value::bigint FROM jsonb_array_elements_text(:'v_cluster_ids'::jsonb) AS ids(value)
+    )
+) AS opinion;
+"""
+    result = _run(host, rendered_dir, sql, command_path)
+    if isinstance(result, Problem):
+        return result
+    fix = database_fix(rendered_dir, command_path)
+    if result.returncode != 0:
+        return Problem(f"cited opinions read failed (exit {result.returncode})", fix)
+    requested = frozenset(cluster_ids)
+    opinions: set[int] = set()
+    by_cluster: dict[int, list[str]] = {}
+    for line in result.stdout.splitlines():
+        row = _parse_cited_opinion(line)
+        if row is None:
+            return Problem("cited opinion row is invalid", fix)
+        cluster_id, opinion_id, identifier = row
+        if cluster_id not in requested or opinion_id in opinions:
+            return Problem("cited opinion row is invalid", fix)
+        opinions.add(opinion_id)
+        by_cluster.setdefault(cluster_id, []).append(identifier)
+    return {cluster_id: tuple(sorted(by_cluster[cluster_id])) for cluster_id in sorted(by_cluster)}
 
 
 def read_manifest_rows(

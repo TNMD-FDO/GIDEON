@@ -259,9 +259,11 @@ class Watch(unittest.TestCase):
                          ("observed", expected_date, source.base_url, None))
         self.assertEqual(self.host.lockfile_reads, 1)
         self.assertEqual(len(self.host.observations), 2)
-        self.assertNotIn(f"Next: a cut is due for {source.name}", out)
-        self.assertIn("2 observations written, 1 new notices, 1 open notices", out)
-        self.assertIn(f"Next: a cut is due for {self.source.name}", out)
+        self.assertEqual(out.splitlines()[-2:], [
+            f"record: ok — 2 observations written, 1 new notices, 1 open notices; "
+            f"a cut is due for {self.source.name}, in a window you choose",
+            report.next_step("corpus cut"),
+        ])
         self.assertEqual(self.host.calls, [
             stack.compose_argv(RENDERED, "ps", "--all", "--format", "json"),
             worker.psql_argv(RENDERED), worker.psql_argv(RENDERED),
@@ -283,8 +285,8 @@ class Watch(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.host.lockfile_reads, 1)
         self.assertEqual([item.outcome for item in self.host.observations], ["observed", "observed"])
-        self.assertIn("2 observations written, 0 new notices, 0 open notices", out)
-        self.assertNotIn("Next:", out)
+        self.assertEqual(out.splitlines()[-1], "record: ok — 2 observations written, 0 new notices, 0 open notices")
+        self.assertNotIn(report.NEXT_LABEL, out)
         self.assertEqual(self.host.job_destinations, {})
         self.assertEqual(self.host.calls, [worker.psql_argv(RENDERED)] * 3)
 
@@ -294,11 +296,11 @@ class Watch(unittest.TestCase):
         code, out, err = self.run_watch()
         self.assertEqual(code, 0, out + err)
         self.assertIn(f"observe: ok — {source.name}: not yet cut or installed here", out)
-        self.assertIn("0 observations written, 0 new notices, 0 open notices", out)
+        self.assertEqual(out.splitlines()[-1], "record: ok — 0 observations written, 0 new notices, 0 open notices")
         self.assertEqual(self.host.observations, [])
         self.assertEqual(self.host.lockfile_reads, 1)
         self.assertEqual(self.host.job_destinations, {})
-        self.assertNotIn("Next:", out)
+        self.assertNotIn(report.NEXT_LABEL, out)
         self.assertEqual(self.host.writes, [])
 
     def test_worker_outage_keeps_captured_observation(self) -> None:
@@ -313,8 +315,8 @@ class Watch(unittest.TestCase):
             (source.name, "observed", None),
         ])
         self.assertIn(f"observe: ok — {source.name}: 2099-01-02", out)
-        self.assertIn("2 observations written, 0 new notices, 0 open notices", out)
-        self.assertNotIn("Next:", out)
+        self.assertEqual(out.splitlines()[-1], "record: ok — 2 observations written, 0 new notices, 0 open notices")
+        self.assertNotIn(report.NEXT_LABEL, out)
         self.assertEqual(self.host.job_destinations, {})
         self.assertEqual(self.host.lockfile_reads, 1)
 
@@ -370,8 +372,11 @@ class Watch(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertIn("preconditions: ok", out)
         self.assertIn("observe: ok — example: 2099-01-02", out)
-        self.assertIn("record: ok — 1 observations written, 1 new notices, 1 open notices", out)
-        self.assertIn(report.command("corpus cut"), out)
+        self.assertEqual(out.splitlines()[-2:], [
+            f"record: ok — 1 observations written, 1 new notices, 1 open notices; "
+            f"a cut is due for {self.source.name}, in a window you choose",
+            report.next_step("corpus cut"),
+        ])
         self.assertEqual(len(self.host.observations), 1)
         observation = self.host.observations[0]
         self.assertEqual((observation.outcome, observation.latest_label, observation.detail),
@@ -389,6 +394,20 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.host.writes, [])
         self.assertEqual(self.host.record_writes, 0)
         self.assertEqual(self.host.lock_releases, 1)
+
+    def test_multiple_new_notices_share_one_next_step_in_record_order(self) -> None:
+        another = replace(self.source, name="another-example")
+        self.sources = (self.source, another)
+
+        code, out, err = self.run_watch()
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(out.splitlines()[-2:], [
+            f"record: ok — 2 observations written, 2 new notices, 2 open notices; "
+            f"a cut is due for {another.name}, {self.source.name}, in a window you choose",
+            report.next_step("corpus cut"),
+        ])
+        self.assertEqual(out.splitlines().count(report.next_step("corpus cut")), 1)
 
     def test_pre_run_refusals_name_a_fix_on_stderr(self) -> None:
         cases: Sequence[tuple[str, Callable[[], None]]] = (
@@ -458,7 +477,11 @@ class Watch(unittest.TestCase):
         self.assertEqual(code, 1, out + err)
         self.assertEqual(out.count("observe: ok"), 1)
         self.assertEqual(out.count("observe: refuse"), 1)
-        self.assertIn("record: ok — 2 observations written", out)
+        self.assertEqual(out.splitlines()[-2:], [
+            f"record: ok — 2 observations written, 1 new notices, 1 open notices; "
+            f"a cut is due for {self.source.name}, in a window you choose",
+            report.next_step("corpus cut"),
+        ])
         self.assertEqual([(item.source, item.outcome, item.detail) for item in self.host.observations], [
             ("example", "observed", None), ("second", "unanswered", "refused-host"),
         ])
@@ -500,18 +523,20 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.host.observations[0].detail, "local")
 
     def test_only_a_new_open_date_prints_a_next_step(self) -> None:
-        self.assertIn("Next: a cut is due", self.run_watch()[1])
+        code, out, err = self.run_watch()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(out.splitlines()[-1], report.next_step("corpus cut"))
         self.now += timedelta(days=1)
         code, out, _err = self.run_watch()
         self.assertEqual(code, 0)
-        self.assertIn("0 new notices, 1 open notices", out)
-        self.assertNotIn("Next:", out)
+        self.assertEqual(out.splitlines()[-1], "record: ok — 1 observations written, 0 new notices, 1 open notices")
+        self.assertNotIn(report.NEXT_LABEL, out)
         self._reset_case()
         self.host.bindings["example"] = ("corpus-2099-01-03", SNAPSHOT_DATE)
         code, out, _err = self.run_watch()
         self.assertEqual(code, 0)
-        self.assertIn("0 new notices, 0 open notices", out)
-        self.assertNotIn("Next:", out)
+        self.assertEqual(out.splitlines()[-1], "record: ok — 1 observations written, 0 new notices, 0 open notices")
+        self.assertNotIn(report.NEXT_LABEL, out)
 
     def test_record_write_and_read_failures_refuse(self) -> None:
         self.host.watch_write_code = 3

@@ -1,7 +1,7 @@
 """Build a collection's near-duplicate clusters, indexes, and risk states, and append its report.
 
 Production builds check smoke evidence after preconditions and before generation.
-Samples record their given gold before guard, reserve, both indexes, gold,
+Samples record their given gold and cited ids before guard, reserve, both indexes, gold,
 treatment, and report across the corpus and sibling records.
 """
 
@@ -852,22 +852,25 @@ def finish_generation(
 
 
 def _gold(host: IndexHost, rendered_dir: PathLike, inputs: dense.DenseInputs, command_path: str) -> int:
-    """Report gold presence and changed judged hashes without gating on either.
+    """Report presence of given gold and cited ids and changes to judged hashes.
 
-    The given list was recorded at generation.
+    The generation stage recorded the given list. Only a failed read gates here.
     """
 
     assert inputs.sample is not None
     gold = {document.source_id: document.sha256 for document in inputs.sample.gold}
-    hashes = indexrecord.read_manifest(host, rendered_dir, inputs.name, sorted(gold), command_path)
+    cited = set(inputs.sample.cited_source_ids)
+    hashes = indexrecord.read_manifest(host, rendered_dir, inputs.name, sorted(gold.keys() | cited), command_path)
     if isinstance(hashes, Problem):
         return _refuse("gold", hashes)
     absent = sorted(gold.keys() - hashes.keys())
     changed = sorted(identifier for identifier, digest in gold.items()
                      if digest is not None and identifier in hashes and hashes[identifier] != digest)
+    cited_absent = sorted(cited - hashes.keys())
     report.print_stage(StageResult(
-        "gold", True, f"{inputs.name}: gold {len(gold)}, present {len(hashes)}; "
-        f"absent {', '.join(absent) or 'none'}; hash-changed {', '.join(changed) or 'none'}", "",
+        "gold", True, f"{inputs.name}: gold {len(gold)}, present {len(gold.keys() & hashes.keys())}; "
+        f"absent {', '.join(absent) or 'none'}; hash-changed {', '.join(changed) or 'none'}; "
+        f"cited {len(cited)}, present {len(cited & hashes.keys())}; cited absent {', '.join(cited_absent) or 'none'}", "",
     ))
     return 0
 
@@ -881,7 +884,7 @@ def _build_sample(
 ) -> int:
     """Run a sample's guard, reserve, cluster, build, counts, dense, gold, built, treatment, and report.
 
-    The generation stage has already recorded the given gold list.
+    The generation stage has already recorded the given gold and cited ids.
     Corpus reads use corpus_dir; generation reads and writes use rendered_dir.
     Guard, reserve, and gold refusals return without a report; cluster, build, counts,
     dense, and built refusals run the finish stages under the engine lock.
@@ -1007,6 +1010,13 @@ def run_index_build(
             report.print_stage(StageResult("lockfile", True, f"{inputs.label}: copied to the sibling", ""))
         active_stage[0] = "generation"
         if sample is not None:
+            cited_by_cluster = indexrecord.read_cited_opinions(io, production_dir, sample.cited_clusters, command_path)
+            if isinstance(cited_by_cluster, Problem):
+                return _refuse(active_stage[0], cited_by_cluster, command_path=command_path)
+            cited_ids = {identifier for identifiers in cited_by_cluster.values() for identifier in identifiers}
+            missing_clusters = sorted(set(sample.cited_clusters) - cited_by_cluster.keys())
+            sample = replace(sample, cited_source_ids=tuple(sorted(cited_ids)))
+            inputs = replace(inputs, sample=sample)
             row = indexrecord.read_generation(io, rendered_dir, inputs.name, command_path=command_path)
             if isinstance(row, Problem):
                 return _refuse(active_stage[0], row)
@@ -1026,13 +1036,20 @@ def run_index_build(
         inputs = replace(inputs, name=outcome.name)
         generation_detail = f"{outcome.name}: {outcome.state}, {outcome.outcome}"
         if sample is not None:
+            gold_ids = {document.source_id for document in sample.gold}
             problem = indexrecord.write_gold(
-                io, rendered_dir, inputs.name, sorted(document.source_id for document in sample.gold),
+                io, rendered_dir, inputs.name, sorted(gold_ids | cited_ids),
                 command_path=command_path,
             )
             if isinstance(problem, Problem):
                 return _refuse(active_stage[0], problem)
-            generation_detail += f"; gold {len(sample.gold)} recorded"
+            generation_detail += (
+                f"; gold {len(sample.gold)} recorded; "
+                f"cited {len(cited_ids)} recorded from {len(sample.cited_clusters)} clusters, "
+                f"also gold {len(gold_ids & cited_ids)}; "
+                f"clusters without opinions {len(missing_clusters)} "
+                f"({', '.join(map(str, missing_clusters)) or 'none'})"
+            )
         report.print_stage(StageResult("generation", True, generation_detail, ""))
         if outcome.state == "live" and sample is None:
             report.print_stage(StageResult("generation", True, f"{outcome.name}: generation is live; nothing built", ""))

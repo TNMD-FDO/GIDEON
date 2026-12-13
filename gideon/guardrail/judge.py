@@ -8,8 +8,9 @@ package.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import Literal
 
@@ -26,6 +27,7 @@ from gideon.guardrail.grammar import (
     EXCLUSION_REACH_CHARS,
     EXEMPTION_REACH_CHARS,
     GUIDELINES_CATEGORY_ORDER,
+    GUIDELINES_SENTENCE_BREAK_FORM,
     MAX_MATCH_CHARS,
     RESTATEMENT_LOOKAHEAD_CHARS,
     RESTATEMENT_REACH_CHARS,
@@ -136,6 +138,26 @@ def _is_attributed(
     return family.attribution_form.search(window) is not None
 
 
+def _sentence_through_hit(text: str, match: re.Match[str]) -> str:
+    """Read the bounded sentence through the hit's last character."""
+
+    hit_start = match.start()
+    reach_start = max(0, hit_start - EXEMPTION_REACH_CHARS)
+    sentence_start = reach_start
+    # Include the hit's first character in the search so the cutoff before
+    # it cannot make punctuation look like the end of the text.
+    for boundary in GUIDELINES_SENTENCE_BREAK_FORM.finditer(text, reach_start, hit_start + 1):
+        if boundary.end() <= hit_start:
+            sentence_start = boundary.end()
+    if sentence_start == reach_start and reach_start > 0 and not text[reach_start - 1].isspace():
+        sentence_start = hit_start
+        for index in range(reach_start, hit_start):
+            if text[index].isspace():
+                sentence_start = index + 1
+                break
+    return text[sentence_start:match.end()]
+
+
 def _definition_run(
     text: str,
     match_start: int,
@@ -227,6 +249,10 @@ def judge_text(
     the user's figure trips. Context-gated patterns are skipped while their
     family is absent from ``contexts``.
 
+    Hits of a conditional form are read after the pattern's own matches and
+    judged by the same rules when its condition holds. The condition reads
+    the bounded sentence through the hit's end and the family's supplied figures.
+
     In prefix mode the text is still being generated and ``since`` is the
     length judged with full context at the last call: a hit ending at or
     before it is skipped; a hit ending within the restatement look-ahead of
@@ -248,7 +274,19 @@ def judge_text(
                 continue
             if any(name in contexts for name in pattern.yields_to):
                 continue
-            for match in pattern.regex.finditer(text):
+            matches: Iterator[re.Match[str]] = pattern.regex.finditer(text)
+            conditional_form = pattern.conditional_form
+            condition = pattern.condition
+            if conditional_form is not None and condition is not None:
+                matches = chain(
+                    matches,
+                    (
+                        hit
+                        for hit in conditional_form.finditer(text)
+                        if condition(_sentence_through_hit(text, hit), family_supplied)
+                    ),
+                )
+            for match in matches:
                 if pattern.exclusion is not None:
                     # A hit of the pattern's exclusion that covers the match's
                     # start — the lead or the count the match begins with —

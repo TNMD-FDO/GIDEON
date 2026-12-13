@@ -271,10 +271,10 @@ def level_audit(result: LevelReport) -> Mapping[str, object]:
     }
 
 
-def next_lines(result: LevelReport) -> tuple[str, ...]:
-    """Render builds with their recorded lockfiles, followed by required promotions."""
+def next_commands(result: LevelReport) -> tuple[str, ...]:
+    """Return command paths for builds with their recorded lockfiles, then promotions."""
 
     return (
-        *(report.command(f"index build {collection} --lockfile {label}") for collection, label in result.next_builds),
-        *(report.command(f"index promote {name}") for name in result.next_promotes),
+        *(f"index build {collection} --lockfile {label}" for collection, label in result.next_builds),
+        *(f"index promote {name}" for name in result.next_promotes),
     )

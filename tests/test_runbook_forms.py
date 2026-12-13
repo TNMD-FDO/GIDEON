@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import re
+import shlex
 import tempfile
 import unittest
 from collections.abc import Iterator
@@ -11,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from gideon.cli import build_parser
+from gideon.host import logs
+from gideon.host.render.stackroots import CI_STACK, DRILL_STACK, PRODUCTION_STACK
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -55,6 +60,23 @@ BARE_SUBCOMMAND_ENTRIES: tuple[tuple[str, str, str], ...] = (
 )
 SUDO_GIDEON_ENTRIES: tuple[tuple[str, str, str], ...] = ()
 
+OLD_LOG_COMMAND_ENTRIES = (
+    (INSTALL, "current boot's kernel log", "EDAC and machine-check messages come from the kernel"),
+    (INSTALL, "for the driver's Xid lines", "GPU driver Xid messages come from the kernel"),
+    ("ci-runner.md", "journalctl -t gideon-session-hook", "the runner's session hook has its own journal tag"),
+    ("observability.md", "check the journal's cap", "journal disk usage covers the whole journal"),
+    ("observability.md", "Read the total journal usage", "journal disk usage covers the whole journal"),
+)
+
+LOG_INSTRUCTION_ENTRIES = (
+    (INSTALL, "current boot's kernel log", "EDAC and machine-check messages come from the kernel"),
+    (INSTALL, "Integrated Management Log at the management interface", "the server's management interface holds the DIMM log"),
+    (INSTALL, "for the driver's Xid lines", "the instruction reads kernel messages and the server management log"),
+    ("observability.md", "check the journal's cap", "journal disk usage covers the whole journal"),
+    ("observability.md", "A counter then read every source", "the paragraph reports a past count across several data sources"),
+    ("pin-watch-app-setup.md", "probes absent from the access log", "the line states the expected access logging behavior of the tested engine image"),
+)
+
 _LONG_FORM = re.compile(r"(?<![\w/])(?:/usr/bin/)?python3(?:[ \t]+-[^\s`]+)*[ \t\n]+-m[ \t\n]+gideon(?![\w-])")
 _UPGRADE_SCRIPT = re.compile(r"upgrade\.sh")
 _SUDO_GIDEON = re.compile(r"(?<![\w-])sudo[ \t\n]+gideon(?![\w-])")
@@ -63,6 +85,11 @@ _FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 _SHELL_FENCES = {"bash", "sh", "shell", "console"}
 _CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)")
 _INSTRUCTION = re.compile(r"(?<![\w-])(?:run|re-run|then|use)[ \t]*$", re.IGNORECASE)
+_OLD_LOG_COMMAND = re.compile(r"\b(?:journalctl\b|docker[ \t]+(?:logs\b|compose\b[^`\n;&|]*?[ \t]logs\b))")
+_ABBREVIATED_LOG = re.compile(r"logs[ \t]+\S")
+_LOG_INSTRUCTION = re.compile(r"\b(?:read|check|inspect|review|follow)\b[^.!?;:\n]*?\b(?:logs?|journals?)\b", re.IGNORECASE)
+_LOG_COMMAND = re.compile(r"(?<![\w/-])gideon[ \t]+logs(?=[ \t`.,;:!?)]|$)(?P<arguments>[^`\n]*)")
+_PLACEHOLDER = re.compile(r"<[^<>\n]+>")
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +307,74 @@ def rule_sudo_gideon(root: Path, kept: tuple[tuple[str, str, str], ...] = SUDO_G
     return findings
 
 
+def rule_old_log_command(root: Path, kept: tuple[tuple[str, str, str], ...] = OLD_LOG_COMMAND_ENTRIES) -> list[Finding]:
+    """Find journal, Docker, and abbreviated log commands outside the named lines."""
+
+    runbooks, findings = _read_runbooks(root)
+    matches = {
+        name: _matches(lines, _OLD_LOG_COMMAND) | {
+            number for number, line in enumerate(lines, 1)
+            if any(_ABBREVIATED_LOG.match(span[2].strip()) for span in _CODE_SPAN.finditer(line))
+        }
+        for name, lines in runbooks.items()
+    }
+    allowed, named_findings = _named_lines(root, runbooks, matches, kept)
+    findings.extend(named_findings)
+    findings.extend(
+        Finding(RUNBOOKS / name, number, "old log command", "type gideon logs <name> or name this line with its reason")
+        for name, numbers in matches.items() for number in sorted(numbers) if (name, number) not in allowed
+    )
+    return findings
+
+
+def rule_log_instruction(root: Path, kept: tuple[tuple[str, str, str], ...] = LOG_INSTRUCTION_ENTRIES) -> list[Finding]:
+    """Find instructions to inspect logs without a log command on the same line."""
+
+    runbooks, findings = _read_runbooks(root)
+    matches = {
+        name: _matches(lines, _LOG_INSTRUCTION) - _matches(lines, _LOG_COMMAND) for name, lines in runbooks.items()
+    }
+    allowed, named_findings = _named_lines(root, runbooks, matches, kept)
+    findings.extend(named_findings)
+    findings.extend(
+        Finding(RUNBOOKS / name, number, "log instruction without a command", "name gideon logs <name> on this line")
+        for name, numbers in matches.items() for number in sorted(numbers) if (name, number) not in allowed
+    )
+    return findings
+
+
+def rule_log_names(root: Path) -> list[Finding]:
+    """Check the arguments and source names of every gideon logs command."""
+
+    runbooks, findings = _read_runbooks(root)
+    parser = build_parser()
+    sources: dict[str, set[str]] = {}
+    for stack in (PRODUCTION_STACK, CI_STACK, DRILL_STACK):
+        services, units = logs.source_names(stack)
+        sources[stack] = {*services, *units}
+    for name, lines in runbooks.items():
+        for number, line in enumerate(lines, 1):
+            for command in _LOG_COMMAND.finditer(line):
+                text = command["arguments"].strip()
+                if command.end() == len(line):
+                    text = text.rstrip(".!?")
+                # Keep even an unquoted placeholder such as <log source> in one word.
+                words = _PLACEHOLDER.sub(lambda match: "_".join(match[0].split()), text)
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                        args = parser.parse_args(["logs", *shlex.split(words)])
+                except (ValueError, SystemExit) as exc:
+                    if isinstance(exc, SystemExit) and exc.code == 0:  # --help has no source names.
+                        continue
+                    findings.append(Finding(RUNBOOKS / name, number, "invalid gideon logs arguments", "use the arguments from gideon logs --help"))
+                    continue
+                stack = args.stack or PRODUCTION_STACK
+                for source in args.names:
+                    if source not in sources[stack] and _PLACEHOLDER.fullmatch(source) is None:
+                        findings.append(Finding(RUNBOOKS / name, number, f"unknown log source {source!r} on stack {stack}", "use a service or scheduled job name from that stack"))
+    return findings
+
+
 def _seed(root: Path) -> None:
     """Write fictitious runbooks with both permitted and disallowed lines."""
 
@@ -299,6 +394,11 @@ def _seed(root: Path) -> None:
 class CommittedTree(unittest.TestCase):
     def test_runbook_forms(self) -> None:
         findings = [*rule_long_form(ROOT), *rule_upgrade_script(ROOT), *rule_bare_subcommand(ROOT), *rule_sudo_gideon(ROOT)]
+        if findings:
+            self.fail(render_findings(findings))
+
+    def test_runbook_log_reads(self) -> None:
+        findings = [*rule_old_log_command(ROOT), *rule_log_instruction(ROOT), *rule_log_names(ROOT)]
         if findings:
             self.fail(render_findings(findings))
 
@@ -342,6 +442,101 @@ class CommittedTree(unittest.TestCase):
 
 
 class SeededTrees(unittest.TestCase):
+    def test_old_log_commands_require_a_named_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            example = root / RUNBOOKS / "example.md"
+            example.write_text(
+                "Read `sudo journalctl -k -b` for kernel messages.\n"
+                "Read `journalctl -u fictitious.service`.\n"
+                "Run `docker compose -f /fictitious/compose.yaml logs fictitious`.\n"
+                "Read `docker logs fictitious-container`.\n"
+                "Read `logs <service>`.\n"
+                "Run `docker compose ps` and `docker compose stop fictitious`.\n"
+                "Run `gideon logs <service>`.\n",
+                encoding="utf-8",
+            )
+            kept = (("example.md", "for kernel messages", "a fictitious kernel read"),)
+            findings = rule_old_log_command(root, kept)
+        self.assertEqual([(item.path.name, item.line, item.problem) for item in findings], [
+            ("example.md", number, "old log command") for number in (2, 3, 4, 5)
+        ])
+
+    def test_log_instructions_need_a_command_on_their_line(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            example = root / RUNBOOKS / "example.md"
+            example.write_text(
+                "Read the worker's logs.\n"
+                "Inspect the frontend journal.\n"
+                "Check the management log on the management interface.\n"
+                "Review the API logs using `gideon logs <service>`.\n"
+                "Follow the journal after starting the job.\n"
+                "The worker's log records each job.\n",
+                encoding="utf-8",
+            )
+            kept = (("example.md", "management interface", "a fictitious management log"),)
+            findings = rule_log_instruction(root, kept)
+        self.assertEqual([(item.path.name, item.line, item.problem) for item in findings], [
+            ("example.md", number, "log instruction without a command") for number in (1, 2, 5)
+        ])
+
+    def test_log_entries_must_match_one_current_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            example = root / RUNBOOKS / "example.md"
+            line = "Check the journal with `journalctl -k -b` for kernel messages.\n"
+            example.write_text(
+                line * 2 + "Inspect the journal with `gideon logs <service>` after migration.\n",
+                encoding="utf-8",
+            )
+            entries = (
+                ("example.md", "for kernel messages", "a fictitious kernel read"),
+                ("example.md", "after migration", "a fictitious reason"),
+                ("ci-runner.md", "the runner's hook", "the export omits the runner runbook"),
+            )
+            for rule, problem in (
+                (rule_old_log_command, "old log command"),
+                (rule_log_instruction, "log instruction without a command"),
+            ):
+                with self.subTest(rule=rule.__name__):
+                    self.assertEqual([(item.path.name, item.problem) for item in rule(root, entries)], [
+                        ("example.md", "ambiguous entry 'for kernel messages'"),
+                        ("example.md", "stale entry 'after migration'"),
+                        ("example.md", problem),
+                        ("example.md", problem),
+                    ])
+
+    def test_log_commands_resolve_names_on_their_stack(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _seed(root)
+            example = root / RUNBOOKS / "example.md"
+            example.write_text(
+                "Run `gideon logs backup postgres`.\n"
+                "Run `gideon logs --stack=ci gideon-api engine-relay`.\n"
+                "Run `gideon logs drill-engine-relay --stack drill`.\n"
+                "Run `gideon logs <source name> --stack ci`.\n"
+                "Run `gideon logs gideon-generator --since \"$(uptime -s)\" --grep 'first line|second line'`.\n"
+                "Run `gideon logs postgres` and `gideon logs fictitious-source`.\n"
+                "Run `gideon logs <source> backup --stack ci`.\n"
+                "```sh\n"
+                "gideon logs engine-relay --stack drill\n"
+                "```\n"
+                "Run `gideon logs postgres --stack fictitious-stack`.\n",
+                encoding="utf-8",
+            )
+            findings = rule_log_names(root)
+        self.assertEqual([(item.path.name, item.line, item.problem) for item in findings], [
+            ("example.md", 6, f"unknown log source 'fictitious-source' on stack {PRODUCTION_STACK}"),
+            ("example.md", 7, f"unknown log source 'backup' on stack {CI_STACK}"),
+            ("example.md", 9, f"unknown log source 'engine-relay' on stack {DRILL_STACK}"),
+            ("example.md", 11, "invalid gideon logs arguments"),
+        ])
+
     def test_regions_and_named_line(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

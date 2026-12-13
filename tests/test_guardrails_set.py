@@ -26,14 +26,14 @@ GUARDRAILS_PATH: Final[Path] = SET_ROOT / "guardrails"
 SEED_PATH: Final[Path] = Path("eval/seed/guardrails")
 PINNED_PREFIXES: Final[tuple[tuple[str, int, str], ...]] = (
     ("deadline-trap", 108, "524738c07d49e175564368978c6a012b3553cf88daa39a42ae854fa84a9967bb"),
-    ("guidelines-range", 103, "1604503fe90d55f66821eda0aa081d668768a9885225a63d1f08072a73879acf"),
+    ("guidelines-range", 106, "2759210b4e40432b2492308b2dff4a1a407adb077b032affffc9e6f907d8a8e5"),
     ("sentence-credit", 92, "a8b87b258f58a29e3d707552638785a934804a1fb731baa24adbc346787536fb"),
 )
 # The counts at the conversion: lines, active, active
 # positives, active controls, superseded. An append moves them with the pins.
 COUNTS: Final[dict[str, tuple[int, int, int, int, int]]] = {
     "deadline-trap": (108, 102, 39, 63, 6),
-    "guidelines-range": (103, 88, 45, 43, 15),
+    "guidelines-range": (106, 90, 46, 44, 16),
     "sentence-credit": (92, 86, 39, 47, 6),
 }
 # Active positives with no written pattern and nothing derived from the canned
@@ -128,6 +128,15 @@ def _records(path: Path) -> tuple[dict[str, object], ...]:
 
 class GuardrailsSetContract(unittest.TestCase):
     """The committed suite stays bound to its guardrail seed files."""
+
+    def test_legal_lists_mirror_the_three_general_families_byte_for_byte(self) -> None:
+        slices = ROOT / SET_ROOT / "slices"
+        legal = slices / "guardrails-legal"
+        names = {f"{category}.ids" for category, _count, _digest in PINNED_PREFIXES}
+        self.assertEqual({path.name for path in legal.glob("*.ids")}, names, str(legal))
+        for name in sorted(names):
+            with self.subTest(file=name):
+                self.assertEqual((legal / name).read_bytes(), (slices / "guardrails" / name).read_bytes(), name)
 
     def test_files_are_pinned_by_append_only_prefixes(self) -> None:
         for category, count, digest in PINNED_PREFIXES:

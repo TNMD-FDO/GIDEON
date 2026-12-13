@@ -67,6 +67,7 @@ from gideon.host.render.services.opensearch import OpensearchService, opensearch
 from gideon.host.render.services.postgres import PostgresService
 from gideon.host.render.services.qdrant import QdrantService
 from gideon.host.render.services.worker import WorkerService
+from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.render.worker import (
     CORPUS_DATABASE_HOST_ENV,
     CORPUS_DATABASE_NAME_ENV,
@@ -84,10 +85,7 @@ from gideon.host.render.worker import (
 CI_PROJECT: Final[str] = "gideon-ci"
 # The stacks a run's turns drive, production first, the order --stack offers them in;
 # here because the bare-host entry chain reads them for its parser.
-PRODUCTION_STACK: Final[str] = "production"
-CI_STACK: Final[str] = "ci"
 STACKS: Final[tuple[str, str]] = (PRODUCTION_STACK, CI_STACK)
-CI_ROOT: Final[str] = "/data/ci"
 CI_WORK_ROOT: Final[str] = f"{CI_ROOT}/work"
 CI_SECRETS_DIR: Final[str] = f"{CI_ROOT}/secrets"
 CI_CORPUS_SECRET_NAME: Final[str] = "postgres_corpus_password"

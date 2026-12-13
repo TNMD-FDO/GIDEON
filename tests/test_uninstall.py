@@ -13,8 +13,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.host import backuplock, cotenants, report, uninstall
 from gideon.host.render.compose import PROJECT_NAME
+from gideon.host.render.stackroots import PRODUCTION_STACK
+from gideon.host.render.systemd import BackupServiceArtifact
 from gideon.host.steps import disk, network
 from gideon.host.steps.accounts import SSHD_POLICY
 from gideon.host.steps.command import COMMAND_PATH, INSTALL_HOME
@@ -358,6 +362,34 @@ class UninstallContracts(unittest.TestCase):
             for command, timeout in host.calls if command[:2] == ("docker", "compose")
         ))
         self.assertEqual(host.projects, ["other"])
+
+    def test_known_and_unknown_unit_log_reads_in_both_forms(self) -> None:
+        known_unit = Path(BackupServiceArtifact.relative_path).name
+        unknown_unit = "gideon-fictitious-old-unit.service"
+        source = Path(known_unit).stem.removeprefix("gideon-")
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for unit in (known_unit, unknown_unit):
+                    host = FakeHost()
+                    host.unit_files = [unit]
+                    disable = ("systemctl", "disable", "--now", unit)
+                    show = ("systemctl", "show", "--property=LoadState", "--value", unit)
+                    host.commands[disable] = completed(disable, returncode=1, stderr="fictitious disable denied")
+                    host.commands[show] = completed(show, stdout="loaded\n")
+                    code, out, err = execute(host)
+                    self.assertEqual((code, err), (1, ""))
+                    row = next(line for line in out.splitlines() if line.startswith("units: refuse"))
+                    detail, _, fix = row.partition(" Fix: ")
+                    self.assertEqual(detail, f"units: refuse — cannot disable {unit}: fictitious disable denied")
+                    if unit == known_unit:
+                        self.assertTrue(fix.startswith("Inspect "), row)
+                        read, separator, retry = fix.removeprefix("Inspect ").partition(f" from {CHECKOUT}. ")
+                        self.assertEqual(separator + retry, f" from {CHECKOUT}. Run {LONG_FORM}.")
+                        # The read is made from the checkout under either invocation form.
+                        with command_form(False):
+                            assert_logs_fix(self, read, (source,), PRODUCTION_STACK)
+                    else:
+                        self.assertEqual(fix, f"Inspect journalctl -u {unit}. Run {LONG_FORM}.")
 
     def test_failed_compose_down_stops_before_firewall_with_manual_fix(self) -> None:
         host = FakeHost(docker="active")

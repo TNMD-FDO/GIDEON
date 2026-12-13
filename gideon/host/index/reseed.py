@@ -488,7 +488,7 @@ def _run_forward(
         announcement.clear(stage)
         stage.begin("summary")
         stage.finish(f"OpenSearch reseeded; unavailable for {downtime:.1f} s")
-        print(f"Next: {report.command('apply')}")
+        print(report.next_step("apply"))
         return 0
     except (_Refusal, KeyboardInterrupt, OSError, subprocess.SubprocessError, ValueError) as exc:
         # A failed child, a bad reply, or a stage row that cannot be written
@@ -609,7 +609,7 @@ def _run_rollback(
         announcement.clear(stage)
         stage.begin("summary")
         stage.finish("OpenSearch rollback complete")
-        print(f"Next: {report.command(COMMAND_PATH)}")
+        print(report.next_step(COMMAND_PATH))
         return 0
     except _Refusal as exc:
         stage.finish(exc.problem.problem, _with_retry(exc.problem.fix, _ROLLBACK_PATH))

@@ -316,7 +316,7 @@ def _base(case: Case) -> _Outcome:
     return _Outcome(cast(str, case["id"]), cast(str, case["category"]), labels[1])
 
 
-def _load_seed_patterns(
+def load_seed_patterns(
     source: Sequence[Case], checkout: PathLike | None,
 ) -> tuple[
     dict[str, cases.Case],
@@ -849,7 +849,7 @@ def run_guardrails(eval_set: LoadedSet, slice_name: str, context: RunContext) ->
         head: tuple[str, ...] = ("turn access unavailable: the command supplies it",)
         return _slice_result(outcomes, head)
 
-    seed_cases, seed_unavailable, seed_head = _load_seed_patterns(source, context.checkout)
+    seed_cases, seed_unavailable, seed_head = load_seed_patterns(source, context.checkout)
     door = run.ServiceTurnDriver(
         context.host,
         context.turns_dir,

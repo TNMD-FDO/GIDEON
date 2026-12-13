@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
+from forms_harness import assert_logs_fix, command_form
 from test_grafana import canned_grafana_connection
 
 from gideon.evaluation.turns import chromium
@@ -22,6 +23,9 @@ from gideon.evaluation.turns.browser import PageError
 from gideon.host import grafana, report, site, tls
 from gideon.host.render import ARTIFACTS
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
+from gideon.host.render.services.caddy import CaddyService
+from gideon.host.render.services.grafana import GrafanaService
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.report import Problem
 from gideon.host.secrets import secret_path
 from gideon.host.sysio import PathLike
@@ -1894,36 +1898,41 @@ class BoardRows(unittest.TestCase):
 
     def test_document_height_failure_refuses_board_and_continues(self) -> None:
         first_uid, second_uid = "first-board", "second-board"
-        host = FakeHost(board_document(first_uid, [("Figure", "timeseries")]))
-        host.files[str(DASHBOARD_PATHS[1])] = board_document(
-            second_uid, [("Figure", "timeseries")]
-        )
-        browser_page = FakePage(host, [("Figure", "drawn", "12 points")])
-        read_height = browser_page.document_height
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = FakeHost(board_document(first_uid, [("Figure", "timeseries")]))
+                host.files[str(DASHBOARD_PATHS[1])] = board_document(
+                    second_uid, [("Figure", "timeseries")]
+                )
+                browser_page = FakePage(host, [("Figure", "drawn", "12 points")])
+                read_height = browser_page.document_height
 
-        def document_height() -> int:
-            height = read_height()
-            if urlsplit(browser_page.current_url).path.endswith(f"/d/{first_uid}"):
-                raise PageError(f"fictitious document read failure with {PASSWORD}")
-            return height
+                def document_height(*, read_height=read_height, browser_page=browser_page) -> int:
+                    height = read_height()
+                    if urlsplit(browser_page.current_url).path.endswith(f"/d/{first_uid}"):
+                        raise PageError(f"fictitious document read failure with {PASSWORD}")
+                    return height
 
-        with patch.object(browser_page, "document_height", side_effect=document_height):
-            code, stdout, stderr = self.invoke(
-                host, browser_page, argv=["--out", str(OUTPUT), "--width", "390"]
-            )
-        self.assertEqual(code, 1)
-        self.assertEqual(stderr, "")
-        refusal = next(row for row in stdout.splitlines() if row.startswith("board: refuse"))
-        self.assertIn(f"{first_uid}: Grafana board could not be read", refusal)
-        self.assertIn("Fix: Check the Grafana ingress and browser request log, then retry.", refusal)
-        self.assertIn(f"panel: ok — {second_uid}: Figure: drawn", stdout)
-        self.assertIn(f"board: ok — {second_uid}", stdout)
-        self.assertLess(stdout.index(refusal), stdout.index(f"board: ok — {second_uid}"))
-        self.assertEqual(browser_page.events.count("document height"), 2)
-        self.assertEqual(browser_page.screenshot_full_pages, [False])
-        self.assertNotIn(str(OUTPUT / f"{first_uid}.png"), host.files)
-        self.assertIn(str(OUTPUT / f"{second_uid}.png"), host.files)
-        self.assertNotIn(PASSWORD, stdout + stderr)
+                with patch.object(browser_page, "document_height", side_effect=document_height):
+                    code, stdout, stderr = self.invoke(
+                        host, browser_page, argv=["--out", str(OUTPUT), "--width", "390"]
+                    )
+                self.assertEqual(code, 1)
+                self.assertEqual(stderr, "")
+                refusal = next(row for row in stdout.splitlines() if row.startswith("board: refuse"))
+                self.assertIn(f"{first_uid}: Grafana board could not be read", refusal)
+                tail = refusal.partition(" Fix: Run ")[2]
+                read, separator, retry = tail.partition(", ")
+                self.assertEqual(separator + retry, ", then retry.")
+                assert_logs_fix(self, read, (CaddyService.name, GrafanaService.name), PRODUCTION_STACK)
+                self.assertIn(f"panel: ok — {second_uid}: Figure: drawn", stdout)
+                self.assertIn(f"board: ok — {second_uid}", stdout)
+                self.assertLess(stdout.index(refusal), stdout.index(f"board: ok — {second_uid}"))
+                self.assertEqual(browser_page.events.count("document height"), 2)
+                self.assertEqual(browser_page.screenshot_full_pages, [False])
+                self.assertNotIn(str(OUTPUT / f"{first_uid}.png"), host.files)
+                self.assertIn(str(OUTPUT / f"{second_uid}.png"), host.files)
+                self.assertNotIn(PASSWORD, stdout + stderr)
 
     def test_quoted_title_is_escaped_in_panel_selector(self) -> None:
         title = 'A "quoted" title'

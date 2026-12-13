@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-from gideon.host import backuplock, cotenants, stack
+from gideon.host import backuplock, cotenants, logs, stack
 from gideon.host.render.compose import PROJECT_NAME
 from gideon.host.report import StageResult, command_name, print_stage, refusal
 from gideon.host.stages import run_stage
@@ -79,6 +79,15 @@ def _form(purge: bool, checkout: PathLike) -> str:
 
     flag = f" {_PURGE_FLAG}" if purge else ""
     return f"sudo python3 -m gideon uninstall{flag} from {checkout}"
+
+
+def _unit_read(unit: str, checkout: PathLike) -> str:
+    """A unit's log read: a unit the checkout renders by name, any other by journalctl."""
+
+    source = logs.unit_source_name(unit)
+    if source is None:
+        return f"journalctl -u {unit}"
+    return f"sudo python3 -m gideon logs {source} from {checkout}"
 
 
 def _rerun(purge: bool, checkout: PathLike) -> str:
@@ -221,7 +230,8 @@ def _units(io: LockingHost, reading: _Reading) -> StageResult:
             found.append(unit)
     units = tuple(dict.fromkeys(found))
     for unit in units:
-        failed = _disable_unit(io, "units", unit, f"Inspect journalctl -u {unit}. {fix}")
+        read = _unit_read(unit, reading.checkout)
+        failed = _disable_unit(io, "units", unit, f"Inspect {read}. {fix}")
         if failed is not None:
             return failed
     reloaded = run_stage(io, "units", ["systemctl", "daemon-reload"], "systemd reloaded", fix)

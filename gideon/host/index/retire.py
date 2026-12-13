@@ -172,7 +172,7 @@ def run_index_retire(
             f"{name}: never rebuilt in place; a new lockfile by {report.command('corpus cut')} "
             f"is the path; {report.command(gc_command)} drops its index and collection", "",
         ))
-        print(f"Next: run {report.command(gc_command)} to drop its index and collection.")
+        print(report.next_step(gc_command))
         return 0
     except KeyboardInterrupt:
         if retired:

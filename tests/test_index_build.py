@@ -7,7 +7,8 @@ heartbeats, limits, treatment, failures, locks, and interrupts; footprint measur
 write, and recovery; report gates, whole-build cases, failures, and re-run append; and
 the smoke row's place, refusal, and absence from a sample build. Sample runs cover the
 stage order, each statement's directory, the counts read against production's, the
-given gold recorded before any job and a refill's union, the failed write's refusal,
+resolution of cited opinions, given ids recorded before any job and a refill's union,
+read and write refusals before deferring jobs,
 the guard refusal, the reserve skip and judgment, reported and unreported refusals,
 and interrupts.
 """
@@ -31,6 +32,7 @@ from unittest.mock import Mock, patch
 
 import test_corpus_install
 import yaml  # type: ignore[import-untyped]
+from forms_harness import assert_logs_fix, command_form
 from test_corpus_install import NOW, RENDERED, ROOT, SITE_PATH, FakeHost
 from test_engine_verify import models_text
 from test_index_record import row_for
@@ -74,6 +76,7 @@ from gideon.host.render.qdrant import (
     QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
 )
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import (
     AGREEMENT_RECORD_NAME,
     CLUSTER_BUDGET_SECONDS,
@@ -231,15 +234,21 @@ class Build(unittest.TestCase):
         self.assertEqual(self.host.lock_releases, 1)
 
     def test_smoke_reader_failure_refuses_before_generation_and_releases_the_lock(self) -> None:
-        self.host.fail_phase = "smoke"
-        code, out, err = self.run_build()
-        self.assertEqual((code, err), (1, ""), out)
-        self.assertIn("smoke: refuse — smoke reader failed: exit 3", out)
-        self.assertIn(stack.logs_fix(RENDERED, "postgres"), out)
-        self.assertNotIn("private diagnostic", out)
-        self.assertEqual((self.host.generations, self.host.jobs, self.host.reports), ({}, {}, []))
-        self.assertIsNone(self.host.lock_holder)
-        self.assertEqual(self.host.lock_releases, 1)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                before = self.host.lock_releases
+                self.host.fail_phase = "smoke"
+                code, out, err = self.run_build()
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertIn("smoke: refuse — smoke reader failed: exit 3", out)
+                row = next(line for line in out.splitlines() if line.startswith("smoke: refuse"))
+                read, separator, tail = row.partition(" Fix: Run ")[2].partition(", ")
+                self.assertEqual(separator + tail, ", then retry.")
+                assert_logs_fix(self, read, ("postgres",), PRODUCTION_STACK)
+                self.assertNotIn("private diagnostic", out)
+                self.assertEqual((self.host.generations, self.host.jobs, self.host.reports), ({}, {}, []))
+                self.assertIsNone(self.host.lock_holder)
+                self.assertEqual(self.host.lock_releases, before + 1)
 
     def sample_inputs(self, gold: tuple[GoldDocument, ...] = ()) -> SampleInputs:
         return SampleInputs(gold, sample.SAMPLE_FILL_PER_MILLION, "eval-v1000")
@@ -296,6 +305,7 @@ class Build(unittest.TestCase):
         row = self.host.generations[bare.name]
         self.assertEqual((row.embedding_space, row.inputs_hash), (bare.embedding_space, bare.inputs_hash))
         self.assertEqual(list(self.host.task_by_job.values()), [DUPES_TASK, LEXICAL_TASK, DENSE_TASK])
+        self.assertFalse(any(sql.startswith("\\set v_cluster_ids ") for sql in self.host.statements))
         for arguments in self.host.deferred:
             self.assertEqual(arguments["embedding_space"], bare.embedding_space)
             self.assertNotIn("header", arguments)
@@ -366,7 +376,11 @@ class Build(unittest.TestCase):
             self.assertIsNotNone(self.host.reports[0]["courts"][court]["agreement"])
             self.assertEqual(self.host.reports[0]["gates"]["accounted"][court]["staged"],
                              self.host.stage_counts_rows[(label, self.fixture.source.name, court)]["opinions"])
-        self.assertIn("gold 0, present 0", out)
+        self.assertIn(
+            f"gold: ok — {name}: gold 0, present 0; absent none; hash-changed none; "
+            "cited 0, present 0; cited absent none",
+            out.splitlines(),
+        )
         self.assertIn(f"eval set {selection.set_version}", out)
         state_commands = [argv for argv, sql, _ in self.host.executions if sql is None]
         self.assertEqual(state_commands, [
@@ -400,6 +414,7 @@ class Build(unittest.TestCase):
         self.assertEqual(len(reads), 1)
         self.assertEqual(reads[0][0], RENDERED)
         self.assertIn(worker.bind("v_label", label), reads[0][1])
+        self.assertFalse(any(sql.startswith("\\set v_cluster_ids ") for sql in self.host.statements))
 
     def test_unfinished_reseed_refuses_production_build_under_the_corpus_lock(self) -> None:
         marker = derivedstores.OPENSEARCH_RESEED_DISCARD
@@ -464,7 +479,113 @@ class Build(unittest.TestCase):
                 self.assertEqual(len(self.host.deferred[deferred_count:]), 3)
                 lines = [line for line in out.splitlines() if line.startswith("generation:")]
                 self.assertEqual(len(lines), 1)
-                self.assertTrue(lines[0].endswith(f"; gold {len(selection.gold)} recorded"), lines[0])
+                self.assertTrue(lines[0].endswith(
+                    f"; gold {len(selection.gold)} recorded; cited 0 recorded from 0 clusters, "
+                    "also gold 0; clusters without opinions 0 (none)",
+                ), lines[0])
+
+    def test_sample_resolves_cited_opinions_before_reading_the_sibling_generation(self) -> None:
+        label = self.fixture.labels[0]
+        name = sample.sample_name(self.inputs(label).name)
+        source = self.fixture.source.name
+        gold_only, shared, cited_present, cited_absent = (sample.source_id(source, n) for n in (11, 25, 3, 97))
+        clusters = (901, 902, 903)
+        self.host.cited_opinions = {901: ((source, 97), (source, 25)), 902: ((source, 3),)}
+        judged = "a" * 64
+        selection = replace(self.sample_inputs((
+            GoldDocument(shared, judged),
+            GoldDocument(gold_only, None),
+        )), cited_clusters=clusters)
+        self.host.manifest_hashes = {gold_only: "b" * 64, shared: "c" * 64, cited_present: "d" * 64}
+
+        code, out, err = self.run_build(label, sample=selection)
+
+        self.assertEqual((code, err), (0, ""), out)
+        statements = self.host.statement_directories
+        [(cited_read, (directory, sql))] = [
+            (index, entry) for index, entry in enumerate(statements)
+            if entry[1].startswith("\\set v_cluster_ids ")
+        ]
+        self.assertEqual(directory, RENDERED)
+        self.assertEqual(json.loads(self.host._bound(sql, "v_cluster_ids")), list(clusters))
+        sibling_read = next(index for index, (directory, sql) in enumerate(statements)
+                            if directory == str(CI_ROOT) and "row_to_json(generation)" in sql)
+        sibling_write = next(index for index, (directory, sql) in enumerate(statements)
+                             if directory == str(CI_ROOT) and "DO $generation$" in sql)
+        self.assertLess(cited_read, sibling_read)
+        self.assertLess(sibling_read, sibling_write)
+
+        queue_sample = {
+            "fill_per_million": selection.fill_per_million,
+            "gold": [
+                {"source_id": gold_only, "sha256": None},
+                {"source_id": shared, "sha256": judged},
+                {"source_id": cited_present, "sha256": None},
+                {"source_id": cited_absent, "sha256": None},
+            ],
+        }
+        self.assertEqual(list(self.host.task_by_job.values()), [DUPES_TASK, LEXICAL_TASK, DENSE_TASK])
+        self.assertEqual([args["sample"] for args in self.host.deferred], [queue_sample] * 3)
+        given = {gold_only, shared, cited_present, cited_absent}
+        self.assertEqual(self.host.given_gold, {name: given})
+        for clause in ("INSERT INTO public.generation_gold", "row_to_json(manifest)"):
+            [(directory, sql)] = [(directory, sql) for directory, sql in statements
+                                  if clause in sql and ":'v_source_ids'" in sql]
+            self.assertEqual(directory, str(CI_ROOT))
+            self.assertEqual(self.host._bound(sql, "v_name"), name)
+            self.assertEqual(json.loads(self.host._bound(sql, "v_source_ids")), sorted(given))
+
+        self.assertIn(
+            f"generation: ok — {name}: building, created; gold 2 recorded; cited 3 recorded from 3 clusters, "
+            "also gold 1; clusters without opinions 1 (903)",
+            out.splitlines(),
+        )
+        self.assertIn(
+            f"gold: ok — {name}: gold 2, present 2; absent none; hash-changed {shared}; "
+            f"cited 3, present 2; cited absent {cited_absent}",
+            out.splitlines(),
+        )
+
+    def test_sample_cited_read_failure_or_interrupt_stops_before_recording_and_recovers(self) -> None:
+        label = self.fixture.labels[0]
+        name = sample.sample_name(self.inputs(label).name)
+        source, opinion = self.fixture.source.name, 17
+        self.host.cited_opinions = {901: ((source, opinion),)}
+        selection = replace(self.sample_inputs(), cited_clusters=(901,))
+        command_path = f"index build caselaw --sample --lockfile {label}"
+        for attribute, detail, fix in (
+            ("fail_phase", "cited opinions read failed (exit 3)", database_fix(RENDERED, command_path)),
+            ("interrupt_phase", "interrupted; nothing was recorded", f"Run {report.command(command_path)} again."),
+        ):
+            with self.subTest(attribute=attribute):
+                start = len(self.host.statement_directories)
+                setattr(self.host, attribute, "cited-read")
+                code, out, err = self.run_build(label, sample=selection)
+                setattr(self.host, attribute, None)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual(out.splitlines()[-1], report.stage_line(report.StageResult(
+                    "generation", False, detail, fix,
+                )))
+                self.assertNotIn("private diagnostic", out)
+                self.assertEqual([line.split(":", 1)[0] for line in out.splitlines()],
+                                 ["preconditions", "lockfile", "generation"])
+                directory, sql = self.host.statement_directories[-1]
+                self.assertEqual(directory, RENDERED)
+                self.assertTrue(sql.startswith("\\set v_cluster_ids "))
+                self.assertFalse(any("public.index_generations" in sql
+                                     for _, sql in self.host.statement_directories[start:]))
+                self.assertEqual((self.host.generations, self.host.given_gold), ({}, {}))
+                self.assertEqual((self.host.deferred, self.host.jobs, self.host.reports), ([], {}, []))
+                self.assertIsNone(self.host.engine_holder)
+                self.assert_sample_fix(out, label)
+
+        code, out, err = self.run_build(label, sample=selection)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(self.host.generations[name].state, "built")
+        self.assertEqual(self.host.given_gold, {name: {sample.source_id(source, opinion)}})
+        self.assertEqual(len(self.host.deferred), 3)
+        self.assertEqual(len(self.host.reports), 1)
+        self.assertEqual((self.host.engine_holder, self.host.engine_releases), (None, 3))
 
     def test_sample_gold_write_failure_refuses_generation_without_jobs_or_report_and_recovers(self) -> None:
         label = self.fixture.labels[0]
@@ -509,7 +630,11 @@ class Build(unittest.TestCase):
         code, out, err = self.run_build(label, sample=selection)
         self.assertEqual((code, err), (1, ""), out)
         self.assertIn("cluster: refuse — interrupted; the clustering continues in the worker", out)
-        self.assertIn(f"generation: ok — {name}: built, found; gold {len(selection.gold)} recorded", out)
+        self.assertIn(
+            f"generation: ok — {name}: built, found; gold {len(selection.gold)} recorded; "
+            "cited 0 recorded from 0 clusters, also gold 0; clusters without opinions 0 (none)",
+            out.splitlines(),
+        )
         self.assertEqual(self.host.given_gold[name], {document.source_id for document in (*earlier.gold, *selection.gold)})
         self.assertIsNotNone(self.host.cluster_live_id)
         self.assertEqual(self.host.reports, reports)
@@ -665,6 +790,7 @@ class Build(unittest.TestCase):
         self.assertFalse(self.host.reports[0]["wall_clock"]["whole_build"])
 
     def test_production_treatment_and_report_reads_use_only_the_rendered_tree(self) -> None:
+        self.host.fail_phase = "cited-read"
         code, out, err = self.run_build(self.fixture.labels[0])
         self.assertEqual((code, err), (0, ""), out)
         for statement in (treatment.READ_SQL, treatment.WRITE_SQL,
@@ -676,10 +802,11 @@ class Build(unittest.TestCase):
         self.assertIsNone(self.host.treatment_reads[0]["doc_ids"])
         self.assertFalse(any("public.generation_documents" in sql for _, sql in self.host.statement_directories))
         self.assertFalse(any("public.generation_gold" in sql for _, sql in self.host.statement_directories))
+        self.assertFalse(any(sql.startswith("\\set v_cluster_ids ") for sql in self.host.statements))
         self.assertEqual(self.host.given_gold, {})
 
     def test_sample_rejoins_then_runs_all_three_jobs_with_the_current_selection(self) -> None:
-        """Rejoined jobs may carry earlier gold, so each runs again with this selection."""
+        """Rejoined jobs may carry earlier inputs, so each runs again with this selection."""
 
         label = self.fixture.labels[0]
         self.assertEqual(self.run_build(label, sample=self.sample_inputs())[0], 0)
@@ -688,7 +815,13 @@ class Build(unittest.TestCase):
         dense_job = next(job for job, task in self.host.task_by_job.items() if task == DENSE_TASK)
         self.host.live_id, self.host.dense_live_id = lexical_job, dense_job
         self.host.cluster_live_id = cluster_job
-        selection = self.sample_inputs((GoldDocument(sample.source_id("example", 7), "b" * 64),))
+        selection = replace(
+            self.sample_inputs((GoldDocument(sample.source_id("example", 7), "b" * 64),)),
+            cited_clusters=(901,),
+        )
+        self.host.cited_opinions = {901: (("example", 8),)}
+        cited = sample.source_id("example", 8)
+        expected_sample = sample.arguments(replace(selection, cited_source_ids=(cited,)))
         count = len(self.host.deferred)
         execution_count = len(self.host.executions)
 
@@ -700,11 +833,11 @@ class Build(unittest.TestCase):
         self.assertIn(f"rejoined job {dense_job}", out)
         deferred = self.host.deferred[count:]
         self.assertEqual(len(deferred), 3)
-        self.assertEqual([args["sample"] for args in deferred], [sample.arguments(selection)] * 3)
+        self.assertEqual([args["sample"] for args in deferred], [expected_sample] * 3)
         new_cluster_job = max(job for job, task in self.host.task_by_job.items() if task == DUPES_TASK)
         self.assertNotEqual(new_cluster_job, cluster_job)
         self.assertEqual(self.host.jobs[cluster_job]["sample"], sample.arguments(self.sample_inputs()))
-        self.assertEqual(self.host.jobs[new_cluster_job]["sample"], sample.arguments(selection))
+        self.assertEqual(self.host.jobs[new_cluster_job]["sample"], expected_sample)
         self.assertLess(out.index(f"rejoined job {cluster_job}"), out.index(f"deferred job {new_cluster_job}"))
         self.assertLess(out.index(f"deferred job {new_cluster_job}"), out.index(f"rejoined job {lexical_job}"))
         self.assertLess(out.index(f"rejoined job {lexical_job}"), out.index("counts: ok"))
@@ -712,7 +845,7 @@ class Build(unittest.TestCase):
         writes = [sql for sql in self.host.statements if "public.generation_gold" in sql]
         self.assertEqual(len(writes), 2)
         self.assertEqual(json.loads(self.host._bound(writes[0], "v_source_ids")), [])
-        identifiers = sorted(document.source_id for document in selection.gold)
+        identifiers = sorted([cited, *(document.source_id for document in selection.gold)])
         self.assertEqual(json.loads(self.host._bound(writes[1], "v_source_ids")), identifiers)
         name = sample.sample_name(self.inputs(label).name)
         self.assertEqual(self.host._bound(writes[1], "v_name"), name)
@@ -774,7 +907,11 @@ class Build(unittest.TestCase):
         self.assertEqual(len(self.host.deferred), 3)
         self.assertEqual(self.host.generations[name].state, "live")
         self.assertEqual(self.host.given_gold[name], {document.source_id for document in selection.gold})
-        self.assertIn(f"generation: ok — {name}: live, found; gold {len(selection.gold)} recorded", out)
+        self.assertIn(
+            f"generation: ok — {name}: live, found; gold {len(selection.gold)} recorded; "
+            "cited 0 recorded from 0 clusters, also gold 0; clusters without opinions 0 (none)",
+            out.splitlines(),
+        )
         for attribute in ("failure_reason", "dense_failure_reason"):
             with self.subTest(job=attribute):
                 self.host.generations[name] = promoted

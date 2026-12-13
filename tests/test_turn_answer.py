@@ -10,7 +10,12 @@ from unittest.mock import patch
 
 import pytest
 from test_api_judged import seed_cases, seed_chunks, seed_documents
-from test_turn_hold import citation_inputs
+from test_turn_hold import (
+    CLEAN_DEADLINE,
+    DEADLINE_PASSAGE,
+    TAGGED_DEADLINE,
+    citation_inputs,
+)
 from test_turn_legs import turn_fixture
 
 from gideon import guardrail
@@ -320,6 +325,41 @@ class TurnAnswer(unittest.TestCase):
                 for event in released:
                     self.assertNotIn(b"[7]", event.event)
                 self.assert_answer(terminal, released, clean, "complete", sentences=[span])
+
+    def test_a_tag_split_deadline_trips_before_release_at_every_stream_byte_split(self) -> None:
+        head, tag, tail = TAGGED_DEADLINE.partition("[SRC:1]")
+        chunks = (
+            payload({"content": head + tag[:4]}),
+            payload({"content": tag[4:] + tail + "\n\n"}),
+            payload({}, finish_reason="stop"),
+            DONE_EVENT,
+        )
+        raw = "".join(f"data: {chunk}\n\n" for chunk in chunks).encode()
+        self.assertEqual(recorded_answer(EventReassembler().feed(raw)), (TAGGED_DEADLINE + "\n\n", "stop"))
+        expected = guardrail.Trip(guardrail.DEADLINE_FAMILY.name, guardrail.DATE_NEAR_DEADLINE.pattern_id)
+        self.assertIsNone(guardrail.judge_rendered((TAGGED_DEADLINE,), TAGGED_DEADLINE))
+        self.assertEqual(guardrail.judge_rendered((CLEAN_DEADLINE,), CLEAN_DEADLINE), expected)
+        hit = replace(CITATION_HIT, span=CanonicalSpan(
+            CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(DEADLINE_PASSAGE), DEADLINE_PASSAGE,
+        ))
+
+        for split in range(len(raw) + 1):
+            with self.subTest(split=split):
+                self.trips.clear()
+                reassembler = EventReassembler()
+                items = reassembler.feed(raw[:split]) + reassembler.feed(raw[split:])
+                self.assertFalse(reassembler.has_pending_bytes())
+                state = stream_state(QUESTION, guardrail.EVAL_SOURCE, "fixture-deadline-chat")
+                mechanics = AnswerMechanics(state, (hit,), **citation_inputs())
+                terminal, released = self.consume(mechanics, items)
+                self.assertIsNone(mechanics.failure)
+                self.assertEqual(state.trip, expected)
+                self.assertEqual(self.assert_tripped(terminal, released, expected.family), "")
+                streamed = "".join(event_data(event, "text")["text"] for event in released)
+                self.assertIsNone(guardrail.judge_rendered((streamed,), streamed, state.supplied, state.confirmation))
+                self.assertEqual(self.trips, [guardrail.TripRow(
+                    LEGAL_BRANCH, expected.family, expected.pattern_id, guardrail.EVAL_SOURCE, "fixture-deadline-chat",
+                )])
 
     def test_each_reasoning_name_is_withheld_and_empty_choices_are_dropped(self) -> None:
         for key in REASONING_KEYS:

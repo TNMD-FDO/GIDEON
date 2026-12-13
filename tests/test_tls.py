@@ -10,7 +10,11 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
-from gideon.host import report, tls
+from forms_harness import assert_logs_fix, command_form
+
+from gideon.host import report, stack, tls
+from gideon.host.render.services.caddy import CaddyService
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.stack import compose_argv
 from gideon.host.sysio import Command, PathLike
 
@@ -245,7 +249,7 @@ class Probe(unittest.TestCase):
         result = tls.probe_ingress(FakeHost(commands), HOSTNAME, attempts=3, sleep=naps.append)
         self.assertFalse(result.ok)
         self.assertIn("after 3 attempts", result.detail)
-        self.assertIn("logs caddy", result.fix)
+        self.assertEqual(result.fix, stack.logs_fix(RENDERED, CaddyService.name))
         self.assertEqual(len(naps), 2)
 
     def test_fingerprint_mismatch_is_not_retried(self) -> None:
@@ -334,7 +338,7 @@ class ServedExpiry(unittest.TestCase):
         self.assertIsInstance(result, tls.Problem)
         assert isinstance(result, tls.Problem)
         self.assertIn("handshake failed", result.problem)
-        self.assertIn("logs caddy", result.fix)
+        self.assertEqual(result.fix, stack.logs_fix(RENDERED, CaddyService.name))
 
 
 def reload(host: FakeHost) -> tuple[int, str, str]:
@@ -397,10 +401,15 @@ class Reload(unittest.TestCase):
         self.assertNotIn(RECREATE, [call[0] for call in host.calls])
 
     def test_recreate_failure_prints_the_logs_fix(self) -> None:
-        commands = {**valid_material(), RECREATE: done(RECREATE, 1, stderr="no such service")}
-        code, out, _ = reload(FakeHost(commands, files=reload_files()))
-        self.assertEqual(code, 1)
-        self.assertIn("logs caddy", out)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                commands = {**valid_material(), RECREATE: done(RECREATE, 1, stderr="no such service")}
+                code, out, err = reload(FakeHost(commands, files=reload_files()))
+                self.assertEqual((code, err), (1, ""))
+                row = next(line for line in out.splitlines() if line.startswith("recreate: refuse"))
+                detail, _, read = row.partition(" Fix: ")
+                self.assertIn("no such service", detail)
+                assert_logs_fix(self, read, (CaddyService.name,), PRODUCTION_STACK)
 
     def test_success_reports_three_stages(self) -> None:
         commands = {**valid_material(), **healthy_ingress(), RECREATE: done(RECREATE)}

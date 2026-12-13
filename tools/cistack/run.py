@@ -620,16 +620,12 @@ def _verify_stage(
     sleep: Callable[[float], None],
     clock: Callable[[], float] = time.monotonic,
 ) -> StageResult:
+    expected = (*CI_SERVICES, *(row.service_name for row in ci_relays(inputs)))
     ready, detail, service = apply.wait_for_services(
-        io,
-        ci_stack.project_dir,
-        (*CI_SERVICES, *(row.service_name for row in ci_relays(inputs))),
-        sleep,
-        exact=True,
-        require_healthy=True,
+        io, ci_stack.project_dir, expected, sleep, exact=True, require_healthy=True,
     )
     if not ready:
-        return StageResult("verify", False, detail, stack.logs_fix(ci_stack.project_dir, service))
+        return StageResult("verify", False, detail, apply.service_fix(ci_stack.project_dir, service, expected))
     reader = derivedstores.verify_opensearch_turn_reader(
         io,
         ci_stack.project_dir,

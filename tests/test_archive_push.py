@@ -19,12 +19,14 @@ from unittest import mock
 import test_backup_push
 import test_models_lock
 import yaml  # type: ignore[import-untyped]
+from forms_harness import assert_logs_fix, command_form
 
 from gideon.cli import main
 from gideon.host import archive, backuplock, models, nogpu, report, weights
 from gideon.host.checks.network import PROBE_RETRY_WAIT_SECONDS, PROBE_TIMEOUT_SECONDS
 from gideon.host.corpus import lockfile
 from gideon.host.corpus.sources import SOURCES
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike
 
 CHECKOUT = Path("/fictitious/checkout")
@@ -368,34 +370,39 @@ class ArchiveTests(unittest.TestCase):
             ("egress", lambda host: host.put(CHECKOUT / "config/egress.yaml", b"[]"), "egress", "config/egress.yaml"),
             ("models", lambda host: host.put(CHECKOUT / "models.lock", b"[]"), "models.lock", "release-files.md"),
             ("lockfile", lambda host: host.put(LOCKFILES / "corpus-2099-01-02.yaml", b"[]"), "lockfile root", "Restore the lockfile"),
-            ("record", lambda host: setattr(host, "audit_down", True), "audit writer is unavailable", "logs postgres"),
+            ("record", lambda host: setattr(host, "audit_down", True), "audit writer is unavailable", None),
         )
         for installed in (False, True):
-            for name, change, problem, fix in cases:
-                with self.subTest(case=name, installed=installed):
-                    host = make_host()
-                    change(host)
-                    code, out, err = invoke(host, installed=installed)
-                    self.assertEqual(code, 1, out + err)
-                    self.assertEqual(out, "")
-                    self.assertIn("preconditions: refuse", err)
-                    self.assertIn(problem, err)
-                    self.assertIn(fix, err)
-                    self.assertNotIn("internal error", err)
-                    self.assert_no_copy(host)
-                    self.assertEqual(host.locks, {})
-                    if name == "root":
-                        form = "gideon" if installed else "python3 -m gideon"
-                        self.assertEqual(
-                            err,
-                            "preconditions: refuse — root privileges are required "
-                            f"Fix: Run {form} archive push as root, for example with sudo.\n",
-                        )
-                        self.assertEqual(host.claims, [])
-                    else:
-                        self.assertEqual(host.releases, [backuplock.ARCHIVE_LOCK.path])
-                    if installed:
-                        self.assertNotIn("python3 -m gideon", err)
+            with self.subTest(installed=installed), command_form(installed):
+                for name, change, problem, fix in cases:
+                    with self.subTest(case=name):
+                        host = make_host()
+                        change(host)
+                        code, out, err = invoke(host, installed=installed)
+                        self.assertEqual(code, 1, out + err)
+                        self.assertEqual(out, "")
+                        self.assertIn("preconditions: refuse", err)
+                        self.assertIn(problem, err)
+                        if fix is None:
+                            row, = err.splitlines()
+                            assert_logs_fix(self, row.partition(" Fix: ")[2], ("postgres",), PRODUCTION_STACK)
+                        else:
+                            self.assertIn(fix, err)
+                        self.assertNotIn("internal error", err)
+                        self.assert_no_copy(host)
+                        self.assertEqual(host.locks, {})
+                        if name == "root":
+                            form = "gideon" if installed else "python3 -m gideon"
+                            self.assertEqual(
+                                err,
+                                "preconditions: refuse — root privileges are required "
+                                f"Fix: Run {form} archive push as root, for example with sudo.\n",
+                            )
+                            self.assertEqual(host.claims, [])
+                        else:
+                            self.assertEqual(host.releases, [backuplock.ARCHIVE_LOCK.path])
+                        if installed:
+                            self.assertNotIn("python3 -m gideon", err)
 
     def test_missing_artifacts_and_companions_use_the_loader_fixes(self) -> None:
         host = make_host()

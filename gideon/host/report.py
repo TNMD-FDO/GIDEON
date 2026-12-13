@@ -10,6 +10,7 @@ GIDEON_INSTALLED_COMMAND = "GIDEON_INSTALLED_COMMAND"
 _INSTALLED_COMMAND = "gideon"
 _PLAIN_COMMAND = "python3 -m gideon"
 _SUDO_COMMAND = f"sudo {_PLAIN_COMMAND}"
+NEXT_LABEL = "Next:"
 _COMMAND_FORMS = "|".join(map(re.escape, (_SUDO_COMMAND, _PLAIN_COMMAND, _INSTALLED_COMMAND)))
 # Match complete placeholders as a unit before looking for a command prefix.
 _COMMAND_PREFIX = re.compile(rf"<[^>]*>|(?<![\w./-])(?P<command>{_COMMAND_FORMS})(?=\s|$)")
@@ -132,6 +133,26 @@ def failure_lines(fix: str, problem: str | None = None) -> tuple[str, ...]:
     if problem is None:
         return (f"Fix: {fix}",)
     return (problem, f"Fix: {fix}")
+
+
+def next_step(path: str) -> str:
+    """The one way a module writes a next step: the label and one command, nothing after it.
+
+    A reason for the step belongs in the row or sentence printed before it.
+    """
+
+    return f"{NEXT_LABEL} {command(path)}"
+
+
+def next_step_command(line: str) -> str | None:
+    """Read back a printed next step: its command, or None when the line is not the shape.
+
+    The shape is a whole line, so a label inside another line names no step.
+    """
+
+    if not line.startswith(NEXT_LABEL):
+        return None
+    return line[len(NEXT_LABEL):].strip() or None
 
 
 def command_detail(result: subprocess.CompletedProcess[str]) -> str:

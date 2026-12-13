@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_golddrop_slice
+from forms_harness import assert_logs_fix, command_form
 from test_evaluation_record import read_psql_set
 from test_evaluation_run import ROOT, _generation_row, _invoke, _run_kwargs
 from test_evaluation_set import (
@@ -27,6 +28,7 @@ from gideon.evaluation import buildgates_slice, command, sample, smoke_slice
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, select_cases
 from gideon.evaluation.results import CallSurface, CaseResult, RunContext, SliceResult
 from gideon.evaluation.slices import BUILD_GATES_PARTS, SLICE_RUNNERS, SliceSpec
+from gideon.host.render.stackroots import CI_STACK, PRODUCTION_STACK
 from tools.exportboundary import absent_from_export
 
 PRIVATE = "[FICTIONAL TEST ONLY: build-gates question and answer]"
@@ -306,6 +308,26 @@ class RegistryAndLists(unittest.TestCase):
 
 class Command(BuildGatesFixture):
     """Both gate outcomes produce one recorded run through the CLI."""
+
+    def test_build_gates_writer_probe_names_production_logs_in_both_forms(self) -> None:
+        generation = _generation_row(state="built")
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = test_golddrop_slice.GoldDropHost()
+                host.generation_output = json.dumps(generation) + "\n"
+                host.probe_rc = 23
+                with patch.object(command.stacks.secrets, "select_directory"):
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--slice", "build-gates", "--stack", CI_STACK,
+                         "--generation", generation["gen_id"]],
+                        **_run_kwargs(host, checkout=self.checkout, court_path=self.checkout / "courts.yaml"),
+                    )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                row = next(line for line in stdout.splitlines() if line.startswith("preconditions: refuse"))
+                problem, _, read = row.partition(" Fix: ")
+                self.assertEqual(problem, "preconditions: refuse — eval writer failed: exit 23")
+                assert_logs_fix(self, read, (command.record.POSTGRES_SERVICE,), PRODUCTION_STACK)
+                self.assertFalse(any("INSERT INTO eval_runs" in (sql or "") for _, sql in host.calls))
 
     def test_passing_and_failing_parts_record_one_run(self) -> None:
         for failed in (None, *BUILD_GATES_PARTS):

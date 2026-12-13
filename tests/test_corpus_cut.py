@@ -19,6 +19,8 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.cli import main
 from gideon.host import backuplock, fetch, nogpu, report, stack, worker
 from gideon.host.corpus import cut, resolve, snapshots
@@ -37,6 +39,7 @@ from gideon.host.corpus.sources import (
 )
 from gideon.host.egress import load_egress_allowlist
 from gideon.host.render import worker as worker_identity
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike, RealHost
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +49,7 @@ CUT_AT = datetime(2099, 1, 3, 4, 5, 6, tzinfo=UTC)
 FILE_PATH = "objects/example.txt"
 FILE_BYTES = b"example"
 INDEX_BYTES = b"<listing>fictitious example</listing>\n"
+COMMIT_SENTENCE = "Commit the new lockfile and companion files."
 
 
 class FakeHost(RealHost):
@@ -72,6 +76,7 @@ class FakeHost(RealHost):
         self.base_rows: dict[str, dict[str, object]] = {}
         self.record_writes = 0
         self.record_code = 0
+        self.record_stderr = f"ERROR: CORPUS_LOCKFILE_CONFLICT:corpus-{CUT_AT.date().isoformat()}\n"
         self.interrupt_at: str | None = None
         self.lock_holder: str | None = None
         self.lock_releases = 0
@@ -211,8 +216,7 @@ class FakeHost(RealHost):
                 self.record_writes += 1
                 if self.record_code:
                     return subprocess.CompletedProcess(
-                        command, self.record_code, "",
-                        f"ERROR: CORPUS_LOCKFILE_CONFLICT:corpus-{CUT_AT.date().isoformat()}\n",
+                        command, self.record_code, "", self.record_stderr,
                     )
                 payload = json.loads(self._bound(input, "v_payload"))
                 fixed = {
@@ -656,8 +660,10 @@ class Cut(unittest.TestCase):
         self.assertIn("verify: ok", out)
         self.assertIn("lockfile: ok", out)
         self.assertIn(f"record: ok — corpus-{CUT_AT.date().isoformat()}: cut", out)
-        self.assertEqual([line for line in out.splitlines() if line.startswith("Next:")],
-                         ["Next: commit the new lockfile and companion files."])
+        self.assertEqual(out.splitlines()[-2:], [
+            f"record: ok — corpus-{CUT_AT.date().isoformat()}: cut",
+            COMMIT_SENTENCE,
+        ])
         self.assertEqual(self.host.record_writes, 1)
         path = self.checkout / "corpus/lockfiles" / f"corpus-{CUT_AT.date().isoformat()}.yaml"
         loaded = load_lockfile(path, known_sources={self.source.name: self.source})
@@ -696,27 +702,26 @@ class Cut(unittest.TestCase):
                         written = directory / f"corpus-{CUT_AT.date().isoformat()}.yaml"
                         self.assertTrue(written.is_file())
                         prefix = "gideon" if installed else "sudo python3 -m gideon"
-                        expected = (
-                            f"Next: run {prefix} archive push to send the new lockfile "
-                            "and its snapshot to the source archive."
-                        )
                         lines = out.splitlines()
-                        archive_lines = [line for line in lines if "archive push" in line]
-                        self.assertEqual(archive_lines, [expected] if build_box else [])
-                        next_lines = [line for line in lines if line.startswith("Next:")]
-                        self.assertEqual(len(next_lines), 1 + int(build_box) + int(courts is not None))
-                        if build_box:
-                            self.assertEqual(next_lines[-1], expected)
-                            self.assertLess(
-                                next(index for index, line in enumerate(lines) if line.startswith("record: ok")),
-                                lines.index(expected),
+                        record_index = next(index for index, line in enumerate(lines) if line.startswith("record: ok"))
+                        expected = [COMMIT_SENTENCE]
+                        if courts is not None:
+                            expected.append(
+                                "A release ships line 'scotus' once a hardware profile's corpus_line names 'scotus'."
                             )
+                        if build_box:
+                            expected.extend([
+                                "An archive push sends the new lockfile and its snapshot to the source archive.",
+                                report.next_step("archive push"),
+                            ])
+                            self.assertEqual(report.next_step_command(lines[-1]), f"{prefix} archive push")
+                        self.assertEqual(lines[record_index + 1:], expected)
                         previous_writes = list(self.host.writes)
                         code, out, err = self.run_cut(installed=installed, courts=courts, line="scotus" if courts is not None else None)
                         self.assertEqual(code, 0, out + err)
                         self.assertIn("unchanged", out)
                         self.assertEqual(self.host.writes, previous_writes)
-                        self.assertNotIn("Next:", out)
+                        self.assertTrue(out.splitlines()[-1].startswith("record: ok — "), out)
 
     def test_reason_priority_for_all_four_changes(self) -> None:
         self.assertEqual(self.run_cut()[0], 0)
@@ -1008,6 +1013,22 @@ class Cut(unittest.TestCase):
         self.assertIn("corpus cut", out)
         self.assertEqual(self.host.record_writes, 1)
 
+    def test_record_write_failure_names_postgres_in_both_forms(self) -> None:
+        self.host.record_code = 3
+        self.host.record_stderr = "fictitious database write failure\n"
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                before = self.host.record_writes
+                code, out, err = self.run_cut()
+                self.assertEqual((code, err), (1, ""))
+                row = next(line for line in out.splitlines() if line.startswith("record: refuse"))
+                detail, _, fix = row.partition(" Fix: Run ")
+                self.assertEqual(detail, "record: refuse — corpus record write failed (exit 3)")
+                read, separator, tail = fix.partition(", ")
+                self.assertEqual(separator + tail, f", then run {report.command('corpus cut')} again.")
+                assert_logs_fix(self, read, ("postgres",), PRODUCTION_STACK)
+                self.assertEqual(self.host.record_writes, before + 1)
+
     def test_file_disagreeing_with_fetch_record_refuses(self) -> None:
         self.file.write_bytes(b"changed")
         code, out, _err = self.run_cut()
@@ -1117,8 +1138,10 @@ class Cut(unittest.TestCase):
             for suffix in ("sha256", *(item.name for item in pin.index)):
                 self.assertEqual((directory / selected.label / f"{name}.{suffix}").read_bytes(),
                                  (directory / base.label / f"{name}.{suffix}").read_bytes())
-        self.assertIn("Next: commit the new lockfile and companion files.", out)
-        self.assertIn("corpus_line names 'scotus'", out)
+        self.assertEqual(out.splitlines()[-2:], [
+            COMMIT_SENTENCE,
+            f"A release ships line {selected.line!r} once a hardware profile's corpus_line names {selected.line!r}.",
+        ])
         self.assertNotIn("move them out", out)
 
     def test_unchanged_run_records_its_line_label_despite_newer_other_line(self) -> None:
@@ -1140,7 +1163,7 @@ class Cut(unittest.TestCase):
         self.assertEqual(self.host.writes, writes)
         assert self.host.record_row is not None
         self.assertEqual(self.host.record_row["label"], trial.label)
-        self.assertNotIn("Next:", out)
+        self.assertEqual(out.splitlines()[-1], f"record: ok — {trial.label}: cut")
 
     def test_derived_cut_inherits_the_bases_line(self) -> None:
         self.prepare_base()
@@ -1181,9 +1204,9 @@ class Cut(unittest.TestCase):
                       "no fetches deferred", out)
         self.assertTrue(all(destination.startswith("resolve/")
                             for destination in self.host.job_destinations.values()))
-        self.assertEqual([line for line in out.splitlines() if line.startswith("Next:")], [
-            "Next: commit the new lockfile and companion files.",
-            "Next: a release ships line 'scotus' once a hardware profile's corpus_line names 'scotus'.",
+        self.assertEqual(out.splitlines()[-2:], [
+            COMMIT_SENTENCE,
+            f"A release ships line {selected.line!r} once a hardware profile's corpus_line names {selected.line!r}.",
         ])
         self.assertNotIn("move them out", out)
         self.assertEqual(self.host.lock_releases, releases + 1)
@@ -1200,7 +1223,7 @@ class Cut(unittest.TestCase):
         self.assertEqual(self.host.writes, writes)
         self.assertEqual(self.load_cut((self.source,)), base)
         self.assertFalse((self.checkout / "corpus/lockfiles" / f"corpus-{next_cut.date().isoformat()}.yaml").exists())
-        self.assertNotIn("Next:", out)
+        self.assertEqual(out.splitlines()[-1], f"record: ok — {base.label}: cut")
         self.assertIsNone(self.host.lock_holder)
 
     def test_selection_on_first_cut_replaces_first_courts(self) -> None:
@@ -1369,8 +1392,7 @@ class Cut(unittest.TestCase):
         self.assertIn("courts + tenn,scotus", out)
         self.assertIn("record: ok", out)
         self.assertIn(f"base {base.label}", out)
-        self.assertEqual([line for line in out.splitlines() if line.startswith("Next:")],
-                         ["Next: commit the new lockfile and companion files."])
+        self.assertEqual(out.splitlines()[-1], COMMIT_SENTENCE)
         self.assertNotIn("resolve:", out)
         self.assertNotIn("fetch:", out)
         self.assertNotIn("verify:", out)

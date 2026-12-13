@@ -16,6 +16,7 @@ class CandidateRunList(unittest.TestCase):
             "judge-triples",
             "general-smoke",
             "pipe-last-mile",
+            "guardrails-legal",
             "research-qa-lookup",
             "research-qa-unanswerable",
             "research-qa-section-attribution",

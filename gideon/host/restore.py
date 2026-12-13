@@ -1559,7 +1559,7 @@ def _next_stage(
     build_box: bool,
     has_gideon_ids: bool,
     closing_lines: tuple[str, ...],
-    level_lines: tuple[str, ...] = (),
+    level_commands: tuple[str, ...] = (),
     reach: _Reach | None = None,
 ) -> tuple[StageResult, tuple[str, ...]]:
     """State the terminal state and the next steps, including index resumes.
@@ -1599,34 +1599,23 @@ def _next_stage(
                     f"<identity file kept off-box> {tarball} | tar -x -C /etc/gideon"
                 ),
             )
-    lines += closing_lines
-    next_commands = ", then ".join((
-        report.command("apply"), *level_lines, report.command("backup run --full"),
-    ))
-    if has_gideon_ids:
-        lines += (f"Next: {next_commands}",)
-    else:
+    detail = (
+        "frontend and ingress down; the store tier running; no host registry: "
+        "not the build box"
+        if not build_box
+        else "frontend and ingress down; the store tier and the host registry running"
+    )
+    commands = ("apply", *level_commands, "backup run --full")
+    if not has_gideon_ids:
         # This set was re-owned by the ids it records, so the managed /data
         # directories still need provision's own re-own before the apply.
-        lines += (
-            f"Next: {report.command('host provision')} (the first provision's "
-            "mode flags), because this set records no gideon ids, then "
-            f"{next_commands}",
+        detail += (
+            f"; the set records no gideon ids, so {report.command('host provision')}, with the "
+            "first provision's mode flags, re-owns the managed /data directories before the apply"
         )
-    return (
-        StageResult(
-            "next",
-            True,
-            (
-                "frontend and ingress down; the store tier running; no host registry: "
-                "not the build box"
-                if not build_box
-                else "frontend and ingress down; the store tier and the host registry running"
-            ),
-            "",
-        ),
-        lines,
-    )
+        commands = ("host provision", *commands)
+    lines += closing_lines + tuple(report.next_step(path) for path in commands)
+    return StageResult("next", True, detail, ""), lines
 
 
 def run_restore(
@@ -1900,7 +1889,7 @@ def _restore_body(
         build_box=build_box,
         has_gideon_ids=selected.manifest.gideon_ids is not None,
         closing_lines=closing_lines,
-        level_lines=level.next_lines(level_report),
+        level_commands=level.next_commands(level_report),
         reach=reach,
     )
     print_stage(next_result)

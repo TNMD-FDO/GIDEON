@@ -361,7 +361,11 @@ class BatchedReportReads(unittest.TestCase):
             judge_prompt_id=None, repeats=1, progress=lambda _: None,
         )
         self.name = "caselaw__corpus-2097-04-03__fictitious-space__sample"
-        self.chunk = {"chunk_id": "a" * 64, "section_type": "dissent", "cluster_id": 91}
+        self.opinion = pool_coordinates.DecisionFacts(
+            91, "fictitious1", "Fictitious docket 97-114", ("812 Fict. 51",),
+        )
+        self.opinion_row = asdict(self.opinion)
+        self.chunk = {"chunk_id": "a" * 64, "section_type": "dissent", "opinion": self.opinion_row}
         self.cluster = {"cluster_id": 91}
 
     def assert_batches(self, sql: str, ids: list[str]) -> None:
@@ -373,22 +377,42 @@ class BatchedReportReads(unittest.TestCase):
         self.assertEqual(batches, [ids[offset:offset + size] for offset in range(0, len(ids), size)])
         self.assertEqual(sql.count("SELECT row_to_json("), len(batches))
 
-    def test_displayed_chunks_bind_distinct_ids_and_keep_chunks_without_opinions(self) -> None:
-        ids = [f"{value:064x}" for value in range(pool_coordinates.BATCH_SIZE + 2)]
-        no_opinion = {"chunk_id": ids[-1], "section_type": "majority", "cluster_id": None}
-        with patch.object(self.host, "run", return_value=completed({**self.chunk, "chunk_id": ids[0]}, no_opinion)) as run:
+    def test_displayed_chunks_bind_distinct_ids_and_keep_null_dockets_and_missing_opinions(self) -> None:
+        size = pool_coordinates.BATCH_SIZE
+        ids = [f"{value:064x}" for value in range(size + 2)]
+        null_docket = replace(self.opinion, docket=None)
+        no_opinion = {"chunk_id": ids[-1], "section_type": "majority", "opinion": None}
+        with patch.object(self.host, "run", return_value=completed(
+            {**self.chunk, "chunk_id": ids[0]},
+            {**self.chunk, "chunk_id": ids[-2], "opinion": asdict(null_docket)},
+            no_opinion,
+        )) as run:
             result = answer_record.read_displayed_chunks((*reversed(ids), ids[0]), self.context)
         self.assertEqual(result, {
-            ids[0]: answer_record.DisplayedChunkRow("dissent", 91),
+            ids[0]: answer_record.DisplayedChunkRow("dissent", self.opinion),
+            ids[-2]: answer_record.DisplayedChunkRow("dissent", null_docket),
             ids[-1]: answer_record.DisplayedChunkRow("majority", None),
         })
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], record.reader_argv(PRODUCTION))
         self.assertEqual(run.call_args.args[0][run.call_args.args[0].index("-U") + 1], record.METRICS_ROLE)
         sql = run.call_args.kwargs["input"]
-        self.assert_batches(sql, ids)
-        self.assertIn("SELECT c.chunk_id, c.section_type, o.cluster_id", sql)
-        self.assertIn("LEFT JOIN public.opinions AS o ON o.doc_id = c.doc_id", sql)
+        statement = """SELECT row_to_json(chunk) FROM (
+    SELECT c.chunk_id, c.section_type,
+        CASE WHEN o.doc_id IS NULL THEN NULL ELSE json_build_object(
+            'cluster_id', o.cluster_id, 'court', o.court,
+            'docket', o.docket, 'reporter_cites', o.reporter_cites
+        ) END AS opinion
+    FROM public.chunks AS c
+    LEFT JOIN public.opinions AS o ON o.doc_id = c.doc_id
+    WHERE c.chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    ORDER BY c.chunk_id
+) AS chunk;
+"""
+        self.assertEqual(sql, "".join(
+            f"\\set v_ids '{json.dumps(batch, separators=(',', ':'))}'\n{statement}"
+            for batch in (ids[:size], ids[size:])
+        ))
         self.assertNotIn(ids[-1], repr(run.call_args.args[0]))
 
     def test_listed_clusters_scope_the_query_to_the_generation_and_list_source(self) -> None:
@@ -433,14 +457,28 @@ class BatchedReportReads(unittest.TestCase):
         run.assert_not_called()
 
     def test_malformed_duplicate_unrequested_and_failed_reads_are_content_free(self) -> None:
+        invalid_opinion_fields = {
+            "cluster_id": (True, 0, 2**63, "91"),
+            "court": (SENTINEL,),
+            "docket": (7,),
+            "reporter_cites": (SENTINEL, [1]),
+        }
         for read, label, directory, row, invalid in (
             (
                 lambda: answer_record.read_displayed_chunks(("a" * 64,), self.context),
                 "displayed chunk", PRODUCTION, self.chunk,
                 (
                     {**self.chunk, "chunk_id": SENTINEL}, {**self.chunk, "chunk_id": "b" * 64},
-                    {**self.chunk, "section_type": SENTINEL}, {**self.chunk, "cluster_id": True},
-                    {**self.chunk, "cluster_id": 0}, {**self.chunk, "cluster_id": "91"},
+                    {**self.chunk, "section_type": SENTINEL}, {**self.chunk, "opinion": []},
+                    {"chunk_id": self.chunk["chunk_id"], "section_type": self.chunk["section_type"], **self.cluster},
+                    {**self.chunk, "opinion": {**self.opinion_row, "extra": SENTINEL}},
+                    {**self.chunk, "opinion": {**self.opinion_row, "decided_date": "2097-04-02"}},
+                    {**self.chunk, "opinion": {**self.opinion_row, "decided_date_is_approximate": False}},
+                    {**self.chunk, "opinion": {key: value for key, value in self.opinion_row.items() if key != "docket"}},
+                    *(
+                        {**self.chunk, "opinion": {**self.opinion_row, field: value}}
+                        for field, values in invalid_opinion_fields.items() for value in values
+                    ),
                 ),
             ),
             (

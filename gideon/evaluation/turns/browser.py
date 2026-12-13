@@ -9,9 +9,10 @@ from typing import Final, Protocol
 from urllib.parse import unquote, urlsplit
 
 from gideon.api import progress
-from gideon.evaluation.turns.session import LOGS_FIX
+from gideon.host import owuiturn
 from gideon.host.announcements import LEVELS
 from gideon.host.report import Problem
+from gideon.host.sysio import PathLike
 
 type Frame = Mapping[str, object]
 
@@ -211,7 +212,9 @@ LINE_OUTSIDE: Final[str] = "outside"
 _CERTIFICATE_FIX = "Run with --trust-ca once, then retry."
 
 
-def open_auth(page: Page, hostname: str) -> Problem | None:
+def open_auth(
+    page: Page, hostname: str, *, rendered_dir: PathLike = owuiturn.PRODUCTION_RENDERED_DIR,
+) -> Problem | None:
     """The browser stage's first navigation: the auth page, or the row's problem."""
 
     try:
@@ -221,7 +224,7 @@ def open_auth(page: Page, hostname: str) -> Problem | None:
             return Problem(
                 "the browser does not trust the site's certificate", _CERTIFICATE_FIX
             )
-        return Problem("the browser could not load the authentication page", LOGS_FIX)
+        return Problem("the browser could not load the authentication page", owuiturn.logs_fix(rendered_dir))
     return None
 
 
@@ -232,7 +235,10 @@ def _on_auth(page: Page) -> bool:
         return False
 
 
-def signin(page: Page, account: str, password: str, *, timeout: float) -> str | Problem:
+def signin(
+    page: Page, account: str, password: str, *, timeout: float,
+    rendered_dir: PathLike = owuiturn.PRODUCTION_RENDERED_DIR,
+) -> str | Problem:
     """Sign in through the rendered LDAP form; the token, or a problem naming no page text."""
 
     try:
@@ -243,11 +249,11 @@ def signin(page: Page, account: str, password: str, *, timeout: float) -> str | 
                 lambda: page.count(USERNAME_SELECTOR) > 0, timeout
             )
         if not has_username:
-            return Problem("the LDAP sign-in form was not found", LOGS_FIX)
+            return Problem("the LDAP sign-in form was not found", owuiturn.logs_fix(rendered_dir))
         if page.count(PASSWORD_SELECTOR) == 0:
-            return Problem("the LDAP password field was not found", LOGS_FIX)
+            return Problem("the LDAP password field was not found", owuiturn.logs_fix(rendered_dir))
         if page.count(AUTHENTICATE_SELECTOR) == 0:
-            return Problem("the LDAP authentication button was not found", LOGS_FIX)
+            return Problem("the LDAP authentication button was not found", owuiturn.logs_fix(rendered_dir))
         page.fill(USERNAME_SELECTOR, account)
         page.fill(PASSWORD_SELECTOR, password)
         page.click(AUTHENTICATE_SELECTOR)
@@ -256,14 +262,14 @@ def signin(page: Page, account: str, password: str, *, timeout: float) -> str | 
         )
         if not ready:
             if _on_auth(page):
-                return Problem("the sign-in did not leave the authentication page", LOGS_FIX)
-            return Problem("the chat composer did not appear after sign-in", LOGS_FIX)
+                return Problem("the sign-in did not leave the authentication page", owuiturn.logs_fix(rendered_dir))
+            return Problem("the chat composer did not appear after sign-in", owuiturn.logs_fix(rendered_dir))
         token = page.storage("token")
         if not token:
-            return Problem("the signed-in page holds no session token", LOGS_FIX)
+            return Problem("the signed-in page holds no session token", owuiturn.logs_fix(rendered_dir))
         return token
     except PageError:
-        return Problem("the sign-in page could not be read", LOGS_FIX)
+        return Problem("the sign-in page could not be read", owuiturn.logs_fix(rendered_dir))
 
 
 _BANNER_SELECTOR_FIX = (
@@ -295,14 +301,17 @@ def _read_banners(page: Page) -> tuple[tuple[str, str], ...] | Problem:
     return tuple(banners)
 
 
-def observe(page: Page, out: Path, *, timeout: float) -> Observation | Problem:
+def observe(
+    page: Page, out: Path, *, timeout: float,
+    rendered_dir: PathLike = owuiturn.PRODUCTION_RENDERED_DIR,
+) -> Observation | Problem:
     """Read the new-chat banners, selector and two menus, with screenshots."""
 
     screenshots: list[Path] = []
     try:
         page.goto("/")
         if not page.wait_until(lambda: page.count(CHAT_INPUT_SELECTOR) > 0, timeout):
-            return Problem("the chat composer did not appear", LOGS_FIX)
+            return Problem("the chat composer did not appear", owuiturn.logs_fix(rendered_dir))
         banners = _read_banners(page)
         if isinstance(banners, Problem):
             return banners
@@ -312,10 +321,10 @@ def observe(page: Page, out: Path, *, timeout: float) -> Observation | Problem:
             page.screenshot(banner_screenshot)
             screenshots.append(banner_screenshot)
         if page.count(MODEL_SELECTOR) == 0:
-            return Problem("the model selector button was not found", LOGS_FIX)
+            return Problem("the model selector button was not found", owuiturn.logs_fix(rendered_dir))
         label = page.text(MODEL_SELECTOR)
         if label is None:
-            return Problem("the model selector label was not found", LOGS_FIX)
+            return Problem("the model selector label was not found", owuiturn.logs_fix(rendered_dir))
         page.click(MODEL_SELECTOR)
         page.sleep(MENU_SETTLE_SECONDS)
         models = tuple(page.texts(MODEL_OPTION_SELECTOR))
@@ -325,7 +334,7 @@ def observe(page: Page, out: Path, *, timeout: float) -> Observation | Problem:
         page.press("Escape")
 
         if page.count(INPUT_MENU_SELECTOR) == 0:
-            return Problem("the plus menu button was not found", LOGS_FIX)
+            return Problem("the plus menu button was not found", owuiturn.logs_fix(rendered_dir))
         page.click(INPUT_MENU_SELECTOR)
         page.sleep(MENU_SETTLE_SECONDS)
         plus_items = tuple(text.strip() for text in page.texts(MENU_ITEM_SELECTOR))
@@ -356,7 +365,7 @@ def observe(page: Page, out: Path, *, timeout: float) -> Observation | Problem:
             banners=banners,
         )
     except PageError:
-        return Problem("the browser observations could not be read", LOGS_FIX)
+        return Problem("the browser observations could not be read", owuiturn.logs_fix(rendered_dir))
 
 
 def _chat_id(url: str) -> str | None:
@@ -556,6 +565,7 @@ def turn(
     deadline: float,
     out: Path,
     row_name: str,
+    rendered_dir: PathLike = owuiturn.PRODUCTION_RENDERED_DIR,
 ) -> BrowserTurn:
     """One turn from the composer of a new chat, every painted state judged as it arrives.
 
@@ -597,7 +607,7 @@ def turn(
         page.fill(CHAT_INPUT_SELECTOR, prompt)
         page.click(SEND_BUTTON_SELECTOR)
     except PageError:
-        problem = Problem("the browser turn could not be started", LOGS_FIX)
+        problem = Problem("the browser turn could not be started", owuiturn.logs_fix(rendered_dir))
 
     flipped_at = monotonic()
     if problem is None:
@@ -609,9 +619,9 @@ def turn(
                 chat_id = _chat_id(page.url())
                 flipped_at = monotonic()
             else:
-                problem = Problem("the browser turn's URL never became a chat", LOGS_FIX)
+                problem = Problem("the browser turn's URL never became a chat", owuiturn.logs_fix(rendered_dir))
         except PageError:
-            problem = Problem("the browser turn's URL could not be read", LOGS_FIX)
+            problem = Problem("the browser turn's URL could not be read", owuiturn.logs_fix(rendered_dir))
 
     def drain_once() -> None:
         nonlocal regions
@@ -641,7 +651,7 @@ def turn(
                     done = True
                     break
             except PageError:
-                problem = Problem("the browser turn could not be observed", LOGS_FIX)
+                problem = Problem("the browser turn could not be observed", owuiturn.logs_fix(rendered_dir))
                 break
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -654,20 +664,20 @@ def turn(
             watch.take_regions(regions)
         except PageError:
             if problem is None:
-                problem = Problem("the browser turn's last state could not be read", LOGS_FIX)
+                problem = Problem("the browser turn's last state could not be read", owuiturn.logs_fix(rendered_dir))
     watch.finish()
 
     try:
         page.screenshot(screenshot)
     except PageError:
         if problem is None:
-            problem = Problem("the browser turn's screenshot could not be taken", LOGS_FIX)
+            problem = Problem("the browser turn's screenshot could not be taken", owuiturn.logs_fix(rendered_dir))
 
     if problem is None:
         if page.count(MESSAGE_SELECTOR) == 0:
-            problem = Problem("the browser page never showed a message", LOGS_FIX)
+            problem = Problem("the browser page never showed a message", owuiturn.logs_fix(rendered_dir))
         elif not done:
-            problem = Problem("the browser turn timed out", LOGS_FIX)
+            problem = Problem("the browser turn timed out", owuiturn.logs_fix(rendered_dir))
     return BrowserTurn(
         chat_id=chat_id,
         entries=tuple(watch.entries),

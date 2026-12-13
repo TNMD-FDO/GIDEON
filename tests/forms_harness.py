@@ -5,17 +5,49 @@ import io
 import os
 import re
 import unittest
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from unittest.mock import patch
 
 from gideon import cli
-from gideon.host import report
+from gideon.host import logs, report
+from gideon.host.render.ci import PRODUCTION_STACK
 from gideon.host.sysio import Command, CompletedText, PathLike, RealHost
 
 LONG_FORM = re.compile(r"\bpython(?:3)?(?: -B)? -m gideon\b")
 COMMAND_PREFIXES = {False: "sudo python3 -m gideon", True: "gideon"}
 PLAIN_COMMAND_PREFIXES = {False: "python3 -m gideon", True: "gideon"}
+
+
+@contextlib.contextmanager
+def command_form(installed: bool) -> Iterator[None]:
+    """Select the entry's command form for a direct run over a fake host."""
+
+    previous = report.installed_form()
+    with patch.dict(os.environ):
+        if installed:
+            os.environ[report.GIDEON_INSTALLED_COMMAND] = "/fictitious/gideon"
+        else:
+            os.environ.pop(report.GIDEON_INSTALLED_COMMAND, None)
+        report.set_form_from_environment(os.environ)
+        try:
+            yield
+        finally:
+            report.set_installed_form(previous)
+
+
+def assert_logs_fix(
+    test: unittest.TestCase, fix: str, names: Sequence[str], stack: str,
+) -> None:
+    """Check the run's logs command and the named sources on its stack."""
+
+    prefix = COMMAND_PREFIXES[report.installed_form()]
+    flag = () if stack == PRODUCTION_STACK else ("--stack", stack)
+    test.assertEqual(fix, " ".join((prefix, "logs", *names, *flag)))
+    services, units = logs.source_names(stack)
+    sources = {*services, *units}
+    for name in names:
+        test.assertIn(name, sources, f"unknown log source on the {stack} stack")
 
 
 def run_entry(

@@ -10,8 +10,11 @@ import time
 import unittest
 from collections.abc import Callable, Mapping
 
+from forms_harness import assert_logs_fix, command_form
+
 from gideon.host import report, stack, worker
 from gideon.host.render import worker as worker_identity
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike, RealHost
 
 RENDERED = "/rendered"
@@ -253,6 +256,19 @@ class WorkerVerify(unittest.TestCase):
         self.assertIn("run: refuse", out)
         self.assertIn("Fix:", out)
         self.assertNotIn("argument-sentinel", out)
+
+    def test_failed_job_logs_fix_in_both_forms(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                host = FakeHost(job_rows=(f"{JOB_ID}|failed|2\n",))
+                code, out, err = run_command(host)
+                self.assertEqual((code, err), (1, ""))
+                row = next(line for line in out.splitlines() if line.startswith("run: refuse"))
+                self.assertIn(f"job {JOB_ID}: failed, attempts 2", row)
+                fix = row.partition(" Fix: ")[2]
+                self.assertTrue(fix.startswith("Run ") and fix.endswith(", then retry."), row)
+                read = fix.removeprefix("Run ").removesuffix(", then retry.")
+                assert_logs_fix(self, read, (worker_identity.WORKER_SERVICE_NAME,), PRODUCTION_STACK)
 
     def test_timeout_says_the_worker_may_be_busy(self) -> None:
         host = FakeHost(job_rows=(f"{JOB_ID}|doing|0\n",))

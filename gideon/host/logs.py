@@ -20,8 +20,9 @@ from gideon.host.render.ci import (
     ci_service_names,
 )
 from gideon.host.render.compose import PROJECT_NAME, container_name
-from gideon.host.render.drill import DRILL_PROJECT, DRILL_STACK, drill_service_names
+from gideon.host.render.drill import DRILL_PROJECT, drill_service_names
 from gideon.host.render.services import all_service_names
+from gideon.host.render.stackroots import DRILL_STACK
 from gideon.host.report import Problem
 from gideon.host.steps.network import DOCKER_USER_UNIT
 from gideon.host.steps.services import REGISTRY_UNIT
@@ -70,6 +71,15 @@ def source_names(stack: str = PRODUCTION_STACK) -> tuple[tuple[str, ...], Mappin
 
     _, services = _STACK_SOURCES[stack]
     return services(), _unit_files() if stack == PRODUCTION_STACK else {}
+
+
+def unit_source_name(unit_file: str) -> str | None:
+    """Return the log source name for a recognized unit file, or None."""
+
+    for name, files in _unit_files().items():
+        if unit_file in files:
+            return name
+    return None
 
 
 def _unit_match_groups(unit: str) -> tuple[_MatchGroup, ...]:

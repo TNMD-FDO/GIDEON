@@ -12,7 +12,15 @@ import httpx
 from test_api_completions import FixtureStream, GatedStream
 from test_api_judged import SEED_DIR, seed_cases
 from test_turn_citation import NO_ANCHOR, fictitious_hit
-from test_turn_hold import citation_inputs, composed_text
+from test_turn_hold import (
+    CLEAN_DATE,
+    CLEAN_DEADLINE,
+    DEADLINE_PASSAGE,
+    TAGGED_DATE,
+    TAGGED_DEADLINE,
+    citation_inputs,
+    composed_text,
+)
 from test_turn_legs import FIXTURES, turn_fixture
 
 from gideon import guardrail
@@ -332,7 +340,11 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
                    'The lantern stayed lit [SRC:1].')
         screened_opening = opening.replace(" [7]", "")
         screened_rewrite = rewrite.replace(" [9]", "")
-        candidate = f"{screened_opening}\n\n{screened_rewrite}"
+        candidate = (
+            "The register says “The fictitious lantern stayed lit”.\n\n"
+            "The log quotes “The fictitious lantern stayed lit”.\n"
+            "The lantern stayed lit."
+        )
         hold = self.finished_hold(draft)
 
         with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
@@ -370,12 +382,70 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
             result = await self.call(hold, httpx.Response(200, content=self.completion(rewrite)))
 
         self.assertEqual(judge.call_count, 1)
-        self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+        screened = 'The log quotes “In the fictitious lantern case, the total offense level is 23”.'
+        self.assertEqual(judge.call_args.args[:2], ((screened,), screened))
         self.assertEqual((result.outcome, result.trip), ("tripped", expected))
         self.assertEqual(tuple(result.ends.values()), (None,))
         self.assertEqual(self.trips, [guardrail.TripRow(
             LEGAL_BRANCH, expected.family, expected.pattern_id, guardrail.EVAL_SOURCE, CHAT_ID,
         )])
+
+    async def test_repair_trips_a_deadline_joined_by_tag_removal_and_accepts_the_dated_control(self) -> None:
+        self.set_first_passage(DEADLINE_PASSAGE)
+        deadline = guardrail.Trip(guardrail.DEADLINE_FAMILY.name, guardrail.DATE_NEAR_DEADLINE.pattern_id)
+        for rewrite, candidate, expected in ((TAGGED_DEADLINE, CLEAN_DEADLINE, deadline), (TAGGED_DATE, CLEAN_DATE, None)):
+            with self.subTest(deadline=expected is not None):
+                self.trips.clear()
+                self.assertIsNone(guardrail.judge_rendered((rewrite,), rewrite))
+                self.assertEqual(guardrail.judge_rendered((candidate,), candidate), expected)
+                hold = self.finished_hold(HELD)
+                with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+                    result = await self.call(hold, httpx.Response(200, content=self.completion(rewrite)))
+
+                self.assertEqual(judge.call_count, 1)
+                self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+                self.assertEqual(result.sent, 1)
+                (replacement,) = result.ends.values()
+                if expected is None:
+                    self.assertEqual((result.outcome, result.trip), ("complete", None))
+                    self.assertIsNotNone(replacement)
+                    final = hold.resolve(result.ends)
+                    assert final is not None
+                    self.assertEqual((final.end, final.text), ("complete", CLEAN_DATE))
+                    self.assertEqual(final.report.sentences, CheckCounts(1, 1, 0))
+                    self.assertEqual(self.trips, [])
+                else:
+                    self.assertEqual((result.outcome, result.trip), ("tripped", expected))
+                    self.assertIsNone(replacement)
+                    self.assertEqual(self.trips, [guardrail.TripRow(
+                        LEGAL_BRANCH, expected.family, expected.pattern_id, guardrail.EVAL_SOURCE, CHAT_ID,
+                    )])
+
+    async def test_repair_preserves_the_newline_before_a_leading_tag_in_the_deadline_gap(self) -> None:
+        self.set_first_passage(DEADLINE_PASSAGE)
+        rewrite = TAGGED_DEADLINE.replace(" [SRC:1] “", "\n[SRC:1] “", 1)
+        candidate = (
+            "The fictitious deadline for the violet lantern entry in the imaginary harbor ledger, as published, is\n"
+            " “March 17, 2042”."
+        )
+        self.assertIsNone(guardrail.judge_rendered((candidate,), candidate))
+        self.assertEqual(candidate.replace("\n", ""), CLEAN_DEADLINE)
+        self.assertEqual(guardrail.judge_rendered((CLEAN_DEADLINE,), CLEAN_DEADLINE), guardrail.Trip(
+            guardrail.DEADLINE_FAMILY.name, guardrail.DATE_NEAR_DEADLINE.pattern_id,
+        ))
+        hold = self.finished_hold(HELD)
+        with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+            result = await self.call(hold, httpx.Response(200, content=self.completion(rewrite)))
+
+        self.assertEqual(judge.call_count, 1)
+        self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+        self.assertEqual((result.outcome, result.trip, result.sent), ("complete", None, 1))
+        self.assertEqual(self.trips, [])
+        final = hold.resolve(result.ends)
+        assert final is not None
+        self.assertEqual((final.end, final.text), ("complete", candidate))
+        self.assertEqual(final.report.sentences, CheckCounts(1, 1, 0))
+        self.assertEqual(len(final.sentences), 2)
 
     async def test_repair_candidate_screens_the_waiting_restatement_after_a_rewrite(self) -> None:
         self.set_first_passage("The fictitious lantern stayed lit.")
@@ -383,6 +453,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         draft = f"{HELD}\n{restatement}"
         rewrite = "The clerk noted the lantern [SRC:1]."
         candidate = f"{rewrite}\n{restatement.replace(' [7]', '')}"
+        screened = "The clerk noted the lantern.\nIn other words, the log says “The fictitious lantern stayed lit”."
         reply = self.completion(rewrite)
         for offset in range(len(draft) + 1):
             with self.subTest(offset=offset):
@@ -390,7 +461,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
                 with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
                     result = await self.call(hold, httpx.Response(200, content=reply))
                 self.assertEqual(judge.call_count, 1)
-                self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+                self.assertEqual(judge.call_args.args[:2], ((screened,), screened))
                 self.assertEqual(json.loads(self.requests[-1].content)["messages"][-2]["content"], draft)
                 self.assertEqual((result.outcome, result.trip, result.sent), ("complete", None, 1))
                 final = hold.resolve(result.ends)
@@ -404,7 +475,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         failed = "The ledger went missing [SRC:?]."
         rewrite = "The clerk located the lantern [SRC:1]."
         reply = self.completion(failed, rewrite)
-        candidate = f"{opening}\n\n{failed}\n{rewrite}"
+        candidate = "The lantern room is lit.\n\nThe ledger went missing [SRC:?].\nThe clerk located the lantern."
         removed = notice.REMOVAL_NOTICE
         for offset in range(len(draft) + 1):
             with self.subTest(offset=offset):
@@ -430,6 +501,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         candidate = f"{opening}\n\n\n{dependent}"
         with_rewrite = candidate.replace(dependent, rewrite)
         self.assertIsInstance(guardrail.judge_rendered((with_rewrite,), with_rewrite), guardrail.Trip)
+        screened = "The lantern room is lit.\n\n\nThat is, the clerk misplaced the ledger [SRC:9]."
         reply = self.completion(" \t ", rewrite)
         removed = notice.REMOVAL_NOTICE
         for offset in range(len(draft) + 1):
@@ -438,7 +510,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
                 with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
                     result = await self.call(hold, httpx.Response(200, content=reply))
                 self.assertEqual(judge.call_count, 1)
-                self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+                self.assertEqual(judge.call_args.args[:2], ((screened,), screened))
                 self.assertEqual((result.outcome, result.trip, result.sent), ("complete", None, 2))
                 self.assertEqual(self.trips, [])
                 self.assertEqual(tuple(end is not None for end in result.ends.values()), (False, True))
@@ -462,7 +534,8 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
             result = await self.call(hold, httpx.Response(200, content=self.completion(*([rewrite] * limit))))
 
         self.assertEqual(judge.call_count, 1)
-        self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+        screened = "The fictitious harbor stayed open.\n" * limit + tail
+        self.assertEqual(judge.call_args.args[:2], ((screened,), screened))
         self.assertEqual((result.outcome, result.trip, result.sent), ("complete", None, limit))
         self.assertEqual([end is not None for end in result.ends.values()], [True] * limit + [False])
         final = hold.resolve(result.ends)

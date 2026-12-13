@@ -160,7 +160,9 @@ def fetch_source(
                 retry_fix("Correct the source's index reader in the release.", command_path=command_path),
             )
         target_path = Path(snapshots_root) / destination
-        existing = fetch.read_record(host, destination, snapshots_root=snapshots_root)
+        existing = fetch.read_record(
+            host, destination, snapshots_root=snapshots_root, rendered_dir=rendered_dir,
+        )
         if isinstance(existing, Problem):
             if existing.problem == "fetch file does not match its record":
                 return Problem(

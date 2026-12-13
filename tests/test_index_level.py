@@ -157,7 +157,7 @@ class Levelling(unittest.TestCase):
         self.assertEqual(level.level_clauses(result), ("level: no generation recorded",))
         self.assertTrue(any(pattern.fullmatch(level.level_clauses(result)[0]) for pattern in level.level_clause_patterns()))
         self.assertEqual(level.level_audit(result), {})
-        self.assertEqual(level.next_lines(result), ())
+        self.assertEqual(level.next_commands(result), ())
 
     def test_live_whole_aliases_are_pointed_then_unchanged_on_a_second_run(self) -> None:
         row = generation("live")
@@ -408,7 +408,7 @@ class Levelling(unittest.TestCase):
         for secret in host.files.values():
             self.assertNotIn(secret.strip(), json.dumps(level.level_audit(result)))
 
-    def test_next_lines_deduplicate_builds_keep_order_and_use_both_command_forms(self) -> None:
+    def test_next_commands_keep_deduplicated_builds_before_promotions(self) -> None:
         live = generation("live")
         built = generation("built", label="corpus-2099-02-03")
         duplicate = generation("built", label=built.corpus_lockfile, space="fictitious-other-space")
@@ -418,15 +418,11 @@ class Levelling(unittest.TestCase):
         result = self.checked(host)
         self.assertEqual(result.next_builds, ((built.collection, built.corpus_lockfile), (live.collection, live.corpus_lockfile)))
         self.assertEqual(result.next_promotes, (live.gen_id,))
-        self.addCleanup(report.set_installed_form, False)
-        for installed in (False, True):
-            report.set_installed_form(installed)
-            prefix = "gideon" if installed else "sudo python3 -m gideon"
-            self.assertEqual(level.next_lines(result), (
-                f"{prefix} index build {built.collection} --lockfile {built.corpus_lockfile}",
-                f"{prefix} index build {live.collection} --lockfile {live.corpus_lockfile}",
-                f"{prefix} index promote {live.gen_id}",
-            ))
+        self.assertEqual(level.next_commands(result), (
+            f"index build {built.collection} --lockfile {built.corpus_lockfile}",
+            f"index build {live.collection} --lockfile {live.corpus_lockfile}",
+            f"index promote {live.gen_id}",
+        ))
 
     def test_patterns_reject_extra_clauses_invalid_counts_and_unknown_outcomes(self) -> None:
         outcome = self.checked(FakeHost([generation("built")])).outcomes[0]

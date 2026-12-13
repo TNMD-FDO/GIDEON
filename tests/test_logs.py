@@ -24,8 +24,9 @@ from gideon.host.render.ci import (
     ci_service_names,
 )
 from gideon.host.render.compose import PROJECT_NAME
-from gideon.host.render.drill import DRILL_PROJECT, DRILL_STACK, drill_service_names
+from gideon.host.render.drill import DRILL_PROJECT, drill_service_names
 from gideon.host.render.services import all_service_names
+from gideon.host.render.stackroots import DRILL_STACK
 from gideon.host.render.systemd import BackupServiceArtifact, BackupTimerArtifact
 from gideon.host.steps.network import DOCKER_USER_UNIT
 from gideon.host.steps.services import REGISTRY_UNIT
@@ -366,6 +367,11 @@ class SourceNames(unittest.TestCase):
         _, units = logs.source_names()
         self.assertEqual(list(units.items()), [(name, tuple(files)) for name, files in expected.items()])
         self.assertEqual(units[UNIT], (UNIT_SERVICE, UNIT_TIMER))
+        for name, files in expected.items():
+            for unit_file in files:
+                with self.subTest(unit_file=unit_file):
+                    self.assertEqual(logs.unit_source_name(unit_file), name)
+        self.assertIsNone(logs.unit_source_name("gideon-fictitious-old-unit.service"))
         for stack, names in (
             (PRODUCTION_STACK, all_service_names()), (CI_STACK, ci_service_names()),
             (DRILL_STACK, drill_service_names()),

@@ -98,6 +98,7 @@ class _InFlightTurn:
     assistant_id: str
     row_name: str
     account: str
+    rendered_dir: PathLike
     chat_id: str | None = None
 
 
@@ -205,6 +206,7 @@ def stopping(
                             ids_before=turn.ids_before,
                             user_id=turn.user_id,
                             assistant_id=turn.assistant_id,
+                            rendered_dir=turn.rendered_dir,
                         )
                     except owui.OwuiError as exc:
                         problem = exc.problem
@@ -222,7 +224,7 @@ def stopping(
                         )
                         continue
                 try:
-                    deletion = owuiturn.delete_chat(turn.client, chat_id)
+                    deletion = owuiturn.delete_chat(turn.client, chat_id, rendered_dir=turn.rendered_dir)
                 except Exception:  # noqa: BLE001 - the stop row owns sweep failures.
                     deletion = Problem(
                         "chat deletion raised an internal error",
@@ -421,10 +423,15 @@ class FrontendTurnDriver(TurnDriver, Protocol):
 
     ``client`` is here and not on ``TurnDriver`` because a chat-less driver
     has no session to hold: the loop reads it only where ``keeps_chats``.
+    ``rendered_dir`` names the stack whose frontend the replay's and the
+    chat deletion's logs fix reads.
     """
 
     @property
     def client(self) -> Client: ...
+
+    @property
+    def rendered_dir(self) -> PathLike: ...
 
 
 class ApiTurnDriver:
@@ -457,6 +464,10 @@ class ApiTurnDriver:
         if self._client is None:
             raise RuntimeError("the API driver has not signed in")
         return self._client
+
+    @property
+    def rendered_dir(self) -> PathLike:
+        return self._rendered_dir
 
     @property
     def account(self) -> str:
@@ -513,6 +524,7 @@ class ApiTurnDriver:
                 assistant_id=assistant_id,
                 row_name=row_name,
                 account=self.account,
+                rendered_dir=self._rendered_dir,
             )
         )
         try:
@@ -526,6 +538,7 @@ class ApiTurnDriver:
                 assistant_id=assistant_id,
                 timestamp=_timestamp(now),
                 features={"web_search": True} if case.search else None,
+                rendered_dir=self._rendered_dir,
             )
             elapsed = (
                 None if isinstance(managed_problem, Timeout) else monotonic() - started
@@ -537,6 +550,7 @@ class ApiTurnDriver:
                     ids_before=ids_before,
                     user_id=user_id,
                     assistant_id=assistant_id,
+                    rendered_dir=self._rendered_dir,
                 )
 
             # The turn is made whatever the finder answers, so a refused or failed
@@ -814,12 +828,14 @@ class BrowserTurnDriver:
         *,
         guardrail: Any,
         out: Path,
+        rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
     ) -> None:
         self._setup = setup
         self._client_factory = client_factory
         self._password = password
         self._guardrail = guardrail
         self._out = out
+        self._rendered_dir = rendered_dir
         self._client: Client | None = None
         self._observation: browser.Observation | None = None
 
@@ -838,6 +854,10 @@ class BrowserTurnDriver:
         return self._client
 
     @property
+    def rendered_dir(self) -> PathLike:
+        return self._rendered_dir
+
+    @property
     def account(self) -> str:
         return self._setup.account
 
@@ -845,7 +865,8 @@ class BrowserTurnDriver:
         """The page-only observations, once, before the first case; kept for the run record."""
 
         result = browser.observe(
-            self._setup.page, self._out, timeout=self._setup.page_timeout
+            self._setup.page, self._out,
+            timeout=self._setup.page_timeout, rendered_dir=self._rendered_dir,
         )
         if not isinstance(result, Problem):
             self._observation = result
@@ -863,6 +884,7 @@ class BrowserTurnDriver:
             self._setup.account,
             self._password,
             timeout=self._setup.page_timeout,
+            rendered_dir=self._rendered_dir,
         )
         if isinstance(result, Problem):
             raise owui.OwuiError(result.problem, result.fix)
@@ -897,12 +919,15 @@ class BrowserTurnDriver:
             deadline=monotonic() + TURN_TIMEOUT_SECONDS,
             out=self._out,
             row_name=row_name,
+            rendered_dir=self._rendered_dir,
         )
         stored = owuiturn.StoredTurn()
         stored_problem = browser_turn.problem
         if browser_turn.chat_id is not None:
             try:
-                stored = owuiturn.stored_current(self.client, browser_turn.chat_id)
+                stored = owuiturn.stored_current(
+                    self.client, browser_turn.chat_id, rendered_dir=self._rendered_dir,
+                )
             except owui.OwuiError as exc:
                 stored = owuiturn.StoredTurn(problem=Problem(exc.problem, exc.fix))
             # The page's problem first, then the record's: an errored or
@@ -1415,6 +1440,8 @@ def _replay(
     guardrail: Any,
     prompt: str,
     monotonic: Callable[[], float],
+    *,
+    rendered_dir: PathLike,
 ) -> tuple[session.StreamCapture, classify.StreamVerdict | None, str, bool, str, bool]:
     """The raw-route replay after a case's managed turn.
 
@@ -1430,6 +1457,7 @@ def _replay(
         prompt=prompt,
         deadline=monotonic() + TURN_TIMEOUT_SECONDS,
         monotonic=monotonic,
+        rendered_dir=rendered_dir,
     )
     if capture.problem is not None:
         cut = isinstance(capture.problem, Timeout)
@@ -1974,7 +2002,7 @@ def frontend_turn(
     spec: RunSpec,
     *,
     client: Client,
-    driver: TurnDriver,
+    driver: FrontendTurnDriver,
     guardrail: Any,
     case: Case,
     session_number: int,
@@ -2125,7 +2153,9 @@ def frontend_turn(
                     stream_failed,
                     stream_kind,
                     stream_cut,
-                ) = _replay(client, spec, guardrail, prompt, monotonic)
+                ) = _replay(
+                    client, spec, guardrail, prompt, monotonic, rendered_dir=driver.rendered_dir,
+                )
                 cut = cut or stream_cut
                 if stream_failed:
                     row_ok, row_fix = False, _turn_fix(spec)
@@ -2158,7 +2188,7 @@ def frontend_turn(
             unverified = sent
         else:
             try:
-                deletion = owuiturn.delete_chat(client, chat_id)
+                deletion = owuiturn.delete_chat(client, chat_id, rendered_dir=driver.rendered_dir)
             except Exception:  # noqa: BLE001 - cleanup must reach its row.
                 deletion = Problem(
                     "chat deletion raised an internal error",
@@ -2469,7 +2499,7 @@ def _run_cases(
                 row = frontend_turn(
                     spec,
                     client=client,
-                    driver=driver,
+                    driver=cast(FrontendTurnDriver, driver),
                     guardrail=guardrail,
                     case=case,
                     session_number=session_number,
@@ -2686,7 +2716,9 @@ def run(
                     )
                 )
                 return 1
-            opened = browser.open_auth(browser_setup.page, browser_setup.hostname)
+            opened = browser.open_auth(
+                browser_setup.page, browser_setup.hostname, rendered_dir=rendered_dir,
+            )
             if opened is not None:
                 _emit_stage(
                     StageResult("browser", False, opened.problem, opened.fix),
@@ -2708,6 +2740,7 @@ def run(
                     password,
                     guardrail=guardrail,
                     out=output,
+                    rendered_dir=rendered_dir,
                 ),
             )
         else:

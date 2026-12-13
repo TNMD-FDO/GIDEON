@@ -273,12 +273,12 @@ A repeat install still fetches any missing pinned files and verifies every file.
 
 If interrupted during a build, the job continues in the worker and the same command rejoins it. If interrupted during treatment, the next run replaces the generation's states whole. If interrupted after the installed transaction or during cleanup, the repeat run skips the worker stages and finishes removing the directory.
 
-After `retain`, a generation standing built gets `Next: run gideon index promote <gen_id> to serve it.` A live generation gets no Next line. The install does not call promote.
+After `retain`, when any generation stands built, the install prints that a built generation serves nothing until it is promoted, then `Next: gideon index promote <gen_id>` for each built generation in the rows' order. A live generation gets no Next line. The install does not call promote.
 
 The install's refusals and their fixes:
 
 - **Another corpus command is running**: wait for it to finish, then run the command again.
-- **A build service is absent, stopped, or unhealthy**: read the service logs the refusal names, restore the service with `gideon apply`, then run `gideon corpus install <label>` again.
+- **A build service is absent, stopped, or unhealthy**: Run `gideon logs <service>` with the name in the refusal. Restore the service with `gideon apply`, then run `gideon corpus install <label>` again.
 - **The site or model lock is invalid, the profile unknown, or its embed pin or space missing**: restore the matching release files and correct the site's profile as the refusal directs, then run `gideon corpus install <label>` again.
 - **The label is on another line**: install the newest committed label on the selected profile's line, as the refusal names, or select a profile on the label's line with `hardware_profile` in `/etc/gideon/site.yaml`. An explicit `index build --lockfile <label>` has the same refusal.
 - **The lockfile's pipeline is not registered in this release**: make a new cut on the profile's line, then install that label.
@@ -293,9 +293,9 @@ The install's refusals and their fixes:
 - **The worker cannot write the work directory**: run `gideon host provision`, then `gideon apply`, then re-run `gideon corpus install <label>`.
 - **The lockfile pins no `citation-map` file**: the label was cut before the map was pinned. Run `gideon corpus cut` to pin it, then run `gideon corpus install <new label>`.
 - **The agreement's `citation-map` input is missing or off the pin**: remove the named snapshot file and its `.fetch.json` record, then run the command again, which fetches and verifies it.
-- **An agreement job fails as `invalid` or `malformed`**: the staged map directory disagrees with the stage, or a staged file or the map's record is damaged. Read the worker's logs the refusal names; removing `/data/work/<label>/caselaw/citation-map/` lets the next run stage the map again.
+- **An agreement job fails as `invalid` or `malformed`**: the staged map directory disagrees with the stage, or a staged file or the map's record is damaged. Run `gideon logs gideon-worker` to inspect the failure. Removing `/data/work/<label>/caselaw/citation-map/` lets the next run stage the map again.
 - **The matching generation is retired**: make a new lockfile with `gideon corpus cut` and install it. It is never rebuilt in place. To retire an unwanted building, built, or failed generation, run `gideon index retire <generation>`. The next `gideon index gc` drops a never-promoted generation's stores immediately; a previously promoted one keeps its retirement hold. The record stays retired.
-- **A lexical or dense build fails**: follow its reason's fix and the named worker or store logs, then run `gideon corpus install <label>` again to resume. The label remains installing.
+- **A lexical or dense build fails**: Follow the refusal's fix and use `gideon logs <name>` with the worker or store it names. Then run `gideon corpus install <label>` again to resume. The label remains installing.
 - **A generation is missing or not built or live at the installed move**: run `gideon corpus install <label>` again; the label stays installing until all its generations finish.
 - **The installed move finds the label missing or still cut**: run `gideon corpus install <label>` again to record it before the move. A superseded label requires the newest committed label of the profile's line instead.
 - **The work root cannot be listed or the label's directory removed**: restore access to the path the refusal names, then run `gideon corpus install <label>` again. The installed move is kept and cleanup runs again.

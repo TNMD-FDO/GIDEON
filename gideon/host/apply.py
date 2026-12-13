@@ -4,10 +4,11 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +23,7 @@ from gideon.host import (
     egress,
     grafana,
     imagestore,
+    logs,
     models,
     owui,
     pgbackrest,
@@ -744,6 +746,20 @@ def _service_state(
     return True, "", expected[0]
 
 
+def service_fix(rendered_dir: PathLike, service: str, expected: Collection[str]) -> str:
+    """The next step for the service a wait names.
+
+    A declared service's logs are read by its name. A service the render does
+    not declare has no log source of that name, so the fix lists the project's
+    containers, the same listing the wait read.
+    """
+
+    if service in expected:
+        return stack.logs_fix(rendered_dir, service)
+    listing = shlex.join(stack.compose_argv(rendered_dir, "ps", "--all"))
+    return f"Run sudo {listing} to find the {service} container this render does not declare."
+
+
 def wait_for_services(
     io: Host,
     rendered_dir: PathLike,
@@ -1091,7 +1107,7 @@ def _verify_stage(
         )
         if not ready:
             return StageResult(
-                "verify", False, detail, _logs_fix(rendered_dir, service)
+                "verify", False, detail, service_fix(rendered_dir, service, expected)
             )
     else:
         ready, detail, service = wait_for_services(
@@ -1099,7 +1115,7 @@ def _verify_stage(
         )
         if not ready:
             return StageResult(
-                "verify", False, detail, _logs_fix(rendered_dir, service)
+                "verify", False, detail, service_fix(rendered_dir, service, expected)
             )
 
     reader = derivedstores.verify_opensearch_turn_reader(io, rendered_dir)
@@ -1291,15 +1307,17 @@ def _timers_stage(
     if not (service_paths or timer_paths or stale_timers or stale_services):
         return StageResult("timers", True, "timers are current", "")
 
-    def run_systemctl(argv: list[str], unit: str, action: str, fix: str) -> StageResult | None:
+    def run_systemctl(argv: list[str], unit: str, action: str) -> StageResult | None:
         problem = _systemctl_problem(io, argv, unit, action)
-        if problem is not None:
-            return StageResult("timers", False, problem, fix)
-        return None
+        if problem is None:
+            return None
+        source = logs.unit_source_name(unit)
+        assert source is not None, f"Rendered unit {unit} has no log source."
+        return StageResult("timers", False, problem, stack.logs_fix(rendered_dir, source))
 
-    failure = run_systemctl(["systemctl", "daemon-reload"], "systemd", "daemon-reload", "journalctl -xe")
-    if failure is not None:
-        return failure
+    problem = _systemctl_problem(io, ["systemctl", "daemon-reload"], "systemd", "daemon-reload")
+    if problem is not None:
+        return StageResult("timers", False, problem, "journalctl -xe")
     for unit in stale_timers + stale_services:
         problem = disable_unit(io, unit)
         if problem is not None:
@@ -1308,7 +1326,7 @@ def _timers_stage(
     for relative_path in service_paths:
         unit = Path(relative_path).name
         failure = run_systemctl(
-            ["systemctl", "link", os.fspath(rendered_root / relative_path)], unit, "link", f"journalctl -u {unit}"
+            ["systemctl", "link", os.fspath(rendered_root / relative_path)], unit, "link"
         )
         if failure is not None:
             return failure
@@ -1322,7 +1340,6 @@ def _timers_stage(
                 ["systemctl", "enable", os.fspath(rendered_root / relative_path)],
                 unit,
                 "enable",
-                f"journalctl -u {unit}",
             )
             if failure is not None:
                 return failure
@@ -1334,11 +1351,10 @@ def _timers_stage(
             ["systemctl", "enable", "--now", os.fspath(rendered_root / relative_path)],
             unit,
             "enable",
-            f"journalctl -u {unit}",
         )
         if failure is not None:
             return failure
-        failure = run_systemctl(["systemctl", "is-active", unit], unit, "is-active", f"journalctl -u {unit}")
+        failure = run_systemctl(["systemctl", "is-active", unit], unit, "is-active")
         if failure is not None:
             return failure
         enabled.append(unit)

@@ -41,8 +41,10 @@ VERIFY_ALL_CALENDAR: Final = "Sat *-01,04,07,10-8..14 04:00:00"
 # general-smoke 9 minutes, guardrails 5 h 40 min, three Research suites 46, 47,
 # and 43 minutes, the fourth stopped at 06:00 after 59, research-qa-existence
 # and judgments not reached, the support check's judge calls the night's
-# overrun. The 01:00 backup shares the disk and not the engine;
-# no hours are left before 06:00 for a hand run.
+# overrun. The Legal door's three guardrail families, 2026-12-12 at width 4
+# with Legal thinking off: 276 turns in 19 minutes against the 84 the width-4
+# projection estimated, moving its 01:55 end to about 00:50. The 01:00 backup shares the disk
+# and not the engine; no hours are left before 06:00 for a hand run.
 NIGHTLY_CALENDAR: Final = "*-*-* 21:00:00"
 # E65's starting value. Leave room after the first-Saturday restore drill's
 # 04:00 start and its two-hour wait for the engine.
@@ -76,10 +78,13 @@ NIGHTLY_SET_SLICES: Final = Path("eval/sets/eval-v1/slices")
 # challenger line still runs; the nightly rules, which read rows, page the gate.
 # pipe-last-mile follows the other two frontend suites and precedes the Research
 # slices, so a night that overruns still reads the Legal chat's stored answers.
+# guardrails-legal follows it and precedes the Research slices, so an overrun
+# cuts a Research suite before the guardrail families at the Legal door.
 NIGHTLY_SUITES: Final = (
     "general-smoke",
     "guardrails",
     "pipe-last-mile",
+    "guardrails-legal",
     "research-qa-lookup",
     "research-qa-unanswerable",
     "research-qa-section-attribution",
@@ -92,6 +97,7 @@ NIGHTLY_SUITES: Final = (
 # held equal by test. On a box with no live generation each skips and pages none.
 NIGHTLY_GENERATION_SUITES: Final = frozenset({
     "pipe-last-mile",
+    "guardrails-legal",
     "research-qa-lookup",
     "research-qa-unanswerable",
     "research-qa-section-attribution",

@@ -2,6 +2,7 @@
 
 import ast
 import hashlib
+import json
 import math
 import sys
 import unittest
@@ -144,3 +145,32 @@ class Arguments(unittest.TestCase):
             for target in targets:
                 with self.subTest(module=target):
                     self.assertIn(target.partition(".")[0], sys.stdlib_module_names)
+
+    def test_cited_ids_join_the_queue_list_in_source_order_and_keep_gold_hashes(self) -> None:
+        earlier, later = "fictitious:opinion:0", "fictitious:opinion:9"
+        first, second = self.inputs.gold
+        inputs = replace(
+            self.inputs, gold=(second, first), cited_clusters=(91, 92),
+            cited_source_ids=(later, first.source_id, earlier, later),
+        )
+
+        value = sample.arguments(inputs)
+
+        self.assertEqual(value, {
+            "gold": [
+                {"source_id": earlier, "sha256": None},
+                {"source_id": first.source_id, "sha256": first.sha256},
+                {"source_id": second.source_id, "sha256": second.sha256},
+                {"source_id": later, "sha256": None},
+            ],
+            "fill_per_million": inputs.fill_per_million,
+        })
+        self.assertEqual(sample.validate(value), ())
+
+    def test_unresolved_clusters_preserve_the_existing_queue_bytes(self) -> None:
+        inputs = replace(self.inputs, gold=self.inputs.gold[::-1], cited_clusters=(91,))
+        existing = {
+            "gold": [{"source_id": document.source_id, "sha256": document.sha256} for document in inputs.gold],
+            "fill_per_million": inputs.fill_per_million,
+        }
+        self.assertEqual(json.dumps(sample.arguments(inputs)), json.dumps(existing))

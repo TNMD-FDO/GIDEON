@@ -341,7 +341,7 @@ def _run_install_stages(
     if row is None:
         return _refuse(
             "record", f"lockfile {lockfile.label} was not found after writing",
-            _retry_fix(f"Run {stack.logs_fix(rendered_dir, 'postgres')} to inspect the record."),
+            _retry_fix(f"Inspect the record with {stack.logs_fix(rendered_dir, 'postgres')}."),
         )
     report.print_stage(StageResult("record", True, f"{row.label}: {row.state}", ""))
     installed = row.state == "installed"
@@ -387,9 +387,11 @@ def _run_install_stages(
             "coverage", False, f"interrupted; {lockfile.label} is installed", _coverage_fix(lockfile.label),
         )
     report.print_stage(coverage_row)
-    for generation in rows:
-        if generation.state == "built":
-            print(f"Next: run {report.command(f'index promote {generation.gen_id}')} to serve it.")
+    built = [generation for generation in rows if generation.state == "built"]
+    if built:
+        print("A built generation serves nothing until it is promoted.")
+        for generation in built:
+            print(report.next_step(f"index promote {generation.gen_id}"))
     return int(not coverage_row.ok)
 
 
@@ -577,6 +579,7 @@ def _stage(
         courts = list(pin.courts)
         existing = staging.read_record(
             host, lockfile.label, name, work_root=work_root, command_path=COMMAND_PATH,
+            rendered_dir=rendered_dir,
         )
         if isinstance(existing, Problem):
             return _refuse("stage", f"{name}: {existing.problem}", existing.fix)
@@ -691,6 +694,7 @@ def _ingest(
             continue
         stage_record = staging.read_record(
             host, lockfile.label, name, work_root=work_root, command_path=COMMAND_PATH,
+            rendered_dir=rendered_dir,
         )
         if isinstance(stage_record, Problem):
             return _refuse("ingest", f"{name}: {stage_record.problem}", stage_record.fix)
@@ -956,6 +960,7 @@ def _overruled(
     caselaw_snapshot = f"{name}-{case_pin.snapshot_date}"
     stage_record = staging.read_record(
         host, lockfile.label, name, work_root=work_root, command_path=COMMAND_PATH,
+        rendered_dir=rendered_dir,
     )
     if isinstance(stage_record, Problem):
         return _refuse("overruled", f"{name}: {stage_record.problem}", stage_record.fix)
@@ -1046,6 +1051,7 @@ def _agreement(
             continue
         stage_record = staging.read_record(
             host, lockfile.label, name, work_root=work_root, command_path=COMMAND_PATH,
+            rendered_dir=rendered_dir,
         )
         if isinstance(stage_record, Problem):
             return _refuse("agreement", f"{name}: {stage_record.problem}", stage_record.fix)

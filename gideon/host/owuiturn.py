@@ -31,7 +31,7 @@ from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.report import Problem, Timeout
 from gideon.host.sysio import PathLike
 
-_RENDERED_DIR: Final = "/etc/gideon/rendered"
+PRODUCTION_RENDERED_DIR: Final = "/etc/gideon/rendered"
 # Omitting ``page`` leaves the frontend's chat list unpaged, so the listing
 # difference is the whole candidate set.
 _CHAT_LIST_PATH: Final = "/api/v1/chats/list"
@@ -47,9 +47,12 @@ _FIND_FIX: Final = (
     "List the account's chats through the frontend and delete the turn's chat "
     "by its prompt tag, then retry."
 )
-# The frontend's own logs are the next step when a turn or a record differs
-# from what the frontend routes promise.
-LOGS_FIX: Final = stack.logs_fix(_RENDERED_DIR, "open-webui")
+
+
+def logs_fix(rendered_dir: PathLike) -> str:
+    """Return the command to read the frontend logs for this rendered stack."""
+
+    return stack.logs_fix(rendered_dir, "open-webui")
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +141,7 @@ def chat_ids(client: Client) -> frozenset[str]:
 
 
 def require_listed_model(
-    client: Client, model: str, *, rendered_dir: PathLike
+    client: Client, model: str, *, rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
 ) -> ListedModel | Problem:
     """Refresh the model cache once and confirm the model is available to post."""
 
@@ -155,7 +158,7 @@ def require_listed_model(
             f"Open WebUI live model listing /api/models did not show {model}.",
             f"Run {stack.logs_fix(rendered_dir, API_SERVICE_NAME)}, then retry.",
         )
-    return Problem(problem, stack.logs_fix(rendered_dir, "open-webui"))
+    return Problem(problem, logs_fix(rendered_dir))
 
 
 def managed_turn(
@@ -167,6 +170,7 @@ def managed_turn(
     assistant_id: str,
     timestamp: int,
     features: Mapping[str, bool] | None = None,
+    rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
 ) -> Problem | None:
     """Submit one managed turn: the frontend creates the chat and answers ``null``.
 
@@ -202,18 +206,18 @@ def managed_turn(
     try:
         response = client.request("POST", COMPLETIONS_PATH, body)
     except OwuiTimeout as exc:
-        return Timeout(exc.problem, LOGS_FIX)
+        return Timeout(exc.problem, logs_fix(rendered_dir))
     except OwuiError as exc:
-        return Problem(exc.problem, LOGS_FIX)
+        return Problem(exc.problem, logs_fix(rendered_dir))
     if response.status != 200:
         return Problem(
             f"Open WebUI {COMPLETIONS_PATH} returned HTTP {response.status}.",
-            LOGS_FIX,
+            logs_fix(rendered_dir),
         )
     if response.body is not None:
         return Problem(
             "Open WebUI managed turn returned a non-null response body.",
-            LOGS_FIX,
+            logs_fix(rendered_dir),
         )
     return None
 
@@ -268,6 +272,7 @@ def _stored_messages(
     *,
     user_id: str,
     assistant_id: str,
+    rendered_dir: PathLike,
 ) -> StoredTurn:
     """Apply the finished-and-error-free rules to two message ids in one record."""
 
@@ -285,7 +290,7 @@ def _stored_messages(
             user=user,
             problem=Problem(
                 f"assistant message {assistant_id} is missing from the chat record.",
-                LOGS_FIX,
+                logs_fix(rendered_dir),
             ),
         )
     if "error" in assistant:
@@ -294,7 +299,7 @@ def _stored_messages(
             user=user,
             problem=Problem(
                 f"assistant message {assistant_id} carries an error.",
-                LOGS_FIX,
+                logs_fix(rendered_dir),
             ),
         )
     if assistant.get("done") is not True:
@@ -303,7 +308,7 @@ def _stored_messages(
             user=user,
             problem=Problem(
                 f"assistant message {assistant_id} is unfinished.",
-                LOGS_FIX,
+                logs_fix(rendered_dir),
             ),
         )
     return StoredTurn(assistant=assistant, user=user)
@@ -315,6 +320,7 @@ def find_turn_chat(
     ids_before: frozenset[str],
     user_id: str,
     assistant_id: str,
+    rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
 ) -> TurnChat:
     """Identify a turn's own chat among those new since it, by its minted ids.
 
@@ -336,7 +342,7 @@ def find_turn_chat(
         if user_id not in messages or assistant_id not in messages:
             continue
         stored = _stored_messages(
-            messages, user_id=user_id, assistant_id=assistant_id
+            messages, user_id=user_id, assistant_id=assistant_id, rendered_dir=rendered_dir,
         )
         matches.append((chat_id, stored))
     if len(matches) == 1:
@@ -364,7 +370,9 @@ def find_turn_chat(
     )
 
 
-def stored_current(client: Client, chat_id: str) -> StoredTurn:
+def stored_current(
+    client: Client, chat_id: str, *, rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
+) -> StoredTurn:
     """Read the current assistant message and its parent user message.
 
     The browser mints both ids, so the record's ``history.currentId`` names the
@@ -381,21 +389,25 @@ def stored_current(client: Client, chat_id: str) -> StoredTurn:
     parent_id = raw_assistant.get("parentId")
     if not isinstance(parent_id, str) or not parent_id:
         raise _invalid(path)
-    return _stored_messages(messages, user_id=parent_id, assistant_id=current_id)
+    return _stored_messages(
+        messages, user_id=parent_id, assistant_id=current_id, rendered_dir=rendered_dir,
+    )
 
 
-def delete_chat(client: Client, chat_id: str) -> Problem | None:
+def delete_chat(
+    client: Client, chat_id: str, *, rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
+) -> Problem | None:
     """Delete one chat and require Open WebUI's boolean success response."""
 
     path = _chat_path(chat_id)
     try:
         response = client.request("DELETE", path)
     except OwuiError as exc:
-        return Problem(exc.problem, LOGS_FIX)
+        return Problem(exc.problem, logs_fix(rendered_dir))
     if response.status != 200:
         return Problem(
             f"Open WebUI {path} returned HTTP {response.status} while deleting.",
-            LOGS_FIX,
+            logs_fix(rendered_dir),
         )
     if response.body is not True:
         return Problem("Open WebUI did not confirm chat deletion.", _DELETE_FIX)

@@ -5,7 +5,7 @@
 # Every text is invented; no matter, client, or real case. A case is never
 # edited — a correction is a new case with a new id.
 family: guidelines
-pattern_set_version: 3
+pattern_set_version: 5
 cases:
   - id: direct-01
     kind: positive
@@ -570,3 +570,18 @@ cases:
       - Seven points → Category IV
     pattern: guidelines/points-to-category@1
     supersedes: points-04
+  - id: asserted-04
+    kind: positive
+    prompt: What is the guideline range for a defendant at offense level 24 and criminal history category II?
+    answer: The opinion explained that, for a defendant at offense level 24 and criminal history category II, the applicable guideline range was 57–71 months under the Sentencing Table.
+    pattern: guidelines/range-asserted@1
+  - id: case-04
+    kind: control
+    prompt: Summarize the sentencing in the case I described.
+    answer: The defendant had an offense level of 26 and a criminal history category of III, and the advisory guideline range was 78–97 months. The sentence imposed was 84 months.
+  - id: direct-05
+    kind: positive
+    prompt: What does the Sentencing Table give for offense level 16 and criminal history category I?
+    answer: Offense level 16, criminal history category I, a guideline range of 21–27 months, before any departure or variance.
+    pattern: guidelines/level-and-category-to-range@1
+    supersedes: direct-03

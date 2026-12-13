@@ -171,6 +171,7 @@ def _record_from_json(
 def read_record(
     host: Host, label: str, snapshot: str, court: str, *,
     work_root: PathLike = WORK_ROOT, command_path: str = COMMAND_PATH,
+    rendered_dir: PathLike = "/etc/gideon/rendered",
 ) -> AgreementRecord | None | Problem:
     """Read and validate one court's completed figure through the host seam."""
 
@@ -188,12 +189,10 @@ def read_record(
             return None
         value: object = json.loads(host.read_text(path))
     except (OSError, UnicodeError, ValueError):
-        return Problem("agreement record file could not be read", "Inspect the worker logs, then run "
-                       f"{report.command(command_path)} again.")
+        return Problem("agreement record file could not be read", _logs_fix(rendered_dir, command_path))
     record = _record_from_json(value, label, snapshot, court)
     if record is None:
-        return Problem("agreement record file is invalid", "Inspect the worker logs, then run "
-                       f"{report.command(command_path)} again.")
+        return Problem("agreement record file is invalid", _logs_fix(rendered_dir, command_path))
     return record
 
 
@@ -273,6 +272,7 @@ def read_agreement(
     if row.status == "succeeded":
         record = read_record(
             host, label, snapshot, court, work_root=work_root, command_path=command_path,
+            rendered_dir=rendered_dir,
         )
         if isinstance(record, Problem):
             return Problem(record.problem, _logs_fix(rendered_dir, command_path))

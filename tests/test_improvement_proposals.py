@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import NoReturn, cast, get_args
 from unittest.mock import Mock, patch
 
+from forms_harness import assert_logs_fix, command_form
 from test_improvement_feedback import (
     SITE_PATH,
     SITE_TEXT,
@@ -33,6 +34,7 @@ from gideon.host import owui, report, secrets, site, stack
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
 from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE, page_path
 from gideon.host.render.owui import GENERAL_MODEL_ID, LEGAL_PIPE_ID
+from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import (
@@ -1139,20 +1141,23 @@ class RecordCase(unittest.TestCase):
                 })
 
     def test_unfired_section_succeeds_and_failed_write_refuses(self) -> None:
-        for write_code, expected_code in ((0, 0), (9, 1)):
-            with self.subTest(write_code=write_code):
-                host = RecordingHost(returncodes=(0, write_code))
-                code, stdout, stderr = self._cli(host, (self._section(),))
-                self.assertEqual(code, expected_code)
-                self.assertEqual(self._detail(self._write_input(host))["fired"], 0)
-                self.assertIn("proposals: 0 fired, 1 sections, 0 skipped", stdout)
-                if write_code == 0:
-                    self.assertEqual(stderr, "")
-                    self.assertEqual(stdout.splitlines()[-1], proposals.RECORDED_LINE.format(fired=0))
-                else:
-                    self.assertNotIn("recorded", stdout)
-                    self.assertIn("the tally row was not written: audit writer failed: exit 9", stderr)
-                    self.assertIn("Fix:", stderr)
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                for write_code, expected_code in ((0, 0), (9, 1)):
+                    with self.subTest(write_code=write_code):
+                        host = RecordingHost(returncodes=(0, write_code))
+                        code, stdout, stderr = self._cli(host, (self._section(),))
+                        self.assertEqual(code, expected_code)
+                        self.assertEqual(self._detail(self._write_input(host))["fired"], 0)
+                        self.assertIn("proposals: 0 fired, 1 sections, 0 skipped", stdout)
+                        if write_code == 0:
+                            self.assertEqual(stderr, "")
+                            self.assertEqual(stdout.splitlines()[-1], proposals.RECORDED_LINE.format(fired=0))
+                        else:
+                            self.assertNotIn("recorded", stdout)
+                            self.assertIn("the tally row was not written: audit writer failed: exit 9", stderr)
+                            row, = stderr.splitlines()
+                            assert_logs_fix(self, row.partition(" Fix: ")[2], ("postgres",), PRODUCTION_STACK)
 
 
 class FakeSection:

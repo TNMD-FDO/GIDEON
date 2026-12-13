@@ -2,7 +2,6 @@
 
 import argparse
 import os
-import re
 import shlex
 import sys
 from collections.abc import Sequence
@@ -15,7 +14,6 @@ from typing import Protocol, TextIO
 from gideon.host import agentsession, logs, report, startscreen, tree
 from gideon.host.sysio import MergedStreamingHost, RealHost, TerminalHost
 
-_STEP_MARKER = re.compile(r"Fix:|Next:")
 type _Command = tuple[list[str], argparse.Namespace]
 
 
@@ -27,6 +25,12 @@ class MenuHost(MergedStreamingHost, TerminalHost, Protocol):
 class _Step:
     argv: tuple[str, ...]
     entry: startscreen.Entry | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _StepText:
+    text: str
+    is_next_step: bool
 
 
 class _EndSession(Exception):
@@ -120,7 +124,7 @@ def _with_options(
 def _run_child(
     argv: Sequence[str], parsed: argparse.Namespace, *,
     host: MenuHost, root: Path, stdout: TextIO, sudo: bool,
-) -> list[str]:
+) -> list[_StepText]:
     child = [sys.executable, "-u"]
     if sys.flags.dont_write_bytecode:
         child.append("-B")
@@ -128,12 +132,13 @@ def _run_child(
     if sudo:
         child.insert(0, "sudo")
 
-    sentences: list[str] = []
+    fixes: list[_StepText] = []
+    next_steps: list[_StepText] = []
     path = parsed.command_path
     attached = path in startscreen.TERMINAL_COMMANDS
     if attached and agentsession.in_agent_session(host):
         print("This command runs at a terminal outside any agent session.", file=stdout)
-        return sentences
+        return []
 
     code = 126
     stream = None
@@ -157,12 +162,16 @@ def _run_child(
                     print(line, end="" if line.endswith("\n") else "\n", file=stdout, flush=True)
                     if refusal_prefix is not None and not line.startswith(refusal_prefix):
                         continue
-                    if status:
-                        _, marker, sentence = line.partition("Fix:")
-                        if marker:
-                            sentences.append(sentence.strip())
-                    elif match := _STEP_MARKER.search(line):
-                        sentences[:] = [line[match.end():].strip()]
+                    if not status and (command := report.next_step_command(line)) is not None:
+                        next_steps.append(_StepText(command, is_next_step=True))
+                        continue
+                    _, marker, sentence = line.partition("Fix:")
+                    if marker:
+                        fix = _StepText(sentence.strip(), is_next_step=False)
+                        if status:
+                            fixes.append(fix)
+                        else:
+                            fixes[:] = [fix]
                 except StopIteration:
                     assert stream.returncode is not None
                     code = stream.returncode
@@ -174,7 +183,9 @@ def _run_child(
                     continue
 
     print(f"\nexit code {code}", file=stdout)
-    return sentences
+    if code == 0 and next_steps:
+        return next_steps
+    return fixes
 
 
 def _entry_command(
@@ -266,6 +277,21 @@ def _sentence_steps(
     return steps
 
 
+def _next_step(text: str, parser: argparse.ArgumentParser) -> list[_Step]:
+    # A next step's line is one whole command: the parser takes every word, and the line is
+    # exactly the command shown, so no trailing prose or menu entry stands in for a missing word.
+    runs = report.command_runs(text)
+    if len(runs) != 1:
+        return []
+    parsed = _parse(parser, runs[0])
+    if parsed is None or not parsed.command_path:
+        return []
+    if parsed.command_path == "logs" and not _logs_names_known(parsed):
+        return []
+    step = _Step(runs[0])
+    return [step] if _step_display(step) == text else []
+
+
 def _step_display(step: _Step) -> str:
     words = [word if _is_open_value(word) else shlex.quote(word) for word in step.argv]
     if step.entry is not None:
@@ -292,19 +318,25 @@ def _step_command(step: _Step, parser: argparse.ArgumentParser, stdin: TextIO, s
 
 
 def _choose_step(
-    sentences: Sequence[str], parser: argparse.ArgumentParser, entries: Sequence[startscreen.Entry],
+    suggestions: Sequence[_StepText], parser: argparse.ArgumentParser, entries: Sequence[startscreen.Entry],
     stdin: TextIO, stdout: TextIO,
 ) -> _Command | None:
-    if not sentences:
+    if not suggestions:
         return None
     steps: list[_Step] = []
-    for sentence in sentences:
-        named = _sentence_steps(sentence, parser, entries)
+    for suggestion in suggestions:
+        if suggestion.is_next_step:
+            named = _next_step(suggestion.text, parser)
+        else:
+            named = _sentence_steps(suggestion.text, parser, entries)
         if not named:
-            print(sentence, file=stdout)
+            print(suggestion.text, file=stdout)
         for step in named:
             steps.append(step)
-            print(f"  {len(steps)}. {_step_display(step)} — {sentence}", file=stdout)
+            display = _step_display(step)
+            if not suggestion.is_next_step:
+                display += f" — {suggestion.text}"
+            print(f"  {len(steps)}. {display}", file=stdout)
 
     if steps:
         prompt = "Choose a next step by number (Enter for the menu, q to quit): "
@@ -332,13 +364,13 @@ def _open_entry(
         if confirmed is None:
             return
         argv, parsed = confirmed
-        sentences = _run_child(argv, parsed, host=host, root=root, stdout=stdout, sudo=sudo)
+        suggestions = _run_child(argv, parsed, host=host, root=root, stdout=stdout, sudo=sudo)
         if parsed.command_path == "upgrade":
-            for sentence in sentences:
-                print(sentence, file=stdout)
+            for suggestion in suggestions:
+                print(suggestion.text, file=stdout)
             print(f"Run {report.command()} to start the menu again.", file=stdout)
             raise _EndSession
-        command = _choose_step(sentences, parser, entries, stdin, stdout)
+        command = _choose_step(suggestions, parser, entries, stdin, stdout)
 
 
 def run_menu(

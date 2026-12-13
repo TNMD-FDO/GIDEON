@@ -74,6 +74,7 @@ from gideon.evaluation.slices import (
     CallSurface,
     SliceSpec,
     is_plain_run,
+    render_gate_fix,
 )
 from gideon.evaluation.turns import access, door, run
 from gideon.host import (
@@ -543,7 +544,10 @@ def _run_repeats(
     return _RunRepeats(SliceResult(False, "", ()), requested, 0, overrun)
 
 
-def _gate(slice_result: SliceResult, slice_spec: SliceSpec, *, partial: bool) -> bool:
+def _gate(
+    slice_result: SliceResult, slice_spec: SliceSpec, *,
+    partial: bool, turns_dir: PathLike,
+) -> bool:
     """Print the gate from the slice verdict, counted cases, and gate texts.
 
     The gate of a slice that keeps no reference; ``_reference_gate`` is the
@@ -560,7 +564,8 @@ def _gate(slice_result: SliceResult, slice_spec: SliceSpec, *, partial: bool) ->
     detail = slice_spec.gate_pass if bounds_ok else slice_spec.gate_fail
     if slice_result.gated_cases is not None:
         detail += f"; {bound_text(slice_result.gated_cases, bounds_ok)}"
-    print_stage(StageResult("gate", bounds_ok, detail, "" if bounds_ok else slice_spec.gate_fix))
+    fix = "" if bounds_ok else render_gate_fix(slice_spec, turns_dir=turns_dir)
+    print_stage(StageResult("gate", bounds_ok, detail, fix))
     return bounds_ok
 
 
@@ -765,6 +770,7 @@ def _reference_gate(
     written: bool,
     record_root_fix: str,
     partial: bool,
+    turns_dir: PathLike,
     rerecord_generation: bool = False,
 ) -> bool:
     """Print the gate of a slice that compares against its reference.
@@ -798,7 +804,7 @@ def _reference_gate(
     )
     fixes: list[str] = []
     if not bounds_ok:
-        fixes.append(slice_spec.gate_fix)
+        fixes.append(render_gate_fix(slice_spec, turns_dir=turns_dir))
     reference_fix = _reference_fix(
         comparison,
         run_id=run_id,
@@ -833,6 +839,7 @@ def _decision_gate(
     run_id: str,
     written: bool,
     record_root_fix: str,
+    turns_dir: PathLike,
     rerecord_generation: bool = False,
 ) -> bool:
     """Print the gate of a decision run: bounds, reference, decision, completion.
@@ -878,7 +885,7 @@ def _decision_gate(
         )
 
     if not bounds_ok:
-        fix = slice_spec.gate_fix
+        fix = render_gate_fix(slice_spec, turns_dir=turns_dir)
     elif comparison is not None and not reference_ok:
         fix = _reference_fix(
             comparison,
@@ -2749,10 +2756,14 @@ def _run_body(
             run_id=pass_value.run_id,
             written=recorded.written,
             record_root_fix=record_root_fix,
+            turns_dir=request.paths.turns_dir,
             rerecord_generation=rerecord_generation,
         )
     elif comparison is None:
-        gate_ok = _gate(slice_result, slice_spec, partial=run_result.partial)
+        gate_ok = _gate(
+            slice_result, slice_spec, partial=run_result.partial,
+            turns_dir=request.paths.turns_dir,
+        )
     else:
         gate_ok = _reference_gate(
             slice_result,
@@ -2765,6 +2776,7 @@ def _run_body(
             written=recorded.written,
             record_root_fix=record_root_fix,
             partial=run_result.partial,
+            turns_dir=request.paths.turns_dir,
             rerecord_generation=rerecord_generation,
         )
     keep_ok = collector is None or (kept_pin is not None and recorded.written)
