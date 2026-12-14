@@ -16,10 +16,13 @@ clause holds; ``any`` fires when one holds, and is not fired only when every
 clause fails.
 
 The measure vocabulary is ``unavailable``, ``eval-set``, ``omission``,
-``span-grounding``, and ``candidates``. The ``eval-set`` measure supplies ``judged_queries`` and ``held_out_ids``.
+``span-grounding``, ``panel``, and ``candidates``. The ``eval-set`` measure
+supplies ``judged_queries`` and ``held_out_ids``.
 The ``omission`` measure supplies ``false_abstentions_absent_from_pool``,
 ``judgments_gate_failed``, and ``judgments_gold_beyond_depth``.
 The ``span-grounding`` measure supplies ``unsupported_claim_share``.
+The ``panel`` measure supplies ``panel_disagreement_pct`` as 100 times M18
+of each release's standing sitting to one decimal, newest version first.
 The ``candidates`` measure supplies ``accepted_waiting`` and
 ``oldest_waiting_days``. A clause under ``unavailable`` may name any
 well-formed figure because that measure has no figures yet. Every finding
@@ -41,7 +44,7 @@ from gideon.host.sysio import Host, PathLike, RealHost
 type TriggerState = Literal["watching", "acted", "retired"]
 type TriggerOp = Literal["above", "at-least", "below"]
 type TriggerMeasure = Literal[
-    "unavailable", "eval-set", "omission", "span-grounding", "candidates"
+    "unavailable", "eval-set", "omission", "span-grounding", "panel", "candidates"
 ]
 type ConditionCombinator = Literal["all", "any"]
 
@@ -170,6 +173,7 @@ MEASURES: Final[Mapping[TriggerMeasure, tuple[str, ...]]] = {
         "judgments_gold_beyond_depth",
     ),
     "span-grounding": ("unsupported_claim_share",),
+    "panel": ("panel_disagreement_pct",),
     "candidates": ("accepted_waiting", "oldest_waiting_days"),
 }
 ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")

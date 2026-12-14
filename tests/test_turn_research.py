@@ -9,12 +9,15 @@ from gideon.turn.research import (
     ANALYSIS_REPAIR,
     REPAIR_THINKING,
     RESEARCH_CONFIG,
+    SAMPLING,
+    SAMPLING_IDS,
     THINKING_BUDGET,
     check_research_config,
     effective_research_config,
     thinking_arm,
     turn_hash,
     valid_analysis_repair,
+    valid_sampling,
     valid_thinking_budget,
 )
 
@@ -26,7 +29,7 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(set(RESEARCH_CONFIG), {
             "tag_grammar", "release_unit", "repair_bound", "max_tokens", "evidence_order",
             "history_form", "analysis_marker", "chip_document", "nested_citations", "thinking_budget", "repair_thinking",
-            ANALYSIS_REPAIR,
+            ANALYSIS_REPAIR, "sampling",
         })
         self.assertIsInstance(RESEARCH_CONFIG, MappingProxyType)
         self.assertEqual(ADMITTED_VALUES.keys(), RESEARCH_CONFIG.keys())
@@ -35,7 +38,7 @@ class TurnResearch(unittest.TestCase):
             with self.subTest(key=key):
                 value = RESEARCH_CONFIG[key]
                 if callable(admitted):
-                    self.assertIn(key, {"max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR})
+                    self.assertIn(key, {"max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING})
                     self.assertTrue(admitted(value))
                 else:
                     self.assertEqual(admitted, (value,))
@@ -123,6 +126,29 @@ class TurnResearch(unittest.TestCase):
             {**RESEARCH_CONFIG, THINKING_BUDGET: "off", REPAIR_THINKING: 1},
         )
 
+    def test_sampling_defaults_to_card_thinking_and_accepts_only_registered_ids(self) -> None:
+        self.assertEqual(RESEARCH_CONFIG[SAMPLING], "card-thinking@1")
+        for set_id in SAMPLING_IDS:
+            with self.subTest(set_id=set_id):
+                self.assertTrue(valid_sampling(set_id))
+                self.assertIsNone(check_research_config({**RESEARCH_CONFIG, SAMPLING: set_id}))
+        invalid: tuple[object, ...] = (None, True, 1, [], "", "fictitious-sampling@1")
+        for value in invalid:
+            with self.subTest(value=value):
+                self.assertFalse(valid_sampling(value))
+                self.assertEqual(check_research_config({**RESEARCH_CONFIG, SAMPLING: value}), SAMPLING)
+
+    def test_sampling_is_applied_to_the_release_config_and_changes_the_turn_hash(self) -> None:
+        release_hash = turn_hash(RETRIEVAL_CONFIG)
+        previous = dict(RESEARCH_CONFIG)
+        del previous[SAMPLING]
+        self.assertNotEqual(release_hash, turn_hash(RETRIEVAL_CONFIG, previous))
+        for set_id in SAMPLING_IDS:
+            with self.subTest(set_id=set_id):
+                effective = effective_research_config(None, sampling=set_id)
+                self.assertEqual(effective, {**RESEARCH_CONFIG, SAMPLING: set_id})
+                self.assertEqual(turn_hash(RETRIEVAL_CONFIG, effective) == release_hash, set_id == RESEARCH_CONFIG[SAMPLING])
+
     def test_effective_research_config_merges_analysis_repair_alone_and_with_thinking(self) -> None:
         """Apply E57 independently of the two thinking overrides."""
         self.assertEqual(effective_research_config(None, analysis_repair="on"), {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"})
@@ -158,6 +184,6 @@ class TurnResearch(unittest.TestCase):
             - {
                 "tag_grammar", "release_unit", "repair_bound", "max_tokens",
                 "history_form", "evidence_order", "chip_document", "analysis_marker", THINKING_BUDGET,
-                REPAIR_THINKING, "nested_citations", ANALYSIS_REPAIR,
+                REPAIR_THINKING, "nested_citations", ANALYSIS_REPAIR, SAMPLING,
             },
         )

@@ -34,6 +34,7 @@ from gideon.evaluation import (
     evalset,
     judge,
     kept_answers,
+    panel_claims,
     panel_record,
     record,
     self_agreement,
@@ -89,9 +90,15 @@ def _answer(number: int, repeat: int, grade: int | None) -> kept_answers.KeptAns
 class PanelHost(FakeHost):
     """Serve run, caption, and sitting reads and apply inserts at the transaction boundary."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, claims: bool = False) -> None:
         super().__init__()
-        migration = (ROOT / "migrations/0043_panel_grades.sql").read_text(encoding="utf-8")
+        self.table = "panel_claims" if claims else "panel_grades"
+        self.collection = "verdicts" if claims else "grades"
+        item = panel_claims.ClaimVerdict if claims else panel_record.PanelGrade
+        self.item_fields = {field.name for field in fields(item)}
+        self.integer_fields = {"ordinal", "repeat", "claim"} if claims else {"ordinal", "repeat", "reader_grade", "judge_grade"}
+        migration_name = "0053_panel_claims.sql" if claims else "0043_panel_grades.sql"
+        migration = (ROOT / "migrations" / migration_name).read_text(encoding="utf-8")
         key = re.search(r"PRIMARY KEY \(([^)]+)\)", migration)
         assert key is not None
         self.key_columns = tuple(key[1].split(", "))
@@ -121,27 +128,27 @@ class PanelHost(FakeHost):
         if "FROM public.eval_runs" in statement:
             self.events.append("run")
             return json.dumps(self.run_row) if self.run_row["run_id"] == key else ""
-        assert "FROM public.panel_grades" in statement, statement
+        assert f"FROM public.{self.table}" in statement, statement
         self.events.append("sitting")
         rows = [row for row in self.rows if row["packet_digest"] == key]
         if not rows:
             return ""
-        grade_keys = {field.name for field in fields(panel_record.PanelGrade)}
-        grades = [
-            {name: int(str(value)) if name in ("ordinal", "repeat", "reader_grade", "judge_grade") else value
-             for name, value in row.items() if name in grade_keys}
+        items = [
+            {name: int(str(value)) if name in self.integer_fields else value
+             for name, value in row.items() if name in self.item_fields}
             for row in sorted(rows, key=lambda row: int(str(row["ordinal"])))
         ]
-        metadata = {name: value for name, value in rows[0].items() if name not in grade_keys}
-        return json.dumps({**metadata, "at": RECORDED.isoformat(), "grades": grades})
+        metadata = {name: value for name, value in rows[0].items() if name not in self.item_fields}
+        return json.dumps({**metadata, "at": RECORDED.isoformat(), self.collection: items})
 
     def _write(self, sql: str) -> int:
         variables: dict[str, str] = {}
         rows: list[dict[str, str | None]] = []
-        for block in re.split(r"(INSERT INTO public\.panel_grades \(.*?\);)", sql, flags=re.S):
-            if block.startswith("INSERT INTO"):
+        insert = f"INSERT INTO public.{self.table} ("
+        for block in re.split(rf"({re.escape(insert)}.*?\);)", sql, flags=re.S):
+            if block.startswith(insert):
                 columns, _, values = block.partition(") VALUES (")
-                names = re.findall(r"\b[a-z_]+\b", columns.removeprefix("INSERT INTO public.panel_grades ("))
+                names = re.findall(r"\b[a-z_]+\b", columns.removeprefix(insert))
                 bindings = re.findall(r":'([a-z_]+)'", values)
                 row: dict[str, str | None] = dict(zip(names, (variables[name] for name in bindings), strict=True))
                 for name in re.findall(r"NULLIF\(:'([a-z_]+)', ''\)", values):
@@ -200,11 +207,11 @@ class RunResult:
 class PanelFixture:
     """Temporary inputs and both in-process kit commands."""
 
-    def __init__(self, case: TestCase) -> None:
+    def __init__(self, case: TestCase, *, host: PanelHost | None = None) -> None:
         self.directory = Path(case.enterContext(TemporaryDirectory()))
         self.checkout = self.directory / "checkout"
         self.checkout.mkdir()
-        self.host = PanelHost()
+        self.host = host if host is not None else PanelHost()
         self.header = kept_answers.KeptHeader(
             kept_answers.FORMAT, RUN, SLICE, PROMPT, VERSION,
             generator_repo="example/fictitious-panel-generator", generator_revision="b2" * 20,
@@ -277,6 +284,21 @@ class PanelFixture:
                 for answer in answers
             ],
         }
+
+    def rewrite_kept_as_format_two(self) -> kept_answers.KeptPin:
+        """Serve a legacy kept file and the pin of its exact bytes."""
+
+        header, *answers = map(json.loads, self.kept.read_bytes().splitlines())
+        header["format"] = 2
+        for answer in answers:
+            del answer["support"]
+            for passage in answer["passages"]:
+                del passage["attribution"]
+        data = b"".join(json.dumps(row).encode("utf-8") + b"\n" for row in (header, *answers))
+        self.kept.write_bytes(data)
+        pin = kept_answers.pin(data)
+        self.host.run_row.update(kept_lines=pin.lines, kept_sha256=pin.sha256)
+        return pin
 
     def unpin(self) -> None:
         self.host.run_row.update(kept_lines=None, kept_sha256=None)
@@ -369,6 +391,31 @@ class KitTestCase(TestCase):
 
 
 class DrawAndBlindness(KitTestCase):
+    def test_answers_packets_accept_both_kept_formats(self) -> None:
+        fixture = self.fixture
+        raw_header, first, *_ = map(json.loads, fixture.kept.read_bytes().splitlines())
+        self.assertEqual(raw_header["format"], 3)
+        self.assertIn("support", first)
+        self.assertIn("attribution", first["passages"][0])
+        current = self.build()
+        second = self.build_second()
+
+        legacy_pin = fixture.rewrite_kept_as_format_two()
+        legacy_dir = fixture.directory / "legacy-packet"
+        self.assert_success(fixture.build(out=legacy_dir))
+        legacy = fixture.manifest(legacy_dir)
+        self.assertEqual(legacy["packet_format"], current["packet_format"])
+        self.assertEqual(legacy["items"], current["items"])
+        self.assertEqual(legacy["kept_pin"], asdict(legacy_pin))
+        self.assertEqual(legacy["kept_file_pin"], asdict(legacy_pin))
+        self.assertNotEqual(legacy["digest"], current["digest"])
+
+        legacy_second_dir = fixture.directory / "legacy-second-packet"
+        self.assert_success(fixture.build_second(first=legacy_dir / "manifest.json", out=legacy_second_dir))
+        legacy_second = fixture.manifest(legacy_second_dir)
+        self.assertEqual(legacy_second["items"], second["items"])
+        self.assertEqual(legacy_second["first_digest"], legacy["digest"])
+
     def test_builds_are_byte_identical_and_draw_and_display_use_separate_orders(self) -> None:
         fixture = self.fixture
         manifest = self.build()
@@ -1042,6 +1089,18 @@ class BuilderRefusals(KitTestCase):
 
 
 class SecondBuilderRefusals(KitTestCase):
+    def test_claims_and_first_refuse_before_any_stage(self) -> None:
+        fixture = self.fixture
+        before = set(fixture.directory.iterdir())
+        result = fixture.build_second("--claims")
+        self.assert_refusal(
+            result, "--first cannot be used with --claims",
+            "Use sudo python3 -B -m tools.panel.packets <kept file> --claims --run <run id>",
+        )
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(fixture.host.events, [])
+        self.assertEqual(set(fixture.directory.iterdir()), before)
+
     def test_first_refuses_equal_reader_wrong_rehearsal_and_conflicting_arguments(self) -> None:
         fixture = self.fixture
         first = self.build()
@@ -1327,6 +1386,30 @@ class Digest(KitTestCase):
 
 
 class IntakeRefusals(KitTestCase):
+    def test_intake_selects_claims_only_when_the_claims_format_field_stands_alone(self) -> None:
+        fixture = self.fixture
+        answers = self.build()
+        unused = fixture.directory / "unread-marks.txt"
+        missing = fixture.directory / "missing-manifest.json"
+        before = fixture.host.events.copy()
+        result = fixture.take(unused, manifest=missing)
+        self.assert_refusal(result, "manifest cannot be read as UTF-8", "Use the original manifest from the packet build")
+        format_field = panel.CLAIMS_FORMAT_FIELD
+        too_new = panel.CLAIMS_FORMAT + 1
+        for text, problem, fix in (
+            (SENTINEL, "manifest is not JSON", "Use the original manifest from the packet build"),
+            (json.dumps({"fictitious_field": SENTINEL}), "unsupported packet format", "Build the packet again"),
+            (json.dumps(answers | {format_field: too_new}), "invalid packet shape", "Use the original manifest from the packet build"),
+            (json.dumps({format_field: too_new}), "unsupported claims packet format", "Build the claims packet again"),
+        ):
+            with self.subTest(problem=problem):
+                path = fixture.directory / "dispatch-manifest.json"
+                path.write_text(text, encoding="utf-8")
+                result = fixture.take(unused, manifest=path)
+                self.assert_refusal(result, problem, fix)
+                self.assertTrue(result.stdout.startswith("manifest: refused"), result.streams)
+        self.assertEqual(fixture.host.events, before)
+
     def test_manifest_format_precedes_shape_and_rehearsal_must_match_both_ways(self) -> None:
         fixture = self.fixture
         manifest = self.build()

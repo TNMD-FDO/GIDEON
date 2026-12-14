@@ -216,7 +216,7 @@ The box then upgraded 0.2.98 to 0.3.0 from `/opt/gideon` in about six minutes. I
 
 ## 2. Upgrading: `gideon upgrade <tag>`
 
-An upgrade moves an installed box to a newer release after its release note has arrived and a window is available. It takes a full backup set before moving the checkout, so rollback has a way back, then runs the new tree's own commands.
+An upgrade moves an installed box to a newer release after its release note has arrived, inside the quiet window described below. It takes a full backup set before moving the checkout, so rollback has a way back, then runs the new tree's own commands.
 
 Run as root from any directory against the install home's clean work tree. The install home is `/opt/gideon`, which holds the installed release, and its work tree must have no changes to tracked files. An untracked file is no obstacle, so `gideon upgrade <tag> 2>&1 | tee <transcript file>` keeps the command output with the office's records. The command runs from the *current* release's tree and hands over to the new tree's own CLI after the checkout; nothing of the new release is loaded into the running process. `sudo ./upgrade.sh <tag>` from the checkout runs the same command.
 
@@ -224,11 +224,13 @@ The installed release's site loader refuses keys it does not know from every com
 
 **From go-live.** A tag is user-facing from the office's first users; before them, the rules below do not bind. The **quiet window** is weeknights 19:00–06:00 and Friday 19:00 to Monday 06:00 in the site's timezone (TNMD: America/Chicago). Work is window-bound when it sends requests to the engine on GPU 0. The nightly is the one scheduled task that does this. `gideon-eval-nightly.timer` fires at 21:00 office time every night, weekends included, and runs `general-smoke`, `guardrails`, the five gated `research-qa` suites, and, where the release ships its slice, `judgments` as one `--kind nightly` process. The engine-reaching suites share one engine lock claim, waiting behind another GIDEON run when needed. Every suite must start inside 19:00–06:00, and the process stops and records a partial run for any suite still running at 06:00.
 
-A **maintenance window** is an announced span inside the quiet window when General may be unavailable, and this is the only sanctioned unavailability. Announce it at least one working day ahead, with weekend nights as the default. An engine swap, a driver, engine, or Docker change, and every upgrade on a user-facing tag take a maintenance window. Read its cost beforehand from `render --diff`'s recreate row, and count on the whole stack only when `provision` or a rollback needs it.
+Run a release's upgrade inside the quiet window. It needs no notice of its own, because the command shows an announcement while it runs and a typical upgrade restarts a few of GIDEON's own services in seconds. A restart cuts off an answer that is still being written, so tell the office once which hours GIDEON is updated in. An urgent fix for a wrong answer, exposed data, or an outage can run at any hour.
+
+A **maintenance window** is an announced span inside the quiet window for work that keeps GIDEON down longer than an upgrade does: a reboot, a driver or Docker change, a restore, or the proof of a new model. The release that first opens GIDEON to the office takes one too. Announce it at least one working day ahead, with weekend nights as the default. Read the cost of either beforehand from `render --diff`'s recreate row, and count on the whole stack only when `provision` or a rollback needs it.
 
 Record the start and end in office time with `gideon window set --start "<YYYY-MM-DD HH:MM>" --end "<YYYY-MM-DD HH:MM>"`. Run it again with new times to move the window. Use `gideon window withdraw` to withdraw it. The frontend banner follows the record within a minute. An upgrade, a rollback, or an apply that recreates or finds down a service a user's turn passes through announces itself whether or not a window is recorded, and its announcement replaces the under-way window's until it exits. The frontend shows the model-under-test announcement when the installed release lacks the pin the server is serving, so if an upgrade to a tag that changes a pin stops between checkout and apply, the announcement stays until the upgrade is run again or rolled back. Paste the complete output of `gideon window show --note` into the release note's Next maintenance window section so it uses the same record.
 
-At least one working day before the window, send the release's note from `docs/release-notes/<tag>.md` to the users and inform the supervisor. The release note's `## Breaking` section is what the `version` stage below prints. A model upgrade's proof window precedes its tag. Announce it under `docs/runbooks/model-upgrade.md` §4, then send the release's note with the tag.
+At least one working day before a maintenance window, tell the users and the supervisor when it is. Send both the release notes from `docs/release-notes/` in one weekly email, so that an update every evening does not become a message every evening. The release note's `## Breaking` section is what the `version` stage below prints. A model upgrade's proof window precedes its tag. Announce it under `docs/runbooks/model-upgrade.md` §4, then send the release's note with the tag.
 
 A release's tag and note can be published before its maintenance window, and a single upgrade to the newest tag carries every release since the installed one, so read each release's note before upgrading.
 
@@ -258,6 +260,8 @@ An upgrade takes about the time of a preflight before and after the checkout (tw
 ## 3. Rolling back: `gideon upgrade --rollback [<tag>]`
 
 A rollback returns the release and data to the point saved before an upgrade when the upgrade ended red or the new release is wrong. It restores the pre-upgrade set and applies the previous release because that set *is* the record of what to restore.
+
+Roll back while the upgrade's own quiet window is still open, before people have used the new release. Once they are back, fix the fault in a newer release instead, because a rollback also takes the chats back to the point before the upgrade, and whatever was written since then is left only in the safety set. Roll back at that point only when the new release is damaging data or exposing it and a fix would come too late.
 
 On the build box, a computer systems administrator runs a rollback that restores real user data outside the agent session and shares only IDs and counts with the session.
 

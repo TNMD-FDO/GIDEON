@@ -28,7 +28,13 @@ from test_research_door import turn_pool_fixture, turn_pool_reply
 from test_turns_door import FakeHost
 
 import gideon
-from gideon.evaluation import keeping, kept_answers, pool_coordinates, record
+from gideon.evaluation import (
+    keeping,
+    kept_answers,
+    pool_coordinates,
+    record,
+    span_grounding,
+)
 from gideon.evaluation.research_door import Passage
 from gideon.evaluation.results import CaseResult
 from gideon.host import backupset, report
@@ -37,6 +43,10 @@ SLICE = "research-qa-synthesis"
 RUN_ID = "11111111-2222-4333-8444-555555555555"
 PROMPT_ID = "fictitious-synthesis-prompt"
 RETRY = f"eval run --slice {SLICE} --stack ci --generation fictitious-generation --keep <file>"
+ATTRIBUTION = "Fictitious Court 2099 | Persuasive authority | Majority opinion"
+CLAIM = "Fictitious kept claim sentinel"
+OTHER_CLAIM = "Fictitious second kept claim sentinel"
+MISSING_CLAIM = "Fictitious kept claim with no held passage"
 
 
 def _pin_replies() -> tuple[subprocess.CompletedProcess[str], ...]:
@@ -61,7 +71,10 @@ class KeepAnswers(unittest.TestCase):
         second_chunk = next(row for row in fixture["chunks"] if row["doc_id"] != first_chunk["doc_id"])
         chunks = (first_chunk, second_chunk)
         passages = tuple(
-            Passage(number, chunk["chunk_id"], chunk["doc_id"], f"Fictitious kept passage {number}")
+            Passage(
+                number, chunk["chunk_id"], chunk["doc_id"], f"Fictitious kept passage {number}",
+                ATTRIBUTION if number == 1 else None,
+            )
             for number, chunk in enumerate(chunks, 1)
         )
         document_ids = {passage.doc_id for passage in passages}
@@ -81,8 +94,13 @@ class KeepAnswers(unittest.TestCase):
             }
             for passage, fact in zip(passages, facts.values(), strict=True)
         ]
-        scored = _turn(1, passages[::-1])
+        scored = replace(_turn(1, passages[::-1]), claim_texts={5: OTHER_CLAIM, 8: MISSING_CLAIM, 2: CLAIM})
         failed = _turn(2, passages[:1])
+        support = span_grounding.row_mapping(span_grounding.Reading((
+            span_grounding.ClaimOutcome(2, (1,), (passages[0].chunk_id,), span_grounding.SUPPORTED),
+            span_grounding.ClaimOutcome(5, (2,), (passages[1].chunk_id,), "attribution-missing"),
+            span_grounding.ClaimOutcome(8, (), (), "passage-missing"),
+        ), unread=1, citation_only=0))
         rows = (
             CaseResult(failed.case_id, 2, "fail", {}, {
                 "prompt": PROMPT_ID, "failed": "request-failed", "detail": "exit 7",
@@ -90,7 +108,7 @@ class KeepAnswers(unittest.TestCase):
             CaseResult(f"{SLICE}-003", 1, "pass", {}),
             CaseResult(scored.case_id, 1, "pass", {}, {
                 "prompt": PROMPT_ID, "score": 3, "reason": "Fictitious kept judge reason", "failure_modes": [],
-            }, provenance_ref=scored.message_id),
+            }, provenance_ref=scored.message_id, support=support),
         )
         generation = turn_pool_reply()["generation"]["gen_id"]
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -134,9 +152,23 @@ class KeepAnswers(unittest.TestCase):
             self.assertEqual((answer.question, answer.reference, answer.answer), (turn.question, turn.reference, turn.answer))
             self.assertEqual(answer.judge, row.judge)
             self.assertEqual(answer.passages, tuple(
-                kept_answers.KeptPassage(item.number, item.chunk_id, item.doc_id, captions[item.chunk_id], item.text)
+                kept_answers.KeptPassage(
+                    item.number, item.chunk_id, item.doc_id, captions[item.chunk_id], item.text, item.attribution,
+                )
                 for item in ordered
             ))
+        failed_answer, scored_answer = kept.answers
+        self.assertIsNone(failed_answer.support)
+        self.assertEqual(scored_answer.support, kept_answers.KeptSupport(
+            span_grounding.DEFINITION_ID, span_grounding.PROMPT_ID, (
+                kept_answers.KeptClaim(2, (1,), span_grounding.SUPPORTED, CLAIM),
+                kept_answers.KeptClaim(5, (2,), "attribution-missing", OTHER_CLAIM),
+                kept_answers.KeptClaim(8, (), "passage-missing", MISSING_CLAIM),
+            ),
+        ))
+        for sentinel in (ATTRIBUTION, CLAIM, OTHER_CLAIM, MISSING_CLAIM):
+            for surface in (repr(kept), repr(scored_answer.passages), stdout.getvalue(), stderr.getvalue()):
+                self.assertNotIn(sentinel, surface)
 
         lookup, inspect, chunk_read, manifest_read, opinion_read = run.call_args_list
         self.assertEqual((tuple(lookup.args[0]), tuple(inspect.args[0])), (LOCATE, INSPECT))
@@ -152,8 +184,8 @@ class KeepAnswers(unittest.TestCase):
         self.assertEqual(read_psql_set(generation_line, "v_name"), generation)
 
     def test_representations_keep_only_turn_ids_or_collection_counts(self) -> None:
-        passage = Passage(1, "fictitious-chunk", "fictitious-document", "Fictitious kept passage text")
-        turn = _turn(1, (passage,))
+        passage = Passage(1, "fictitious-chunk", "fictitious-document", "Fictitious kept passage text", ATTRIBUTION)
+        turn = replace(_turn(1, (passage,)), claim_texts={1: CLAIM})
         collector = keeping.Collector(Path("/fictitious/private-kept.jsonl"))
         collector.collect(turn)
         collector.collect(turn)
@@ -161,13 +193,15 @@ class KeepAnswers(unittest.TestCase):
         self.assertEqual(repr(collector), "Collector(turns=1, duplicates=1)")
         self.assertIn(turn.case_id, repr(turn))
         self.assertIn(turn.message_id, repr(turn))
-        for value in (turn.question, turn.reference, turn.answer, passage.text, passage.chunk_id, passage.doc_id):
+        for value in (turn.question, turn.reference, turn.answer, passage.text, passage.chunk_id, passage.doc_id,
+                      ATTRIBUTION, CLAIM):
             self.assertNotIn(value, repr(turn))
 
     def test_import_boundary_excludes_the_eval_command(self) -> None:
         assert_import_boundary(self, keeping, {
             "gideon", "gideon.evaluation", "gideon.evaluation.kept_answers", "gideon.evaluation.pool_coordinates",
             "gideon.evaluation.sampling", "gideon.evaluation.research_door", "gideon.evaluation.results",
+            "gideon.evaluation.span_grounding",
             "gideon.host", "gideon.host.backupset", "gideon.host.report", "gideon.host.sysio",
         })
 
@@ -260,7 +294,7 @@ class KeepFailures(unittest.TestCase):
         self.directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.path = self.directory / "fictitious-private-kept.jsonl"
         self.host = FakeHost()
-        self.passage = Passage(1, "fictitious-chunk", "fictitious-document", "Fictitious kept passage sentinel")
+        self.passage = Passage(1, "fictitious-chunk", "fictitious-document", "Fictitious kept passage sentinel", ATTRIBUTION)
         self.turn = _turn(1, (self.passage,))
         self.reason = "Fictitious kept reason sentinel"
         self.caption = "Fictitious kept caption sentinel"
@@ -269,7 +303,7 @@ class KeepFailures(unittest.TestCase):
         }, provenance_ref=self.turn.message_id)
         self.sentinels = (
             self.turn.question, self.turn.reference, self.turn.answer, self.passage.text,
-            self.caption, self.reason, str(self.path), self.path.name,
+            self.caption, self.reason, str(self.path), self.path.name, ATTRIBUTION, CLAIM, OTHER_CLAIM,
         )
 
     def assert_refused(
@@ -312,6 +346,31 @@ class KeepFailures(unittest.TestCase):
             with self.subTest(problem=problem), patch.object(self.host, "run") as run:
                 self.assert_refused(turns, rows, problem)
                 run.assert_not_called()
+
+    def test_support_failures_count_rows_before_reading_captions(self) -> None:
+        with_text = replace(self.turn, claim_texts={3: CLAIM, 5: OTHER_CLAIM})
+        without_text = _turn(2, (self.passage,))
+        second = replace(self.row, case_id=without_text.case_id, provenance_ref=without_text.message_id)
+        empty = span_grounding.row_mapping(span_grounding.Reading((), unread=0, citation_only=0))
+        measured = span_grounding.row_mapping(span_grounding.Reading((
+            span_grounding.ClaimOutcome(3, (1,), (self.passage.chunk_id,), span_grounding.SUPPORTED),
+        ), unread=0, citation_only=0))
+        for first_doc, second_doc, problem in (
+            (empty | {CLAIM: OTHER_CLAIM}, measured | {"claims": ATTRIBUTION}, "unreadable kept support documents (2)"),
+            (empty, measured, "kept claim ordinals differ from support documents (2)"),
+        ):
+            with (
+                self.subTest(problem=problem),
+                patch.object(self.host, "run") as run,
+                patch.object(pool_coordinates, "read_passage_facts") as captions,
+            ):
+                self.assert_refused(
+                    (with_text, without_text),
+                    (replace(self.row, support=first_doc), replace(second, support=second_doc)), problem,
+                )
+                run.assert_not_called()
+                captions.assert_not_called()
+                self.assertFalse(self.path.exists())
 
     def test_unread_pin_refused_record_and_missing_chunk_facts_stop_before_publication(self) -> None:
         private = "\n".join(self.sentinels)

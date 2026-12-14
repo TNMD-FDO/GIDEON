@@ -9,7 +9,14 @@ from uuid import UUID
 
 from test_evaluation_record import READER_PSQL, RENDERED, FakeHost, read_psql_set
 
-from gideon.evaluation import cross_judge, judge, kept_answers, record, self_agreement
+from gideon.evaluation import (
+    cross_judge,
+    judge,
+    kept_answers,
+    record,
+    self_agreement,
+    span_grounding,
+)
 from gideon.host.render.ci import CI_STACK
 from gideon.host.report import Problem
 
@@ -35,8 +42,12 @@ def _answer(case: int, repeat: int, score: int | None) -> kept_answers.KeptAnswe
     return kept_answers.KeptAnswer(
         case_id=f"research-qa-{case:03d}", repeat=repeat, message_id=f"fictional-message-{case}-{repeat}",
         question=QUESTION, reference=REFERENCE, answer=ANSWER,
-        passages=(kept_answers.KeptPassage(1, "fictional-chunk", "fictional-doc", CAPTION, PASSAGE),),
+        passages=(kept_answers.KeptPassage(1, "fictional-chunk", "fictional-doc", CAPTION, PASSAGE, CAPTION),),
         judge=judge.render_judge(_grading(score)),
+        support=kept_answers.KeptSupport(
+            span_grounding.DEFINITION_ID, span_grounding.PROMPT_ID,
+            (kept_answers.KeptClaim(1, (1,), span_grounding.SUPPORTED, ANSWER),),
+        ),
     )
 
 

@@ -1,4 +1,4 @@
-"""The release research configuration, thinking and analysis repair overrides, and the combined turn hash."""
+"""The release research config, thinking, analysis repair and sampling overrides, and the combined turn hash."""
 
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
@@ -9,9 +9,11 @@ from gideon.turn.config import config_hash
 THINKING_BUDGET: Final = "thinking_budget"
 REPAIR_THINKING: Final = "repair_thinking"
 ANALYSIS_REPAIR: Final = "analysis_repair"
+SAMPLING: Final = "sampling"
 type ThinkingArm = int | Literal["off"] | None
 type AnalysisRepairArm = Literal["off", "on"]
 ANALYSIS_REPAIR_ARMS: Final[tuple[AnalysisRepairArm, AnalysisRepairArm]] = ("off", "on")
+SAMPLING_IDS: Final = ("card-thinking@1", "card-instruct@1", "card-instruct-no-penalty@1")
 
 RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "tag_grammar": "off",  # E27 measures structured source tags.
@@ -21,6 +23,7 @@ RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     THINKING_BUDGET: "off",  # E40 measures the Legal answer's thinking; off is its safety exit, a budget an eval arm alone.
     REPAIR_THINKING: "off",  # E50 measures the repair call's thinking arm.
     ANALYSIS_REPAIR: "off",  # E57 measures holding analysis-rule breaks for repair.
+    SAMPLING: "card-thinking@1",  # E42 measures Legal sampling. Other sets are for eval arms alone.
     "evidence_order": "tier",  # E29 measures the order of evidence in the prompt.
     "history_form": "name_only",  # exempt: the prompt carries earlier answers without citation strings.
     "analysis_marker": "on",  # exempt: the gate marks the sentences it classifies as analysis.
@@ -51,6 +54,12 @@ def valid_analysis_repair(value: object) -> TypeGuard[AnalysisRepairArm]:
     return isinstance(value, str) and value in ANALYSIS_REPAIR_ARMS
 
 
+def valid_sampling(value: object) -> TypeGuard[str]:
+    """Allow a registered sampling set id."""
+
+    return isinstance(value, str) and value in SAMPLING_IDS
+
+
 ADMITTED_VALUES: Final[Mapping[str, tuple[str | int, ...] | Callable[[object], bool]]] = MappingProxyType({
     "tag_grammar": ("off",),
     "release_unit": ("paragraph",),
@@ -59,6 +68,7 @@ ADMITTED_VALUES: Final[Mapping[str, tuple[str | int, ...] | Callable[[object], b
     THINKING_BUDGET: _released_thinking_budget,
     REPAIR_THINKING: valid_thinking_budget,
     ANALYSIS_REPAIR: valid_analysis_repair,
+    SAMPLING: valid_sampling,
     "evidence_order": ("tier",),
     "history_form": ("name_only",),
     "analysis_marker": ("on",),
@@ -82,12 +92,14 @@ def thinking_arm(override: ThinkingArm) -> ThinkingArm:
 
 def effective_research_config(
     override: ThinkingArm, *, repair_thinking: ThinkingArm = None, analysis_repair: AnalysisRepairArm | None = None,
+    sampling: str | None = None,
 ) -> Mapping[str, object]:
-    """Apply admitted answer thinking, repair thinking, and analysis repair overrides to the release settings."""
+    """Apply admitted answer thinking, repair thinking, analysis repair, and sampling overrides."""
 
     overrides = {
         key: value for key, value in (
             (THINKING_BUDGET, override), (REPAIR_THINKING, repair_thinking), (ANALYSIS_REPAIR, analysis_repair),
+            (SAMPLING, sampling),
         )
         if value is not None
     }

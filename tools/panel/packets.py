@@ -1,9 +1,7 @@
-"""Build a synthesis panel packet from a kept run, or draw a second reader's packet from the first."""
+"""Build a synthesis panel answers or claims packet from a kept run."""
 
 import argparse
-import json
 import os
-import re
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -11,7 +9,6 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from html import escape
 from pathlib import Path
-from string import Template
 from tempfile import TemporaryDirectory
 from typing import Final, TextIO, TypedDict, cast
 
@@ -25,6 +22,8 @@ from tools.panel import (
     DIGEST_PREFIX_LENGTH,
     MANIFEST_KEYS,
     PACKET_FORMAT,
+    _packet,
+    claims,
     hash_json,
     packet_digest,
 )
@@ -33,14 +32,10 @@ from tools.panel.manifest import Manifest, ManifestError, load_manifest
 DEFAULT_ROOT: Final = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH: Final = Path(__file__).with_name("templates") / "packet.html"
 _COMMAND: Final = "sudo python3 -B -m tools.panel.packets"
-_SLICE: Final = "research-qa-synthesis"
-_KEPT_FIX: Final = "Use the original kept answers file for the selected synthesis run, then retry."
-_RUN_FIX: Final = "Use the id of the recorded synthesis run named in the kept file, then retry."
 _SET_FIX: Final = "Run from the checkout of the release that made the evaluation run, then retry."
 _FIRST_MANIFEST_FIX: Final = "Use the first reader's original packet manifest, then retry."
 _FIRST_KEPT_FIX: Final = "Use the kept answers file the first packet was built from, then retry."
 _FIRST_RECORD_FIX: Final = "Use the first packet's original manifest and kept answers file, then retry."
-_ROW: Final = re.compile(r"<!-- row:(\w+) -->(.*?)<!-- end-row:\1 -->", re.DOTALL)
 # exempt: a starting share from the grading research, one item in three of each part blind.
 _BLIND_SHARE: Final[int] = 3
 _REASON_SENTENCES: Final = (
@@ -124,19 +119,26 @@ class _Item:
 
 
 def _prepare(host: Host, root: Path, options: argparse.Namespace) -> tuple[Path, Path, Path]:
+    if options.claims and options.first is not None:
+        raise kits.DraftError(
+            "kept", "--first cannot be used with --claims",
+            f"Use {_COMMAND} <kept file> --claims --run <run id> --reader <role id> --random <n> --enriched <n> "
+            "--seed <int> --out <dir> [--rehearsal] and retry.",
+        )
     if host.geteuid() != 0:
         raise kits.DraftError("kept", "root privileges are required", f"Run {_COMMAND} with the packet arguments.")
     if ATTORNEY_ROLE_PATTERN.fullmatch(options.reader) is None:
         raise kits.DraftError("kept", "reader is not an attorney role id", "Use a CHU or TRAD attorney role id with --reader.")
     if options.first is None:
+        kind = "claims" if options.claims else "first-reader"
         if options.run is None:
             raise kits.DraftError(
-                "kept", "--run is required for a first-reader packet",
+                "kept", f"--run is required for a {kind} packet",
                 "Pass the recorded synthesis run id with --run, then retry.",
             )
         if options.enriched is None:
             raise kits.DraftError(
-                "draw", "--enriched is required for a first-reader packet",
+                "draw", f"--enriched is required for a {kind} packet",
                 "Pass the failure-enriched count with --enriched, then retry.",
             )
         if options.random < 0 or options.enriched < 0:
@@ -151,7 +153,7 @@ def _prepare(host: Host, root: Path, options: argparse.Namespace) -> tuple[Path,
         checkout = root.expanduser().resolve()
         kept_path = options.kept.expanduser().resolve()
     except (OSError, ValueError, RuntimeError) as error:
-        raise kits.DraftError("kept", "kept file path cannot be resolved", _KEPT_FIX) from error
+        raise kits.DraftError("kept", "kept file path cannot be resolved", _packet.KEPT_FIX) from error
     if kept_path.is_relative_to(checkout):
         raise kits.DraftError("kept", "kept file is inside the checkout", "Move the kept file outside the checkout and retry.")
     try:
@@ -195,26 +197,10 @@ def _read_first(path: Path, checkout: Path, *, reader: str, rehearsal: bool) -> 
 def _read_kept(
     path: Path, run_id: str, *, run_fix: str,
 ) -> tuple[kept_answers.KeptHeader, tuple[kept_answers.KeptAnswer, ...], kept_answers.KeptPin]:
-    try:
-        is_file = path.is_file()
-    except OSError as error:
-        raise kits.DraftError("kept", "kept input cannot be checked", _KEPT_FIX) from error
-    if not is_file:
-        raise kits.DraftError("kept", "kept input is not a readable file", _KEPT_FIX)
-    kept = kept_answers.read(path)
-    if kept.findings:
-        details = ", ".join(str(finding) for finding in kept.findings)
-        raise kits.DraftError("kept", f"{len(kept.findings)} findings ({details})", _KEPT_FIX)
-    assert kept.header is not None and kept.pin is not None
-    if kept.header.run_id != run_id or kept.header.slice != _SLICE:
-        raise kits.DraftError("kept", "kept header does not name the selected synthesis run", run_fix)
-    if kept.header.judge_prompt not in _RUBRICS:
+    header, answers, pin = _packet.read_kept(path, run_id, run_fix=run_fix)
+    if header.judge_prompt not in _RUBRICS:
         raise kits.DraftError("kept", "judge prompt has no packet grading scale", "Use a kept run with a supported synthesis judge prompt.")
-    return kept.header, kept.answers, kept.pin
-
-
-def _identities(cases: set[tuple[str, int]]) -> str:
-    return ", ".join(f"{case_id!r}/{repeat}" for case_id, repeat in sorted(cases)) or "none"
+    return header, answers, pin
 
 
 def _hold_record(
@@ -225,32 +211,29 @@ def _hold_record(
     if isinstance(run, Problem):
         raise kits.DraftError("record", run.problem, run.fix)
     if run is None or run.slice != header.slice:
-        raise kits.DraftError("record", "selected run has no matching recorded synthesis run", _RUN_FIX)
+        raise kits.DraftError("record", "selected run has no matching recorded synthesis run", _packet.RUN_FIX)
     if first is not None and (run.started_at, run.product_version, run.stack, header.judge_prompt, run.kept_pin) != (
         first.run_started_at, first.product_version, first.stack, first.judge_prompt, first.kept_pin,
     ):
         raise kits.DraftError(
             "record", "run identity, judge prompt, or recorded kept pin differs from the first manifest", _FIRST_RECORD_FIX,
         )
-    if run.kept_pin is None and not rehearsal:
-        raise kits.DraftError("record", "run has no recorded kept pin", "Use a pinned run or pass --rehearsal to try the kit.")
-    if run.kept_pin is not None and run.kept_pin != pin:
-        raise kits.DraftError("record", "kept file does not match the recorded pin", _KEPT_FIX)
+    _packet.hold_pin(run.kept_pin, pin, rehearsal=rehearsal)
 
     kept = {(answer.case_id, answer.repeat): answer.judge for answer in answers}
     recorded = {(grading.case_id, grading.repeat): grading for grading in run.gradings}
     missing, extra = recorded.keys() - kept.keys(), kept.keys() - recorded.keys()
     if missing or extra:
         raise kits.DraftError(
-            "record", f"graded case set differs ({len(missing)} missing: {_identities(missing)} | "
-            f"{len(extra)} extra: {_identities(extra)})", _KEPT_FIX,
+            "record", f"graded case set differs ({len(missing)} missing: {_packet.identities(missing)} | "
+            f"{len(extra)} extra: {_packet.identities(extra)})", _packet.KEPT_FIX,
         )
     differing = {
         identity for identity, grading in recorded.items()
         if kept[identity]["prompt"] != grading.prompt or kept[identity].get("score") != grading.score
     }
     if differing:
-        raise kits.DraftError("record", f"{len(differing)} gradings differ ({_identities(differing)})", _KEPT_FIX)
+        raise kits.DraftError("record", f"{len(differing)} gradings differ ({_packet.identities(differing)})", _packet.KEPT_FIX)
     return run
 
 
@@ -407,14 +390,8 @@ def _item(ordinal: int, pick: _Pick, rubric: _Rubric, gold_passage: _GoldPassage
     )
 
 
-def _page_json(value: object) -> str:
-    return json.dumps(value, separators=(",", ":")).replace("<", r"\u003c")
-
-
 def _render_page(items: Sequence[_Item], *, reader: str, rehearsal: bool, digest: str) -> bytes:
-    source = TEMPLATE_PATH.read_text(encoding="utf-8")
-    rows = {match[1]: Template(match[2]) for match in _ROW.finditer(source)}
-    body = Template(_ROW.sub("", source))
+    body, rows = _packet.load_template(TEMPLATE_PATH)
     shown, blind = panel_record.ARMS
     holds, wrong = panel_record.REFERENCE_CHECKS
     no_gold = rows["no_gold"].substitute()
@@ -452,9 +429,9 @@ def _render_page(items: Sequence[_Item], *, reader: str, rehearsal: bool, digest
         TITLE="Synthesis panel rehearsal" if rehearsal else "Synthesis panel",
         READER=escape(reader), DIGEST=digest, PREFIX=digest[:DIGEST_PREFIX_LENGTH], GUIDANCE=escape(items[0].rubric.guidance),
         ITEM_COUNT=str(len(items)), ITEMS="".join(rendered_items),
-        JUDGE_JSON=_page_json([item.judge for item in items]), BLIND_JSON=_page_json(blind_references),
-        ARMS_JSON=_page_json(panel_record.ARMS), CHECKS_JSON=_page_json(panel_record.REFERENCE_CHECKS),
-        CODES_JSON=_page_json(panel_record.REASON_CODES), RIGHT_FLOOR=str(panel_record.RIGHT_FLOOR),
+        JUDGE_JSON=_packet.page_json([item.judge for item in items]), BLIND_JSON=_packet.page_json(blind_references),
+        ARMS_JSON=_packet.page_json(panel_record.ARMS), CHECKS_JSON=_packet.page_json(panel_record.REFERENCE_CHECKS),
+        CODES_JSON=_packet.page_json(panel_record.REASON_CODES), RIGHT_FLOOR=str(panel_record.RIGHT_FLOOR),
         GOLD_TEMPLATE=gold_template, NO_GOLD=no_gold, CODE_CHOICES=code_choices,
     ).encode("utf-8")
 
@@ -524,9 +501,8 @@ def _write_packet(
         page = _render_page(items, reader=reader, rehearsal=rehearsal, digest=digest)
     except (OSError, KeyError, ValueError) as error:
         raise kits.DraftError("write", "packet template could not be rendered", "Restore the kit's packet template, then retry.") from error
-    payload = json.dumps({key: manifest[key] for key in MANIFEST_KEYS}, separators=(",", ":")) + "\n"
     try:
-        _publish(out, page, payload.encode("utf-8"))
+        _publish(out, page, _packet.manifest_bytes(manifest, MANIFEST_KEYS))
     except OSError as error:
         raise kits.DraftError(
             "write", "packet files could not be published", "Choose a writable, empty output directory outside the checkout.",
@@ -545,7 +521,7 @@ def _run(
         print(f"first: ok → {first.kind}, {first.digest[:DIGEST_PREFIX_LENGTH]}, random {first_random_count}", file=stdout)
 
     if first is None:
-        header, answers, pin = _read_kept(kept_path, options.run, run_fix=_RUN_FIX)
+        header, answers, pin = _read_kept(kept_path, options.run, run_fix=_packet.RUN_FIX)
     else:
         header, answers, pin = _read_kept(kept_path, first.run_id, run_fix=_FIRST_KEPT_FIX)
         if pin != first.kept_file_pin:
@@ -578,6 +554,7 @@ def _parser(errors: TextIO) -> argparse.ArgumentParser:
         description="Build a synthesis panel packet from a recorded run's kept answers.",
     )
     parser.add_argument("kept", type=Path, metavar="KEPT_FILE")
+    parser.add_argument("--claims", action="store_true", help="Build a span-grounding claims packet.")
     parser.add_argument("--run", metavar="RUN_ID")
     parser.add_argument("--first", type=Path, metavar="MANIFEST", help="Build a second-reader packet from the first packet's manifest.")
     parser.add_argument("--reader", required=True, metavar="ROLE_ID")
@@ -608,7 +585,10 @@ def main(
         print(f"panel packets: {error.problem}. Fix: {error.fix}", file=errors)
         return 1
     try:
-        _run(io, production_dir, checkout, kept_path, out, options, output)
+        if options.claims:
+            claims.build(io, production_dir, kept_path, out, options, output, publish=_publish)
+        else:
+            _run(io, production_dir, checkout, kept_path, out, options, output)
     except kits.DraftError as error:
         print(f"{error.stage}: refused — {error.problem.rstrip('.')}. Fix: {error.fix}", file=output)
         return 1

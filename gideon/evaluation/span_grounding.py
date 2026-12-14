@@ -43,6 +43,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import TYPE_CHECKING, Final
 
 from gideon.evaluation import decision
@@ -54,14 +55,33 @@ if TYPE_CHECKING:
 DEFINITION_ID: Final = "span-grounding@1"
 PROMPT_ID: Final = "claim-support@1"
 
-_SUPPORTED: Final = "supported"
-_UNSUPPORTED: Final = "unsupported"
-_VERDICTS: Final = frozenset({_SUPPORTED, _UNSUPPORTED})
+SUPPORTED: Final = "supported"
+UNSUPPORTED: Final = "unsupported"
+VERDICTS: Final = frozenset({SUPPORTED, UNSUPPORTED})
 _PASSAGE_MISSING: Final = "passage-missing"
 _ATTRIBUTION_MISSING: Final = "attribution-missing"
 _GRADING_FAILURES: Final = frozenset({
     "request-failed", "http-status", "finish-reason", "no-content", "invalid-json", "schema-violation",
 })
+
+
+def valid_claim(ordinal: object, passages: object, result_key: str, result: object) -> bool:
+    """Check a claim's ordinal, ordered passage numbers, and keyed result."""
+
+    if (
+        type(ordinal) is not int or ordinal < 1
+        or not isinstance(passages, (list, tuple))
+        or any(type(number) is not int or number < 1 for number in passages)
+        or any(first >= second for first, second in pairwise(passages))
+        or not isinstance(result, str)
+        or (not passages) != (result == _PASSAGE_MISSING)
+    ):
+        return False
+    if result_key == "verdict":
+        return result in VERDICTS
+    return result_key == "failed" and (
+        result in _GRADING_FAILURES or result in {_PASSAGE_MISSING, _ATTRIBUTION_MISSING}
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,10 +113,8 @@ class ClaimOutcome:
     result: str
 
     def __post_init__(self) -> None:
-        if (
-            self.result not in _VERDICTS | _GRADING_FAILURES | {_PASSAGE_MISSING, _ATTRIBUTION_MISSING}
-            or bool(self.passages) == (self.result == _PASSAGE_MISSING)
-        ):
+        key = "verdict" if self.result in VERDICTS else "failed"
+        if not valid_claim(self.ordinal, self.passages, key, self.result):
             raise ValueError("invalid span grounding outcome")
 
 
@@ -212,7 +230,7 @@ def row_mapping(reading: Reading) -> dict[str, JSONValue]:
 
     claims: list[JSONValue] = []
     for claim in reading.claims:
-        key = "verdict" if claim.result in _VERDICTS else "failed"
+        key = "verdict" if claim.result in VERDICTS else "failed"
         claims.append({
             "ordinal": claim.ordinal,
             "passages": list(claim.passages),
@@ -231,30 +249,20 @@ def row_mapping(reading: Reading) -> dict[str, JSONValue]:
 def _read_claim(value: object) -> ClaimOutcome | None:
     if not isinstance(value, Mapping):
         return None
-    ordinal, passages, chunk_ids = value.get("ordinal"), value.get("passages"), value.get("chunk_ids")
+    keys = {"ordinal", "passages", "chunk_ids"}
+    result_keys = value.keys() - keys
+    if len(result_keys) != 1 or not keys <= value.keys():
+        return None
+    key, = result_keys
+    ordinal, passages, chunk_ids, result = value["ordinal"], value["passages"], value["chunk_ids"], value[key]
     if (
-        type(ordinal) is not int or ordinal < 1
-        or not isinstance(passages, list) or any(type(number) is not int or number < 1 for number in passages)
-        or passages != sorted(set(passages))
+        not isinstance(passages, list)
         or not isinstance(chunk_ids, list) or len(chunk_ids) != len(passages)
         or any(not isinstance(chunk, str) or not chunk for chunk in chunk_ids)
+        or not valid_claim(ordinal, passages, key, result)
     ):
         return None
-    keys = {"ordinal", "passages", "chunk_ids"}
-    if value.keys() == keys | {"verdict"}:
-        result = value["verdict"]
-        if not isinstance(result, str) or result not in _VERDICTS:
-            return None
-    elif value.keys() == keys | {"failed"}:
-        result = value["failed"]
-        if not isinstance(result, str) or result in _VERDICTS:
-            return None
-    else:
-        return None
-    try:
-        return ClaimOutcome(ordinal, tuple(passages), tuple(chunk_ids), result)
-    except ValueError:
-        return None
+    return ClaimOutcome(ordinal, tuple(passages), tuple(chunk_ids), result)
 
 
 def read_document(value: object) -> Reading | None:
@@ -296,8 +304,8 @@ def count(rows: Iterable[Row]) -> Counts:
         no_source_claim += not reading.claims and not reading.unread
         tallies.update(claim.result for claim in reading.claims)
     return Counts(
-        graded=tallies[_SUPPORTED] + tallies[_UNSUPPORTED],
-        supported=tallies[_SUPPORTED],
+        graded=tallies[SUPPORTED] + tallies[UNSUPPORTED],
+        supported=tallies[SUPPORTED],
         failed=tuple(sorted((code, number) for code, number in tallies.items() if code in _GRADING_FAILURES)),
         passage_missing=tallies[_PASSAGE_MISSING],
         attribution_missing=tallies[_ATTRIBUTION_MISSING],
@@ -322,7 +330,7 @@ def report_lines(rows: Iterable[Row]) -> tuple[str, ...]:
         f"{row.case_id}#{claim.ordinal}"
         for row, reading in _measured(rows)
         for claim in reading.claims
-        if claim.result == _UNSUPPORTED
+        if claim.result == UNSUPPORTED
     ) or "none"
     return (
         summary,

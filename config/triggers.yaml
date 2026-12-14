@@ -5,6 +5,8 @@
 # the demand map. For omission, each slice contributes its newest reading per
 # release, with the newest readings forming the first value and the preceding
 # readings forming the second, so `runs: 2` compares those two totals.
+# For panel, each release whose standing sitting has a random part supplies
+# one value, newest version first.
 # An `any:` condition fires when at least one clause holds.
 # The `candidates` figures count accepted candidates still waiting and whole
 # days since the oldest waiting candidate was reviewed.
@@ -17,7 +19,7 @@ triggers:
   - id: judge-fallback
     reopens: §18.4
     register: M18
-    measure: unavailable
+    measure: panel
     state: watching
     condition:
       figure: panel_disagreement_pct

@@ -27,6 +27,7 @@ from test_improvement_upstream import watch_state_row
 
 import gideon
 from gideon import cli
+from gideon.evaluation import panel_record
 from gideon.host import (
     backupset,
     grafana,
@@ -284,6 +285,8 @@ class ReadOnlyHost:
                     return self._completed(
                         command_argv, self.eval_run_rc, self.eval_run_stdout
                     )
+                if input == panel_record.SITTINGS_SQL:
+                    return self._completed(command_argv, self.psql_rc, "")
                 if input is not None and "FROM guardrail_trips" in input:
                     return self._completed(
                         command_argv, self.guardrail_rc, self.guardrail_stdout

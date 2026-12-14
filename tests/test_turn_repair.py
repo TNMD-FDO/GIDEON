@@ -37,7 +37,9 @@ from gideon.turn.research import ANALYSIS_REPAIR, REPAIR_THINKING, RESEARCH_CONF
 QUESTION = "What did the fictitious harbor board require?"
 CHAT_ID = "fixture-repair-chat"
 HELD = "The fictitious violet ledger was misplaced [SRC:?]."
-SAMPLING = GeneratorSampling("fixture-sampling", {"temperature": 0.75, "top_k": 11, "top_p": 0.84, "min_p": 0.06})
+SAMPLING = GeneratorSampling(
+    "fixture-sampling", {"temperature": 0.75, "top_k": 11, "top_p": 0.84, "min_p": 0.06, "presence_penalty": 0.37},
+)
 
 
 class TurnRepair(unittest.IsolatedAsyncioTestCase):

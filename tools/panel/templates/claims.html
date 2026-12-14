@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$TITLE</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; background: #f4f6f8; color: #202834; }
+    body { max-width: 54rem; margin: 0 auto; padding: clamp(1rem, 4vw, 2.5rem); line-height: 1.5; }
+    h1, h2, h3 { margin: 0 0 .5rem; line-height: 1.25; }
+    h2 { font-size: 1.12rem; }
+    h3 { font-size: 1rem; }
+    header { margin-bottom: 1.5rem; }
+    .item { margin-bottom: 1.25rem; padding: clamp(1rem, 3vw, 1.75rem); background: #fff; border: 1px solid #c8d0d8; border-radius: .5rem; }
+    .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1.25rem; }
+    .passage { margin-bottom: 1.25rem; padding-left: 1rem; border-left: .2rem solid #71869c; overflow-wrap: anywhere; }
+    .passage .text { margin-bottom: 0; }
+    fieldset { min-width: 0; padding: .5rem 0 0; border: 0; }
+    legend { font-weight: 700; }
+    label { display: flex; align-items: baseline; gap: .65rem; padding: .25rem 0; }
+    input { accent-color: #264d72; }
+    .comparison { padding: .75rem 1rem; margin: 1rem 0 0; background: #edf2f7; border-radius: .25rem; }
+    button { font: inherit; font-weight: 700; padding: .55rem 1rem; border: 1px solid #264d72; border-radius: .3rem; background: #264d72; color: white; margin-bottom: .5rem; }
+    button:enabled { cursor: pointer; }
+    button:disabled { background: #e0e5eb; color: #47576a; }
+    :focus-visible { outline: 3px solid #286793; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>$TITLE</h1>
+    <p>Read only the supplied passages. Use headings for attribution and passage text for holdings, facts, and treatment.</p>
+    <p>Freeze your verdicts to download <strong>panel-verdicts.txt</strong>. Save the file, then confirm to see the judge’s verdicts. Return the saved file.</p>
+    <noscript><p>This packet needs scripts enabled to choose verdicts and download the file.</p></noscript>
+  </header>
+  <main>
+    $ITEMS
+  </main>
+  <footer>
+    <p id="progress" aria-live="polite">Answered 0 of $ITEM_COUNT.</p>
+    <button id="freeze" data-action type="button" disabled>Freeze verdicts and download</button>
+    <button id="download-again" data-action type="button" hidden disabled>Download the verdicts file again</button>
+    <button id="reveal" data-action type="button" hidden disabled>I saved the verdicts file. Show the judge’s verdicts.</button>
+    <p id="download-status" role="status"></p>
+  </footer>
+  <script type="application/json" id="judge-readings">$JUDGE_JSON</script>
+  <script>
+    (() => {
+      "use strict";
+      const storageKey = "synthesis-panel-claims-$DIGEST";
+      const verdictWords = $VERDICTS_JSON;
+      const main = document.querySelector("main");
+      const items = Array.from(main.querySelectorAll(".item"));
+      const buttons = Array.from(document.querySelectorAll("[data-action]"));
+      const progress = document.getElementById("progress");
+      const status = document.getElementById("download-status");
+
+      const phases = {
+        grading: ["freeze"],
+        save: ["download-again", "reveal"],
+        complete: ["download-again"],
+      };
+      let state = {
+        phase: "grading", verdicts: Array(items.length).fill(null), date: null, revision: 0,
+      };
+      let comparisonsPlaced = false;
+
+      function isVerdict(value) {
+        return verdictWords.includes(value);
+      }
+
+      function isDate(value) {
+        if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$$/.test(value) || value.startsWith("0000")) {
+          return false;
+        }
+        const date = new Date(value + "T00:00:00Z");
+        return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+      }
+
+      function restore() {
+        try {
+          const saved = JSON.parse(window.localStorage.getItem(storageKey));
+          if (!saved || !Number.isInteger(saved.revision) || saved.revision < 0) {
+            return;
+          }
+          // Replace the revision even when its state cannot be restored.
+          state.revision = saved.revision;
+          const {phase, verdicts, date, revision} = saved;
+          if (typeof phase !== "string" || !Object.hasOwn(phases, phase) ||
+              !Array.isArray(verdicts) || verdicts.length !== items.length) {
+            return;
+          }
+          if (phase === "grading" ? date !== null || !verdicts.every(value => value === null || isVerdict(value))
+              : !isDate(date) || !verdicts.every(isVerdict)) {
+            return;
+          }
+          state = {phase, verdicts, date, revision};
+        } catch (error) {
+          // This tab can hold verdicts while local storage is unavailable.
+        }
+      }
+
+      function remember() {
+        const next = {...state, revision: state.revision + 1};
+        try {
+          window.localStorage.setItem(storageKey, JSON.stringify(next));
+        } catch (error) {
+          return false;
+        }
+        state.revision = next.revision;
+        return true;
+      }
+
+      function savedExists() {
+        try {
+          return window.localStorage.getItem(storageKey) !== null;
+        } catch (error) {
+          return false;
+        }
+      }
+
+      function stale() {
+        try {
+          const saved = JSON.parse(window.localStorage.getItem(storageKey));
+          return Number.isInteger(saved?.revision) && saved.revision !== state.revision;
+        } catch (error) {
+          return false;
+        }
+      }
+
+      function refresh() {
+        const grading = state.phase === "grading";
+        const complete = state.phase === "complete";
+        if (complete && !comparisonsPlaced) {
+          const judges = JSON.parse(document.getElementById("judge-readings").textContent);
+          items.forEach((item, index) => {
+            const comparison = item.querySelector(".comparison");
+            comparison.textContent = "Your verdict: " + state.verdicts[index] + " · Judge’s verdict: " + judges[index];
+            comparison.hidden = false;
+          });
+          comparisonsPlaced = true;
+        }
+        for (const button of buttons) {
+          button.hidden = !phases[state.phase].includes(button.id);
+          button.disabled = button.hidden || (button.id === "freeze" && !state.verdicts.every(isVerdict));
+        }
+        items.forEach((item, index) => {
+          const field = item.querySelector("fieldset[data-input]");
+          field.disabled = !grading;
+          field.querySelectorAll("input").forEach(input => { input.checked = state.verdicts[index] === input.value; });
+        });
+        progress.textContent = grading ? "Answered " + state.verdicts.filter(isVerdict).length + " of " + items.length + "."
+          : complete ? "Return the saved panel-verdicts.txt file." : "Save the verdicts file, then confirm to see the judge’s verdicts.";
+      }
+
+      function step(phase, date) {
+        const before = state;
+        state = {...state, phase, date};
+        // An earlier save must not survive a freeze or confirmation that the tab cannot remember.
+        if (!remember() && savedExists()) {
+          state = before;
+          status.textContent = "This page could not save its progress in the browser. Free some browser storage, then try again.";
+          refresh();
+          return false;
+        }
+        status.textContent = "";
+        refresh();
+        return true;
+      }
+
+      function localDate() {
+        const now = new Date();
+        const pad = (value, digits = 2) => String(value).padStart(digits, "0");
+        return pad(now.getFullYear(), 4) + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
+      }
+
+      function offerDownload() {
+        const name = "panel-verdicts.txt";
+        try {
+          const header = "panel: $READER $PREFIX " + state.date;
+          const lines = [header, ...state.verdicts.map((verdict, index) => items[index].dataset.ordinal + " " + verdict)];
+          const blob = new Blob([lines.join("\n") + "\n"], {type: "text/plain;charset=utf-8"});
+          const link = document.createElement("a");
+          const url = URL.createObjectURL(blob);
+          link.href = url;
+          link.download = name;
+          try {
+            link.click();
+          } finally {
+            window.setTimeout(() => URL.revokeObjectURL(url), 0);
+          }
+          status.textContent = "Download requested for " + name + ".";
+        } catch (error) {
+          status.textContent = "Could not download " + name + ". Use its download-again button.";
+        }
+      }
+
+      const actions = {
+        freeze: () => { if (step("save", localDate())) offerDownload(); },
+        "download-again": offerDownload,
+        reveal: () => step("complete", state.date),
+      };
+      for (const button of buttons) {
+        button.addEventListener("click", () => {
+          if (stale()) {
+            window.location.reload();
+          } else if (!button.disabled) {
+            actions[button.id]();
+          }
+        });
+      }
+      window.addEventListener("storage", event => {
+        if (event.key === storageKey) {
+          window.location.reload();
+        }
+      });
+      main.addEventListener("change", event => {
+        if (stale()) {
+          window.location.reload();
+          return;
+        }
+        const input = event.target;
+        const field = input.closest("fieldset[data-input]");
+        if (state.phase !== "grading" || !field || field.disabled || !input.checked || !isVerdict(input.value)) {
+          return;
+        }
+        state.verdicts[Number(field.closest(".item").dataset.ordinal) - 1] = input.value;
+        remember();
+        refresh();
+      });
+
+      restore();
+      refresh();
+    })();
+  </script>
+</body>
+</html>
+
+<!-- row:item -->
+<section class="item" data-ordinal="$ORDINAL">
+  <h2>Claim $ORDINAL</h2>
+  <p class="text">$CLAIM</p>
+  $PASSAGES
+  <fieldset data-input="verdicts" disabled>
+    <legend>Your verdict</legend>
+    $CHOICES
+  </fieldset>
+  <aside class="comparison" hidden></aside>
+</section>
+<!-- end-row:item -->
+
+<!-- row:passage -->
+<section class="passage">
+  <h3>Passage $NUMBER$ATTRIBUTION</h3>
+  <p class="text">$TEXT</p>
+</section>
+<!-- end-row:passage -->
+
+<!-- row:verdict -->
+<label><input type="radio" name="verdict-$ORDINAL" value="$VERDICT"><span>$WORDS</span></label>
+<!-- end-row:verdict -->

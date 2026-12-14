@@ -13,11 +13,13 @@ from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
     REPAIR_THINKING,
+    SAMPLING,
     THINKING_BUDGET,
     ThinkingArm,
     effective_research_config,
     thinking_arm,
     valid_analysis_repair,
+    valid_sampling,
     valid_thinking_budget,
 )
 from gideon.turn.states import RequestWord, State, TurnFailure
@@ -167,7 +169,8 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     """Validate the overrides and requested stage after caller admission."""
     overrides = dict(request.overrides or {})
     research_overrides: dict[RequestWord, object] = {
-        key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR) if key in overrides
+        key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING)
+        if key in overrides
     }
     evidence = request.evidence
     if evidence is not _MISSING_EVIDENCE:
@@ -188,6 +191,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     if request.kb_ids:
         raise TurnFailure(State.KB_IDS_NOT_BUILT, "kb_ids")
     analysis_repair = None
+    sampling = None
     thinking_overrides: dict[RequestWord, ThinkingArm] = {}
     for key, value in research_overrides.items():
         if request.stop_after == "retrieve":
@@ -196,6 +200,10 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
             if not valid_analysis_repair(value):
                 raise TurnFailure(State.OVERRIDE_INVALID, key)
             analysis_repair = value
+        elif key == SAMPLING:
+            if not valid_sampling(value):
+                raise TurnFailure(State.OVERRIDE_INVALID, key)
+            sampling = value
         elif valid_thinking_budget(value):
             thinking_overrides[key] = value
         else:
@@ -205,6 +213,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         config,
         effective_research_config(
             override, repair_thinking=thinking_overrides.get(REPAIR_THINKING), analysis_repair=analysis_repair,
+            sampling=sampling,
         ),
         thinking_arm(override),
     )

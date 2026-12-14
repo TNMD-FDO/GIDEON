@@ -1491,16 +1491,23 @@ class Synthesis(unittest.TestCase):
         kept: list[KeptTurn] = []
 
         def keep(turn: KeptTurn) -> None:
+            read.assert_called_once()
             host.activity.append("keep")
             kept.append(turn)
 
         spec = SLICE_RUNNERS[SYNTHESIS]
         context = host.context(judge_prompt_id=spec.judge_prompt, support_prompt_id=spec.support_prompt)
-        result = self.run_slice(loaded, replace(context, unsigned=True, keep=keep))
+        with patch.object(span_grounding, "find_claims", wraps=span_grounding.find_claims) as read:
+            result = self.run_slice(loaded, replace(context, unsigned=True, keep=keep))
 
         self.assertTrue(result.verdict, result.report)
         scored_row, no_reference_row, unsigned_row = result.results
-        self.assertEqual([turn.case_id for turn in kept], [scored_row.case_id])
+        kept_turn, = kept
+        self.assertEqual(kept_turn.case_id, scored_row.case_id)
+        self.assertEqual(kept_turn.claim_texts, {1: first, 2: second})
+        self.assertNotIn(first, repr(kept_turn))
+        self.assertNotIn(second, repr(kept_turn))
+        self.assertEqual([call.args[0].released for call in read.call_args_list], [f"{first} {second}", third])
         self.assertEqual(host.activity[:13], [
             "checkpoint", "mint", "turn", "checkpoint", "grade", "keep", "checkpoint", "grade",
             "checkpoint", "grade", "checkpoint", "passages", "turn row",
@@ -1569,16 +1576,19 @@ class Synthesis(unittest.TestCase):
             host.queue_gold_turn(unsigned)
             host.queue_grade(engine_output(valid_content(score=3, reason=REASON)))
             host.queue_grade("", returncode=7)
-            result = self.run_slice(loaded, replace(
-                host.context(judge_prompt_id=PROMPT.id),
-                unsigned=True, keep=keep, message_id_factory=iter(message_ids).__next__,
-            ))
+            with patch.object(span_grounding, "find_claims", wraps=span_grounding.find_claims) as read:
+                result = self.run_slice(loaded, replace(
+                    host.context(judge_prompt_id=PROMPT.id),
+                    unsigned=True, keep=keep, message_id_factory=iter(message_ids).__next__,
+                ))
+            read.assert_not_called()
             self.assertEqual(host.turn_questions(), [case["question"] for case in cases])
             self.assertEqual(len(host.judge_requests), 2)
             _assert_no_text(self, result, host)
             runs.append(result)
 
         self.assertEqual(held, expected)
+        self.assertEqual([turn.claim_texts for turn in held], [{}, {}])
         with_sink, without_sink = runs
         self.assertEqual(with_sink, without_sink)
         scored_row, failed_row, ungraded_row, abstained_row, unsigned_row = with_sink.results

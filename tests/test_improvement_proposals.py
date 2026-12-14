@@ -28,7 +28,7 @@ from test_improvement_shape import KEPT_SITE_TEXT, shape_reply_line
 from test_improvement_upstream import watch_state_row
 
 from gideon import cli
-from gideon.evaluation import challenger, evalset, judgments, record
+from gideon.evaluation import challenger, evalset, judgments, panel_record, record
 from gideon.evaluation.command import git_argv
 from gideon.host import owui, report, secrets, site, stack
 from gideon.host.nogpu import BUILD_BOX_PATH, NO_GPU_PATH
@@ -425,6 +425,7 @@ class ReportCase(unittest.TestCase):
         unsupported = sum(int(row[-2]) for row in support_columns)
         support_share = round(unsupported / graded, 4)
         figures: dict[str, Figures] = {
+            "panel": {},
             "eval-set": {"judged_queries": (0,), "held_out_ids": (0,)},
             "omission": {
                 "judgments_gate_failed": (int(recorded_verdict == "fail"),),
@@ -472,10 +473,11 @@ class ReportCase(unittest.TestCase):
             f"on {clause.runs} runs (1 of {clause.runs} measured)",
             stdout,
         )
-        self.assertEqual(len(host.calls), 3)
-        self.assertIn("count(omission)", host.calls[0][1] or "")
-        self.assertEqual(host.calls[1], (_tag_argv(), None))
-        self.assertIn("count(support_claims)", host.calls[2][1] or "")
+        self.assertEqual(len(host.calls), 4)
+        self.assertEqual(host.calls[0], (_reader_argv(), panel_record.SITTINGS_SQL))
+        self.assertIn("count(omission)", host.calls[1][1] or "")
+        self.assertEqual(host.calls[2], (_tag_argv(), None))
+        self.assertIn("count(support_claims)", host.calls[3][1] or "")
         self.assertTrue(
             stdout.rstrip().endswith(
                 f"proposals: {fired} fired, {len(TRIGGERS_ONLY)} sections, 0 skipped"
@@ -738,6 +740,7 @@ triggers:
             IMPROVEMENT / "sections/demand.py",
             IMPROVEMENT / "sections/challenger.py",
             IMPROVEMENT / "omissionruns.py",
+            IMPROVEMENT / "panelsittings.py",
             IMPROVEMENT / "supportruns.py",
         }
         self.assertTrue(new_modules.issubset(set(IMPROVEMENT.rglob("*.py"))))

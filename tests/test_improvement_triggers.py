@@ -162,7 +162,7 @@ class CommittedArtifact(unittest.TestCase):
                 for trigger in result.registry.triggers
             ],
             [
-                ("judge-fallback", "watching", "unavailable", "M18"),
+                ("judge-fallback", "watching", "panel", "M18"),
                 ("learned-components", "watching", "eval-set", "E20"),
                 ("slip-path", "watching", "unavailable", "M20"),
                 ("hyde", "watching", "unavailable", None),
@@ -505,6 +505,14 @@ class Validation(unittest.TestCase):
             ),
             "triggers[0].condition.figure",
         )
+
+    def test_panel_rejects_an_unknown_figure(self) -> None:
+        errors = validate_trigger_registry(_entry_document(
+            measure="panel", condition={"figure": "fictional_panel_score", "op": "above", "value": 7},
+        ))
+        self.assert_errors(errors, "triggers[0].condition.figure")
+        error, = errors
+        self.assertIn("measure 'panel' does not supply this figure", error.problem)
 
     def test_candidates_rejects_an_unknown_figure_in_an_any_clause(self) -> None:
         clause = {"figure": "fictional_queue_size", "op": "above", "value": 7}

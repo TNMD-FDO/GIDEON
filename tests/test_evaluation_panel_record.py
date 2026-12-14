@@ -269,7 +269,9 @@ class Reads(unittest.TestCase):
         ))
         for sitting in (older, checked):
             with self.subTest(arm=sitting.grades[0].arm):
-                host = FakeHost(stdout=json.dumps(_sitting_row(sitting)))
+                line = json.dumps(_sitting_row(sitting))
+                self.assertEqual(panel_record.parse_sitting(json.loads(line)), (PACKET, sitting))
+                host = FakeHost(stdout=line)
                 self.assertEqual(panel_record.read_sitting(host, RENDERED, PACKET), sitting)
                 statement = self._statement(host, PACKET)
                 self.assertIn("FROM public.panel_grades", statement)
@@ -277,6 +279,15 @@ class Reads(unittest.TestCase):
                 self.assertIn("ORDER BY ordinal", statement)
                 for field in ("arm", "reference_check", "reason_code"):
                     self.assertIn(f"'{field}', {field}", statement)
+
+    def test_whole_record_statement_has_the_keyed_projection_without_the_packet_filter(self) -> None:
+        host = FakeHost()
+        self.assertIsNone(panel_record.read_sitting(host, RENDERED, PACKET))
+        keyed = self._statement(host, PACKET)
+        packet_filter = "    WHERE packet_digest IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))\n"
+        self.assertEqual(keyed.count(packet_filter), 1)
+        self.assertEqual(keyed.replace(packet_filter, ""), panel_record.SITTINGS_SQL + "\n")
+        self.assertNotIn("v_ids", panel_record.SITTINGS_SQL)
 
     def test_rejects_all_invalid_mixes_of_sitting_check_fields(self) -> None:
         sitting = _sitting_fixture()
@@ -290,7 +301,9 @@ class Reads(unittest.TestCase):
         ):
             with self.subTest(fields=fields):
                 invalid = replace(grade, arm=fields[0], reference_check=fields[1], reason_code=fields[2])
-                host = FakeHost(stdout=json.dumps(_sitting_row(replace(sitting, grades=(invalid,)))))
+                line = json.dumps(_sitting_row(replace(sitting, grades=(invalid,))))
+                self.assertIsNone(panel_record.parse_sitting(json.loads(line)))
+                host = FakeHost(stdout=line)
                 result = panel_record.read_sitting(host, RENDERED, PACKET)
                 self.assertIsInstance(result, Problem)
                 self.assertIn("row is invalid", repr(result))

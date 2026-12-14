@@ -23,6 +23,7 @@ from gideon.turn.research import (
     ANALYSIS_REPAIR,
     REPAIR_THINKING,
     RESEARCH_CONFIG,
+    SAMPLING,
     THINKING_BUDGET,
     thinking_arm,
     turn_hash,
@@ -284,6 +285,34 @@ class Admission(unittest.TestCase):
                     settle(request, reranker=True)
                 error = refused.exception.to_body()["error"]
                 self.assertEqual((error["code"], error["param"]), ("override_invalid", ANALYSIS_REPAIR))
+
+    def test_sampling_settles_separately_from_retrieval_with_live_or_frozen_evidence(self) -> None:
+        overrides = {SAMPLING: "card-instruct@1"}
+        for body in (MESSAGE, {**MESSAGE, "evidence": frozen_evidence_fixture()}):
+            with self.subTest(frozen="evidence" in body):
+                request = _request({**body, "overrides": overrides})
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                settled = settle(read_evidence(request), reranker=True)
+                self.assertEqual(settled.retrieval_config, RETRIEVAL_CONFIG)
+                self.assertEqual(settled.research_config, {**RESEARCH_CONFIG, **overrides})
+                self.assertEqual(request.overrides, overrides)
+
+    def test_user_claim_cannot_override_sampling(self) -> None:
+        request = _request({**MESSAGE, "overrides": {SAMPLING: "card-instruct@1"}})
+        with self.assert_refused("eval_only_field", "overrides"):
+            claim(request, ("reader@example.invalid",), IDENTITY)
+
+    def test_sampling_refuses_malformed_values_and_retrieve_under_its_key(self) -> None:
+        invalid = [{**MESSAGE, "overrides": {SAMPLING: value}} for value in (None, True, 1, "fictitious-sampling@1")]
+        invalid.append({**MESSAGE, "stop_after": "retrieve", "overrides": {SAMPLING: "card-instruct@1"}})
+        for body in invalid:
+            with self.subTest(body=body):
+                request = _request(body)
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assertRaises(TurnFailure) as refused:
+                    settle(request, reranker=True)
+                error = refused.exception.to_body()["error"]
+                self.assertEqual((error["code"], error["param"]), ("override_invalid", "sampling"))
 
     def test_repr_has_no_fields_and_the_copy_has_no_token(self) -> None:
         token = "fixture.session.token"

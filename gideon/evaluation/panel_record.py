@@ -16,6 +16,9 @@ for that whole release. Sittings are ordered by recording instant, the
 sitting id breaking a tie. Each older sitting for the release counts as one
 superseded sitting, and nothing pools two sittings. Rehearsals contribute to
 neither the standing selection nor its count.
+
+Only the trigger reader in ``gideon/improvement/panelsittings.py`` reads
+the whole-record statement.
 """
 
 import subprocess
@@ -75,18 +78,22 @@ SELECT row_to_json(document) FROM (
     FROM selected_run AS run
 ) AS document;"""
 
-_SITTING_SQL: Final = """SELECT row_to_json(document) FROM (
+_SITTINGS_TEMPLATE: Final = """SELECT row_to_json(document) FROM (
     SELECT sitting, kind, at, sat_on, packet_digest, first_packet_digest, run_id, run_started_at,
            product_version, stack, reader, judge_prompt,
            json_agg(json_build_object('ordinal', ordinal, 'case_id', case_id, 'repeat', repeat,
                                      'part', part, 'reader_grade', reader_grade, 'judge_grade', judge_grade,
                                      'arm', arm, 'reference_check', reference_check, 'reason_code', reason_code)
                     ORDER BY ordinal) AS grades
-    FROM public.panel_grades
-    WHERE packet_digest IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
+    FROM public.panel_grades{packet_filter}
     GROUP BY sitting, kind, at, sat_on, packet_digest, first_packet_digest, run_id, run_started_at,
              product_version, stack, reader, judge_prompt
 ) AS document;"""
+
+SITTINGS_SQL: Final = _SITTINGS_TEMPLATE.format(packet_filter="")
+_SITTING_SQL: Final = _SITTINGS_TEMPLATE.format(
+    packet_filter="\n    WHERE packet_digest IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))",
+)
 
 _INSERT_SQL: Final = """INSERT INTO public.panel_grades (
     sitting, kind, sat_on, packet_digest, first_packet_digest, ordinal, run_id, run_started_at, product_version,
@@ -416,7 +423,9 @@ def _panel_grade(row: object) -> PanelGrade | None:
     return PanelGrade(ordinal, case_id, repeat, part, reader_grade, judge_grade, arm, reference_check, reason_code)
 
 
-def _sitting(row: dict[str, object]) -> tuple[str, Sitting] | None:
+def parse_sitting(row: dict[str, object]) -> tuple[str, Sitting] | None:
+    """Parse a sitting document and return it keyed by packet digest."""
+
     if row.keys() != {
         "sitting", "kind", "at", "sat_on", "packet_digest", "first_packet_digest", "run_id", "run_started_at",
         "product_version", "stack", "reader", "judge_prompt", "grades",
@@ -461,7 +470,7 @@ def read_sitting(host: Host, production_dir: PathLike, packet_digest: str) -> Si
     if not _digest(packet_digest):
         return Problem("panel packet digest is invalid", "Use the packet's full SHA-256 digest, then retry.")
     rows = record.read_keyed_rows(
-        host, production_dir, {packet_digest}, label="panel sitting", statement=_SITTING_SQL, parse=_sitting,
+        host, production_dir, {packet_digest}, label="panel sitting", statement=_SITTING_SQL, parse=parse_sitting,
     )
     return rows if isinstance(rows, Problem) else rows.get(packet_digest)
 

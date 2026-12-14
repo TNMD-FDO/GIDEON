@@ -14,7 +14,14 @@ from gideon.evaluation import baselines
 from gideon.evaluation.results import JSONValue
 from gideon.host.report import Problem
 from gideon.turn.config import RETRIEVAL_CONFIG, OverrideRefusal, effective_config
-from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, turn_hash
+from gideon.turn.research import (
+    RESEARCH_CONFIG,
+    SAMPLING,
+    SAMPLING_IDS,
+    THINKING_BUDGET,
+    turn_hash,
+    valid_sampling,
+)
 
 _LABEL_OVERRIDES: Mapping[str, JSONValue] = {"stage2_depth": 2, "collapse": "off"}
 LABEL_CASES: tuple[tuple[str | None, Mapping[str, JSONValue], str], ...] = (
@@ -251,6 +258,27 @@ class Baselines(unittest.TestCase):
                 self.assertEqual(
                     baselines.expected_config_hash(overrides, reranker=True, thinking_budget=arm),
                     turn_hash(retrieval, {**RESEARCH_CONFIG, THINKING_BUDGET: arm}),
+                )
+
+    def test_sampling_override_joins_the_research_config_in_the_hash(self) -> None:
+        overrides = baselines.BASELINES["off"]
+        retrieval = effective_config(overrides, reranker=True)
+        assert not isinstance(retrieval, OverrideRefusal)
+        for set_id in SAMPLING_IDS:
+            with self.subTest(set_id=set_id):
+                self.assertEqual(
+                    baselines.expected_config_hash(overrides, reranker=True, sampling=set_id),
+                    turn_hash(retrieval, {**RESEARCH_CONFIG, SAMPLING: set_id}),
+                )
+
+    def test_explicit_release_sampling_hashes_as_shipped(self) -> None:
+        release_id = RESEARCH_CONFIG[SAMPLING]
+        assert valid_sampling(release_id)
+        for reranker in (False, True):
+            with self.subTest(reranker=reranker):
+                self.assertEqual(
+                    baselines.expected_config_hash(None, reranker=reranker, sampling=release_id),
+                    baselines.expected_config_hash(None, reranker=reranker),
                 )
 
     def test_refused_override_does_not_leak_its_key_or_value(self) -> None:

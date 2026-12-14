@@ -59,6 +59,7 @@ from test_turn_objectleg import invalid_msearch_replies
 
 from gideon import guardrail
 from gideon.api.app import create_app
+from gideon.api.looplag import probe_loop_lag
 from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.settings import RecordCoordinates, Settings
@@ -79,6 +80,7 @@ from gideon.turn import (
     events,
     freeform,
     frozen,
+    generator,
     history,
     lean,
     lexical,
@@ -113,7 +115,6 @@ from gideon.turn.config import (
     effective_config,
 )
 from gideon.turn.generation import TURN_COLLECTION, read_generation
-from gideon.turn.generator import GENERATOR_SAMPLING
 from gideon.turn.hold import CHECKS, HOLD_ENTRY_LIMIT, SENTENCE_RULE, ParagraphHold
 from gideon.turn.instruction import INSTRUCTED_FORM, RETRIEVAL_INSTRUCTION
 from gideon.turn.kinds import KIND_RULE
@@ -134,6 +135,7 @@ from gideon.turn.research import (
     ANALYSIS_REPAIR,
     REPAIR_THINKING,
     RESEARCH_CONFIG,
+    SAMPLING,
     turn_hash,
 )
 from gideon.turn.scope import SearchedCorpus, read_court_file
@@ -211,6 +213,12 @@ async def scrape_metrics(client: httpx.AsyncClient) -> dict[str, float]:
             series, value = line.rsplit(maxsplit=1)
             samples[series] = float(value)
     return samples
+
+
+async def never_wakes(_seconds: float) -> None:
+    """Stand in for the lag probe's sleep, so no real wake moves M35 between scrapes."""
+
+    await asyncio.Future[None]()
 
 
 def sse(data: str) -> bytes:
@@ -403,6 +411,8 @@ class TurnEndpointFixture(unittest.TestCase):
         self.case_extractor: CaseExtractor | None = lambda _: CaseCiteExtraction((), ())
         self.citation_finder: CitationFinder | None = empty_citation_finder
         self.trips: list[guardrail.TripRow] = []
+        # The lifespan still starts and cancels the probe; test_api_looplag.py holds its readings.
+        self.enterContext(patch("gideon.api.app.probe_loop_lag", partial(probe_loop_lag, sleep=never_wakes)))
         self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
         self.dispatch = self.enterContext(patch.object(guardrail, "dispatch_event_row"))
         self.live_rows: tuple[LiveRow, ...] = ((self.generation, TURN_COLLECTION, embedding_space, [self.lockfile]),)
@@ -3172,7 +3182,9 @@ class TurnEndpoint(TurnEndpointFixture):
 
     def test_frozen_evidence_refuses_every_override_outside_the_allowed_keys(self) -> None:
         body = {**FULL_TURN, "evidence": frozen_evidence_fixture()}
-        allowed = {research.THINKING_BUDGET: "off", REPAIR_THINKING: "off", ANALYSIS_REPAIR: "off"}
+        allowed = {
+            research.THINKING_BUDGET: "off", REPAIR_THINKING: "off", ANALYSIS_REPAIR: "off", SAMPLING: RESEARCH_CONFIG[SAMPLING],
+        }
         overrides = {**RETRIEVAL_CONFIG, **RESEARCH_CONFIG, "fixture-unknown": True}
         for key in overrides.keys() - allowed.keys():
             with self.subTest(override=key):
@@ -5500,7 +5512,9 @@ class TurnEndpoint(TurnEndpointFixture):
                 for entry in retrieval_phase["pool"]
             ],
         })
-        sampling = GENERATOR_SAMPLING[self.generator_listing["data"][0]["root"]]
+        release_id = RESEARCH_CONFIG[SAMPLING]
+        assert research.valid_sampling(release_id)
+        entry = generator.GENERATOR_SAMPLING[self.generator_listing["data"][0]["root"]]
         generation_request = json.loads(request.content)
         for cite in self.opinion_cites:
             self.assertNotIn(cite, generation_request["messages"][-1]["content"])
@@ -5511,7 +5525,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "model": self.settings.engine_model,
             "messages": legal_messages(MESSAGE, hits, prompt_provenance, support_level="ok"),
             "max_tokens": RESEARCH_CONFIG["max_tokens"],
-            **sampling.fields,
+            **entry.sets[release_id],
             "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": True},
             "chat_template_kwargs": {"enable_thinking": False},
@@ -5964,6 +5978,21 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.audit_connect.assert_not_called()
                 self.assert_no_turn_work()
 
+    def test_sampling_refusals_name_the_key_without_echoing_the_value(self) -> None:
+        private_id = "Fictitious private sampling id"
+        valid = {SAMPLING: "card-instruct@1"}
+        cases = (
+            (False, {**FULL_TURN, "overrides": valid}, 403, "eval_only_field", "overrides"),
+            (True, {**FULL_TURN, "overrides": {SAMPLING: private_id}}, 400, "override_invalid", SAMPLING),
+            (True, {**FULL_TURN, "overrides": {SAMPLING: 1}}, 400, "override_invalid", SAMPLING),
+            (True, {**RETRIEVE, "overrides": valid}, 400, "override_invalid", SAMPLING),
+        )
+        for eval_caller, body, status, state, word in cases:
+            with self.subTest(eval_caller=eval_caller, body=body):
+                response = self.request(payload=body, eval_caller=eval_caller, private_values=(private_id,))
+                self.assert_refused(response, status, state, word)
+                self.assert_no_turn_work()
+
     def test_complete_and_truncated_answers_close_with_the_pinned_corpus_reach(self) -> None:
         labels = list(turn_fixture("courts.json")["lockfiles"])
         self.assertEqual(len(labels), 2)
@@ -6162,7 +6191,7 @@ class TurnEndpoint(TurnEndpointFixture):
         lock = load_models_lock(MODELS_LOCK_PATH).lock
         assert lock is not None
         trial = generator_pin(lock.profile("1x32v-120d"))
-        self.assertNotIn(trial.repo, GENERATOR_SAMPLING)
+        self.assertNotIn(trial.repo, generator.GENERATOR_SAMPLING)
         cases = (
             ("unlisted served name", [{**entry, "id": "fixture-unlisted-model"}]),
             ("duplicate served name", [entry, entry]),
@@ -6184,6 +6213,19 @@ class TurnEndpoint(TurnEndpointFixture):
             self.assert_refused(response, 503, "generator_outside_release", "generate", pinned=True)
             self.assert_failed_row("generator_outside_release", "generate")
             self.assertEqual(self.engine_paths(), [MODELS_ROUTE])
+
+    def test_generator_without_the_selected_sampling_set_is_outside_the_release(self) -> None:
+        set_id = "card-instruct@1"
+        repository = self.generator_listing["data"][0]["root"]
+        entry = generator.GENERATOR_SAMPLING[repository]
+        sets = dict(entry.sets)
+        del sets[set_id]
+        entries = {**generator.GENERATOR_SAMPLING, repository: replace(entry, sets=sets)}
+        with patch.object(generator, "GENERATOR_SAMPLING", entries):
+            response = self.request(payload={**FULL_TURN, "overrides": {SAMPLING: set_id}})
+        self.assert_refused(response, 503, "generator_outside_release", "generate", pinned=True)
+        self.assert_failed_row("generator_outside_release", "generate")
+        self.assertEqual(self.engine_paths(), [MODELS_ROUTE])
 
     def assert_answer_row(self, emitted: list[tuple[str, dict[str, Any]]], end: str) -> dict[str, Any]:
         kind, body = emitted[-1]
@@ -6510,6 +6552,37 @@ class TurnEndpoint(TurnEndpointFixture):
                             self.assertEqual(body["priority"], EVAL_PRIORITY)
                         else:
                             self.assertNotIn("priority", body)
+
+    def test_eval_sampling_set_reaches_both_calls_and_the_recorded_turn(self) -> None:
+        set_id = "card-instruct@1"
+        overrides = {SAMPLING: set_id}
+        text = f"{REPAIR_SUPPORTED} [SRC:1]. {REPAIR_HELD} [SRC:?]."
+        self.completions = [
+            completion(FixtureStream(sse(payload({"content": text}, finish_reason="stop")))),
+            repair_response(f"{REPAIR_REWRITE} [SRC:1]."),
+        ]
+        emitted = self.read_events(self.request(payload={**FULL_TURN, "overrides": overrides}))
+
+        self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE, COMPLETIONS_ROUTE])
+        _, answer, rewrite = self.engine_requests
+        repository = self.generator_listing["data"][0]["root"]
+        fields = generator.GENERATOR_SAMPLING[repository].sets[set_id]
+        for request, streamed in ((answer, True), (rewrite, False)):
+            with self.subTest(streamed=streamed):
+                body = json.loads(request.content)
+                self.assertIs(body["stream"], streamed)
+                self.assertEqual({key: body[key] for key in fields}, fields)
+
+        config = effective_config(reranker=False)
+        assert not isinstance(config, OverrideRefusal)
+        expected_hash = turn_hash(config, {**RESEARCH_CONFIG, **overrides})
+        self.assertNotEqual(expected_hash, turn_hash(config))
+        retrieval = next(data["retrieval"] for kind, data in emitted if kind == "phase" and data["stage"] == "retrieve")
+        self.assertEqual(retrieval["retrieval_config_hash"], expected_hash)
+        row = self.assert_answer_row(emitted, "complete")
+        self.assertEqual(row["source"], "eval")
+        self.assertEqual(row["retrieval_config_hash"], expected_hash)
+        self.assertEqual(json.loads(row["overrides"]), overrides)
 
     def test_repair_splices_the_terminal_answer_and_records_the_eval_thinking_arm(self) -> None:
         """The repair preserves both sides of the placeholder and contributes to M5."""

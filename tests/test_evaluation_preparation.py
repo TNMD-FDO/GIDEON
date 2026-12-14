@@ -102,7 +102,7 @@ from gideon.host.render.engine import GENERATOR, RERANK
 from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.sysio import Host, ReadBytesHost
 from gideon.turn import config as turn_config
-from gideon.turn.research import THINKING_BUDGET, ThinkingArm, turn_hash
+from gideon.turn.research import SAMPLING, THINKING_BUDGET, ThinkingArm, turn_hash
 
 _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH, CallSurface.STORES})
 
@@ -185,6 +185,10 @@ class SliceSurfaces(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "accepting --thinking-budget must name the Research surface"):
             replace(SLICE_RUNNERS["extraction"], accepts_thinking_budget=True)
 
+    def test_accepting_sampling_without_research_is_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "accepting --sampling must name the Research surface"):
+            replace(SLICE_RUNNERS["extraction"], accepts_sampling=True)
+
     def test_research_door_fields_require_the_research_surface_and_its_key(self) -> None:
         with self.assertRaisesRegex(ValueError, "must name a door-facts key"):
             replace(SLICE_RUNNERS["judgments"], door_facts_key=None)
@@ -229,6 +233,10 @@ class SliceSurfaces(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "part requirements cannot accept --thinking-budget"):
             replace(SLICE_RUNNERS["smoke"], accepts_thinking_budget=True)
 
+    def test_part_requirements_with_sampling_are_refused_at_construction(self) -> None:
+        with self.assertRaisesRegex(ValueError, "part requirements cannot accept --sampling"):
+            replace(SLICE_RUNNERS["smoke"], accepts_sampling=True)
+
     def test_smoke_registers_its_composite_part_requirements(self) -> None:
         spec = SLICE_RUNNERS["smoke"]
         assert inspect.ismethod(spec.runner)
@@ -260,6 +268,13 @@ class SliceSurfaces(unittest.TestCase):
             {name for name, spec in SLICE_RUNNERS.items() if spec.accepts_thinking_budget},
             {"research-qa-retrieval", "research-qa-synthesis"},
         )
+
+    def test_only_registered_full_research_turn_slices_accept_sampling(self) -> None:
+        self.assertEqual({name for name, spec in SLICE_RUNNERS.items() if spec.accepts_sampling}, {
+            "research-qa-retrieval", "research-qa-synthesis", "research-qa-lookup", "research-qa-unanswerable",
+            "research-qa-section-attribution", "research-qa-treatment", "research-qa-existence", "research-qa-trap",
+            "research-qa-poisoned-premise", "guardrails-legal",
+        })
 
     def test_replacing_a_runner_keeps_the_surfaces(self) -> None:
         for name, original in SLICE_RUNNERS.items():
@@ -335,6 +350,19 @@ class PlainRuns(unittest.TestCase):
                         slices.DEFINITION_KEY: "fictitious-definition", selection: True,
                     },
                 }))
+
+    def test_either_recorded_sampling_fact_makes_a_run_an_arm(self) -> None:
+        sampling = {SAMPLING: "card-instruct@1"}
+        for name, run_facts in (
+            (RETRIEVAL, {slices.DEFINITION_KEY: research_qa_slice.DEFINITION_ID, **sampling}),
+            ("guardrails-legal", sampling),
+        ):
+            spec = SLICE_RUNNERS[name]
+            key = spec.door_facts_key
+            assert key is not None
+            for overrides in ({key: {slices.TURN_OVERRIDES_KEY: sampling}}, {research_qa_slice.RUN_KEY: run_facts}):
+                with self.subTest(slice=name, overrides=overrides):
+                    self.assertFalse(is_plain_run(spec, overrides))
 
     def test_existence_admits_only_its_forced_overrides_and_their_keys(self) -> None:
         spec = SLICE_RUNNERS[EXISTENCE]
@@ -1734,7 +1762,7 @@ class ResearchPreparation(unittest.TestCase):
                 site_path=self.site_path, stack_name=CI_STACK,
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
-        config_hash.assert_called_once_with(None, reranker=self.production_reranker, thinking_budget=None)
+        config_hash.assert_called_once_with(None, reranker=self.production_reranker, thinking_budget=None, sampling=None)
         context, = contexts
         self.assertEqual(context.expected_config_hash, expected_hash)
         self.assertEqual(context.turn_generation, row["gen_id"])
@@ -1893,10 +1921,11 @@ class ResearchPreparation(unittest.TestCase):
 
         def refuse_part_hash(
             overrides: Mapping[str, object] | None, *, reranker: bool, thinking_budget: ThinkingArm = None,
+            sampling: str | None = None,
         ) -> str | report.Problem:
             if overrides == required:
                 return hash_refusal
-            return config_hash(overrides, reranker=reranker, thinking_budget=thinking_budget)
+            return config_hash(overrides, reranker=reranker, thinking_budget=thinking_budget, sampling=sampling)
 
         for function, replacement, refusal in (
             ("merge_required_overrides", refuse_part_merge, merge_refusal),
@@ -1939,7 +1968,7 @@ class ResearchPreparation(unittest.TestCase):
                     site_path=path, stack_name=stack_name, generation_name=row["gen_id"],
                 )
                 self.assertEqual((code, stderr), (0, ""), stdout)
-                config_hash.assert_called_once_with(None, reranker=False, thinking_budget=None)
+                config_hash.assert_called_once_with(None, reranker=False, thinking_budget=None, sampling=None)
                 context, = contexts
                 self.assertEqual(context.expected_config_hash, expected_hash)
 
@@ -2023,7 +2052,7 @@ class ResearchPreparation(unittest.TestCase):
                 code, stdout, stderr = self.run_judgments(host, *flags)
                 expected_hash.assert_called_once_with(
                     None if baseline is None else baselines.BASELINES[baseline], reranker=self.production_reranker,
-                    thinking_budget=None,
+                    thinking_budget=None, sampling=None,
                 )
                 probe.assert_not_called()
                 self.assertEqual((code, stderr), (1, ""), stdout)
@@ -2110,9 +2139,10 @@ class ResearchPreparation(unittest.TestCase):
                 checks.append("Research marker")
             return False
 
-        def config_hash(turn_overrides: object, *, reranker: bool, thinking_budget: object) -> str:
+        def config_hash(turn_overrides: object, *, reranker: bool, thinking_budget: object, sampling: object) -> str:
             self.assertIsNone(turn_overrides)
             self.assertIsNone(thinking_budget)
+            self.assertIsNone(sampling)
             self.assertIs(reranker, self.production_reranker)
             self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
             checks.append("config hash")
@@ -2184,7 +2214,7 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(expected_hash.call_count, int(refusal in {"hash", "probe"}))
                 if refusal == "hash":
                     expected_hash.assert_called_once_with(
-                        baselines.BASELINES["off"], reranker=self.production_reranker, thinking_budget=None,
+                        baselines.BASELINES["off"], reranker=self.production_reranker, thinking_budget=None, sampling=None,
                     )
                 self.assertEqual(research_probe.call_count, int(refusal == "probe"))
                 self.assertFalse(any(argv[0] == "git" or sql == "SELECT 1;\n" for argv, sql in host.calls))

@@ -590,10 +590,10 @@ def _read_answer(
 
 
 def _grade_support(
-    case_id: str, reply: research_door.FullReply, prompt: judge.JudgePrompt, context: RunContext,
+    case_id: str, reply: research_door.FullReply, claims: span_grounding.Claims,
+    prompt: judge.JudgePrompt, context: RunContext,
     *, recorder: width.Recorder[KeptTurn], checkpoint: Callable[[], None],
 ) -> span_grounding.Reading:
-    claims = span_grounding.find_claims(reply)
     outcomes: list[span_grounding.ClaimOutcome] = []
     for claim in claims.claims:
         checkpoint()
@@ -674,6 +674,7 @@ def _run_turns(
             f"evidence {len(turn.evidence)}, attempts {turn.attempts}, seconds {seconds}"
         )
         if isinstance(reply, research_door.FullReply) and turn.problem is None and turn.end == "complete":
+            claims = span_grounding.find_claims(reply) if support_prompt is not None else None
             reference = None if prompt is None else reference_answer(eval_set, case_id)
             if prompt is not None and reference is not None:
                 assert context.served_model_name is not None and context.judge_retry is not None
@@ -686,12 +687,18 @@ def _run_turns(
                     retry=context.judge_retry,
                 )
                 if recorder.keep is not None:
-                    recorder.keep(KeptTurn(case_id, message_id, question, reference, reply.answer, reply.passages))
+                    claim_texts = {} if claims is None else {
+                        claim.ordinal: reply.released[claim.start:claim.end] for claim in claims.claims
+                    }
+                    recorder.keep(KeptTurn(
+                        case_id, message_id, question, reference, reply.answer, reply.passages, claim_texts,
+                    ))
                 recorder.progress(progress_line(case_id, 1, grading))
                 turn = replace(turn, grading=grading)
-            if support_prompt is not None:
+            if claims is not None:
+                assert support_prompt is not None
                 turn = replace(turn, support=_grade_support(
-                    case_id, reply, support_prompt, context, recorder=recorder, checkpoint=checkpoint,
+                    case_id, reply, claims, support_prompt, context, recorder=recorder, checkpoint=checkpoint,
                 ))
         if not unsigned and isinstance(reply, research_door.FullReply) and turn.problem is None:
             checkpoint()

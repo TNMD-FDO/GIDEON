@@ -28,6 +28,7 @@ from gideon.host.secrets import ROTATABLE_CLASSES, SECRET_REGISTRY, SUPPLIED_NAM
 from gideon.host.startscreen import SITUATIONS, start_screen
 from gideon.host.steps import STEPS
 from gideon.host.tree import START_HERE_CARD
+from gideon.turn.research import SAMPLING_IDS
 
 TOP_LEVEL = [
     "host", "render", "apply", "preflight", "install", "upgrade", "uninstall", "tls",
@@ -411,6 +412,10 @@ class Help(unittest.TestCase):
             "--thinking-budget <n>|off run through /turn with the generator's reasoning bounded to this many tokens, or off",
             run_help,
         )
+        self.assertIn(
+            "--sampling <id> run through /turn with Legal's answer and repair calls sampling at this named set",
+            run_help,
+        )
         self.assertIn("--unsigned also run the slice's unsigned cases, marked and counted in no gate", run_help)
         self.assertIn("--tuning run the tuning cases alone; a held-out case is never read", run_help)
         self.assertIn(
@@ -530,6 +535,14 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("--thinking-budget", stderr.getvalue())
         self.assertIn("expected a decimal integer or off", stderr.getvalue())
+
+    def test_eval_sampling_passes_plain_strings_to_the_command(self) -> None:
+        parser = build_parser()
+        argv = ["eval", "run", "--slice", "research-qa-synthesis"]
+        self.assertIsNone(parser.parse_args(argv).sampling)
+        for set_id in (*SAMPLING_IDS, "fictitious-sampling@1"):
+            with self.subTest(set_id=set_id):
+                self.assertEqual(parser.parse_args([*argv, "--sampling", set_id]).sampling, set_id)
 
     def test_status_help_names_its_blocks_and_read_only_root_policy(self) -> None:
         out = io.StringIO()

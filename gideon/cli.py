@@ -549,6 +549,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="run through /turn with the generator's reasoning bounded to this many tokens, or off",
     )
     eval_run.add_argument(
+        "--sampling",
+        metavar="<id>",
+        help="run through /turn with Legal's answer and repair calls sampling at this named set",
+    )
+    eval_run.add_argument(
         "--unsigned",
         action="store_true",
         help="also run the slice's unsigned cases, marked and counted in no gate",

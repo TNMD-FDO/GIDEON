@@ -1,5 +1,6 @@
 """Trigger evaluation and measure figures for the read-only report."""
 
+import json
 import os
 import subprocess
 import unittest
@@ -13,9 +14,10 @@ from zoneinfo import ZoneInfo
 
 from test_improvement_feedback import SITE_PATH, SITE_TEXT
 from test_improvement_omissionruns import fixture_readings, reader_context, tag_listing
+from test_improvement_panelsittings import SITTINGS_PATH
 from test_improvement_proposals import REGISTRY_PATH, SUPPORT_RUNS_PATH, ReadOnlyHost
 
-from gideon.evaluation import evalset, judgments
+from gideon.evaluation import evalset, judgments, panel_record
 from gideon.host import site
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
@@ -428,6 +430,33 @@ class CommittedRunTriggers(unittest.TestCase):
         loaded = triggers.load_trigger_registry(REGISTRY_PATH)
         assert loaded.registry is not None
         self.registry = loaded.registry
+
+    def test_judge_fallback_reads_the_standing_panel_figures(self) -> None:
+        trigger = self.registry.by_id["judge-fallback"]
+        assert trigger.condition is not None
+        [clause] = trigger.condition.clauses
+        lines = SITTINGS_PATH.read_text(encoding="utf-8").splitlines()
+        releases = [(json.loads(line)["product_version"], line) for line in lines]
+        cases = (
+            ({"0.4.11"}, "unmeasured", 0, "not yet measurable"),
+            ({"0.4.10"}, "66.7", 1, "not yet measurable"),
+            ({"0.4.9", "0.4.10", "0.4.11"}, "66.7", 2, "fired"),
+            ({"0.4.9", "0.4.10", "0.4.11", "0.4.12"}, "20.0", 2, "not fired"),
+        )
+        for versions, newest, measured, state in cases:
+            with self.subTest(versions=versions):
+                stdout = "\n".join(line for version, line in releases if version in versions)
+                host = ReadOnlyHost(run_stdout_by_sql={panel_record.SITTINGS_SQL: stdout})
+                result = TRIGGERS_SECTION.render(replace(reader_context(host, self.registry), candidates=dict))
+                assert isinstance(result, SectionReport)
+                row = next(row for row in result.rows if row.name == trigger.id)
+                self.assertEqual(row.state, state)
+                self.assertIn(
+                    f"{clause.figure} {newest} {clause.op} {clause.value} "
+                    f"on {clause.runs} runs ({measured} of {clause.runs} measured)",
+                    row.detail,
+                )
+                self.assertEqual(sum(sql == panel_record.SITTINGS_SQL for _, sql in host.calls), 1)
 
     def test_missing_readings_never_fire_a_committed_trigger(self) -> None:
         newest, preceding = fixture_readings()

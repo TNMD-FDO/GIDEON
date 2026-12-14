@@ -9,7 +9,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import call, patch
 
-from gideon.evaluation import cross_judge, panel_record, record, self_agreement
+from gideon.evaluation import (
+    cross_judge,
+    panel_record,
+    record,
+    self_agreement,
+    span_grounding,
+)
 from gideon.host import keptturns, models
 from gideon.host.index import header, sample
 from gideon.host.render import worker
@@ -89,6 +95,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0052_kept_turns_metrics_columns.sql": (
         ROOT / "migrations/0052_kept_turns_metrics_columns.sql"
     ).read_text(),
+    f"{ROOT}/migrations/0053_panel_claims.sql": (ROOT / "migrations/0053_panel_claims.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -262,6 +269,7 @@ class Converge(unittest.TestCase):
                 "0050_eval_results_support",
                 "0051_eval_runs_self_agreement_kind",
                 "0052_kept_turns_metrics_columns",
+                "0053_panel_claims",
             ),
         )
 
@@ -535,6 +543,7 @@ class Converge(unittest.TestCase):
                 "0050_eval_results_support",
                 "0051_eval_runs_self_agreement_kind",
                 "0052_kept_turns_metrics_columns",
+                "0053_panel_claims",
             ),
         )
 
@@ -1380,3 +1389,56 @@ class Migration0052(unittest.TestCase):
             f"GRANT SELECT ({', '.join(keptfeedback.GRANTED_COLUMNS)}) "
             f"ON TABLE {keptturns.KEPT_TURNS_TABLE} TO {record.METRICS_ROLE};",
         )
+
+
+class Migration0053(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0053_panel_claims.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_panel_claims_keys_and_closed_values(self) -> None:
+        kinds = f"'{panel_record.SITTING}', '{panel_record.REHEARSAL}'"
+        parts = f"'{panel_record.RANDOM}', '{panel_record.FAILURE_ENRICHED}'"
+        verdicts = f"'{span_grounding.SUPPORTED}', '{span_grounding.UNSUPPORTED}'"
+        start = "CREATE TABLE IF NOT EXISTS panel_claims ("
+        end = "PRIMARY KEY (packet_digest, ordinal, run_started_at) ) PARTITION BY RANGE (run_started_at);"
+        self.assertEqual(self.sql.split("CREATE OR REPLACE FUNCTION", 1)[0].strip(), " ".join((
+            start,
+            "sitting uuid NOT NULL,",
+            f"kind text NOT NULL CHECK (kind IN ({kinds})),",
+            "at timestamptz NOT NULL DEFAULT now(),",
+            "sat_on date NOT NULL,",
+            "packet_digest text NOT NULL,",
+            "ordinal integer NOT NULL CHECK (ordinal >= 1),",
+            "run_id uuid NOT NULL,",
+            "run_started_at timestamptz NOT NULL,",
+            "product_version text NOT NULL,",
+            "stack text NOT NULL CHECK (stack IN ('production', 'ci')),",
+            "case_id text NOT NULL,",
+            "repeat integer NOT NULL CHECK (repeat >= 1),",
+            "claim integer NOT NULL CHECK (claim >= 1),",
+            f"part text NOT NULL CHECK (part IN ({parts})),",
+            "reader text NOT NULL,",
+            f"reader_verdict text NOT NULL CHECK (reader_verdict IN ({verdicts})),",
+            f"judge_verdict text NOT NULL CHECK (judge_verdict IN ({verdicts})),",
+            "support_prompt text NOT NULL,",
+            end,
+        )))
+
+    def test_partition_creation_is_rerunnable_and_uses_the_panel_months(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0043_panel_grades.sql"]
+        function = previous.split("CREATE OR REPLACE FUNCTION", 1)[1].split("ALTER FUNCTION", 1)[0]
+        expected = re.sub(r"--[^\n]*", "", function).replace("panel_grades", "panel_claims")
+        actual = self.sql.split("CREATE OR REPLACE FUNCTION", 1)[1].split("ALTER FUNCTION", 1)[0]
+        self.assertEqual(actual.strip(), " ".join(expected.split()))
+
+    def test_partition_function_owner_and_grants_are_limited_to_the_claims_record(self) -> None:
+        self.assertIn("ALTER FUNCTION panel_claims_ensure_partition(timestamptz) OWNER TO gideon;", self.sql)
+        self.assertIn("REVOKE ALL ON FUNCTION panel_claims_ensure_partition(timestamptz) FROM PUBLIC;", self.sql)
+        self.assertCountEqual(re.findall(r"\bGRANT [^;]+;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION panel_claims_ensure_partition(timestamptz) TO {record.EVAL_ROLE};",
+            f"GRANT INSERT ON TABLE panel_claims TO {record.EVAL_ROLE};",
+            f"GRANT SELECT ON TABLE panel_claims TO {record.METRICS_ROLE};",
+            "GRANT SELECT ON TABLE panel_claims TO gideon_ro_session;",
+        ])
+        self.assertNotRegex(self.sql, r"\b(?:UPDATE|DELETE|INSERT INTO|panel_grades|eval_runs|schema_migrations)\b")

@@ -1,77 +1,44 @@
-"""Record panel grades, reporting self-agreement beside M18 and pairing second-reader grades."""
+"""Record synthesis panel grades and claim verdicts."""
 
 import argparse
-import re
+import json
 import sys
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
-from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Final, TextIO
 from uuid import uuid4
 
 from gideon.evaluation import panel_record, self_agreement
-from gideon.host import report
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike, RealHost
 from tools import kits
-from tools.panel import DIGEST_PREFIX_LENGTH
+from tools.panel import (
+    CLAIMS_FORMAT_FIELD,
+    DIGEST_PREFIX_LENGTH,
+    _intake,
+    claims_intake,
+)
 from tools.panel.manifest import Item, Manifest, ManifestError, load_manifest
 
 _COMMAND: Final = "sudo python3 -B -m tools.panel.intake"
 _GRADES_FIX: Final = "Use this packet's completed grades file with a valid date and one line per item, then retry."
-_ALREADY_RECORDED_FIX: Final = "Use the existing record for this packet, or build a different packet for a new sitting."
-
-
-def _date(text: str) -> date | None:
-    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text) is None:
-        return None
-    try:
-        return date.fromisoformat(text)
-    except ValueError:
-        return None
 
 
 def _read_grades(path: Path, manifest: Manifest) -> tuple[date, tuple[panel_record.PanelGrade, ...]]:
-    try:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
-    except (OSError, ValueError) as error:
-        raise kits.IntakeError("grades", "grades file cannot be read as UTF-8", _GRADES_FIX) from error
+    lines = _intake.read_lines(path, stage="grades", fix=_GRADES_FIX)
 
     findings: list[str] = []
     rows = ((number, line.split()) for number, line in enumerate(lines, 1) if line.strip())
     _, header = next(rows, (1, []))
-    sat_on = None
-    if len(header) != 4 or header[0] != "panel:":
-        findings.append("invalid panel header")
-    else:
-        _, reader, prefix, raw_date = header
-        if reader != manifest.reader:
-            findings.append("header reader differs from the manifest")
-        if prefix != manifest.digest[:DIGEST_PREFIX_LENGTH]:
-            findings.append("header digest prefix differs from the manifest")
-        sat_on = _date(raw_date)
-        if sat_on is None:
-            findings.append("header date is not a valid YYYY-MM-DD date")
+    sat_on = _intake.header_date(header, manifest.reader, manifest.digest, findings)
 
     expected = {item.ordinal: item for item in manifest.items}
     seen: set[int] = set()
     grades: dict[int, panel_record.PanelGrade] = {}
     for number, fields in rows:
         previous_findings = len(findings)
-        ordinal = None
-        if fields[0].isascii() and fields[0].isdecimal():
-            with suppress(ValueError):
-                ordinal = int(fields[0])
-        if ordinal is None:
-            findings.append(f"line {number} has an invalid ordinal")
-        else:
-            if ordinal in seen:
-                findings.append(f"ordinal {ordinal} appears more than once")
-            if ordinal not in expected:
-                findings.append(f"ordinal {ordinal} is outside this packet")
-            seen.add(ordinal)
+        ordinal = _intake.packet_ordinal(fields[0], number, expected, seen, findings)
 
         location = f"ordinal {ordinal}" if ordinal is not None else f"line {number}"
         if len(fields) != 4:
@@ -125,7 +92,7 @@ def _hold_record(host: Host, production_dir: PathLike, manifest: Manifest) -> No
     if isinstance(existing, Problem):
         raise kits.IntakeError("record", existing.problem, existing.fix)
     if existing is not None:
-        raise kits.IntakeError("record", "packet is already recorded", _ALREADY_RECORDED_FIX)
+        raise kits.IntakeError("record", "packet is already recorded", _intake.ALREADY_RECORDED_FIX)
 
 
 def _hold_regrades(host: Host, production_dir: PathLike, manifest: Manifest) -> dict[str, self_agreement.Regrade]:
@@ -193,37 +160,8 @@ def _hold_first(host: Host, production_dir: PathLike, manifest: Manifest, *, reh
     return first
 
 
-def _write(host: Host, production_dir: PathLike, sitting: panel_record.Sitting, stdout: TextIO) -> panel_record.Sitting:
-    problem = panel_record.write_sitting(host, production_dir, sitting)
-    if problem is not None:
-        existing = panel_record.read_sitting(host, production_dir, sitting.packet_digest)
-        if isinstance(existing, panel_record.Sitting):
-            raise kits.IntakeError("write", "packet is already recorded", _ALREADY_RECORDED_FIX)
-        raise kits.IntakeError("write", problem.problem, problem.fix)
-    print(f"write: ok → {len(sitting.grades)} grades", file=stdout)
-
-    recorded = panel_record.read_sitting(host, production_dir, sitting.packet_digest)
-    if isinstance(recorded, Problem):
-        raise kits.IntakeError("read-back", recorded.problem, recorded.fix)
-    if recorded is None or replace(recorded, at=None) != sitting:
-        raise kits.IntakeError(
-            "read-back", "recorded sitting differs from the write",
-            f"Check this packet digest in panel_grades with {report.command('tables read')} before retrying.",
-        )
-    print(f"read-back: ok → {len(recorded.grades)} grades match", file=stdout)
-    return recorded
-
-
-def _share(count: int, items: int) -> str:
-    return f"{count / items:.1%} ({count}/{items})" if items else "not measurable"
-
-
 def _disagreement_share(count: int, items: int) -> str:
-    interval = panel_record.wilson_interval(count, items)
-    if interval is None:
-        return "not measurable"
-    low, high = interval
-    return f"{_share(count, items)}, 95% Wilson interval {low:.1%} to {high:.1%}"
+    return _intake.share(count, items, interval=panel_record.wilson_interval(count, items))
 
 
 def _self_agreement_summary(
@@ -244,7 +182,7 @@ def _self_agreement_summary(
                     f"run {regrade.run_id[:8]}"
                 )
             else:
-                detail = _share(agreeing, scored)
+                detail = _intake.share(agreeing, scored)
             print(f"{label} {part} → {detail}", file=stdout)
 
 
@@ -346,27 +284,38 @@ def _run(host: Host, production_dir: PathLike, root: Path, options: argparse.Nam
         stack=manifest.stack, reader=manifest.reader, judge_prompt=manifest.judge_prompt, grades=grades,
         first_packet_digest=manifest.first_digest,
     )
-    recorded = _write(host, production_dir, sitting, stdout)
+    recorded = _intake.write_and_check(
+        host, production_dir, sitting, stdout, write=panel_record.write_sitting, read=panel_record.read_sitting,
+        table="panel_grades", count=len(sitting.grades), label="grades",
+    )
     _summary(recorded.grades, manifest.items, proposed=False, kind=recorded.kind, first=first, regrades=regrades, stdout=stdout)
 
 
 def _parser(errors: TextIO) -> argparse.ArgumentParser:
     parser = kits.ArgumentParser(
         "panel intake", errors, error_message=f"panel intake: invalid arguments. Fix: Run {_COMMAND} --help.",
-        description="Record the grades from a synthesis panel packet.",
+        description="Record the grades or claim verdicts from a synthesis panel packet.",
     )
     parser.add_argument("manifest", type=Path, metavar="MANIFEST")
-    parser.add_argument("grades", type=Path, metavar="GRADES_FILE")
+    parser.add_argument("grades", type=Path, metavar="GRADES_OR_VERDICTS_FILE")
     parser.add_argument("--rehearsal", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     return parser
+
+
+def _is_claims_manifest(path: Path) -> bool:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(document, dict) and CLAIMS_FORMAT_FIELD in document and "packet_format" not in document
 
 
 def main(
     argv: Sequence[str] | None = None, *, root: Path | None = None, stdout: TextIO | None = None,
     stderr: TextIO | None = None, host: Host | None = None, production_dir: PathLike = "/etc/gideon/rendered",
 ) -> int:
-    """Take in a packet's grades and return the command exit code."""
+    """Take in a packet's grades or verdicts and return the command exit code."""
 
     output = sys.stdout if stdout is None else stdout
     errors = sys.stderr if stderr is None else stderr
@@ -379,7 +328,11 @@ def main(
         print(f"panel intake: root privileges are required. Fix: Run {_COMMAND} with the manifest and grades file.", file=errors)
         return 1
     try:
-        _run(io, production_dir, Path() if root is None else root, options, output)
+        checkout = Path() if root is None else root
+        if _is_claims_manifest(checkout / options.manifest):
+            claims_intake.run(io, production_dir, checkout, options, output)
+        else:
+            _run(io, production_dir, checkout, options, output)
     except kits.IntakeError as error:
         print(f"{error.stage}: refused — {error.problem.rstrip('.')}. Fix: {error.fix}", file=output)
         return 1

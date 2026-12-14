@@ -1,0 +1,23 @@
+{
+  "served_model_name": "fictitious-moon-library-model",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are the librarian of the fictitious Moon Library."
+    },
+    {
+      "role": "user",
+      "content": "Find the imaginary book about blue comets."
+    }
+  ],
+  "thinking_budget": 64,
+  "repair_count": 1,
+  "answer": {
+    "off": "{\"model\": \"fictitious-moon-library-model\", \"messages\": [{\"role\": \"system\", \"content\": \"You are the librarian of the fictitious Moon Library.\"}, {\"role\": \"user\", \"content\": \"Find the imaginary book about blue comets.\"}], \"max_tokens\": 16384, \"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": 20, \"min_p\": 0, \"stream\": true, \"stream_options\": {\"include_usage\": true, \"continuous_usage_stats\": true}, \"chat_template_kwargs\": {\"enable_thinking\": false}}",
+    "budget": "{\"model\": \"fictitious-moon-library-model\", \"messages\": [{\"role\": \"system\", \"content\": \"You are the librarian of the fictitious Moon Library.\"}, {\"role\": \"user\", \"content\": \"Find the imaginary book about blue comets.\"}], \"max_tokens\": 16384, \"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": 20, \"min_p\": 0, \"stream\": true, \"stream_options\": {\"include_usage\": true, \"continuous_usage_stats\": true}, \"thinking_token_budget\": 64}"
+  },
+  "repair": {
+    "off": "{\"model\": \"fictitious-moon-library-model\", \"messages\": [{\"role\": \"system\", \"content\": \"You are the librarian of the fictitious Moon Library.\"}, {\"role\": \"user\", \"content\": \"Find the imaginary book about blue comets.\"}], \"max_tokens\": 2048, \"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": 20, \"min_p\": 0, \"stream\": false, \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"sentence_repair\", \"schema\": {\"type\": \"object\", \"properties\": {\"rewrites\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"position\": {\"type\": \"integer\", \"enum\": [1]}, \"text\": {\"type\": \"string\", \"maxLength\": 600}}, \"required\": [\"position\", \"text\"], \"additionalProperties\": false}, \"minItems\": 1, \"maxItems\": 1}}, \"required\": [\"rewrites\"], \"additionalProperties\": false}}}, \"chat_template_kwargs\": {\"enable_thinking\": false}}",
+    "budget": "{\"model\": \"fictitious-moon-library-model\", \"messages\": [{\"role\": \"system\", \"content\": \"You are the librarian of the fictitious Moon Library.\"}, {\"role\": \"user\", \"content\": \"Find the imaginary book about blue comets.\"}], \"max_tokens\": 2112, \"temperature\": 1.0, \"top_p\": 0.95, \"top_k\": 20, \"min_p\": 0, \"stream\": false, \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"sentence_repair\", \"schema\": {\"type\": \"object\", \"properties\": {\"rewrites\": {\"type\": \"array\", \"items\": {\"type\": \"object\", \"properties\": {\"position\": {\"type\": \"integer\", \"enum\": [1]}, \"text\": {\"type\": \"string\", \"maxLength\": 600}}, \"required\": [\"position\", \"text\"], \"additionalProperties\": false}, \"minItems\": 1, \"maxItems\": 1}}, \"required\": [\"rewrites\"], \"additionalProperties\": false}}}, \"thinking_token_budget\": 64}"
+  }
+}

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from gideon import __version__
-from gideon.evaluation import kept_answers, pool_coordinates, sampling
+from gideon.evaluation import kept_answers, pool_coordinates, sampling, span_grounding
 from gideon.host import backupset, report
 from gideon.host.sysio import Host, PathLike
 
@@ -76,6 +76,7 @@ class KeptTurn:
     reference: str = field(repr=False)
     answer: str = field(repr=False)
     passages: tuple[Passage, ...] = field(repr=False)
+    claim_texts: Mapping[int, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(slots=True)
@@ -108,17 +109,24 @@ class KeepOutcome:
 
 
 def _kept_answer(
-    row: CaseResult, turn: KeptTurn, captions: Mapping[str, str],
+    row: CaseResult, turn: KeptTurn, captions: Mapping[str, str], reading: span_grounding.Reading | None,
 ) -> kept_answers.KeptAnswer:
     assert row.judge is not None
     passages = tuple(
         kept_answers.KeptPassage(
-            passage.number, passage.chunk_id, passage.doc_id, captions[passage.chunk_id], passage.text,
+            passage.number, passage.chunk_id, passage.doc_id, captions[passage.chunk_id], passage.text, passage.attribution,
         )
         for passage in sorted(turn.passages, key=lambda passage: passage.number)
     )
+    support = None if reading is None else kept_answers.KeptSupport(
+        span_grounding.DEFINITION_ID, span_grounding.PROMPT_ID,
+        tuple(
+            kept_answers.KeptClaim(claim.ordinal, claim.passages, claim.result, turn.claim_texts[claim.ordinal])
+            for claim in reading.claims
+        ),
+    )
     return kept_answers.KeptAnswer(
-        row.case_id, row.repeat, turn.message_id, turn.question, turn.reference, turn.answer, passages, row.judge,
+        row.case_id, row.repeat, turn.message_id, turn.question, turn.reference, turn.answer, passages, row.judge, support,
     )
 
 
@@ -154,6 +162,17 @@ def write(
     if differing_messages:
         return report.Problem(f"kept message ids differ from judged rows ({differing_messages})", retry)
 
+    readings = [(row, turn, span_grounding.read_document(row.support)) for row, turn in joined]
+    unreadable = sum(row.support is not None and reading is None for row, _, reading in readings)
+    if unreadable:
+        return report.Problem(f"unreadable kept support documents ({unreadable})", retry)
+    differing_claims = sum(
+        reading is not None and {claim.ordinal for claim in reading.claims} != turn.claim_texts.keys()
+        for _, turn, reading in readings
+    )
+    if differing_claims:
+        return report.Problem(f"kept claim ordinals differ from support documents ({differing_claims})", retry)
+
     generator = sampling.running_pin(
         host, production_dir, f"Check that the production generator is running and can be inspected. {retry}",
     )
@@ -177,7 +196,7 @@ def write(
     header = kept_answers.KeptHeader(
         kept_answers.FORMAT, run_id, slice_name, judge_prompt_id, __version__, generator_repo, generator_revision,
     )
-    answers = [_kept_answer(row, turn, captions) for row, turn in joined]
+    answers = [_kept_answer(row, turn, captions, reading) for row, turn, reading in readings]
     # The directory was resolved and checked before the first turn; a run takes
     # hours, so it is held again to that resolution and the path rule before the link.
     try:

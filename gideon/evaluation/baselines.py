@@ -15,9 +15,9 @@ slice's required settings to an arm and refuses conflicting values.
 ``override_flag`` reprints one value as a flag that reads back to it, and
 ``arm_flags`` rebuilds a recorded arm's flags
 when the merge reproduces its set. ``expected_config_hash`` checks the set
-for the selected profile and includes the run's ``thinking_budget`` in the
-research config. ``query_plan_on`` reads the effective plan with the reranker
-present to admit overrides for either stack membership. ``baseline_label``
+for the selected profile and includes the run's ``thinking_budget`` and
+``sampling`` in the research config. ``query_plan_on`` reads the effective plan
+with the reranker present to admit overrides for either stack membership. ``baseline_label``
 names the baseline and any override keys in the run's stage detail and reports.
 """
 
@@ -167,10 +167,11 @@ def query_plan_on(overrides: Mapping[str, object] | None) -> bool:
 
 def expected_config_hash(
     overrides: Mapping[str, object] | None, *, reranker: bool, thinking_budget: ThinkingArm = None,
+    sampling: str | None = None,
 ) -> str | Problem:
     """Return the hash the checkout expects, or a content-free override refusal."""
 
     effective = effective_config(overrides, reranker=reranker)
     if isinstance(effective, OverrideRefusal):
         return _whitelist_problem(effective)
-    return turn_hash(effective, effective_research_config(thinking_budget))
+    return turn_hash(effective, effective_research_config(thinking_budget, sampling=sampling))

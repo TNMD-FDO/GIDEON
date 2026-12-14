@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.4.44](docs/release-notes/v0.4.44.md) — 2026-12-13 — the panel audits the judge's claims, and an evaluation run can name the Legal chat's sampling settings
 - [v0.4.43](docs/release-notes/v0.4.43.md) — 2026-12-13 — no tags task; Legal captions, brackets, refusal fixed
 - [v0.4.42](docs/release-notes/v0.4.42.md) — 2026-12-12 — the nightly measures the guardrails at the Legal door, and the Legal guardrails catch more Guidelines ranges
 - [v0.4.41](docs/release-notes/v0.4.41.md) — 2026-12-12 — a Legal answer runs without the model's reasoning, and a case named by its citation leads the answer's sources

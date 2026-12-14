@@ -37,6 +37,7 @@ LONG_FORM_ENTRIES = (
     ("model-upgrade.md", "run `sudo python3 -B -m gideon eval cross-judge --run \"<run id>\" --kept \"<kept file>\" --judge \"<repository>\"` from that checkout", "the comparison checkout's lock pins the other family's judge"),
     ("model-upgrade.md", "sudo python3 -B -m gideon eval cross-judge --self-agreement shipped", "the regrade runs from the checkout that pins the answering generator"),
     ("model-upgrade.md", "sudo python3 -B -m gideon eval cross-judge --self-agreement sampled", "the regrade runs from the checkout that pins the answering generator"),
+    ("model-upgrade.md", "run `sudo python3 -B -m gideon eval cross-judge --close --run \"<run id>\" --kept \"<kept file>\"` from the proposal checkout", "an older install directory cannot parse the kept file it closes"),
     ("model-upgrade.md", "From the proposal checkout at the tag, `sudo python3 -B -m gideon render --diff`", "the tagged proposal is rendered before the installed release moves"),
     ("backup-restore.md", "sudo python3 -m gideon host provision` installs", "the first provision installs the command and prints the identity"),
     ("backup-restore.md", "sudo python3 -m gideon host provision` to print", "the rebuilt box has not yet installed the command"),

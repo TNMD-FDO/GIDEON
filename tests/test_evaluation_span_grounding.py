@@ -161,7 +161,7 @@ class Definition(unittest.TestCase):
         self.assertNotIn(SIGNAL, request["claim"])
         self.assertNotIn(SIGNAL, request["passages"])
 
-        outcome = request.outcome("supported")
+        outcome = request.outcome(span_grounding.SUPPORTED)
         failure = request.outcome("finish-reason")
         reading = span_grounding.Reading((outcome,), claims.unread, claims.citation_only)
         row = span_grounding.Row("fictitious-attribution", 1, False, reading)
@@ -176,7 +176,7 @@ class Definition(unittest.TestCase):
 class Documents(unittest.TestCase):
     def test_document_has_closed_keys_and_round_trips(self) -> None:
         row = measured_row(
-            "fictitious-measured", 1, "supported", "unsupported", "schema-violation",
+            "fictitious-measured", 1, span_grounding.SUPPORTED, span_grounding.UNSUPPORTED, "schema-violation",
             "passage-missing", "attribution-missing", unread=2, citation_only=3,
         )
         assert row.support is not None
@@ -192,7 +192,8 @@ class Documents(unittest.TestCase):
                     **result,
                 }
                 for claim, result in zip(row.support.claims, (
-                    {"verdict": "supported"}, {"verdict": "unsupported"}, {"failed": "schema-violation"},
+                    {"verdict": span_grounding.SUPPORTED}, {"verdict": span_grounding.UNSUPPORTED},
+                    {"failed": "schema-violation"},
                     {"failed": "passage-missing"}, {"failed": "attribution-missing"},
                 ), strict=True)
             ],
@@ -200,7 +201,7 @@ class Documents(unittest.TestCase):
         self.assertEqual(span_grounding.read_document(json.loads(json.dumps(document))), row.support)
 
     def test_absent_malformed_and_unknown_documents_are_unmeasured(self) -> None:
-        row = measured_row("fictitious-measured", 1, "supported")
+        row = measured_row("fictitious-measured", 1, span_grounding.SUPPORTED)
         assert row.support is not None
         document = span_grounding.row_mapping(row.support)
         claims = document["claims"]
@@ -229,14 +230,14 @@ class Documents(unittest.TestCase):
 class Reporting(unittest.TestCase):
     def test_pooled_share_uses_claim_counts_and_ignores_rows_with_problems(self) -> None:
         rows = (
-            measured_row("fictitious-smaller", 1, "supported", unread=1),
+            measured_row("fictitious-smaller", 1, span_grounding.SUPPORTED, unread=1),
             measured_row(
-                "fictitious-larger", 1, "unsupported", "unsupported", "unsupported",
+                "fictitious-larger", 1, span_grounding.UNSUPPORTED, span_grounding.UNSUPPORTED, span_grounding.UNSUPPORTED,
                 "finish-reason", "schema-violation", "finish-reason", "passage-missing", "attribution-missing",
                 citation_only=2,
             ),
             measured_row("fictitious-empty", 1),
-            measured_row("fictitious-problem", 1, "unsupported", problem=True, unread=99, citation_only=99),
+            measured_row("fictitious-problem", 1, span_grounding.UNSUPPORTED, problem=True, unread=99, citation_only=99),
             span_grounding.Row("fictitious-absent", 1, False, None),
         )
         self.assertEqual(span_grounding.count(rows), span_grounding.Counts(
@@ -273,14 +274,16 @@ class PairedReading(unittest.TestCase):
         alpha, beta, gamma = "fictitious-alpha", "fictitious-beta", "fictitious-gamma"
         added, removed = "fictitious-added", "fictitious-removed"
         candidate = (
-            measured_row(alpha, 1, "supported"), measured_row(alpha, 2, "supported", "unsupported"),
-            measured_row(alpha, 3, "unsupported", problem=True), measured_row(alpha, 4, "finish-reason"),
-            measured_row(beta, 1, "unsupported"), measured_row(gamma, 1, "supported"),
-            measured_row(added, 1, "supported"),
+            measured_row(alpha, 1, span_grounding.SUPPORTED),
+            measured_row(alpha, 2, span_grounding.SUPPORTED, span_grounding.UNSUPPORTED),
+            measured_row(alpha, 3, span_grounding.UNSUPPORTED, problem=True), measured_row(alpha, 4, "finish-reason"),
+            measured_row(beta, 1, span_grounding.UNSUPPORTED), measured_row(gamma, 1, span_grounding.SUPPORTED),
+            measured_row(added, 1, span_grounding.SUPPORTED),
         )
         comparand = (
-            measured_row(alpha, 1, "unsupported"), measured_row(beta, 1, "supported"),
-            measured_row(gamma, 1, "unsupported", "supported"), measured_row(removed, 1, "supported"),
+            measured_row(alpha, 1, span_grounding.UNSUPPORTED), measured_row(beta, 1, span_grounding.SUPPORTED),
+            measured_row(gamma, 1, span_grounding.UNSUPPORTED, span_grounding.SUPPORTED),
+            measured_row(removed, 1, span_grounding.SUPPORTED),
         )
         expected_candidate = {alpha: (1.0, 0.5), beta: (0.0,), gamma: (1.0,), added: (1.0,)}
         expected_comparand = {alpha: (0.0,), beta: (1.0,), gamma: (0.5,), removed: (1.0,)}
@@ -304,7 +307,7 @@ class PairedReading(unittest.TestCase):
         )
 
     def test_failed_read_and_absent_documents_have_fixed_reasons(self) -> None:
-        candidate = (measured_row("fictitious-claim", 1, "supported"),)
+        candidate = (measured_row("fictitious-claim", 1, span_grounding.SUPPORTED),)
         missing = (span_grounding.Row("fictitious-claim", 1, False, None),)
         empty = (measured_row("fictitious-claim", 1),)
         def compare(rows: tuple[span_grounding.Row, ...] | None) -> str:

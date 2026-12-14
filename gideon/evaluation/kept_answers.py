@@ -1,4 +1,9 @@
-"""Read, validate, pin, and atomically write kept synthesis answers and their generator's identity."""
+"""Read and pin kept synthesis answers, and atomically write them in format 3.
+
+Format 2 carries the generator's identity, the judge's inputs and grading,
+and the answer's passages. Format 3 adds the span-grounding reading with its
+claim texts and each passage's attribution heading.
+"""
 
 import hashlib
 import json
@@ -10,11 +15,13 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Final, TypeGuard
 
+from gideon.evaluation import span_grounding
 from gideon.evaluation.evalset import RESEARCH_QA_ID_PATTERN
 from gideon.evaluation.judge import FAILURE_MODES, REASON_MAX_LENGTH
 from gideon.host import models
 
-FORMAT: Final[int] = 2  # exempt: the header pins the generator that wrote the answers.
+FORMAT: Final[int] = 3  # exempt: the kept file's write format.
+_READ_FORMATS: Final = frozenset({2, FORMAT})  # exempt: older kept files stay readable.
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +42,22 @@ class KeptPassage:
     doc_id: str
     caption: str = field(repr=False)
     text: str = field(repr=False)
+    attribution: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class KeptClaim:
+    ordinal: int
+    passages: tuple[int, ...]
+    result: str
+    text: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class KeptSupport:
+    definition: str
+    prompt: str
+    claims: tuple[KeptClaim, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +70,7 @@ class KeptAnswer:
     answer: str = field(repr=False)
     passages: tuple[KeptPassage, ...] = field(repr=False)
     judge: Mapping[str, object] = field(repr=False)
+    support: KeptSupport | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +129,6 @@ def _positive_int(value: object) -> TypeGuard[int]:
 type _Fields = Mapping[str, Callable[[object], bool]]
 
 _HEADER_FIELDS: _Fields = {
-    "format": lambda value: type(value) is int and value == FORMAT,
     "run_id": _identifier,
     "slice": _identifier,
     "judge_prompt": _identifier,
@@ -120,6 +143,7 @@ _PASSAGE_FIELDS: _Fields = {
     "caption": _text,
     "text": _text,
 }
+_PASSAGE_FIELDS_V3: _Fields = {**_PASSAGE_FIELDS, "attribution": lambda value: value is None or _text(value)}
 # The synthetic synthesis series, a copy of synthetic.synthetic_id_pattern("synthesis")
 # held equal by test, since that module reaches the host and the worker.
 SYNTHETIC_SYNTHESIS_ID_PATTERN: Final = re.compile(r"research-qa-synthesis-[0-9]{3,}")
@@ -141,6 +165,12 @@ _ANSWER_FIELDS: _Fields = {
     "answer": _text,
     "passages": lambda value: isinstance(value, list),
     "judge": lambda value: isinstance(value, dict),
+}
+_ANSWER_FIELDS_V3: _Fields = {**_ANSWER_FIELDS, "support": lambda value: value is None or isinstance(value, dict)}
+_SUPPORT_FIELDS: _Fields = {
+    "definition": _identifier,
+    "prompt": _identifier,
+    "claims": lambda value: isinstance(value, list),
 }
 _GRADED_FIELDS: _Fields = {
     "prompt": _identifier,
@@ -175,10 +205,11 @@ class _Line:
                 self.add(location, "invalid value")
 
     def answer(
-        self, value: dict[str, Any], seen: set[tuple[str, int]], judge_prompt: str | None,
+        self, value: dict[str, Any], seen: set[tuple[str, int]], judge_prompt: str | None, file_format: int,
     ) -> KeptAnswer | None:
         before = len(self.findings)
-        self.validate(value, _ANSWER_FIELDS)
+        with_support = file_format == FORMAT
+        self.validate(value, _ANSWER_FIELDS_V3 if with_support else _ANSWER_FIELDS)
         case_id, repeat = value.get("case_id"), value.get("repeat")
         if _case_id(case_id) and _positive_int(repeat):
             identity = (case_id, repeat)
@@ -195,6 +226,8 @@ class _Line:
                 self.add("judge.prompt", "differs from header")
 
         passages: list[KeptPassage] = []
+        passage_numbers: set[int] = set()
+        passage_fields = _PASSAGE_FIELDS_V3 if with_support else _PASSAGE_FIELDS
         previous = 0
         raw_passages = value.get("passages")
         if isinstance(raw_passages, list):
@@ -204,18 +237,70 @@ class _Line:
                     self.add(key, "expected an object")
                     continue
                 passage_before = len(self.findings)
-                self.validate(passage, _PASSAGE_FIELDS, key=key)
+                self.validate(passage, passage_fields, key=key)
                 number = passage.get("number")
                 if _positive_int(number):
                     if number <= previous:
                         self.add(f"{key}.number", "out of order")
                     previous = number
+                    passage_numbers.add(number)
                 if len(self.findings) == passage_before:
                     passages.append(KeptPassage(**passage))
 
+        support = None
+        raw_support = value.get("support")
+        if with_support and isinstance(raw_support, dict):
+            support = self.support(raw_support, passage_numbers)
         if len(self.findings) != before:
             return None
-        return KeptAnswer(**{**value, "passages": tuple(passages)})
+        return KeptAnswer(**{**value, "passages": tuple(passages), "support": support})
+
+    def support(self, value: dict[str, Any], passage_numbers: set[int]) -> KeptSupport | None:
+        before = len(self.findings)
+        self.validate(value, _SUPPORT_FIELDS, key="support")
+        claims: list[KeptClaim] = []
+        raw_claims = value.get("claims")
+        if isinstance(raw_claims, list):
+            for index, raw_claim in enumerate(raw_claims, 1):
+                key = f"support.claims[{index}]"
+                if not isinstance(raw_claim, dict):
+                    self.add(key, "expected an object")
+                    continue
+                claim = self.claim(raw_claim, key, passage_numbers)
+                if claim is not None:
+                    if claims and claim.ordinal <= claims[-1].ordinal:
+                        self.add(f"{key}.ordinal", "out of order")
+                    claims.append(claim)
+        if len(self.findings) != before:
+            return None
+        return KeptSupport(value["definition"], value["prompt"], tuple(claims))
+
+    def claim(self, value: dict[str, Any], key: str, passage_numbers: set[int]) -> KeptClaim | None:
+        before = len(self.findings)
+        fields = {"ordinal", "text", "passages"}
+        missing = fields - value.keys()
+        result_keys = value.keys() & {"verdict", "failed"}
+        if value.keys() - fields - result_keys:
+            self.add(key, "unexpected key")
+        for name in sorted(missing):
+            self.add(f"{key}.{name}", "missing key")
+        if "text" in value and not _identifier(value["text"]):
+            self.add(f"{key}.text", "invalid value")
+        if len(result_keys) != 1:
+            self.add(key, "expected exactly one of verdict or failed")
+            return None
+        if missing:
+            return None
+
+        result_key, = result_keys
+        ordinal, passages, result = value["ordinal"], value["passages"], value[result_key]
+        if not span_grounding.valid_claim(ordinal, passages, result_key, result):
+            self.add(key, "invalid value")
+        elif not passage_numbers.issuperset(passages):
+            self.add(f"{key}.passages", "unknown passage number")
+        if len(self.findings) != before:
+            return None
+        return KeptClaim(ordinal, tuple(passages), result, value["text"])
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -232,12 +317,13 @@ def pin(data: bytes) -> KeptPin:
     return KeptPin(lines, hashlib.sha256(data).hexdigest())
 
 
-def _parse(data: bytes) -> KeptReadResult:
+def _parse(data: bytes, *, formats: frozenset[int] = _READ_FORMATS) -> KeptReadResult:
     if not data:
         return KeptReadResult(findings=(Finding(1, "header", "missing line"),))
 
     findings: list[Finding] = []
     header: KeptHeader | None = None
+    file_format = FORMAT
     judge_prompt: str | None = None
     answers: list[KeptAnswer] = []
     seen: set[tuple[str, int]] = set()
@@ -254,14 +340,17 @@ def _parse(data: bytes) -> KeptReadResult:
         if not isinstance(value, dict):
             line.add("row", "expected an object")
         elif number == 1:
-            line.validate(value, _HEADER_FIELDS)
+            line.validate(value, {"format": lambda value: type(value) is int and value in formats, **_HEADER_FIELDS})
+            version = value.get("format")
+            if type(version) is int and version in formats:
+                file_format = version
             prompt = value.get("judge_prompt")
             if _identifier(prompt):
                 judge_prompt = prompt
             if not findings:
                 header = KeptHeader(**value)
         else:
-            answer = line.answer(value, seen, judge_prompt)
+            answer = line.answer(value, seen, judge_prompt, file_format)
             if answer is not None:
                 answers.append(answer)
 
@@ -281,7 +370,10 @@ def read(path: str | Path) -> KeptReadResult:
 
 
 def _document(value: object) -> dict[str, object]:
-    if isinstance(value, (KeptHeader, KeptAnswer, KeptPassage)):
+    if isinstance(value, KeptClaim):
+        key = "verdict" if value.result in span_grounding.VERDICTS else "failed"
+        return {"ordinal": value.ordinal, "text": value.text, "passages": value.passages, key: value.result}
+    if isinstance(value, (KeptHeader, KeptAnswer, KeptPassage, KeptSupport)):
         return {item.name: getattr(value, item.name) for item in fields(value)}
     if isinstance(value, Mapping):
         return dict(value)
@@ -300,7 +392,7 @@ def write(path: str | Path, header: KeptHeader, answers: Iterable[KeptAnswer]) -
     """Validate and atomically publish a mode-0600 file, then return its pin."""
 
     data = _encode(header) + b"\n" + b"".join(_encode(answer) + b"\n" for answer in answers)
-    checked = _parse(data)
+    checked = _parse(data, formats=frozenset({FORMAT}))
     if checked.findings:
         raise KeptWriteError(checked.findings, "Correct the kept answers and retry.")
     assert checked.pin is not None

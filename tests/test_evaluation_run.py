@@ -154,7 +154,14 @@ from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
 from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.sysio import Host, PathLike
 from gideon.turn import config as turn_config
-from gideon.turn.research import RESEARCH_CONFIG, THINKING_BUDGET, turn_hash
+from gideon.turn.research import (
+    RESEARCH_CONFIG,
+    SAMPLING,
+    SAMPLING_IDS,
+    THINKING_BUDGET,
+    turn_hash,
+    valid_sampling,
+)
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -5651,6 +5658,119 @@ class ThinkingBudgetFlags(unittest.TestCase):
         self.assertTrue(retry.tuning)
 
 
+class SamplingFlags(unittest.TestCase):
+    def parse_retries(self, text: str) -> list[argparse.Namespace]:
+        commands = re.findall(r"(?:sudo python3 -m )?gideon (eval run .+?)(?= and |, then retry\.)", text)
+        self.assertTrue(commands, text)
+        parser = build_parser()
+        return [parser.parse_args(shlex.split(retry)) for retry in commands]
+
+    def test_each_sampling_flag_refusal_offers_a_parseable_manual_retry(self) -> None:
+        set_id = "card-instruct@1"
+        unknown = "fictitious-private-sampling-id"
+        selected = ("--slice", SYNTHESIS)
+        other = ("--slice", "guardrails-legal")
+        cases = (
+            (unknown, selected, f"--sampling requires one of: {', '.join(SAMPLING_IDS)}", (SYNTHESIS,)),
+            (set_id, (), "--sampling requires a slice", (RETRIEVAL,)),
+            (set_id, ("--slice", "judgments"), "--sampling is not valid for slice 'judgments'", (RETRIEVAL,)),
+            (set_id, (*selected, *selected), "a slice was named more than once", (SYNTHESIS,)),
+            (set_id, (*selected, *other), "--sampling runs one slice at a time", (SYNTHESIS, other[1])),
+            (set_id, (*selected, "--against", RUN_ID), "--against requires --decision", (SYNTHESIS,)),
+            (set_id, (*other, "--tuning"), "--tuning is not valid for slice 'guardrails-legal'", (other[1],)),
+            *((set_id, (*selected, "--kind", kind), "--sampling requires --kind manual", (SYNTHESIS,))
+              for kind in ("smoke", "nightly", command.CANDIDATE_KIND, command.WEEKLY_KIND)),
+            *((set_id, (*selected, *conflict), f"--sampling cannot be combined with {conflict[0]}", (SYNTHESIS,))
+              for conflict in (
+                  ("--ranked", "/tmp/fictitious-ranked-list", "--tuning"), ("--baseline", "off"),
+                  ("--override", "collapse=off"), ("--challenger",), ("--decision", "--against", RUN_ID),
+              )),
+        )
+        for value, flags, detail, names in cases:
+            with self.subTest(value=value, flags=flags):
+                host = ChallengerHost()
+                with patch.object(command.stacks.secrets, "select_directory") as select_directory:
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--stack", CI_STACK, "--sampling", value, *flags], **_run_kwargs(host),
+                    )
+                self.assertEqual((code, stdout), (1, ""), stderr)
+                self.assertIn(detail, stderr)
+                self.assertNotIn(unknown, stderr)
+                self.assertNotIn("/tmp/fictitious-ranked-list", stderr)
+                select_directory.assert_not_called()
+                self.assertEqual((host.calls, host.reads, host.exists_calls, host.lock_records), ([], [], [], []))
+
+                retries = self.parse_retries(stderr)
+                self.assertEqual([retry.slice for retry in retries], [[name] for name in names])
+                expected_id = RESEARCH_CONFIG[SAMPLING] if value == unknown else value
+                for retry in retries:
+                    self.assertEqual((retry.kind, retry.stack, retry.sampling), ("manual", CI_STACK, expected_id))
+                    self.assertEqual((retry.ranked, retry.baseline, retry.override, retry.thinking_budget, retry.against),
+                                     (None, None, None, None, None))
+                    self.assertFalse(retry.challenger or retry.decision)
+                    self.assertEqual(retry.tuning, "--tuning" in flags and SLICE_RUNNERS[retry.slice[0]].accepts_selection)
+
+    def test_sampling_and_thinking_budget_refuse_each_other_with_parseable_retries(self) -> None:
+        set_id = "card-instruct@1"
+        argv = ["eval", "run", "--slice", SYNTHESIS, "--sampling", set_id, "--thinking-budget", "off"]
+        host = ChallengerHost()
+        code, stdout, stderr = _invoke(argv, **_run_kwargs(host))
+        self.assertEqual((code, stdout, host.calls), (1, "", []), stderr)
+        self.assertIn("--thinking-budget cannot be combined with --sampling", stderr)
+        retry, = self.parse_retries(stderr)
+        self.assertEqual((retry.slice, retry.thinking_budget, retry.sampling), ([SYNTHESIS], "off", None))
+
+        args = build_parser().parse_args(argv)
+        problem = command._sampling_flag_problem(args, (SYNTHESIS,), args.sampling, "", selection="")
+        assert problem is not None
+        self.assertEqual(problem.problem, "--sampling cannot be combined with --thinking-budget")
+        retry, = self.parse_retries(problem.fix)
+        self.assertEqual((retry.slice, retry.thinking_budget, retry.sampling), ([SYNTHESIS], None, set_id))
+
+    def test_each_sampling_retry_keeps_only_the_flags_its_slice_accepts(self) -> None:
+        set_id = "card-instruct@1"
+        cases = (
+            (("--sampling", "fictitious-sampling@1", "--keep", "/root/fictitious-answers.jsonl"), {SYNTHESIS: (False, True)}),
+            (("--sampling", set_id, "--tuning", "--slice", "guardrails-legal"),
+             {SYNTHESIS: (True, False), "guardrails-legal": (False, False)}),
+        )
+        for flags, expected in cases:
+            with self.subTest(flags=flags):
+                host = ChallengerHost()
+                code, stdout, stderr = _invoke(["eval", "run", "--slice", SYNTHESIS, *flags], **_run_kwargs(host))
+                self.assertEqual((code, stdout, host.calls), (1, "", []), stderr)
+                self.assertNotIn("fictitious-answers", stderr)
+                retries = self.parse_retries(stderr)
+                self.assertEqual(
+                    {retry.slice[0]: (retry.tuning, retry.keep is not None) for retry in retries}, expected,
+                )
+
+    def test_legal_guardrails_record_only_the_sampling_id_and_skip_the_reference(self) -> None:
+        set_id = RESEARCH_CONFIG[SAMPLING]
+        assert valid_sampling(set_id)
+        host = EvalHost()
+        with patch.object(command, "has_reranker", return_value=True):
+            code, stdout, stderr, observed = _invoke_engine_command(
+                host, slice_name="guardrails-legal", stack_name=PRODUCTION_STACK, kind="manual", flags=("--sampling", set_id),
+            )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        context, = observed["contexts"]
+        overrides = {SAMPLING: set_id}
+        self.assertEqual(context.turn_overrides, overrides)
+        self.assertEqual(context.expected_config_hash, turn_hash(turn_config.RETRIEVAL_CONFIG))
+
+        sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+        line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+        facts = json.loads(read_psql_set(line, "overrides"))
+        self.assertEqual(facts[research_qa_slice.RUN_KEY], overrides)
+        self.assertEqual(facts["research"][TURN_OVERRIDES_KEY], overrides)
+        self.assertEqual(facts["research"][CONFIG_HASH_KEY], context.expected_config_hash)
+        preconditions = next(row for row in stdout.splitlines() if row.startswith("preconditions: ok"))
+        self.assertIn(f", sampling {set_id}", preconditions)
+        self.assertIn("reference: uncompared", stdout.splitlines())
+        self.assertIn("reference reason: run uses a sampling arm", stdout.splitlines())
+
+
 class SelectionFlags(unittest.TestCase):
     """Selection flags and the command's record guard over planted runners."""
 
@@ -5926,11 +6046,16 @@ class SelectionFlags(unittest.TestCase):
         self.assertNotIn("unsigned excluded", stdout)
 
     def assert_registered_runner_selection(
-        self, flag: str, expected: tuple[str, ...], *, thinking_budget: int | None = None,
+        self, flag: str, expected: tuple[str, ...], *, thinking_budget: int | None = None, sampling: str | None = None,
     ) -> tuple[ResearchQAHost, str]:
         host = EvalHost()
         kwargs = _run_kwargs(host)
-        if thinking_budget is None:
+        if sampling is not None:
+            research = ResearchQAHost()
+            research.overrides = {SAMPLING: sampling}
+            research.config_hash = turn_hash(research.config, {**RESEARCH_CONFIG, SAMPLING: sampling})
+            override_flags = ("--sampling", sampling)
+        elif thinking_budget is None:
             research = ResearchQAHost(command.baselines.BASELINES["off"])
             override_flags = ("--baseline", "off")
         else:
@@ -6026,6 +6151,23 @@ class SelectionFlags(unittest.TestCase):
         assert isinstance(body, dict)
         self.assertNotIn("stop_after", body)
         self.assertEqual(body["overrides"], {THINKING_BUDGET: budget})
+
+    def test_tuning_with_sampling_hashes_and_sends_the_arm(self) -> None:
+        set_id = "card-instruct@1"
+        research, sql = self.assert_registered_runner_selection("--tuning", (self.counted,), sampling=set_id)
+        line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+        facts = json.loads(read_psql_set(line, "overrides"))
+        self.assertEqual(facts[research_qa_slice.RUN_KEY], {
+            "definition": research_qa_slice.DEFINITION_ID, "tuning": True, SAMPLING: set_id,
+        })
+        self.assertEqual(facts["research"][CONFIG_HASH_KEY], research.config_hash)
+        self.assertNotEqual(research.config_hash, turn_hash(research.config))
+        self.assertEqual(facts["research"][TURN_OVERRIDES_KEY], {SAMPLING: set_id})
+        request, = research.requests
+        body = request["body"]
+        assert isinstance(body, dict)
+        self.assertNotIn("stop_after", body)
+        self.assertEqual(body["overrides"], {SAMPLING: set_id})
 
     def test_valid_selection_flags_are_reprinted_on_preconditions_refusal(self) -> None:
         generation_name = _generation_row()["gen_id"]

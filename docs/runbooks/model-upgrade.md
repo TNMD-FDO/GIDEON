@@ -14,7 +14,7 @@ The pull request changes the revision and its verified `files` record. The box c
 
 On a no-GPU host this proof cannot run: `engine verify` reports `engine: ok — skipped — no-GPU host`.
 
-An engine **image** bump takes its own maintenance window and the upgrade's `engine-verify` stage; follow `docs/runbooks/install-upgrade.md` §2. A move to a different model is a hardware-profile change and a minor release. There is no command here for serving a candidate different model.
+An engine **image** bump is taken by an ordinary upgrade and judged by its `engine-verify` stage; follow `docs/runbooks/install-upgrade.md` §2. A move to a different model is a hardware-profile change and a minor release. There is no command here for serving a candidate different model.
 
 ## 2. The people and the rule
 
@@ -85,23 +85,25 @@ The judge readings at this stage come from the incoming model and set no separat
 ## 9. The cross-judge
 
 Who: The developer.\
-Command: `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from the install directory, inside the sequence below.\
+Command: `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from the install directory when it reads the kept file's format. Step 3 gives the form for a separate checkout.\
 Failure: Keep the bump waiting if a step fails. A cross-judge fails when the run does not complete.
 
-After the decision run, use this sequence for the incoming model's first release. The sequence adds two generator recreates and one more verification of the incoming engine within the announced weekend span. The outgoing tag must carry `eval cross-judge` because the installed command runs the checkout at that tag.
+After the decision run, use this sequence for the incoming model's first release. The sequence adds two generator recreates and one more verification of the incoming engine within the announced weekend span. The installed command runs the checkout at the outgoing tag, so that tag must carry `eval cross-judge` and read the kept-file format the proposal checkout writes. The proposal checkout writes format 3.
+
+Before step 1, run `gideon --version` from the install directory. Compare the installed release with the release whose note introduces kept-file format 3. If the installed release predates format 3, locate the compatible checkout for step 3 before starting the kept run, so the outgoing judge can use the file when the run finishes.
 
 1. Keep the incoming model's synthesis answers from the proposal checkout with `sudo python3 -B -m gideon eval run --slice research-qa-synthesis --keep "<kept file>"`. Name a new file by its absolute path, in an existing directory outside backup roots, the install directory, and every checkout. The `keep` row gives the file's line count and SHA-256, which the run records. Take the run ID from the `record` row. A failing `keep` row leaves the run recorded without a pin and writes no file. Run the step again with a new path.
 2. Return to the outgoing model from the install directory using the three commands in `docs/runbooks/model-upgrade.md` §12. For this intermediate return, apply's `timers` row names the nightly timer as stopped with its resume command; do not resume it. Before engine verification, run `sudo systemctl stop gideon-eval-nightly.timer` if the timer is active, and check that `systemctl is-active gideon-eval-nightly.service` reports `inactive`. If the service is active, wait for it to finish, so no nightly run claims the engine during cross-judging.
-3. From the install directory, run `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"`. Use the incoming synthesis run's ID and kept file, and name the outgoing model's repository. The install directory's `models.lock` pins the outgoing model, and the command checks that pin against the running judge. The outgoing model usually belongs to the same family as the incoming model, so its grades give a weaker check on self-preference than grades from another family. Where a judge from another family is served from a comparison checkout, run `sudo python3 -B -m gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from that checkout, whose `models.lock` pins that judge, naming its repository, and keep both recorded runs.
+3. When the install directory reads format 3, run `gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from there. Use the incoming synthesis run's ID and kept file, and name the outgoing model's repository. If the outgoing tag predates format 3, use a checkout of a tag that reads format 3 and whose `models.lock` pins the outgoing judge. The outgoing model usually belongs to the same family as the incoming model, so its grades give a weaker check on self-preference than grades from another family. If you also serve another family's judge, use a comparison checkout that reads format 3 and pins that judge, and keep both recorded runs. For either separate checkout, run `sudo python3 -B -m gideon eval cross-judge --run "<run id>" --kept "<kept file>" --judge "<repository>"` from that checkout and name the repository of its judge. The command checks the checkout's pin against the running judge.
 4. Restore the incoming model from the proposal checkout with `sudo python3 -B -m gideon apply`. After it succeeds, its `timers` row again names the nightly timer as stopped; run `sudo systemctl stop gideon-eval-nightly.timer` if the timer is active, and confirm that `systemctl is-active gideon-eval-nightly.service` reports `inactive`. If it is active, wait for its run to finish. From the proposal checkout, verify the restored engine with `sudo python3 -B -m gideon engine verify`. The timer stays stopped until `docs/runbooks/model-upgrade.md` §11 starts it after the closing upgrade.
 
 The incoming model's own grades provide one side of the comparison printed by the cross-judge command. The developer reads both sets of grades and the comparison. They set no release gate.
 
 ## 10. The synthesis panel
 
-Who: An attorney grades the packet. A CSA builds the packet and takes in the grades.\
+Who: An attorney grades answers or judges claims. A CSA builds each packet and takes in the completed files.\
 Command: Run the packet builder and intake from the checkout on the GPU host.\
-Failure: Stop on a refusal or nonzero exit and follow its fix. Keep the bump waiting for the developer's ruling with the panel record in hand.
+Failure: Stop on a refusal or nonzero exit and follow its fix. Keep the bump waiting for the developer's decision with the panel record in hand.
 
 Hold a sitting for each release that changes Research behavior, the judge, or the evidence Research uses. Repeat the audit periodically between such releases. The developer approves the reader request and its cost before the CSA sends it.
 
@@ -155,7 +157,33 @@ After the M18 line, intake prints the judge's self-agreement for each decoding. 
 
 A second reader's intake records the grades as a second-reader sitting paired to the first packet. It prints the two readers' agreement on M18's cut: the disagreements with their 95 % Wilson interval, the quadratic-weighted κ, and a 4×4 table with the first reader by rows. It then prints the second reader's random part against the judge. It prints no M18 line, and a second reader's grades never enter M18 or replace a sitting. Nothing reads the agreement.
 
-Once every requested packet is built, the second reader's included, every judge has graded the answers, and both regrades are recorded, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the install directory. The command checks the kept file against its recorded pin before removing it. A second reader's packet cannot be built after the close.
+### Claims audit
+
+A claims packet needs a kept file written by this release or a later one because format 3 carries the claim texts, their grading results, and the passages' attribution headings. Use the recorded synthesis run and its kept file. Give the claims packet its own empty output directory outside the checkout, because it has its own page and manifest.
+
+```sh
+sudo python3 -B -m tools.panel.packets "<kept file>" --claims --run "<run id>" \
+  --reader "<role id>" --random "<random count>" --enriched "<enriched count>" \
+  --seed "<seed>" --out "<claims output directory>"
+```
+
+The builder draws the random part first. It fills the failure-enriched part from the remaining claims the judge called unsupported, so that part may be smaller than requested. Check the drawn counts before sending the page. Keep `manifest.json` and give the attorney `packet.html`.
+
+1. The attorney decides whether the supplied passages support each claim, using the displayed passages alone.
+2. Freezing locks every verdict and downloads `panel-verdicts.txt`.
+3. The attorney saves the file and confirms the save to reveal the judge's verdicts. The saved file holds the frozen verdicts, so the attorney returns that file to the CSA.
+
+Take in the saved verdicts with the claims manifest so intake can match each verdict to its packet item and the recorded judge verdict.
+
+```sh
+sudo python3 -B -m tools.panel.intake "<claims output directory>/manifest.json" "<verdicts file>"
+```
+
+Check the read-back row and the audit summary. The summary starts with the eligible claims, how many the judge called unsupported, and how many eligible claims the kept file omitted. For each part it lists the item and disagreement counts, then a two-by-two table with the reader's verdict by row and the judge's by column. `claim-disagreement@1` reports the random part's disagreeing share with its 95 % Wilson interval. The failure-enriched share follows without an interval because the draw selects from the judge's own unsupported verdicts. A part with no items reads `not measurable`.
+
+Pass `--rehearsal` to the build and intake together for a trial whose verdicts are excluded from the audit. Add `--dry-run` at intake to check the file and record holds and see the proposed summary before recording a sitting.
+
+Build every requested packet, including the second reader's packet and the claims packet, before closing the kept file, because the builders need its text. Once every judge has graded the answers and both regrades are recorded, remove the kept file with `gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from an install directory that reads format 3. If the install directory predates format 3, run `sudo python3 -B -m gideon eval cross-judge --close --run "<run id>" --kept "<kept file>"` from the proposal checkout, because the close parses the file before checking its recorded pin and removing it.
 
 ## 11. Merge and tag
 
@@ -168,6 +196,8 @@ Confirm that the pull request still names the exact revision and commit measured
 Move the separate checkout to the new tag, then run the preview there. Read its `Services apply would recreate:` row **at the tag**: it must not name `gideon-generator`. A row naming the engine says the tag would serve something other than the measured revision; stop for the developer's ruling. The install directory still holds the outgoing pin, so its preview is not the closing preview.
 
 Confirm `gideon-eval-nightly.service` is inactive before upgrading from the install directory, as in `docs/runbooks/install-upgrade.md` §2. Read the upgrade's `recreate` and `start` rows for `gideon-api`, `gideon-worker`, and `gideon-egress`, which move from mounting the proposal checkout to mounting the install directory. The tag preview runs from the proposal checkout and cannot show that mount change. The rendered units again name the install directory, and the upgrade's `timers` row names the nightly timer as stopped with its resume command. Once the upgrade passes, start it with `sudo systemctl start gideon-eval-nightly.timer` and confirm `systemctl is-active gideon-eval-nightly.timer` reports `active`. A receiving office takes the model with `upgrade <tag>` in its own announced window; its `engine-verify` stage is the gate there, with no decision run repeated.
+
+The decision run covers General's guardrail cases alone, so the new model is not settled by the tag. Read one complete nightly run at the new release on the build box, because the nightly runs every gated suite, the Legal chat's among them. Then check each setting and each instruction that was chosen for the outgoing model, such as its sampling values, against the new one. A change of the engine's version, the thinking setting, the sampling, or either chat's instruction is followed by the same two checks.
 
 ## 12. Returning to the outgoing model
 

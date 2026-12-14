@@ -1,4 +1,4 @@
-"""The synthesis panel kit's packet format and manifest digest for both readers."""
+"""The synthesis panel kit's packet formats and manifest digests."""
 
 import hashlib
 import json
@@ -14,6 +14,16 @@ _DIGEST_FIELDS: Final = (
 )
 ITEM_KEYS: Final = ("ordinal", "case_id", "repeat", "part", "judge_grade", "arm", "basis", "content_hash")
 MANIFEST_KEYS: Final = (*_DIGEST_FIELDS, "items", "asked", "drawn", "digest")
+
+CLAIMS_FORMAT_FIELD: Final = "claims_format"
+CLAIMS_FORMAT: Final[int] = 1  # exempt: a file format's number
+CLAIMS_ITEM_KEYS: Final = ("ordinal", "case_id", "repeat", "claim", "part", "judge_verdict", "content_hash")
+_CLAIMS_DIGEST_FIELDS: Final = (
+    CLAIMS_FORMAT_FIELD, "kind", "run_id", "run_started_at", "product_version", "stack",
+    "kept_pin", "support_prompt", "reader", "seed", "kept_file_pin",
+    "eligible_claims", "unsupported_claims", "unkept_claims",
+)
+CLAIMS_MANIFEST_KEYS: Final = (*_CLAIMS_DIGEST_FIELDS, "items", "asked", "drawn", "digest")
 
 
 def hash_json(value: object) -> str:
@@ -31,4 +41,15 @@ def packet_digest(manifest: Mapping[str, object]) -> str:
     return hash_json({
         **{key: manifest[key] for key in _DIGEST_FIELDS},
         "items": [{key: item[key] for key in ITEM_KEYS} for item in ordered],
+    })
+
+
+def claims_digest(manifest: Mapping[str, object]) -> str:
+    """Recompute a claims packet's digest from its bound fields and items."""
+
+    items = cast(Sequence[Mapping[str, object]], manifest["items"])
+    ordered = sorted(items, key=lambda item: cast(int, item["ordinal"]))
+    return hash_json({
+        **{key: manifest[key] for key in _CLAIMS_DIGEST_FIELDS},
+        "items": [{key: item[key] for key in CLAIMS_ITEM_KEYS} for item in ordered],
     })

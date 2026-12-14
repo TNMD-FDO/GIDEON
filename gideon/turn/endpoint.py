@@ -104,8 +104,10 @@ from gideon.turn.provenance import (
 from gideon.turn.repair import ShieldedBodyStream
 from gideon.turn.research import (
     REPAIR_THINKING,
+    SAMPLING,
     ThinkingArm,
     turn_hash,
+    valid_sampling,
     valid_thinking_budget,
 )
 from gideon.turn.scope import LockfileOutsideRelease
@@ -172,7 +174,7 @@ async def _read_body(request: Request) -> bytearray:
     return body
 
 
-async def _generator_sampling(engine: EngineClient, served_name: str) -> tuple[GeneratorSampling, str]:
+async def _generator_sampling(engine: EngineClient, served_name: str, set_id: str) -> tuple[GeneratorSampling, str]:
     listing = await engine.list_models()
     if listing is None or listing.status_code != HTTPStatus.OK:
         raise TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")
@@ -187,7 +189,7 @@ async def _generator_sampling(engine: EngineClient, served_name: str) -> tuple[G
         for entry in reply["data"]
     ):
         raise TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")
-    if repository is not None and (sampling := sampling_for(repository)) is not None:
+    if repository is not None and (sampling := sampling_for(repository, set_id)) is not None:
         return sampling, repository
     raise TurnFailure(State.GENERATOR_OUTSIDE_RELEASE, "generate")
 
@@ -1037,7 +1039,10 @@ class TurnEndpoint:
         assert finder is not None
 
         settings = self._settings
-        sampling, repository = await _generator_sampling(engine, settings.engine_model)
+        set_id = research_config.get(SAMPLING)
+        if not valid_sampling(set_id):
+            raise ValueError("unsupported sampling")
+        sampling, repository = await _generator_sampling(engine, settings.engine_model, set_id)
         turn_log.generator_repository = repository
         try:
             chips = chip.build_chips(

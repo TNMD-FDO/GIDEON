@@ -1066,7 +1066,7 @@ class ResearchRunner(unittest.TestCase):
                     code, stdout, stderr = self._command(
                         probe_reply, dict.fromkeys(self.ids, reply), stack_name=stack_name, baseline=baseline,
                     )
-                prepare_hash.assert_called_once_with(overrides, reranker=reranker, thinking_budget=None)
+                prepare_hash.assert_called_once_with(overrides, reranker=reranker, thinking_budget=None, sampling=None)
                 self.assertEqual((code, stderr), (0, ""), stdout)
                 self.assertEqual(self.events, ["probe", *self.ids, "pool chunks", "pool manifest", "scoring manifest"])
                 self.assertEqual(
@@ -1120,7 +1120,7 @@ class ResearchRunner(unittest.TestCase):
                     replies[self.ids[-1]] = envelope({**wire_reply, "retrieval_config_hash": wrong_hash}, HTTPStatus.OK)
                     with patch.object(baselines, "expected_config_hash", wraps=baselines.expected_config_hash) as prepare_hash:
                         code, stdout, stderr = self._command(probe_reply, replies, stack_name=stack_name)
-                    prepare_hash.assert_called_once_with(None, reranker=reranker, thinking_budget=None)
+                    prepare_hash.assert_called_once_with(None, reranker=reranker, thinking_budget=None, sampling=None)
                     self.assertEqual((code, stderr), (1, ""), stdout)
                     self.assertEqual(_summary_line(stdout, "failed turns:"), f"failed turns: {self.ids[-1]}")
                     sql = _write_sql(self.host)
