@@ -73,7 +73,16 @@ def _command_stage(
     return stage, capture.result
 
 
-def _logs_fix(rendered_dir: PathLike) -> str:
+def logs_fix(rendered_dir: PathLike, command_path: str) -> str:
+    """Tell the operator to read the worker logs and rerun the command."""
+    return (
+        f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, "
+        f"then run {report.command(command_path)} again."
+    )
+
+
+def logs_retry_fix(rendered_dir: PathLike) -> str:
+    """Tell the operator to read the worker logs and retry."""
     return f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, then retry."
 
 
@@ -136,14 +145,14 @@ def defer(
         "enqueue",
         psql_argv(rendered_dir),
         "could not enqueue a worker job",
-        _logs_fix(rendered_dir),
+        logs_retry_fix(rendered_dir),
         input=sql,
     )
     if not stage.ok or result is None:
         return Problem(stage.detail, stage.fix)
     value = result.stdout.strip()
     if not value.isascii() or not value.isdecimal() or int(value) < 1:
-        return Problem("queue defer returned no job id", _logs_fix(rendered_dir))
+        return Problem("queue defer returned no job id", logs_retry_fix(rendered_dir))
     return int(value)
 
 
@@ -177,14 +186,14 @@ def read_job(host: Host, rendered_dir: PathLike, job_id: int) -> JobRow | Proble
         "run",
         psql_argv(rendered_dir),
         "could not read the worker job row",
-        _logs_fix(rendered_dir),
+        logs_retry_fix(rendered_dir),
         input=sql,
     )
     if not stage.ok or result is None:
         return Problem(stage.detail, stage.fix)
     parts = result.stdout.strip().split("|")
     if len(parts) != 3:
-        return Problem("worker job row is missing or invalid", _logs_fix(rendered_dir))
+        return Problem("worker job row is missing or invalid", logs_retry_fix(rendered_dir))
     row_id, status, attempts = parts
     if (
         not row_id.isascii()
@@ -193,7 +202,7 @@ def read_job(host: Host, rendered_dir: PathLike, job_id: int) -> JobRow | Proble
         or not attempts.isascii()
         or not attempts.isdecimal()
     ):
-        return Problem("worker job row is invalid", _logs_fix(rendered_dir))
+        return Problem("worker job row is invalid", logs_retry_fix(rendered_dir))
     return JobRow(job_id, status, int(attempts))
 
 
@@ -219,14 +228,14 @@ def worker_preconditions(
         "preconditions",
         stack.compose_argv(rendered_dir, "ps", "--all", "--format", "json"),
         "could not read worker service state",
-        _logs_fix(rendered_dir),
+        logs_retry_fix(rendered_dir),
     )
     if not stage.ok or result is None:
         return stage
     rows = stack.parse_ps(result.stdout)
     if rows is None:
         return StageResult(
-            "preconditions", False, "worker service state is invalid", _logs_fix(rendered_dir)
+            "preconditions", False, "worker service state is invalid", logs_retry_fix(rendered_dir)
         )
     if not any(
         row.get("Service") == WORKER_SERVICE_NAME
@@ -235,7 +244,7 @@ def worker_preconditions(
         for row in rows
     ):
         return StageResult(
-            "preconditions", False, "worker is not running and healthy", _logs_fix(rendered_dir)
+            "preconditions", False, "worker is not running and healthy", logs_retry_fix(rendered_dir)
         )
     return StageResult("preconditions", True, "root and healthy worker are ready", "")
 
@@ -259,11 +268,11 @@ def _wait_for_job(
         if row.status in {"succeeded", "failed", "aborted", "cancelled"}:
             return row, elapsed
         if row.status not in {"todo", "doing", "aborting"}:
-            return Problem("worker job has an unknown status", _logs_fix(rendered_dir))
+            return Problem("worker job has an unknown status", logs_retry_fix(rendered_dir))
         if elapsed >= bound:
             return Timeout(
                 "worker job did not finish before the bound; the worker may be busy",
-                _logs_fix(rendered_dir),
+                logs_retry_fix(rendered_dir),
             )
         sleep(min(1.0, bound - elapsed))
 
@@ -301,7 +310,7 @@ def run_worker_verify(
     row, elapsed = outcome
     detail = f"job {row.id}: {row.status}, attempts {row.attempts}, {elapsed:.1f}s"
     if row.status != "succeeded":
-        print(stage_line(StageResult("run", False, detail, _logs_fix(rendered_dir))))
+        print(stage_line(StageResult("run", False, detail, logs_retry_fix(rendered_dir))))
         return 1
     print(stage_line(StageResult("run", True, detail, "")))
     return 0

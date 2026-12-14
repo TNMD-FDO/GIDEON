@@ -7,7 +7,13 @@ from typing import Final
 
 from gideon.evaluation import evalset
 from gideon.host.report import Problem
-from gideon.improvement import omissionruns, panelsittings, supportruns, triggers
+from gideon.improvement import (
+    demandmap,
+    omissionruns,
+    panelsittings,
+    supportruns,
+    triggers,
+)
 from gideon.improvement.sections import Context
 
 type Figures = Mapping[str, tuple[int | float, ...]]
@@ -74,4 +80,5 @@ READERS: Final[Mapping[triggers.TriggerMeasure, MeasureReader]] = {
     "span-grounding": MeasureReader(triggers.MEASURES["span-grounding"], supportruns.read),
     "panel": MeasureReader(triggers.MEASURES["panel"], panelsittings.read),
     "candidates": MeasureReader(triggers.MEASURES["candidates"], lambda context: context.candidates()),
+    "demand-map": MeasureReader(triggers.MEASURES["demand-map"], demandmap.read),
 }

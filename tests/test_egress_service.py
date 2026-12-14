@@ -1,4 +1,4 @@
-"""Contracts for the corpus egress door over loopback sockets."""
+"""Contracts for the corpus egress service over loopback sockets."""
 
 import base64
 import io
@@ -80,8 +80,8 @@ class Loopback:
             raise self.errors[0]
 
 
-def _client(door: Loopback) -> socket.socket:
-    client = socket.create_connection(door.address, timeout=_SOCKET_TIMEOUT)
+def _client(listener: Loopback) -> socket.socket:
+    client = socket.create_connection(listener.address, timeout=_SOCKET_TIMEOUT)
     client.settimeout(_SOCKET_TIMEOUT)
     return client
 
@@ -161,7 +161,7 @@ class Settings(unittest.TestCase):
 
 
 class RequestParsing(unittest.TestCase):
-    """The door parses a DNS CONNECT target before applying the group."""
+    """The service parses a DNS CONNECT target before applying the group."""
 
     def test_folded_and_trailing_dot_targets_and_other_port(self) -> None:
         for target, port in (("AlLoWeD.ExAmPlE", 443), ("ALLOWED.EXAMPLE.", 443), ("allowed.example", 444)):
@@ -183,7 +183,7 @@ class RequestParsing(unittest.TestCase):
 
 
 class Tunnel(unittest.TestCase):
-    """The door admits only allowed HTTPS tunnels and copies both ways."""
+    """The service admits only allowed HTTPS tunnels and copies both ways."""
 
     def setUp(self) -> None:
         self.environ = {settings.HOSTS_ENV: _HOST, settings.PORT_ENV: "3128"}
@@ -206,8 +206,8 @@ class Tunnel(unittest.TestCase):
         log = io.StringIO()
         with (
             redirect_stderr(log),
-            Loopback(self._server(forbidden_connect).handle) as door,
-            _client(door) as client,
+            Loopback(self._server(forbidden_connect).handle) as listener,
+            _client(listener) as client,
         ):
             client.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
             reply = _read_all(client)
@@ -219,7 +219,7 @@ class Tunnel(unittest.TestCase):
         def forbidden_connect(*_args: object, **_kwargs: object) -> socket.socket:
             self.fail("oversized head dialled an upstream")
 
-        with Loopback(self._server(forbidden_connect).handle) as door, _client(door) as client:
+        with Loopback(self._server(forbidden_connect).handle) as listener, _client(listener) as client:
             client.sendall(
                 b"CONNECT allowed.example:443 HTTP/1.1\r\nX-Pad: "
                 + b"x" * proxy._HEAD_LIMIT
@@ -245,8 +245,8 @@ class Tunnel(unittest.TestCase):
             log = io.StringIO()
             with (
                 redirect_stderr(log),
-                Loopback(self._server(connect).handle) as door,
-                _client(door) as client,
+                Loopback(self._server(connect).handle) as listener,
+                _client(listener) as client,
             ):
                 client.sendall(_CONNECT)
                 head, extra = _read_head(client)
@@ -273,8 +273,8 @@ class Tunnel(unittest.TestCase):
         log = io.StringIO()
         with redirect_stderr(log):
             for target in ("blocked.example:443", f"{_HOST}:444"):
-                with self.subTest(target=target), Loopback(self._server(connect).handle) as door:
-                    with _client(door) as client:
+                with self.subTest(target=target), Loopback(self._server(connect).handle) as listener:
+                    with _client(listener) as client:
                         client.sendall(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
                         reply = _read_all(client)
                     self.assertTrue(reply.startswith(b"HTTP/1.1 403 Forbidden\r\n"))
@@ -309,8 +309,8 @@ class Tunnel(unittest.TestCase):
             log = io.StringIO()
             with (
                 redirect_stderr(log),
-                Loopback(self._server(connect).handle) as door,
-                _client(door) as client,
+                Loopback(self._server(connect).handle) as listener,
+                _client(listener) as client,
             ):
                 client.sendall(_CONNECT)
                 self.assertTrue(status_sent.wait(timeout=_SOCKET_TIMEOUT))
@@ -355,8 +355,8 @@ class Tunnel(unittest.TestCase):
             log = io.StringIO()
             with (
                 redirect_stderr(log),
-                Loopback(self._server(connect).handle) as door,
-                _client(door) as client,
+                Loopback(self._server(connect).handle) as listener,
+                _client(listener) as client,
             ):
                 client.sendall(_CONNECT)
                 reply = _read_all(client)
@@ -416,8 +416,8 @@ class Tunnel(unittest.TestCase):
                             connect,
                             tls_context_factory=lambda: ssl.create_default_context(cafile=str(certfile)),
                         ).handle
-                    ) as door,
-                    _client(door) as client,
+                    ) as listener,
+                    _client(listener) as client,
                 ):
                     client.sendall(_CONNECT)
                     head, extra = _read_head(client)
@@ -448,8 +448,8 @@ class Tunnel(unittest.TestCase):
 
             with (
                 patch.object(proxy, "_SETUP_TIMEOUT", 0.4),
-                Loopback(self._server(connect).handle) as door,
-                _client(door) as client,
+                Loopback(self._server(connect).handle) as listener,
+                _client(listener) as client,
             ):
                 client.sendall(_CONNECT)
                 head, extra = _read_head(client)
@@ -460,7 +460,7 @@ class Tunnel(unittest.TestCase):
 
     def test_slow_client_pauses_upstream_reads_then_resumes(self) -> None:
         # Far beyond the relay buffer and the loopback socket buffers together,
-        # so the door must stop reading upstream and later resume.
+        # so the service must stop reading upstream and later resume.
         body = bytes(range(256)) * (64 * 1024 * 2)
 
         def upstream(sock: socket.socket) -> None:
@@ -470,7 +470,7 @@ class Tunnel(unittest.TestCase):
             def connect(address: tuple[str, int], *, timeout: float) -> socket.socket:
                 return socket.create_connection(peer.address, timeout=timeout)
 
-            with Loopback(self._server(connect).handle) as door, _client(door) as client:
+            with Loopback(self._server(connect).handle) as listener, _client(listener) as client:
                 client.sendall(_CONNECT)
                 head, extra = _read_head(client)
                 self.assertEqual(head, b"HTTP/1.1 200 Connection established\r\n\r\n")

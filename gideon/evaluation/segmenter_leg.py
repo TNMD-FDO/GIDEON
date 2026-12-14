@@ -1,20 +1,18 @@
-"""Run the opinion walk and segmenter in the pinned image, replying with the anchorer's cross-check counts."""
+"""Host half of the segmenter leg, which runs ``gideon.worker.segmenter_leg`` in the pinned image."""
 
-import hashlib
 import json
 import re
 import subprocess
-import sys
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
 from gideon.evaluation.results import RunContext
+from gideon.host import stack
+from gideon.host.render.worker import SECTION_TYPED_BY, SECTION_TYPES
 from gideon.host.report import Problem
-
-# The module is the image's entry as well as the host's leg, and the image lacks
-# the host's YAML loader, so imports reaching it stay inside the host functions.
+from gideon.worker import segmenter_wire
 
 CONTAINER_PREFIX: Final[str] = "gideon-segmenter-"
 # exempt: a starting value for three hundred originals and the container's start, corrected by measurement.
@@ -22,8 +20,6 @@ IMAGE_TIMEOUT_SECONDS: Final[int] = 300
 REMOVE_TIMEOUT_SECONDS: Final[int] = 30
 PROBLEMS: Final[frozenset[str]] = frozenset({"image-leg-failed"})
 _SHA256: Final[re.Pattern[str]] = re.compile(r"[0-9a-f]{64}")
-# The evaluation set's segmenter id rule, restated for the image and held equal by a test.
-CASE_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"segmenter-[0-9]{3,}")
 _MARKER_KINDS: Final[frozenset[str]] = frozenset({"page", "footnote-mark", "editorial"})
 
 
@@ -85,11 +81,7 @@ def _integer(value: object) -> bool:
 
 
 def _reply(value: object, expected_id: str) -> LegResult | None:
-    from gideon.host.render.worker import SECTION_TYPED_BY, SECTION_TYPES
-
-    if not isinstance(value, dict) or tuple(value) != (
-        "id", "sha256", "length", "sections", "markers", "pgmap_checked", "pgmap_disagreeing"
-    ):
+    if not isinstance(value, dict) or tuple(value) != segmenter_wire.REPLY_KEYS:
         return None
     case_id, sha256, length = value["id"], value["sha256"], value["length"]
     if (
@@ -140,21 +132,16 @@ def run_leg(
 ) -> Mapping[str, LegResult] | Problem:
     """Return every candidate reading from one isolated image run or one refusal."""
 
-    from gideon.host import stack
-
     image = context.image
     if image is None:
         return _failure("image access unavailable", None)
     reference = image.reference
     try:
         request = "".join(
-            json.dumps({
-                "id": case.case_id,
-                "column": case.column,
-                "opinion_type": case.opinion_type,
-                "per_curiam": case.per_curiam,
-                "original": originals[case.case_id],
-            }, ensure_ascii=False) + "\n"
+            json.dumps(dict(zip(segmenter_wire.REQUEST_KEYS, (
+                case.case_id, case.column, case.opinion_type, case.per_curiam,
+                originals[case.case_id],
+            ), strict=True)), ensure_ascii=False) + "\n"
             for case in cases
         )
     except (KeyError, TypeError, ValueError):
@@ -163,7 +150,7 @@ def run_leg(
     try:
         result = context.host.run(
             stack.image_run_argv(
-                reference, image.checkout, "python", "-m", "gideon.evaluation.segmenter_leg",
+                reference, image.checkout, "python", "-m", segmenter_wire.ENTRY_MODULE,
                 name=name,
             ),
             input=request,
@@ -203,58 +190,3 @@ def run_leg(
     if set(replies) != expected:
         return _failure("reply missing an id", reference)
     return replies
-
-
-def main() -> int:
-    """Read originals on stdin and write content-free candidate readings."""
-
-    from gideon.worker import anchors, opiniontext, sections
-
-    for line_number, line in enumerate(sys.stdin, start=1):
-        case_id: str | None = None
-        try:
-            value = json.loads(line)
-            if not isinstance(value, dict) or tuple(value) != (
-                "id", "column", "opinion_type", "per_curiam", "original"
-            ):
-                raise ValueError("invalid input shape")
-            raw_id = value["id"]
-            if not isinstance(raw_id, str) or CASE_ID_PATTERN.fullmatch(raw_id) is None:
-                raise ValueError("invalid id")
-            case_id = raw_id
-            column, opinion_type = value["column"], value["opinion_type"]
-            if (
-                column not in opiniontext.TEXT_SOURCES
-                or not isinstance(opinion_type, str)
-                or type(value["per_curiam"]) is not bool
-                or not isinstance(value["original"], str)
-            ):
-                raise ValueError("invalid input fields")
-            parsed = opiniontext.walk(column, value["original"])
-            segmented = sections.segment(
-                parsed, opinion_type=opinion_type,
-                per_curiam=value["per_curiam"], column=column,
-            )
-            anchored = anchors.anchor(parsed, segmented)
-            answer = {
-                "id": case_id,
-                "sha256": hashlib.sha256(parsed.text.encode("utf-8")).hexdigest(),
-                "length": len(parsed.text),
-                "sections": [
-                    [item.char_start, item.char_end, item.section_type, item.typed_by]
-                    for item in segmented
-                ],
-                "markers": [[item.kind, item.label, item.offset] for item in parsed.markers],
-                "pgmap_checked": anchored.pgmap_checked,
-                "pgmap_disagreeing": anchored.pgmap_disagreeing,
-            }
-            print(json.dumps(answer, ensure_ascii=False))
-        except Exception as error:  # noqa: BLE001 - the image entry must emit no opinion text
-            location = case_id or f"line {line_number}"
-            print(f"segmenter leg: {location}: {type(error).__name__}", file=sys.stderr)
-            return 1
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

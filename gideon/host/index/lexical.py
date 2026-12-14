@@ -23,7 +23,6 @@ from gideon.host.render.worker import (
     GENERATION_PATTERN,
     LEXICAL_QUEUE,
     LEXICAL_TASK,
-    WORKER_SERVICE_NAME,
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
@@ -42,14 +41,9 @@ class BuildRead:
     reason: str | None
 
 
-def _logs_fix(rendered_dir: PathLike, command_path: str) -> str:
-    return (
-        f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, then run "
-        f"{report.command(command_path)} again."
-    )
+def name_problem(name: object, command_path: str, *, subject: str = "lexical") -> Problem | None:
+    """Validate a generation name before using it in an index job."""
 
-
-def _name_problem(name: object, command_path: str, *, subject: str = "lexical") -> Problem | None:
     if (
         isinstance(name, str) and re.fullmatch(GENERATION_PATTERN, name) is not None
         and len(name.encode()) < 255
@@ -61,12 +55,14 @@ def _name_problem(name: object, command_path: str, *, subject: str = "lexical") 
     )
 
 
-def _inputs_problem(inputs: GenerationInputs, command_path: str, *, subject: str = "lexical") -> Problem | None:
+def inputs_problem(inputs: GenerationInputs, command_path: str, *, subject: str = "lexical") -> Problem | None:
+    """Validate inputs shared by the index jobs."""
+
     retry = f"then run {report.command(command_path)} again."
     if inputs.collection not in COLLECTION_NAMES:
         return Problem(f"{subject} collection is invalid", f"Use a registered collection, {retry}")
     for problem in (
-        _name_problem(inputs.name, command_path, subject=subject),
+        name_problem(inputs.name, command_path, subject=subject),
         staging.label_problem(inputs.label, command_path, subject=subject),
         staging.snapshot_problem(inputs.snapshot, command_path, subject=subject),
         caselaw.pipeline_problem(inputs.pipeline, command_path, subject=subject),
@@ -105,7 +101,9 @@ def _inputs_problem(inputs: GenerationInputs, command_path: str, *, subject: str
     return None
 
 
-def _arguments(inputs: GenerationInputs) -> dict[str, object]:
+def job_arguments(inputs: GenerationInputs) -> dict[str, object]:
+    """Build the arguments shared by the index jobs."""
+
     arguments: dict[str, object] = {
         "name": inputs.name, "collection": inputs.collection, "label": inputs.label,
         "snapshot": inputs.snapshot,
@@ -127,12 +125,12 @@ def defer_lexical(
 ) -> int | Problem:
     """Defer a validated build under its generation's queueing lock."""
 
-    problem = _inputs_problem(inputs, command_path)
+    problem = inputs_problem(inputs, command_path)
     if problem is not None:
         return problem
     return worker.defer(
         host, rendered_dir, task=LEXICAL_TASK, queue=LEXICAL_QUEUE,
-        args=_arguments(inputs), lock=f"index-{inputs.name}",
+        args=job_arguments(inputs), lock=f"index-{inputs.name}",
     )
 
 
@@ -144,7 +142,7 @@ def live_job(
     subject = JOB_SUBJECTS.get(prefix, "lexical") if isinstance(prefix, str) else "lexical"
     if not isinstance(prefix, str) or not prefix or not isinstance(lock, str) or not lock.startswith(prefix):
         return Problem(f"{subject} queueing lock is invalid", f"Run {report.command(command_path)} with a recorded generation.")
-    problem = _name_problem(lock.removeprefix(prefix), command_path, subject=subject)
+    problem = name_problem(lock.removeprefix(prefix), command_path, subject=subject)
     if problem is not None:
         return problem
     sql = (
@@ -159,7 +157,7 @@ def live_job(
         return Problem(f"{subject} job query could not run ({type(exc).__name__})", tool_fix)
     if result.returncode == 127:
         return Problem(f"{subject} job query is unavailable (exit 127)", tool_fix)
-    fix = _logs_fix(rendered_dir, command_path)
+    fix = worker.logs_fix(rendered_dir, command_path)
     if result.returncode != 0:
         return Problem(f"{subject} job query failed (exit {result.returncode})", fix)
     value = result.stdout.strip()
@@ -211,10 +209,12 @@ def live_index_job(
     return int(value)
 
 
-def _failure_problem(
+def build_failure_problem(
     reason: str, name: str, rendered_dir: PathLike, command_path: str,
     *, subject: str = "lexical",
 ) -> Problem:
+    """Give the fix for a recorded index build failure reason."""
+
     retry = report.command(command_path)
     if reason == "store":
         return Problem(
@@ -244,17 +244,17 @@ def _failure_problem(
         )
     if reason == "generation-mismatch":
         return Problem(f"{subject} generation no longer matches its inputs", f"Run {retry} again.")
-    return Problem(f"{subject} {reason} failure", _logs_fix(rendered_dir, command_path))
+    return Problem(f"{subject} {reason} failure", worker.logs_fix(rendered_dir, command_path))
 
 
-def _read_build(
+def read_build(
     host: Host, rendered_dir: PathLike, job_id: int, name: str,
     *, command_path: str, subject: str,
     failure_problem: Callable[[str, str, PathLike, str], Problem],
 ) -> BuildRead | Problem:
     """Combine a queue status with the generation's recorded failure reason."""
 
-    problem = _name_problem(name, command_path, subject=subject)
+    problem = name_problem(name, command_path, subject=subject)
     if problem is not None:
         return problem
     job = worker.read_job(host, rendered_dir, job_id)
@@ -265,7 +265,7 @@ def _read_build(
     if job.status == "succeeded":
         return BuildRead(job, True, None, None)
     if job.status not in {"failed", "aborted", "cancelled"}:
-        return Problem(f"{subject} job has an unknown status", _logs_fix(rendered_dir, command_path))
+        return Problem(f"{subject} job has an unknown status", worker.logs_fix(rendered_dir, command_path))
     generation = record.read_generation(host, rendered_dir, name, command_path=command_path)
     if isinstance(generation, Problem):
         return generation
@@ -280,5 +280,5 @@ def read_lexical(
 ) -> BuildRead | Problem:
     """Combine a queue status with the generation's lexical failure fix."""
 
-    return _read_build(host, rendered_dir, job_id, name, command_path=command_path,
-                       subject="lexical", failure_problem=_failure_problem)
+    return read_build(host, rendered_dir, job_id, name, command_path=command_path,
+                      subject="lexical", failure_problem=build_failure_problem)

@@ -53,11 +53,8 @@ from gideon.host.render.ci import (
     ci_manifest,
     ci_relays,
 )
-from gideon.host.render.compose import (
-    INTERNAL_NETWORK_NAME,
-    container_name,
-    network_name,
-)
+from gideon.host.render.compose import container_name, network_name
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
     EMBED_SECRET_NAME,
     ENGINE_SECRET_NAME,

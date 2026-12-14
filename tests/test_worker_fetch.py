@@ -586,7 +586,7 @@ class WorkerFetch(unittest.TestCase):
                 self.assertEqual(whole.state, "whole")
                 self.assertEqual((partial.exists(), target.exists()),
                                  (stopped_at == "recorded", stopped_at == "renamed"))
-                original_flush = fetch._flush_directory
+                original_flush = fetch.flush_directory
                 directories: list[Path] = []
 
                 def observe(
@@ -596,7 +596,7 @@ class WorkerFetch(unittest.TestCase):
                     current_directories.append(directory)
                     flush(directory)
 
-                with patch.object(fetch, "_flush_directory", side_effect=observe):
+                with patch.object(fetch, "flush_directory", side_effect=observe):
                     recovered = fetch.transfer(
                         self.root, self.destination, self.url, fetch.KEPT_FORM, 8,
                         client_factory=lambda: self.client(StreamingMockTransport(respond)),

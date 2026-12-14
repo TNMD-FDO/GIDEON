@@ -52,7 +52,7 @@ _TREATMENT_SQL: Final = (
     "WHERE gen_id = %s AND cluster_id = ANY(%s)"
 )
 _CITATION_SCOPE: Final = "c.pipeline = %s AND c.to_cluster = ANY(%s::bigint[])"
-_OPINION_SCOPE: Final = (
+OPINION_SCOPE: Final = (
     "d.status = 'ready' AND d.source_snapshot = ANY(%s::date[]) AND o.court = ANY(%s)"
 )
 _CITING_OPINIONS_JOIN: Final = (
@@ -61,14 +61,14 @@ _CITING_OPINIONS_JOIN: Final = (
 )
 _COUNTS_SQL: Final = (
     "SELECT c.to_cluster, count(DISTINCT c.doc_id) FROM public.citations AS c "
-    f"{_CITING_OPINIONS_JOIN} WHERE {_CITATION_SCOPE} AND {_OPINION_SCOPE} GROUP BY c.to_cluster"
+    f"{_CITING_OPINIONS_JOIN} WHERE {_CITATION_SCOPE} AND {OPINION_SCOPE} GROUP BY c.to_cluster"
 )
 _FINDINGS_SQL: Final = (
     "SELECT c.to_cluster, s.no_state_reason, s.treatment_signal, s.qualifier, "
     "s.effective_section, s.citation_id, s.doc_id FROM public.citations AS c "
     "JOIN public.citation_signals AS s "
     "ON s.citation_id = c.citation_id AND s.doc_id = c.doc_id AND s.pipeline = c.pipeline "
-    f"{_CITING_OPINIONS_JOIN} WHERE {_CITATION_SCOPE} AND {_OPINION_SCOPE} "
+    f"{_CITING_OPINIONS_JOIN} WHERE {_CITATION_SCOPE} AND {OPINION_SCOPE} "
     "AND s.pattern_set = %s AND s.signal_source = 'pattern' AND s.state IS NULL "
     "AND s.no_state_reason = ANY(%s) ORDER BY c.to_cluster, s.citation_id"
 )
@@ -76,7 +76,7 @@ _SOURCES_SQL: Final = (
     "SELECT o.doc_id, o.case_name, o.court, o.decided_date, o.decided_date_is_approximate "
     "FROM public.opinions AS o JOIN public.documents AS d ON d.doc_id = o.doc_id "
     "WHERE o.doc_id = ANY(%s) AND EXISTS (SELECT 1 FROM public.citations AS c "
-    f"WHERE c.doc_id = o.doc_id AND {_CITATION_SCOPE}) AND {_OPINION_SCOPE}"
+    f"WHERE c.doc_id = o.doc_id AND {_CITATION_SCOPE}) AND {OPINION_SCOPE}"
 )
 
 

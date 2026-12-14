@@ -21,6 +21,36 @@ from gideon.host.sysio import RealHost
 from gideon.worker import fetch, staging
 
 
+class SharedProgress(unittest.TestCase):
+    def test_row_counts_and_log_interval(self) -> None:
+        ticks = iter((14.0, 15.0, 15.5, 19.0, 20.0, 22.0))
+        lines: list[tuple[str, str, int, int, float]] = []
+
+        def log_line(progress: staging.Progress, table: str) -> None:
+            lines.append((progress.label, table, progress.records[table],
+                          progress.total(), progress.seconds()))
+
+        progress = staging.Progress(
+            41, "-", lambda: next(ticks), 10.0, {"first": 0}, 10.0, 5.0, log_line,
+        )
+        progress.row("first")
+        self.assertEqual(progress.records, {"first": 1})
+        self.assertEqual(lines, [])
+
+        progress.label = "corpus-2099-01-01"
+        progress.row("first")
+        first_line = (progress.label, "first", 2, 2, 5.5)
+        self.assertEqual(lines, [first_line])
+
+        progress.row("second")
+        self.assertEqual(progress.records, {"first": 2, "second": 1})
+        self.assertEqual(progress.total(), 3)
+        self.assertEqual(lines, [first_line])
+
+        progress.row("second")
+        self.assertEqual(lines, [first_line, (progress.label, "second", 2, 4, 12.0)])
+
+
 class WorkerStaging(unittest.TestCase):
     """The stage job preserves selected dump records and files its refusals."""
 
@@ -133,6 +163,61 @@ class WorkerStaging(unittest.TestCase):
         })
         self.assertEqual(stat.S_IMODE(self.failure_path.stat().st_mode), fetch.PARTIAL_MODE)
         return value
+
+    def test_court_failure_guards_leave_work_files_unchanged(self) -> None:
+        self.whole.mkdir(parents=True)
+        court = self.courts[0]
+        filename = "fictional-failed.json"
+        failure = staging.StageFailure("malformed")
+        before = set(self.work_root.rglob("*"))
+        for case, snapshot, selected_court, outcome, required_source in (
+            ("busy", self.snapshot, court, staging.StageFailure("busy"), None),
+            ("bad court", self.snapshot, "invalid-court", failure, None),
+            ("non-string court", self.snapshot, 41, failure, None),
+            ("absent directory", "absent-dump-2099-01-01", court, failure, None),
+            ("other source", self.snapshot, court, failure, "other-dump"),
+        ):
+            with self.subTest(case=case), self.assertNoLogs(staging.logger, level="INFO"):
+                staging.write_court_failure(
+                    self.work_root, self.label, snapshot, selected_court, self.job, outcome,
+                    filename=filename, prefix_court=True, required_source=required_source,
+                    clock=lambda: self.instant,
+                )
+                self.assertEqual(set(self.work_root.rglob("*")), before)
+
+        target = self.work_root / "untouched"
+        target.write_bytes(b"fictional target")
+        link = self.whole / f"{court}.{filename}"
+        link.symlink_to(target)
+        before = set(self.work_root.rglob("*"))
+        with self.assertNoLogs(staging.logger, level="INFO"):
+            staging.write_court_failure(
+                self.work_root, self.label, self.snapshot, court, self.job, failure,
+                filename=filename, prefix_court=True, clock=lambda: self.instant,
+            )
+        self.assertEqual(set(self.work_root.rglob("*")), before)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_bytes(), b"fictional target")
+
+    def test_court_failure_bytes_and_mode_for_both_names(self) -> None:
+        self.whole.mkdir(parents=True)
+        court = self.courts[0]
+        filename = "fictional-failed.json"
+        failure = staging.StageFailure("malformed", table="fictional-table", error="ExampleError")
+        expected = (
+            f'{{"at":"{self.instant.isoformat()}","court":"{court}","error":"ExampleError",'
+            f'"job":{self.job},"reason":"malformed","schema":1,"table":"fictional-table"}}\n'
+        ).encode()
+        for prefix_court, name in ((True, f"{court}.{filename}"), (False, filename)):
+            with self.subTest(name=name):
+                staging.write_court_failure(
+                    self.work_root, self.label, self.snapshot, court, self.job, failure,
+                    filename=filename, prefix_court=prefix_court, required_source=self.source,
+                    clock=lambda: self.instant,
+                )
+                path = self.whole / name
+                self.assertEqual(path.read_bytes(), expected)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), fetch.PARTIAL_MODE)
 
     def test_selected_files_keep_input_bytes_under_each_header(self) -> None:
         """The five-table stage copies selected CSV record bytes unchanged."""
@@ -366,7 +451,7 @@ class WorkerStaging(unittest.TestCase):
 
     def test_outputs_accept_per_court_paths(self) -> None:
         paths = [self.work_root / f"{court}.csv" for court in self.courts]
-        with staging._outputs(paths) as outputs:
+        with staging.open_outputs(paths) as outputs:
             for output, court in zip(outputs, self.courts, strict=True):
                 output.write(court.encode())
         for path, court in zip(paths, self.courts, strict=True):

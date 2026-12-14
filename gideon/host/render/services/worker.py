@@ -12,12 +12,8 @@ from gideon.host.render.api import (
     API_MOUNT_TARGET,
     API_WORKING_DIRECTORY,
 )
-from gideon.host.render.egress import (
-    INTERNAL_NETWORK_NAME,
-    INTERNAL_NO_PROXY_HOSTS,
-    egress_proxy_url,
-)
-from gideon.host.render.engine import EMBED, EMBED_SECRET_NAME, RERANK_SERVICE_NAME
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME, egress_proxy_url
+from gideon.host.render.engine import EMBED, EMBED_SECRET_NAME
 from gideon.host.render.opensearch import (
     OPENSEARCH_PASSWORD_SECRET_NAME,
     OPENSEARCH_REST_PORT,
@@ -25,8 +21,12 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_USER,
 )
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME, qdrant_rest_url
-from gideon.host.render.services import ServiceDefinition, image_pin, source_digest
-from gideon.host.render.services.model_server import has_reranker
+from gideon.host.render.services import (
+    ServiceDefinition,
+    image_pin,
+    internal_members,
+    source_digest,
+)
 from gideon.host.render.worker import (
     CONCURRENCY_ENV,
     CORPUS_DATABASE_HOST_ENV,
@@ -72,18 +72,14 @@ WORKER_HEALTHCHECK: Final[Mapping[str, object]] = {
 def _no_proxy_hosts(inputs: RenderInputs) -> tuple[str, ...]:
     """Return the host's rendered internal peers in document order."""
 
-    excluded: set[str] = set()
-    if inputs.no_gpu:
-        excluded.add(EMBED.service_name)
-    if not has_reranker(inputs.profile, no_gpu=inputs.no_gpu):
-        excluded.add(RERANK_SERVICE_NAME)
-    return tuple(name for name in INTERNAL_NO_PROXY_HOSTS if name not in excluded)
+    return tuple(name for name in internal_members(inputs) if name != WORKER_SERVICE_NAME)
 
 
 class WorkerService(ServiceDefinition):
     """The queue worker writes snapshots, staged files, and stored objects."""
 
     name = WORKER_SERVICE_NAME
+    internal = True
     sources = (
         "gideon/worker", "gideon/host/cas.py", "gideon/host/sysio.py",
         "gideon/host/report.py", "gideon/casecite", "gideon/extraction",

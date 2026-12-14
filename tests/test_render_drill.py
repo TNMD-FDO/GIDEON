@@ -19,7 +19,6 @@ from gideon.host.render.api import (
     API_RERANK_URL_ENV,
 )
 from gideon.host.render.compose import (
-    INTERNAL_NETWORK_NAME,
     NETWORK_NAME,
     SWAP_CEILING_BYTES,
     container_name,
@@ -35,6 +34,7 @@ from gideon.host.render.drill import (
     drill_relays,
     drill_service_names,
 )
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
     EMBED,
     ENGINE_PORT,

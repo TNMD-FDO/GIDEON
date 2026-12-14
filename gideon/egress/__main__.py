@@ -1,4 +1,4 @@
-"""Run the corpus egress door until the container receives a stop signal."""
+"""Run the egress service until the container receives a stop signal."""
 
 import signal
 import socket

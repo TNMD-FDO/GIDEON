@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from typing import Final
 
 from gideon.host import gpus, weights
-from gideon.host.images import RegistryTarget, parse_registry, reference
+from gideon.host.images import RegistryTarget, reference
 from gideon.host.models import HardwareProfile, ModelPin
 from gideon.host.render import RenderInputs
 from gideon.host.render.egress import INTERNAL_NETWORK_NAME
@@ -25,6 +25,7 @@ from gideon.host.render.services import (
     MountedSecret,
     ServiceDefinition,
     image_pin,
+    registry_target,
     secret_wrapper,
 )
 
@@ -165,12 +166,7 @@ def model_service(
             "has no HF_HOME. Add HF_HOME to models.lock's serve.env, then re-run render."
         )
     if target is None:
-        target = parse_registry(inputs.site.registry)
-        if target is None:
-            raise ValueError(
-                "Cannot render Compose: the registry key is not usable. "
-                "Correct registry in /etc/gideon/site.yaml, then re-run render."
-            )
+        target = registry_target(inputs, "Compose")
 
     environment: dict[str, str] = {}
     for name, value in model.serve.env.items():
@@ -211,6 +207,7 @@ class ModelServerService(ServiceDefinition):
     def __init__(self, member: ModelServerMember) -> None:
         self.member = member
         self.name = member.service_name
+        self.internal = member.joins_internal_network
         self.slow_start_seconds = member.ready_seconds
 
     def applies(self, inputs: RenderInputs) -> bool:

@@ -741,7 +741,7 @@ class _Progress:
         self.last_log = now
 
 
-def _parse_inputs(inputs: Mapping[str, object]) -> tuple[lexical._Inputs, str, int, int | None, str | None]:
+def _parse_inputs(inputs: Mapping[str, object]) -> tuple[lexical.Inputs, str, int, int | None, str | None]:
     if not isinstance(inputs, Mapping):
         raise DenseFailure("invalid")
     values = dict(inputs)
@@ -760,7 +760,7 @@ def _parse_inputs(inputs: Mapping[str, object]) -> tuple[lexical._Inputs, str, i
     ):
         raise DenseFailure("invalid")
     try:
-        parsed = lexical._parse_inputs(values)
+        parsed = lexical.parse_inputs(values)
     except lexical.LexicalFailure as exc:
         raise DenseFailure("invalid", error=exc.error) from exc
     if header.header_for_space(parsed.embedding_space) != header_id:
@@ -858,7 +858,7 @@ def _embed_batches(
 
 
 def _fill(
-    parsed: lexical._Inputs, limit: int | None, header_id: str | None, record: GenerationRecord, store: VectorStore,
+    parsed: lexical.Inputs, limit: int | None, header_id: str | None, record: GenerationRecord, store: VectorStore,
     embedder: Embedder, pace: Pace, store_root: Path, host: BytesHost, progress: _Progress,
 ) -> None:
     source = parsed.snapshot[:-staging.DATE_SUFFIX_LENGTH]
@@ -980,7 +980,7 @@ def _fill(
                 close()
 
 
-def _sample_scope_total(parsed: lexical._Inputs, record: GenerationRecord, limit: int | None = None) -> int:
+def _sample_scope_total(parsed: lexical.Inputs, record: GenerationRecord, limit: int | None = None) -> int:
     """Count kept chunks and close the counting cursor before filling the stores."""
 
     source = parsed.snapshot[:-staging.DATE_SUFFIX_LENGTH]
@@ -1011,7 +1011,7 @@ def build(
     inputs: Mapping[str, object], job: int, record: GenerationRecord, store: VectorStore,
     embedder: Embedder, pace: Pace, store_root: Path = gideon.host.cas.ROOT, *,
     work_root: Path = staging.WORK_ROOT, host: BytesHost | None = None,
-    clock: Callable[[], datetime] = lexical._clock, monotonic: Callable[[], float] = time.monotonic,
+    clock: Callable[[], datetime] = lexical.utc_now, monotonic: Callable[[], float] = time.monotonic,
 ) -> DenseCounts:
     """Fill, resume, or copy a generation's vectors and atomically record progress."""
 
@@ -1031,7 +1031,7 @@ def build(
                 generation.state == "live" and parsed.sample is not None
             ):
                 raise DenseFailure("invalid")
-            with lexical._generation_lock(work_root / f"{parsed.name}{DENSE_LOCK_SUFFIX}"):
+            with lexical.generation_lock(work_root / f"{parsed.name}{DENSE_LOCK_SUFFIX}"):
                 if generation.state == "failed":
                     record.resume(parsed.name)
                 info = store.info(parsed.name)

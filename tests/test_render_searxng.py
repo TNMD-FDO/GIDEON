@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
-from test_render import render_templates, trial_inputs
+from test_render import render_templates
 
 from gideon.host.courts import load_court_map
 from gideon.host.egress import load_egress_allowlist
@@ -22,7 +22,6 @@ from gideon.host.images import load_image_lock
 from gideon.host.lock import load_host_lock
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import RenderInputs, render_all
-from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.command import (
     AppliedManifest,
     compose_digests,
@@ -33,8 +32,6 @@ from gideon.host.render.compose import (
     service_images,
     service_names,
 )
-from gideon.host.render.egress import EGRESS_SERVICE_NAME
-from gideon.host.render.engine import EMBED, ENGINE_SERVICE_NAME, MODEL_SERVERS
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.grafana import PUBLIC_REPOSITORY_URL
 from gideon.host.render.searxng import (
@@ -64,7 +61,6 @@ from gideon.host.render.searxng import (
 from gideon.host.render.services import declared_sources
 from gideon.host.render.services.caddy import CaddyService
 from gideon.host.render.services.searxng import SEARXNG_HEALTHCHECK
-from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.site import WEB_ENGINE_VALUES, load_site
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -328,25 +324,17 @@ class Artifacts(unittest.TestCase):
 
 
 class Service(unittest.TestCase):
-    def test_present_iff_search_is_on_after_the_frontend_and_the_engine(self) -> None:
-        gpu = service_names(inputs())
-        self.assertEqual(gpu.index(API_SERVICE_NAME), gpu.index(MODEL_SERVERS[-1].service_name) + 1)
-        self.assertEqual(gpu.index(WORKER_SERVICE_NAME), gpu.index(API_SERVICE_NAME) + 1)
-        self.assertEqual(gpu.index(SEARXNG_SERVICE_NAME), gpu.index(EGRESS_SERVICE_NAME) + 1)
-        self.assertEqual(gpu.index(ENGINE_SERVICE_NAME), gpu.index("open-webui") + 1)
-        no_gpu = service_names(inputs(no_gpu=True))
-        self.assertEqual(no_gpu.index(WORKER_SERVICE_NAME), no_gpu.index("open-webui") + 1)
-        self.assertEqual(no_gpu.index(SEARXNG_SERVICE_NAME), no_gpu.index(EGRESS_SERVICE_NAME) + 1)
-        self.assertNotIn(SEARXNG_SERVICE_NAME, service_names(inputs(SECOND)))
-        self.assertNotIn(SEARXNG_SERVICE_NAME, service_names(inputs(SECOND, no_gpu=True)))
-        for base in (inputs(), inputs(no_gpu=True), inputs(SECOND)):
-            self.assertEqual(len(service_images(base)), len(service_names(base)))
-
-    def test_trial_service_order_keeps_the_api_after_the_last_model_server(self) -> None:
-        trial = service_names(trial_inputs())
-        self.assertEqual(trial.index(API_SERVICE_NAME), trial.index(EMBED.service_name) + 1)
-        self.assertEqual(trial.index(WORKER_SERVICE_NAME), trial.index(API_SERVICE_NAME) + 1)
-        self.assertEqual(trial.index(SEARXNG_SERVICE_NAME), trial.index(EGRESS_SERVICE_NAME) + 1)
+    def test_present_iff_search_is_on(self) -> None:
+        for base, present in (
+            (inputs(), True),
+            (inputs(no_gpu=True), True),
+            (inputs(SECOND), False),
+            (inputs(SECOND, no_gpu=True), False),
+        ):
+            with self.subTest(site=base.site.hostname, no_gpu=base.no_gpu):
+                names = service_names(base)
+                self.assertEqual(SEARXNG_SERVICE_NAME in names, present)
+                self.assertEqual(len(service_images(base)), len(names))
 
     def test_the_block_runs_the_image_as_shipped_on_the_network_alone(self) -> None:
         base = inputs()

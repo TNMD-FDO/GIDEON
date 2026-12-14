@@ -26,10 +26,12 @@ from gideon.turn.prompt import (
     PromptProvenance,
 )
 from gideon.turn.provenance import (
+    CaseCiteOutcome,
     RequestSpan,
     StatusLineFacts,
     TurnTimings,
     frozen_reply_body,
+    out_of_corpus_case_cites,
     prompt_provenance,
     reply_body,
     retrieval_provenance,
@@ -126,10 +128,10 @@ class TurnProvenance(unittest.TestCase):
 
     def test_out_of_corpus_membership_is_shared_and_only_final_citing_chunks_count_in_the_prompt(self) -> None:
         kinds: tuple[ObjectType, ...] = (
-            "case_cite", "case_cite", "case_cite", "case_cite", "bare_section", "docket", "docket", "docket",
+            "case_cite", "case_cite", "case_cite", "case_cite", "bare_section", "docket", "case_cite", "docket",
         )
         objects = tuple(
-            TurnObject(index, ExactObject(kind, 0, 1, "Fictitious object text"), None)
+            TurnObject(index, ExactObject(kind, 0, 1, "[FICTIONAL TEST ONLY] object text"), None)
             for index, kind in enumerate(kinds, 1)
         )
         no_held = SearchResult(_HELD, ())
@@ -158,12 +160,21 @@ class TurnProvenance(unittest.TestCase):
 
         for scope in (None, stated_scope):
             with self.subTest(scoped=scope is not None):
+                outcomes = {
+                    1: CaseCiteOutcome("after", inside),
+                    2: CaseCiteOutcome("after", inside),
+                    3: CaseCiteOutcome("before", None),
+                    4: CaseCiteOutcome("undecided", None) if scope is None else CaseCiteOutcome(None, inside),
+                    6: CaseCiteOutcome("after", inside),
+                    7: CaseCiteOutcome("after", inside),
+                }
                 reply = retrieval_provenance(
                     config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
                     objects=objects, object_leg=object_leg, stated_scope=scope, final_set=self.final_set,
                     plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
-                    history_counts=HistoryCounts(0, 0), every_instance=False,
+                    history_counts=HistoryCounts(0, 0), every_instance=False, case_cite_outcomes=outcomes,
                 )
+                self.assertEqual(out_of_corpus_case_cites(objects, object_leg, scope), objects[1:4])
                 searched = self.court_file.searched_corpus(self.lockfiles, scope)
                 prompt = prompt_provenance(
                     lockfiles=self.lockfiles, plan_outcome=None, objects=objects, object_leg=object_leg,
@@ -171,9 +182,11 @@ class TurnProvenance(unittest.TestCase):
                 )
                 resolved = "unresolved" if scope is None else "unresolved_in_scope"
                 entries = [
-                    {"index": 2, "type": "case_cite", "resolved": resolved, "citing_hits": 1},
-                    {"index": 3, "type": "case_cite", "resolved": resolved, "citing_hits": 1},
-                    {"index": 4, "type": "case_cite", "resolved": resolved, "citing_hits": 0},
+                    {"index": 2, "type": "case_cite", "resolved": resolved, "citing_hits": 1,
+                     "snapshot": "after", "court": inside},
+                    {"index": 3, "type": "case_cite", "resolved": resolved, "citing_hits": 1, "snapshot": "before"},
+                    {"index": 4, "type": "case_cite", "resolved": resolved, "citing_hits": 0,
+                     **({"snapshot": "undecided"} if scope is None else {"court": inside})},
                     {"index": 6, "type": "docket", "resolved": resolved, "citing_hits": 0},
                 ]
                 expected_courts: tuple[OutOfCorpusCourt, ...] = ()
@@ -213,7 +226,7 @@ class TurnProvenance(unittest.TestCase):
                         OutOfCorpusObject(4, "case_cite", resolved, False),
                         OutOfCorpusObject(6, "docket", resolved, False),
                     ), out_of_corpus_courts=expected_courts,
-                    unsearched_objects=(ObjectReference(7, "docket"), ObjectReference(8, "docket")),
+                    unsearched_objects=(ObjectReference(7, "case_cite"), ObjectReference(8, "docket")),
                 ))
 
     def test_status_line_facts_agree_with_the_recorded_turns_prompt_provenance(self) -> None:

@@ -10,11 +10,11 @@ import time
 import unittest
 from collections.abc import Callable, Mapping
 
-from forms_harness import assert_logs_fix, command_form
+from forms_harness import COMMAND_PREFIXES, assert_logs_fix, command_form
 
 from gideon.host import report, stack, worker
 from gideon.host.render import worker as worker_identity
-from gideon.host.render.stackroots import PRODUCTION_STACK
+from gideon.host.render.stackroots import CI_ROOT, DRILL_ROOT, PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike, RealHost
 
 RENDERED = "/rendered"
@@ -106,6 +106,25 @@ def run_command(
             sleep=sleep,
         )
     return code, out.getvalue(), err.getvalue()
+
+
+class LogsFixes(unittest.TestCase):
+    def test_sentences_follow_the_invoked_form_and_rendered_root(self) -> None:
+        command_path = "corpus install"
+        for installed, prefix in COMMAND_PREFIXES.items():
+            with command_form(installed):
+                for root, flag in (
+                    ("/etc/gideon/rendered", ""),
+                    (CI_ROOT, " --stack ci"),
+                    (DRILL_ROOT, " --stack drill"),
+                ):
+                    with self.subTest(installed=installed, root=root):
+                        logs = f"{prefix} logs {worker_identity.WORKER_SERVICE_NAME}{flag}"
+                        self.assertEqual(
+                            worker.logs_fix(root, command_path),
+                            f"Run {logs}, then run {prefix} {command_path} again.",
+                        )
+                        self.assertEqual(worker.logs_retry_fix(root), f"Run {logs}, then retry.")
 
 
 class WorkerVerify(unittest.TestCase):

@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Self
 
-from gideon.host import agreement, caselaw, report, staging, worker
+from gideon.host import caselaw, report, staging, worker
 from gideon.host.index import record
 from gideon.host.index.generations import GenerationInputs
 from gideon.host.render.worker import (
@@ -293,7 +293,7 @@ class Treatment:
         if not isinstance(value, dict) or set(value) != DISTRIBUTION_KEYS:
             return None
         if (
-            not agreement.aware_time(value["materialized_at"])
+            not staging.aware_time(value["materialized_at"])
             or not isinstance(value["pattern_set"], str)
             or re.fullmatch(PATTERN_SET_PATTERN, value["pattern_set"]) is None
             or type(value["signal_pattern"]) is not bool

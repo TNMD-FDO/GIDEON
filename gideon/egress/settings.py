@@ -1,4 +1,4 @@
-"""Validate the egress door's allowlist, listener, and parent proxy settings."""
+"""Validate the egress service's allowlist, listener, and parent proxy settings."""
 
 import base64
 import os

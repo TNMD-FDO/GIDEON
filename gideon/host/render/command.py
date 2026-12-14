@@ -65,10 +65,6 @@ _SECRET_LINE_FIX: Final = "Correct the secret file, then retry."
 _GENERATED_SECRET_PLACEHOLDER: Final = "render-diff-placeholder-not-a-secret"
 GENERATED_SECRETS_LABEL: Final = "generated secrets apply would create"
 _SMTP_PASSWORD_NAME: Final = "smtp_password"
-_SMTP_PASSWORD_MISSING_FIX: Final = (
-    "Place the secret in /etc/gideon/secrets/smtp_password, or clear "
-    "alerts.smtp.user, then retry."
-)
 
 
 def _root_fix() -> str:
@@ -77,6 +73,13 @@ def _root_fix() -> str:
 
 def _generated_secret_fix() -> str:
     return f"Run {report.command('apply')} (it generates missing secrets), then retry."
+
+
+def _smtp_password_missing_fix() -> str:
+    return (
+        f"Place the secret in {secret_path(_SMTP_PASSWORD_NAME)}, or clear "
+        "alerts.smtp.user, then retry."
+    )
 
 
 def _render_secret(
@@ -849,7 +852,7 @@ def load_render_inputs(
             print(
                 _refusal(
                     f"Secret file is missing: {secret_path(name)}.",
-                    _SMTP_PASSWORD_MISSING_FIX,
+                    _smtp_password_missing_fix(),
                     command,
                 ),
                 file=sys.stderr,

@@ -16,12 +16,12 @@ def defer_dupes(
 ) -> int | Problem:
     """Defer a validated clustering job under its generation's queue lock."""
 
-    problem = lexical._inputs_problem(inputs, command_path, subject="clustering")
+    problem = lexical.inputs_problem(inputs, command_path, subject="clustering")
     if problem is not None:
         return problem
     return worker.defer(
         host, rendered_dir, task=DUPES_TASK, queue=DUPES_QUEUE,
-        args=lexical._arguments(inputs), lock=f"{DUPES_LOCK_PREFIX}{inputs.name}",
+        args=lexical.job_arguments(inputs), lock=f"{DUPES_LOCK_PREFIX}{inputs.name}",
     )
 
 
@@ -32,7 +32,7 @@ def _failure_problem(reason: str, name: str, rendered_dir: PathLike, command_pat
             f"Cut a smaller lockfile with {report.command('corpus cut')}, then run "
             f"{report.command(command_path)} again; a corpus of this size needs incremental clustering first.",
         )
-    return lexical._failure_problem(reason, name, rendered_dir, command_path, subject="clustering")
+    return lexical.build_failure_problem(reason, name, rendered_dir, command_path, subject="clustering")
 
 
 def read_dupes(
@@ -41,7 +41,7 @@ def read_dupes(
 ) -> lexical.BuildRead | Problem:
     """Combine a queue status with the generation's clustering failure fix."""
 
-    return lexical._read_build(
+    return lexical.read_build(
         host, rendered_dir, job_id, name, command_path=command_path,
         subject="clustering", failure_problem=_failure_problem,
     )

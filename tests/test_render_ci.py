@@ -83,7 +83,6 @@ from gideon.host.render.ci import (
     ci_service_names,
 )
 from gideon.host.render.compose import (
-    INTERNAL_NETWORK_NAME,
     NETWORK_NAME,
     SWAP_CEILING_BYTES,
     container_name,
@@ -94,6 +93,7 @@ from gideon.host.render.compose import (
     service_names,
 )
 from gideon.host.render.courts import api_courts_text
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
     EMBED,
     EMBED_SECRET_NAME,
@@ -790,9 +790,8 @@ class Compose(unittest.TestCase):
         self.assertEqual(CI_SECRET_NAMES, owui_secret_names(inputs(), directory=False))
 
     def test_top_level_secrets_follow_the_blocks_mounted_names(self) -> None:
-        document = ci_compose_document(inputs())
-        services = mapping(document["services"])
-        names = mounted_secret_names(services)
+        """The shared keys keep production's path even with the sibling's directory selected."""
+
         shared = {
             ENGINE_SECRET_NAME: ENGINE_SECRET_NAME,
             EMBED_SECRET_NAME: EMBED_SECRET_NAME,
@@ -800,22 +799,30 @@ class Compose(unittest.TestCase):
             CI_CORPUS_SECRET_NAME: METRICS_SECRET_NAME,
             CI_API_CORPUS_SECRET_NAME: TURN_READER_SECRET_NAME,
         }
-        self.assertEqual(
-            document["secrets"],
-            {
-                name: {
-                    "file": (
-                        f"/etc/gideon/secrets/{shared[name]}"
-                        if name in shared
-                        else f"{CI_SECRETS_DIR}/{name}"
-                    )
-                }
-                for name in names
-            },
-        )
-        self.assertIn(ENGINE_SECRET_NAME, names)
-        self.assertIn(RERANK_SECRET_NAME, names)
-        self.assertIn(OPENSEARCH_TURN_SECRET_NAME, names)
+        original = current_directory()
+        for selected in (original, Path(CI_SECRETS_DIR)):
+            with self.subTest(selected=str(selected)):
+                try:
+                    select_directory(selected)
+                    document = ci_compose_document(inputs())
+                finally:
+                    select_directory(original)
+                names = mounted_secret_names(mapping(document["services"]))
+                self.assertEqual(
+                    document["secrets"],
+                    {
+                        name: {
+                            "file": (
+                                f"/etc/gideon/secrets/{shared[name]}"
+                                if name in shared
+                                else f"{CI_SECRETS_DIR}/{name}"
+                            )
+                        }
+                        for name in names
+                    },
+                )
+                self.assertLessEqual(set(shared), set(names))
+                self.assertIn(OPENSEARCH_TURN_SECRET_NAME, names)
 
     def test_sibling_mints_its_own_metrics_and_turn_reader_passwords(self) -> None:
         original = current_directory()

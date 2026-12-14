@@ -534,7 +534,7 @@ def _log(job: int, name: str, counts: DupesCounts, bands: int = 0) -> None:
 
 
 def _count_selection(
-    parsed: lexical._Inputs, record: GenerationRecord, started: float,
+    parsed: lexical.Inputs, record: GenerationRecord, started: float,
     monotonic: Callable[[], float], scope: tuple[str, str, date, Sequence[str], str],
 ) -> tuple[int, int]:
     """Count selected chunks and distinct texts within the clustering budget."""
@@ -557,7 +557,7 @@ def _count_selection(
 
 
 def _sketch_scope(
-    parsed: lexical._Inputs, job: int, record: GenerationRecord, signatures: SignatureStore,
+    parsed: lexical.Inputs, job: int, record: GenerationRecord, signatures: SignatureStore,
     sketcher: Sketcher, counts: DupesCounts, started: float, monotonic: Callable[[], float],
     scope: tuple[str, str, date, Sequence[str], str],
 ) -> tuple[DupesCounts, list[int], list[str], Sequence[int], Sequence[int], Mapping[int, set[int]]]:
@@ -678,7 +678,7 @@ def _cluster_counts(
 def build(
     inputs: Mapping[str, object], job: int, record: GenerationRecord, signatures: SignatureStore,
     sketcher: Sketcher, store_root: Path = gideon.host.cas.ROOT, *,
-    work_root: Path = staging.WORK_ROOT, clock: Callable[[], datetime] = lexical._clock,
+    work_root: Path = staging.WORK_ROOT, clock: Callable[[], datetime] = lexical.utc_now,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> DupesCounts:
     """Cluster a verified generation scope under its lock and record one atomic result."""
@@ -686,7 +686,7 @@ def build(
     counts = DupesCounts()
     try:
         try:
-            parsed = lexical._parse_inputs(inputs)
+            parsed = lexical.parse_inputs(inputs)
             if type(job) is not int or job < 1:
                 raise DupesFailure("invalid")
             generation = record.read(parsed.name)
@@ -698,7 +698,7 @@ def build(
                 generation.state == "live" and parsed.sample is not None
             ):
                 raise DupesFailure("invalid")
-            with lexical._generation_lock(work_root / f"{parsed.name}{DUPES_LOCK_SUFFIX}"):
+            with lexical.generation_lock(work_root / f"{parsed.name}{DUPES_LOCK_SUFFIX}"):
                 signature_path = work_root / f"{parsed.name}.sigs"
                 started = monotonic()
                 if generation.state == "failed":

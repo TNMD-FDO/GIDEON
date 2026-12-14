@@ -623,7 +623,9 @@ class HttpxStore:
 
 
 @dataclass(frozen=True, slots=True)
-class _Inputs:
+class Inputs:
+    """The validated inputs shared by the index jobs."""
+
     name: str
     collection: str
     label: str
@@ -635,7 +637,9 @@ class _Inputs:
     sample: SampleInputs | None
 
 
-def _parse_inputs(inputs: Mapping[str, object]) -> _Inputs:
+def parse_inputs(inputs: Mapping[str, object]) -> Inputs:
+    """Validate and parse the index jobs' shared queue arguments."""
+
     required = {
         "name", "collection", "label", "snapshot", "courts", "pipeline", "embedding_space", "inputs_hash",
     }
@@ -671,8 +675,8 @@ def _parse_inputs(inputs: Mapping[str, object]) -> _Inputs:
         )
     except caselaw.CaselawFailure as exc:
         raise LexicalFailure("invalid") from exc
-    return _Inputs(name, collection, cast(str, inputs["label"]), cast(str, inputs["snapshot"]), geography,
-                   cast(str, inputs["pipeline"]), space, digest, selection)
+    return Inputs(name, collection, cast(str, inputs["label"]), cast(str, inputs["snapshot"]), geography,
+                  cast(str, inputs["pipeline"]), space, digest, selection)
 
 
 class SelectedDocument(Protocol):
@@ -686,7 +690,7 @@ class SelectedDocument(Protocol):
     def opinion_id(self) -> int: ...
 
 
-def selected_documents[DocumentT: SelectedDocument](inputs: _Inputs, stream: Iterator[DocumentT]) -> Iterator[DocumentT]:
+def selected_documents[DocumentT: SelectedDocument](inputs: Inputs, stream: Iterator[DocumentT]) -> Iterator[DocumentT]:
     """Keep gold documents and deterministic fill, closing the source on every exit."""
 
     selection = inputs.sample
@@ -714,7 +718,9 @@ def selected_documents[DocumentT: SelectedDocument](inputs: _Inputs, stream: Ite
 
 
 @contextmanager
-def _generation_lock(path: Path) -> Iterator[None]:
+def generation_lock(path: Path) -> Iterator[None]:
+    """Hold an exclusive generation lock or refuse a busy generation."""
+
     descriptor = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, fetch.PARTIAL_MODE)
     try:
         try:
@@ -749,7 +755,7 @@ def canonical_text(document: Document, store_root: Path, host: BytesHost) -> str
 
 
 def _fill(
-    inputs: _Inputs, job: int, record: GenerationRecord, store: LexicalStore,
+    inputs: Inputs, job: int, record: GenerationRecord, store: LexicalStore,
     store_root: Path, host: BytesHost, monotonic: Callable[[], float], started: float,
 ) -> BuildCounts:
     counts = BuildCounts()
@@ -798,23 +804,25 @@ def _fill(
     return counts
 
 
-def _clock() -> datetime:
+def utc_now() -> datetime:
+    """Return the current time in UTC."""
+
     return datetime.now(UTC)
 
 
 def build(
     inputs: Mapping[str, object], job: int, record: GenerationRecord, store: LexicalStore,
     store_root: Path = gideon.host.cas.ROOT, *, work_root: Path = staging.WORK_ROOT,
-    host: BytesHost | None = None, clock: Callable[[], datetime] = _clock,
+    host: BytesHost | None = None, clock: Callable[[], datetime] = utc_now,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> BuildCounts:
     """Write missing chunks under a generation lock and record its outcome."""
 
-    parsed: _Inputs | None = None
+    parsed: Inputs | None = None
     counts = BuildCounts()
     try:
         try:
-            parsed = _parse_inputs(inputs)
+            parsed = parse_inputs(inputs)
             if type(job) is not int or job < 1:
                 raise LexicalFailure("invalid")
             started = monotonic()
@@ -827,7 +835,7 @@ def build(
                 generation.state == "live" and parsed.sample is not None
             ):
                 raise LexicalFailure("invalid")
-            with _generation_lock(work_root / f"{parsed.name}{LOCK_SUFFIX}"):
+            with generation_lock(work_root / f"{parsed.name}{LOCK_SUFFIX}"):
                 if generation.state == "failed":
                     record.resume(parsed.name)
                 version = store.mapping_version(parsed.name)

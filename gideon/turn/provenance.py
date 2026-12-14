@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from gideon.turn.objects import TurnObject
     from gideon.turn.plan import PlanIntent, PlanOutcome
     from gideon.turn.scope import CourtFile, SearchedCorpus, StatedScope
+    from gideon.turn.snapshot import SnapshotVerdict
 
 
 class _Generation(Protocol):
@@ -191,6 +192,23 @@ def _out_of_corpus_objects(
     return unresolved
 
 
+def out_of_corpus_case_cites(
+    objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None,
+) -> tuple[TurnObject, ...]:
+    """Return the case cites that get an out-of-corpus entry."""
+
+    unresolved = _out_of_corpus_objects(objects, object_leg, stated_scope)
+    return tuple(obj for obj in objects if obj.exact.type == "case_cite" and obj.index in unresolved)
+
+
+@dataclass(frozen=True, slots=True)
+class CaseCiteOutcome:
+    """The snapshot verdict and recognized court for an unresolved case cite."""
+
+    snapshot: SnapshotVerdict | None = field(repr=False)
+    court: str | None = field(repr=False)
+
+
 def _out_of_corpus_courts(
     stated_scope: StatedScope | None, court_file: CourtFile,
 ) -> tuple[OutOfCorpusCourt, ...]:
@@ -312,6 +330,7 @@ def retrieval_provenance(
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
+    case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
@@ -339,10 +358,21 @@ def retrieval_provenance(
             "out_of_corpus": obj.index in unresolved,
         })
 
-    out_of_corpus_objects: list[dict[str, object]] = [
-        {"index": index, "type": obj.object_type, "resolved": obj.resolved, "citing_hits": len(obj.citing_chunk_ids)}
-        for index, obj in unresolved.items()
-    ]
+    out_of_corpus_objects: list[dict[str, object]] = []
+    for index, missing in unresolved.items():
+        entry: dict[str, object] = {
+            "index": index, "type": missing.object_type, "resolved": missing.resolved,
+            "citing_hits": len(missing.citing_chunk_ids),
+        }
+        if (
+            missing.object_type == "case_cite" and case_cite_outcomes is not None
+            and (outcome := case_cite_outcomes.get(index)) is not None
+        ):
+            if outcome.snapshot is not None:
+                entry["snapshot"] = outcome.snapshot
+            if outcome.court is not None:
+                entry["court"] = outcome.court
+        out_of_corpus_objects.append(entry)
     if stated_scope is not None:
         out_of_corpus_objects.extend({"type": "court", "resolved": court} for court in stated_scope.out_of_corpus)
 
@@ -402,6 +432,7 @@ def reply_body(
     stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
+    case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -421,6 +452,7 @@ def reply_body(
             objects=objects, object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
+            case_cite_outcomes=case_cite_outcomes,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

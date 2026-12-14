@@ -184,7 +184,9 @@ def destination_path(root: Path, destination: str, form: str) -> Path:
     return path
 
 
-def _flush_directory(directory: Path) -> None:
+def flush_directory(directory: Path) -> None:
+    """Synchronize a directory's entries to disk."""
+
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
@@ -217,7 +219,7 @@ def _write_json(path: Path, value: FetchRecord | FetchFailureRecord, mode: int) 
         output.flush()
         os.fsync(output.fileno())
     os.replace(temporary, path)
-    _flush_directory(path.parent)
+    flush_directory(path.parent)
 
 
 def write_record(path: Path, record: FetchRecord) -> None:
@@ -427,13 +429,13 @@ def _remove_if_empty(path: Path, descriptor: int) -> None:
     # Still holding the lock, so no other writer can have put bytes in it.
     if (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino) and held.st_size == 0:
         path.unlink()
-        _flush_directory(path.parent)
+        flush_directory(path.parent)
 
 
 def _discard_incomplete(progress: _Progress) -> None:
     progress.partial.unlink(missing_ok=True)
     progress.record_path.unlink(missing_ok=True)
-    _flush_directory(progress.path.parent)
+    flush_directory(progress.path.parent)
 
 
 def _reset_incomplete(progress: _Progress) -> None:
@@ -442,7 +444,7 @@ def _reset_incomplete(progress: _Progress) -> None:
         output.flush()
         os.fsync(output.fileno())
     progress.record_path.unlink(missing_ok=True)
-    _flush_directory(progress.path.parent)
+    flush_directory(progress.path.parent)
 
 
 def _open_or_resume(progress: _Progress, partial_existed: bool) -> FetchRecord | None:
@@ -458,7 +460,7 @@ def _open_or_resume(progress: _Progress, partial_existed: bool) -> FetchRecord |
             and progress.path.stat().st_size == record.size
         ):
             progress.partial.unlink(missing_ok=True)
-            _flush_directory(progress.path.parent)
+            flush_directory(progress.path.parent)
             return record
         if (
             not progress.path.exists() and partial_existed and progress.partial.is_file()
@@ -466,7 +468,7 @@ def _open_or_resume(progress: _Progress, partial_existed: bool) -> FetchRecord |
         ):
             os.chmod(progress.partial, FILE_MODE)
             os.replace(progress.partial, progress.path)
-            _flush_directory(progress.path.parent)
+            flush_directory(progress.path.parent)
             return record
         raise FetchFailure("local", host=progress.host, error="IncompleteWholeFile")
     if progress.path.exists():
@@ -687,7 +689,7 @@ def _complete(progress: _Progress, on_step: Callable[[str], None] | None) -> Fet
     os.replace(progress.partial, progress.path)
     if on_step is not None:
         on_step("renamed")
-    _flush_directory(progress.path.parent)
+    flush_directory(progress.path.parent)
     return record
 
 
@@ -726,7 +728,7 @@ def transfer(
             ):
                 failure_path.unlink(missing_ok=True)
                 _log(progress, "start")
-                _flush_directory(path.parent)
+                flush_directory(path.parent)
                 return _finished(progress, existing)
         with _lock_partial(progress.partial) as partial_existed:
             _ensure_directories(root, path.parent)

@@ -164,7 +164,7 @@ class CommittedArtifact(unittest.TestCase):
             [
                 ("judge-fallback", "watching", "panel", "M18"),
                 ("learned-components", "watching", "eval-set", "E20"),
-                ("slip-path", "watching", "unavailable", "M20"),
+                ("slip-path", "watching", "demand-map", "M20"),
                 ("hyde", "watching", "unavailable", None),
                 ("re-plan", "watching", "omission", None),
                 ("support-check", "watching", "span-grounding", None),

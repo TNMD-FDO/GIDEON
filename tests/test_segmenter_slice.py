@@ -104,7 +104,7 @@ class SegmenterHost(EvalHost):
         if input is not None and "\\set opinion_ids " in input:
             self.calls.append((command_argv, input))
             return subprocess.CompletedProcess(list(argv), self.read_rc, self.read_stdout if self.read_stdout is not None else json.dumps(self.documents), "private record diagnostic")
-        if command_argv[:2] == ("docker", "run") and command_argv[-1] == "gideon.evaluation.segmenter_leg":
+        if command_argv[:2] == ("docker", "run") and command_argv[-1] == "gideon.worker.segmenter_leg":
             self.calls.append((command_argv, input))
             self.leg_input = input
             requests = tuple(json.loads(line) for line in (input or "").splitlines())

@@ -1,6 +1,5 @@
 """Defer a court agreement job and read its figure or filed failure."""
 
-import datetime
 import json
 import math
 import re
@@ -22,7 +21,6 @@ from gideon.host.render.worker import (
     SNAPSHOTS_ROOT,
     STAGE_TABLES,
     WORK_ROOT,
-    WORKER_SERVICE_NAME,
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
@@ -78,13 +76,6 @@ class AgreementRead:
     reason: str | None
 
 
-def _logs_fix(rendered_dir: PathLike, command_path: str) -> str:
-    return (
-        f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, "
-        f"then run {report.command(command_path)} again."
-    )
-
-
 def input_problem(value: object, command_path: str) -> Problem | None:
     """Refuse one pinned input outside the one-segment path and digest grammars."""
 
@@ -128,18 +119,6 @@ def defer_agreement(
     )
 
 
-def aware_time(value: object) -> bool:
-    """Answer whether a value is an ISO timestamp carrying its offset."""
-
-    if not isinstance(value, str):
-        return False
-    try:
-        parsed = datetime.datetime.fromisoformat(value)
-    except ValueError:
-        return False
-    return parsed.tzinfo is not None and parsed.utcoffset() is not None
-
-
 def _record_from_json(
     value: object, label: str, snapshot: str, court: str,
 ) -> AgreementRecord | None:
@@ -153,7 +132,7 @@ def _record_from_json(
         or any(type(value[name]) is not int or value[name] < 0 for name in _COUNTS)
         or type(value["seconds"]) not in (int, float)
         or not math.isfinite(value["seconds"]) or value["seconds"] < 0
-        or not aware_time(value["computed_at"])
+        or not staging.aware_time(value["computed_at"])
     ):
         return None
     if (
@@ -189,29 +168,11 @@ def read_record(
             return None
         value: object = json.loads(host.read_text(path))
     except (OSError, UnicodeError, ValueError):
-        return Problem("agreement record file could not be read", _logs_fix(rendered_dir, command_path))
+        return Problem("agreement record file could not be read", worker.logs_fix(rendered_dir, command_path))
     record = _record_from_json(value, label, snapshot, court)
     if record is None:
-        return Problem("agreement record file is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("agreement record file is invalid", worker.logs_fix(rendered_dir, command_path))
     return record
-
-
-def _failure_valid(value: object, job_id: int, court: str) -> bool:
-    if not isinstance(value, dict) or set(value) != {
-        "schema", "job", "court", "reason", "table", "error", "at",
-    }:
-        return False
-    reason, table, error = value["reason"], value["table"], value["error"]
-    return (
-        type(value["schema"]) is int and value["schema"] == 1
-        and type(value["job"]) is int and value["job"] == job_id
-        and value["court"] == court
-        and isinstance(reason, str) and reason in AGREEMENT_FAILURE_REASONS
-        and (table is None or isinstance(table, str) and table in (*STAGE_TABLES, AGREEMENT_TABLE))
-        and (error is None or isinstance(error, str)
-             and staging.ERROR_PATTERN.fullmatch(error) is not None)
-        and aware_time(value["at"])
-    )
 
 
 def _failure_problem(
@@ -229,7 +190,7 @@ def _failure_problem(
         return Problem(f"agreement stage is {reason}", f"Remove {work_dir}, then run {install} again.")
     if reason == "malformed":
         return Problem(f"agreement {table or AGREEMENT_TABLE} file is malformed",
-                       _logs_fix(rendered_dir, command_path))
+                       worker.logs_fix(rendered_dir, command_path))
     if reason == "database" and error == _DISK_FULL_ERROR:
         return Problem(
             f"agreement {reason} failure ({error})",
@@ -245,7 +206,7 @@ def _failure_problem(
         )
     if reason == "busy":
         return Problem("agreement is busy with another job", f"Wait, then run {install} again.")
-    return Problem(f"agreement failed: {reason}", _logs_fix(rendered_dir, command_path))
+    return Problem(f"agreement failed: {reason}", worker.logs_fix(rendered_dir, command_path))
 
 
 def read_agreement(
@@ -275,19 +236,19 @@ def read_agreement(
             rendered_dir=rendered_dir,
         )
         if isinstance(record, Problem):
-            return Problem(record.problem, _logs_fix(rendered_dir, command_path))
+            return Problem(record.problem, worker.logs_fix(rendered_dir, command_path))
         if record is None or record.job != job_id:
-            return Problem("agreement job succeeded without its figure", _logs_fix(rendered_dir, command_path))
+            return Problem("agreement job succeeded without its figure", worker.logs_fix(rendered_dir, command_path))
         return AgreementRead(row, True, record, None, None)
     if row.status not in {"failed", "aborted", "cancelled"}:
-        return Problem("agreement job has an unknown status", _logs_fix(rendered_dir, command_path))
+        return Problem("agreement job has an unknown status", worker.logs_fix(rendered_dir, command_path))
     path = work_dir / f"{court}.{AGREEMENT_FAILURE_NAME}"
     try:
         value: object = json.loads(host.read_text(path)) if host.exists(path) else None
     except (OSError, UnicodeError, ValueError):
-        return Problem("agreement failure file could not be read", _logs_fix(rendered_dir, command_path))
+        return Problem("agreement failure file could not be read", worker.logs_fix(rendered_dir, command_path))
     if value is not None and not isinstance(value, dict):
-        return Problem("agreement failure file is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("agreement failure file is invalid", worker.logs_fix(rendered_dir, command_path))
     if value is None or value.get("job") != job_id:
         reason = "local"
         return AgreementRead(
@@ -295,8 +256,11 @@ def read_agreement(
             _failure_problem(reason, None, None, rendered_dir, snapshot, work_dir, command_path),
             reason,
         )
-    if not _failure_valid(value, job_id, court):
-        return Problem("agreement failure file is invalid", _logs_fix(rendered_dir, command_path))
+    if not staging.court_failure_valid(
+        value, job_id, court,
+        reasons=AGREEMENT_FAILURE_REASONS, tables=(*STAGE_TABLES, AGREEMENT_TABLE),
+    ):
+        return Problem("agreement failure file is invalid", worker.logs_fix(rendered_dir, command_path))
     reason = value["reason"]
     assert isinstance(reason, str)
     return AgreementRead(

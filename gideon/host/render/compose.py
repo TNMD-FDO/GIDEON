@@ -1,16 +1,19 @@
 """Compose document projected from the ordered service registry."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Final
 
-from gideon.host.images import parse_registry
+from gideon.host import secrets
 from gideon.host.models import GIGABYTE, HardwareProfile
 from gideon.host.render import Artifact, RenderInputs
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import INTEGRATION_NETWORK_NAME
 from gideon.host.render.owui import PERMISSIONS_TEMPLATE
 from gideon.host.render.services import (
+    ServiceDefinition,
     all_service_names,
     applying_services,
+    registry_target,
     renderable_service_names,
     store_services,
     turn_path_services,
@@ -19,7 +22,6 @@ from gideon.host.render.yamlout import dump
 
 PROJECT_NAME: Final = "gideon"
 NETWORK_NAME: Final = "gideon"
-INTERNAL_NETWORK_NAME: Final = "internal"
 # The swap a service that may not be swapped is still allowed: one 4 KiB page.
 # A ceiling equal to the memory limit asks for none, but under the systemd
 # cgroup driver runc writes that zero to the cgroup file alone and systemd
@@ -143,6 +145,28 @@ def with_memory_limit(
     return limited
 
 
+def limited_services(
+    profile: HardwareProfile,
+    blocks: Iterable[tuple[ServiceDefinition, Mapping[str, object]]],
+    overrides: Mapping[str, int] | None = None,
+) -> dict[str, object]:
+    """Apply memory limits and swap ceilings in service order."""
+
+    # Every rendered service carries its row's limit unless overridden. The
+    # key is mem_limit, not deploy.resources.limits.memory, and the value is
+    # an exact byte count: Compose reads a g suffix as binary, 7.4 % over the
+    # lock's decimal-gigabyte unit. A definition that may not be swapped also
+    # carries memswap_limit, its memory limit plus SWAP_CEILING_BYTES.
+    ceilings = overrides or {}
+    services: dict[str, object] = {}
+    for definition, block in blocks:
+        limit = ceilings.get(definition.name)
+        if limit is None:
+            limit = memory_limit_bytes(profile, definition.name)
+        services[definition.name] = with_memory_limit(block, limit, swap=definition.swap)
+    return services
+
+
 def mounted_secret_names(services: Mapping[str, object]) -> tuple[str, ...]:
     """Return mounted secret names once each, in first-mounted order."""
 
@@ -155,13 +179,25 @@ def mounted_secret_names(services: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(names)
 
 
+def secret_entries(
+    services: Mapping[str, object],
+    file_for: Callable[[str], str] | None = None,
+) -> dict[str, dict[str, str]]:
+    """Map mounted secrets to their Compose file entries."""
+
+    # A secret is declared when a rendered block mounts it, in first-mounted
+    # order; a new credential joins through its block's list. The default is
+    # production's file, whatever directory this process selected.
+    path = file_for or _production_secret_file
+    return {name: {"file": path(name)} for name in mounted_secret_names(services)}
+
+
+def _production_secret_file(name: str) -> str:
+    return str(secrets.PRODUCTION_SECRETS_DIR / name)
+
+
 def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
-    target = parse_registry(inputs.site.registry)
-    if target is None:
-        raise ValueError(
-            "Cannot render Compose: the registry key is not usable. "
-            "Correct registry in /etc/gideon/site.yaml, then re-run render."
-        )
+    target = registry_target(inputs, "Compose")
 
     # The memory table is held to the services the profile can render on any
     # host, in both directions, before the marker and the site gate which ones
@@ -202,26 +238,13 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
             f"Cannot render Compose: profile {inputs.profile.name} has no memory row for "
             f"{names}. Add {rows} to models.lock, then re-run render."
         )
-    # Every rendered service carries its row's limit, applied here in one place
-    # after the marker and the site have settled which services this host runs.
-    # The key is mem_limit, not deploy.resources.limits.memory, and the value
-    # is an exact byte count: Compose reads a g suffix as binary, 7.4 % over the
-    # lock's decimal-gigabyte unit. A definition that may not be swapped also
-    # carries memswap_limit, its memory limit plus SWAP_CEILING_BYTES.
-    services: dict[str, object] = {}
-    for definition in applying_services(inputs):
-        block = definition.block(inputs, target)
-        limit = memory_limit_bytes(inputs.profile, definition.name)
-        services[definition.name] = with_memory_limit(
-            block, limit, swap=definition.swap
-        )
-
-    # A secret is declared when a rendered block mounts it, in first-mounted
-    # order; a new credential joins through its block's list.
-    secrets = {
-        name: {"file": f"/etc/gideon/secrets/{name}"}
-        for name in mounted_secret_names(services)
-    }
+    services = limited_services(
+        inputs.profile,
+        (
+            (definition, definition.block(inputs, target))
+            for definition in applying_services(inputs)
+        ),
+    )
     return {
         "name": PROJECT_NAME,
         "services": services,
@@ -234,5 +257,5 @@ def _compose_document(inputs: RenderInputs) -> Mapping[str, object]:
             INTEGRATION_NETWORK_NAME: {},
         },
         "volumes": {"caddy_data": {}, "caddy_config": {}},
-        "secrets": secrets,
+        "secrets": secret_entries(services),
     }

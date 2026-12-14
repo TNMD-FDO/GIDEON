@@ -59,7 +59,7 @@ def defer_dense(
 ) -> int | Problem:
     """Defer a validated dense job under the generation's dense queue lock."""
 
-    problem = lexical._inputs_problem(inputs, command_path, subject="dense")
+    problem = lexical.inputs_problem(inputs, command_path, subject="dense")
     if problem is not None:
         return problem
     retry = f"then run {report.command(command_path)} again."
@@ -78,7 +78,7 @@ def defer_dense(
     if header.header_for_space(inputs.embedding_space) != header_id:
         return Problem("dense header disagrees with the embedding space",
                        f"Use the header selected by the generation's embedding space, {retry}")
-    args = lexical._arguments(inputs)
+    args = lexical.job_arguments(inputs)
     args.update(served_model=inputs.served_model, dimensions=inputs.dimensions)
     if limit is not None:
         args["limit"] = limit
@@ -115,7 +115,7 @@ def _failure_problem(reason: str, name: str, rendered_dir: PathLike, command_pat
         return Problem("dense chunk exceeds the embedding server's token cap",
                        f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, restore the pipeline registry, "
                        f"then run {retry} again.")
-    return lexical._failure_problem(reason, name, rendered_dir, command_path, subject="dense")
+    return lexical.build_failure_problem(reason, name, rendered_dir, command_path, subject="dense")
 
 
 def read_dense(
@@ -123,8 +123,8 @@ def read_dense(
 ) -> lexical.BuildRead | Problem:
     """Combine a queue status with the generation's dense failure fix."""
 
-    return lexical._read_build(host, rendered_dir, job_id, name, command_path=command_path,
-                               subject="dense", failure_problem=_failure_problem)
+    return lexical.read_build(host, rendered_dir, job_id, name, command_path=command_path,
+                              subject="dense", failure_problem=_failure_problem)
 
 
 def projection(counts: Mapping[str, int], now: datetime) -> Projection | None:

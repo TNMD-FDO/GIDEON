@@ -60,12 +60,9 @@ from gideon.host.render.ci import (
     ci_relays,
 )
 from gideon.host.render.command import load_render_inputs
-from gideon.host.render.compose import (
-    INTERNAL_NETWORK_NAME,
-    container_name,
-    network_name,
-)
+from gideon.host.render.compose import container_name, network_name
 from gideon.host.render.courts import ApiCourtsArtifact
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import ENGINE_PORT, INTEGRATION_NETWORK_NAME
 from gideon.host.render.opensearch import (
     OPENSEARCH_GID,

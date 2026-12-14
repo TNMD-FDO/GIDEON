@@ -80,6 +80,7 @@ from gideon.host.render.command import run_render
 from gideon.host.render.compose import (
     NETWORK_NAME,
     TURN_PATH_SERVICES,
+    network_members,
     network_name,
     service_blocks,
     service_names,
@@ -145,12 +146,7 @@ PS = tuple(compose_argv(RENDERED, "ps", "--all", "--format", "json"))
 INTEGRATION_READ = network_ps_argv(network_name(INTEGRATION_NETWORK_NAME))
 PROJECT_READ = network_ps_argv(network_name(NETWORK_NAME))
 INTEGRATION_STOP = tuple(compose_argv(RENDERED, "stop", ENGINE_SERVICE_NAME))
-PROJECT_MEMBERS = (
-    "caddy", "prometheus", "node-exporter", "grafana", "postgres", "qdrant",
-    "opensearch", "open-webui", "gideon-generator", "gideon-embed", "gideon-rerank-2",
-    "gideon-api", "gideon-egress", "searxng", "dcgm-exporter", "postgres-exporter",
-    "cadvisor", "blackbox-exporter",
-)
+PROJECT_MEMBERS = network_members(_EXAMPLE_INPUTS, NETWORK_NAME)
 PROJECT_STOP = tuple(compose_argv(RENDERED, "stop", *PROJECT_MEMBERS))
 PSQL_POSTGRES_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "postgres", "-tA", "-f", "-"))
 PSQL_POSTGRES_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "-"))

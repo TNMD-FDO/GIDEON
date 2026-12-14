@@ -16,10 +16,14 @@ from eyecite.models import (
 
 from gideon.casecite.found import (
     CaseCiteExtraction,
+    CaseCiteFacts,
     CiteForm,
     CiteKind,
     FoundCitation,
     fold_whitespace,
+    own_parentheticals,
+    stated_date,
+    stated_year,
 )
 from gideon.extraction.contract import ExactObject, combine_extractions
 
@@ -47,7 +51,7 @@ def extract_indexed_case_cites(text: str) -> tuple[tuple[ExactObject, str | None
 
 
 def extract_turn_case_cites(text: str) -> CaseCiteExtraction:
-    """Read indexed full case cites and the name spans of full and short forms.
+    """Read full case cites and their stated facts, and full and short name spans.
 
     The library reads the text with each whitespace run folded to one space,
     since it reads a full cite over single spaces alone; every span it returns
@@ -55,7 +59,7 @@ def extract_turn_case_cites(text: str) -> CaseCiteExtraction:
     """
 
     folded = fold_whitespace(text)
-    cites: dict[ExactObject, str | None] = {}
+    cites: dict[ExactObject, FullCaseCitation] = {}
     name_spans: list[tuple[int, int]] = []
     for citation in get_citations(folded.text):
         if isinstance(citation, (FullCaseCitation, ShortCaseCitation)):
@@ -69,9 +73,30 @@ def extract_turn_case_cites(text: str) -> CaseCiteExtraction:
             continue
         start, end = folded.typed_span(start, end)
         obj = ExactObject("case_cite", start, end, text[start:end], pattern_id=PATTERN_ID)
-        cites.setdefault(obj, _reporter_cite(citation))
-    indexed = tuple((obj, cites[obj]) for obj in combine_extractions((), tuple(cites)))
-    return CaseCiteExtraction(indexed, tuple(sorted(name_spans)))
+        cites.setdefault(obj, citation)
+
+    kept = combine_extractions((), tuple(cites))
+    spans: list[tuple[int, int, str | None]] = []
+    for obj in kept:
+        citation = cites[obj]
+        reporter = str(citation.corrected_reporter()) if citation.groups.get("reporter") else None
+        spans.append((*citation.span_with_pincite(), reporter))
+
+    indexed = []
+    facts = {}
+    parentheticals = own_parentheticals(folded.text, spans)
+    for obj, (_, _, reporter), parenthetical in zip(kept, spans, parentheticals, strict=True):
+        citation = cites[obj]
+        indexed.append((obj, _reporter_cite(citation)))
+        year = stated_year(parenthetical, citation.year)
+        facts[obj] = CaseCiteFacts(
+            court=citation.metadata.court if year is not None else None,
+            year=year,
+            full_date=stated_date(parenthetical, year),
+            volume=citation.groups.get("volume"),
+            reporter=reporter,
+        )
+    return CaseCiteExtraction(tuple(indexed), tuple(sorted(name_spans)), facts)
 
 
 _FORMS: Final[tuple[tuple[type, CiteForm], ...]] = (

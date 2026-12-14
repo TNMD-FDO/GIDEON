@@ -102,7 +102,7 @@ class CourtAgreement:
             or value["job"] < 1
             or type(value["seconds"]) not in (int, float)
             or not math.isfinite(value["seconds"]) or value["seconds"] < 0
-            or not agreement.aware_time(value["computed_at"])
+            or not staging.aware_time(value["computed_at"])
             or value["agreed"] > value["gideon_pairs"]
             or value["agreed"] > value["map_pairs"]
             or value["gideon_only"] != value["gideon_pairs"] - value["agreed"]
@@ -135,8 +135,8 @@ class CourtEntry:
         count_names = {field.name for field in fields(caselaw.CourtCounts)}
         if not isinstance(value, dict) or set(value) != count_names | {"anchors", "agreement"}:
             return None
-        counts = caselaw._counts_from_json({name: value[name] for name in count_names})
-        anchors = caselaw._anchor_counts_from_json(value["anchors"])
+        counts = caselaw.counts_from_json({name: value[name] for name in count_names})
+        anchors = caselaw.anchor_counts_from_json(value["anchors"])
         figure = CourtAgreement.from_json(value["agreement"])
         if counts is None or anchors is None or value["agreement"] is not None and figure is None:
             return None
@@ -241,8 +241,8 @@ class WallClock:
                 "lexical_seconds", "dense_seconds", "lifecycle_seconds",
             ))
             or type(value["whole_build"]) is not bool
-            or not agreement.aware_time(value["created_at"])
-            or any(value[name] is not None and not agreement.aware_time(value[name]) for name in (
+            or not staging.aware_time(value["created_at"])
+            or any(value[name] is not None and not staging.aware_time(value[name]) for name in (
                 "lexical_built_at", "dense_built_at", "built_at",
             ))
         ):
@@ -301,7 +301,7 @@ class BuildReport:
             not isinstance(value["gen_id"], str)
             or re.fullmatch(GENERATION_PATTERN, value["gen_id"]) is None
             or len(value["gen_id"].encode()) >= 255
-            or not agreement.aware_time(value["written_at"])
+            or not staging.aware_time(value["written_at"])
             or not isinstance(value["state"], str) or value["state"] not in GENERATION_STATES
             or value["failed_stage"] is not None and (
                 not isinstance(value["failed_stage"], str) or value["failed_stage"] not in REPORT_STAGES
@@ -411,8 +411,8 @@ def gather(
             None if staged is None else counts.opinions >= staged,
         )
     fix = corpusrecord.database_fix(rendered_dir, command_path)
-    if not agreement.aware_time(row.created_at) or (
-        row.built_at is not None and not agreement.aware_time(row.built_at)
+    if not staging.aware_time(row.created_at) or (
+        row.built_at is not None and not staging.aware_time(row.built_at)
     ):
         return Problem("build report generation timestamps are invalid", fix)
     lifecycle_seconds = None if row.built_at is None else int((

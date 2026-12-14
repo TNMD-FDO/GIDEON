@@ -12,6 +12,7 @@ from typing import Final, Literal
 
 from gideon.casecite.found import (
     CaseCiteExtraction,
+    CaseCiteFacts,
     CiteForm,
     CiteKind,
     FoundCitation,
@@ -56,11 +57,12 @@ class CitationReading:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class TurnObject:
-    """An exact object in message order with its optional indexed spelling."""
+    """An exact object in message order with its optional citation details."""
 
     index: int
     exact: contract.ExactObject = dataclasses.field(repr=False)
     indexed_spelling: str | None = dataclasses.field(repr=False)
+    case_cite_facts: CaseCiteFacts | None = dataclasses.field(default=None, repr=False)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -165,11 +167,15 @@ def _extract_message(message: str, adapter: CaseExtractor) -> TurnExtraction:
         invalid = _has_violations(message, combined)
         indexed = dict(case_cites.cites)
         name_spans = case_cites.name_spans
+        facts = case_cites.case_cite_facts
     except Exception:  # noqa: BLE001 - refuse without exposing extraction diagnostics.
         raise TurnFailure(State.EXTRACTION_FAILED, "extraction") from None
     if invalid:
         raise TurnFailure(State.EXTRACTION_FAILED, "extraction")
-    extracted = tuple(TurnObject(index, obj, indexed.get(obj)) for index, obj in enumerate(combined))
+    extracted = tuple(
+        TurnObject(index, obj, indexed.get(obj), facts.get(obj) if obj.type == "case_cite" else None)
+        for index, obj in enumerate(combined)
+    )
     return TurnExtraction(extracted, name_spans)
 
 
@@ -291,8 +297,11 @@ def add_captions(
         raise TurnFailure(State.EXTRACTION_FAILED, "extraction")
     if len(combined) == len(extracted):
         return extracted
-    indexed = {obj.exact: obj.indexed_spelling for obj in extracted}
-    return tuple(TurnObject(index, obj, indexed.get(obj)) for index, obj in enumerate(combined))
+    by_exact = {obj.exact: obj for obj in extracted}
+    return tuple(
+        dataclasses.replace(by_exact[obj], index=index) if obj in by_exact else TurnObject(index, obj, None)
+        for index, obj in enumerate(combined)
+    )
 
 
 def object_leg(

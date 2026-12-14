@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -190,19 +190,6 @@ class CaselawFailure(Exception):
         self.table = table
         self.error = error
         super().__init__(reason)
-
-
-@dataclass(frozen=True, slots=True)
-class CaselawFailureRecord:
-    """The content-free failed-job outcome beside a staged court."""
-
-    job: int
-    court: str
-    reason: str
-    table: str | None
-    error: str | None
-    at: str
-    schema: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -788,19 +775,6 @@ def _log_progress(progress: _Progress) -> None:
         progress.last_log = now
 
 
-def _valid_dated_name(value: object, pattern: str) -> bool:
-    if not isinstance(value, str):
-        return False
-    match = re.fullmatch(pattern, value)
-    if match is None:
-        return False
-    try:
-        date.fromisoformat(match.group(1))
-    except ValueError:
-        return False
-    return True
-
-
 def validate_arguments(
     label: object, snapshot: object, court: object, limit: object,
     courts: Mapping[str, Mapping[str, object]] | None, pipeline: object,
@@ -808,8 +782,8 @@ def validate_arguments(
     """Refuse queue arguments outside the stage and geography grammars."""
 
     if (
-        not _valid_dated_name(label, staging.LABEL_PATTERN)
-        or not _valid_dated_name(snapshot, staging.SNAPSHOT_PATTERN)
+        not staging.dated_name(label, staging.LABEL_PATTERN)
+        or not staging.dated_name(snapshot, staging.SNAPSHOT_PATTERN)
         or not isinstance(court, str)
         or re.fullmatch(staging.COURT_PATTERN, court) is None
         or limit is not None and (type(limit) is not int or not 1 <= limit <= LIMIT_MAX)
@@ -1560,20 +1534,7 @@ def write_job_failure(
 ) -> None:
     """Atomically file a safe failure beside a staged court when possible."""
 
-    if failure.reason == "busy":
-        return
-    if not isinstance(court, str) or re.fullmatch(staging.COURT_PATTERN, court) is None:
-        return
-    try:
-        whole = staging.work_path(work_root, label, snapshot)
-        if not whole.is_dir():
-            return
-        path = whole / f"{court}.{CASELAW_FAILURE_NAME}"
-        if path.is_symlink():
-            return
-        staging.write_failure(path, asdict(CaselawFailureRecord(
-            job, court, failure.reason, failure.table, failure.error,
-            clock().astimezone(UTC).isoformat(),
-        )))
-    except (staging.StageFailure, OSError):
-        return
+    staging.write_court_failure(
+        work_root, label, snapshot, court, job, failure,
+        filename=CASELAW_FAILURE_NAME, prefix_court=True, clock=clock,
+    )

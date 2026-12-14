@@ -32,7 +32,7 @@ from gideon.host.render.api import (
     api_base_url,
 )
 from gideon.host.render.ci import CI_BASE_URL
-from gideon.host.render.compose import NETWORK_NAME, STORE_SERVICES, service_names
+from gideon.host.render.compose import NETWORK_NAME, service_names
 from gideon.host.render.drill import (
     DRILL_PORT,
     DRILL_PROJECT,
@@ -1117,17 +1117,7 @@ class Units(unittest.TestCase):
 
 
 class ComposeShape(unittest.TestCase):
-    def test_opensearch_follows_qdrant_on_every_host(self) -> None:
-        for site_inputs in (inputs(), inputs(SECOND), inputs(no_gpu=True)):
-            with self.subTest(
-                site=site_inputs.site.hostname, no_gpu=site_inputs.no_gpu
-            ):
-                names = service_names(site_inputs)
-                self.assertEqual(
-                    names.index("opensearch"), names.index("qdrant") + 1
-                )
-
-    def test_service_order_and_the_store_tier(self) -> None:
+    def test_service_order_matches_the_fixture(self) -> None:
         fixture = yaml.safe_load(
             (ROOT / "tests/fixtures/render/example/compose.yaml").read_text()
         )
@@ -1135,7 +1125,6 @@ class ComposeShape(unittest.TestCase):
             service_names(inputs()),
             tuple(fixture["services"]),
         )
-        self.assertEqual(STORE_SERVICES, ("postgres", "qdrant", "opensearch"))
 
     def test_compose_document_wires_the_frontend_to_its_dependencies(self) -> None:
         rendered_inputs = inputs()

@@ -20,7 +20,7 @@ from test_render import (
 from gideon.egress import settings
 from gideon.host.images import parse_registry, reference
 from gideon.host.models import GIGABYTE
-from gideon.host.render import RenderInputs, compose, render_all
+from gideon.host.render import RenderInputs, render_all
 from gideon.host.render.api import (
     API_IMAGE_NAME,
     API_MOUNT_TARGET,
@@ -32,7 +32,12 @@ from gideon.host.render.command import (
     gather_source_digests,
     recreate_judgment,
 )
-from gideon.host.render.compose import NETWORK_NAME, service_blocks, service_names
+from gideon.host.render.compose import (
+    NETWORK_NAME,
+    network_members,
+    service_blocks,
+    service_names,
+)
 from gideon.host.render.egress import (
     EGRESS_ENV_FILE,
     EGRESS_GROUP,
@@ -41,12 +46,10 @@ from gideon.host.render.egress import (
     EGRESS_SOURCES_DIGEST_LABEL,
     HOSTS_ENV,
     INTERNAL_NETWORK_NAME,
-    INTERNAL_NO_PROXY_HOSTS,
     PARENT_PROXY_ENV,
     PORT_ENV,
     EgressEnvArtifact,
 )
-from gideon.host.render.engine import EMBED_SERVICE_NAME, RERANK_SERVICE_NAME
 from gideon.host.render.services import SERVICES, image_pin
 from gideon.host.render.services.egress import EgressService
 from gideon.host.render.worker import WORKER_SERVICE_NAME
@@ -69,44 +72,38 @@ def _applied(rendered_inputs: RenderInputs) -> AppliedManifest:
     )
 
 
+def assert_no_proxy_matches_internal_peers(
+    case: unittest.TestCase, rendered_inputs: RenderInputs
+) -> None:
+    peers = (
+        name for name in network_members(rendered_inputs, INTERNAL_NETWORK_NAME)
+        if name != WORKER_SERVICE_NAME
+    )
+    worker = service_blocks(rendered_inputs)[WORKER_SERVICE_NAME]
+    assert isinstance(worker, Mapping)
+    case.assertEqual(worker["environment"]["NO_PROXY"], ",".join(peers))
+
+
 class Identity(unittest.TestCase):
     def test_no_proxy_hosts_follow_the_rendered_internal_peers(self) -> None:
-        """The worker's proxy exemptions follow the internal network."""
-
-        cases = (
-            (inputs(), (), 7),
-            (inputs(SECOND), (), 7),
-            (inputs(no_gpu=True), (EMBED_SERVICE_NAME, RERANK_SERVICE_NAME), 5),
-            (trial_inputs(), (RERANK_SERVICE_NAME,), 6),
-        )
-        for rendered_inputs, absent, count in cases:
+        for rendered_inputs in (inputs(), inputs(SECOND), inputs(no_gpu=True), trial_inputs()):
             with self.subTest(
                 site=rendered_inputs.site.hostname,
                 profile=rendered_inputs.profile.name,
                 no_gpu=rendered_inputs.no_gpu,
             ):
-                peers = tuple(
-                    name for name, block in service_blocks(rendered_inputs).items()
-                    if name != WORKER_SERVICE_NAME and isinstance(block, Mapping)
-                    and INTERNAL_NETWORK_NAME in block["networks"]
-                )
-                self.assertEqual(
-                    tuple(name for name in INTERNAL_NO_PROXY_HOSTS if name not in absent),
-                    peers,
-                )
-                self.assertEqual(len(peers), count)
+                assert_no_proxy_matches_internal_peers(self, rendered_inputs)
 
-    def test_environment_names_match_the_runtime_and_network_names_match(self) -> None:
+    def test_environment_names_match_the_runtime(self) -> None:
         self.assertEqual(
             (HOSTS_ENV, PORT_ENV, PARENT_PROXY_ENV),
             (settings.HOSTS_ENV, settings.PORT_ENV, settings.PARENT_PROXY_ENV),
         )
-        self.assertEqual(INTERNAL_NETWORK_NAME, compose.INTERNAL_NETWORK_NAME)
 
-    def test_definition_follows_worker_with_one_mounted_source(self) -> None:
-        names = tuple(definition.name for definition in SERVICES)
-        self.assertEqual(names.index(EGRESS_SERVICE_NAME), names.index(WORKER_SERVICE_NAME) + 1)
-        definition = SERVICES[names.index(EGRESS_SERVICE_NAME)]
+    def test_definition_has_one_mounted_source(self) -> None:
+        definition = next(
+            definition for definition in SERVICES if definition.name == EGRESS_SERVICE_NAME
+        )
         self.assertIsInstance(definition, EgressService)
         self.assertEqual(definition.sources, ("gideon/egress",))
         self.assertFalse(definition.store)

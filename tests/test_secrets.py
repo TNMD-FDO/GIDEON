@@ -357,10 +357,12 @@ class MintPassword(unittest.TestCase):
 class Reader(unittest.TestCase):
     def test_selected_directory_moves_readers_and_fix_text(self) -> None:
         original = current_directory()
+        self.assertEqual(original, secrets_module.PRODUCTION_SECRETS_DIR)
         selected = Path("/tmp/fictitious-gideon-secrets")
         try:
             select_directory(selected)
             self.assertEqual(current_directory(), selected)
+            self.assertEqual(secrets_module.PRODUCTION_SECRETS_DIR, original)
             self.assertEqual(secret_path("x"), selected / "x")
             host = FakeHost({f"{selected}/x": "value\n"}, dirs={str(selected)})
             result = read_secret(host, "x")

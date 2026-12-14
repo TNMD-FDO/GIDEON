@@ -41,6 +41,7 @@ from gideon.host.render.engine import (
     EMBED,
     ENGINE_PORT,
     ENGINE_SECRET_NAME,
+    GENERATOR,
     RERANK,
     engine_base_url,
 )
@@ -52,7 +53,6 @@ from gideon.host.render.opensearch import (
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
 from gideon.host.render.qdrant import QDRANT_READ_ONLY_SECRET_NAME, qdrant_rest_url
 from gideon.host.render.services import ServiceDefinition, image_pin, source_digest
-from gideon.host.render.services.generator import generator_pin
 from gideon.host.render.services.model_server import has_reranker, model_pin
 from gideon.host.render.worker import (
     WORKER_DATABASE_HOST,
@@ -135,7 +135,7 @@ def api_service(
             "GIDEON_CHAT_HEADER": API_CHAT_HEADER,
             "GIDEON_USER_HEADER": API_USER_ID_HEADER,
             "GIDEON_MODEL_ID": GENERAL_MODEL_ID,
-            "GIDEON_ENGINE_MODEL": generator_pin(inputs).serve.served_name,
+            "GIDEON_ENGINE_MODEL": model_pin(inputs, GENERATOR).serve.served_name,
             "GIDEON_API_DB_HOST": WORKER_DATABASE_HOST,
             "GIDEON_API_DB_PORT": str(WORKER_DATABASE_PORT),
             "GIDEON_API_DB_NAME": WORKER_DATABASE_NAME,

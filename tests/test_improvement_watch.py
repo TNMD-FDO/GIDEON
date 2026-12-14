@@ -15,7 +15,12 @@ from zoneinfo import ZoneInfo
 from test_improvement_feedback import SITE_PATH, SITE_TEXT
 from test_improvement_omissionruns import fixture_readings, reader_context, tag_listing
 from test_improvement_panelsittings import SITTINGS_PATH
-from test_improvement_proposals import REGISTRY_PATH, SUPPORT_RUNS_PATH, ReadOnlyHost
+from test_improvement_proposals import (
+    DEMAND_MAP_ROWS_PATH,
+    REGISTRY_PATH,
+    SUPPORT_RUNS_PATH,
+    ReadOnlyHost,
+)
 
 from gideon.evaluation import evalset, judgments, panel_record
 from gideon.host import site
@@ -457,6 +462,25 @@ class CommittedRunTriggers(unittest.TestCase):
                     row.detail,
                 )
                 self.assertEqual(sum(sql == panel_record.SITTINGS_SQL for _, sql in host.calls), 1)
+
+    def test_slip_path_reports_the_number_of_measurable_windows(self) -> None:
+        # [FICTIONAL TEST ONLY] The older reply is alternately complete or unverdicted.
+        newest, previous, _, unverdicted, *_ = DEMAND_MAP_ROWS_PATH.read_text(encoding="utf-8").splitlines()
+        slip = self.registry.by_id["slip-path"]
+        assert slip.condition is not None
+        clause, = slip.condition.clauses
+        for older, measured, state in (
+            (previous, 2, "not fired"),
+            (unverdicted, 1, "not yet measurable"),
+        ):
+            with self.subTest(measured=measured):
+                host = ReadOnlyHost(run_stdout_by_sql={"ORDER BY window_index": f"{newest}\n{older}"})
+                result = TRIGGERS_SECTION.render(replace(reader_context(host, self.registry), candidates=dict))
+                assert isinstance(result, SectionReport)
+                row = next(row for row in result.rows if row.name == slip.id)
+                self.assertEqual(row.state, state)
+                self.assertIn(f"{clause.figure} {json.loads(newest)['after']} {clause.op} {clause.value}", row.detail)
+                self.assertIn(f"{measured} of {clause.runs} measured", row.detail)
 
     def test_missing_readings_never_fire_a_committed_trigger(self) -> None:
         newest, preceding = fixture_readings()

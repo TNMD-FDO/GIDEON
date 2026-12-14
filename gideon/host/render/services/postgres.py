@@ -5,7 +5,6 @@ from typing import Final
 
 from gideon.host.images import RegistryTarget, reference
 from gideon.host.render import RenderInputs
-from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.pgbackrest import (
     PG_BACKREST_CONF_PATH,
     PGDATA,
@@ -61,6 +60,7 @@ class PostgresService(ServiceDefinition):
     name = "postgres"
     store = True
     turn_path = True
+    internal = True
 
     def block(
         self, inputs: RenderInputs, target: RegistryTarget
@@ -82,5 +82,5 @@ class PostgresService(ServiceDefinition):
             "secrets": ["postgres_superuser_password"],
             "healthcheck": dict(POSTGRES_HEALTHCHECK),
             "shm_size": POSTGRES_SHM_SIZE_BYTES,
-            "networks": ["gideon", INTERNAL_NETWORK_NAME],
+            "networks": self.networks(),
         }

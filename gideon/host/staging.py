@@ -4,6 +4,7 @@ import datetime
 import json
 import math
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import TypeGuard
@@ -76,14 +77,37 @@ def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _aware_time(value: object) -> bool:
+def aware_time(value: object) -> bool:
+    """Answer whether a value is an ISO timestamp carrying its offset."""
+
     if not isinstance(value, str):
         return False
     try:
         parsed = datetime.datetime.fromisoformat(value)
     except ValueError:
         return False
-    return parsed.tzinfo is not None
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
+
+
+def court_failure_valid(
+    value: object, job_id: int, court: str, *, reasons: Collection[str], tables: Collection[str],
+) -> bool:
+    """Validate a court failure file against its job, court, reasons, and tables."""
+
+    if not isinstance(value, dict) or set(value) != {
+        "schema", "job", "court", "reason", "table", "error", "at",
+    }:
+        return False
+    reason, table, error = value["reason"], value["table"], value["error"]
+    return (
+        type(value["schema"]) is int and value["schema"] == 1
+        and type(value["job"]) is int and value["job"] == job_id
+        and value["court"] == court
+        and isinstance(reason, str) and reason in reasons
+        and (table is None or isinstance(table, str) and table in tables)
+        and (error is None or isinstance(error, str) and ERROR_PATTERN.fullmatch(error) is not None)
+        and aware_time(value["at"])
+    )
 
 
 def label_problem(
@@ -272,7 +296,7 @@ def _record_from_json(value: dict[str, object], label: str, source: str) -> Stag
         or not _is_int(value["job"]) or value["job"] < 1
         or not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
         or not math.isfinite(seconds) or seconds < 0
-        or not _aware_time(value["staged_at"])
+        or not aware_time(value["staged_at"])
     ):
         return None
     return StageRecord(**value)  # type: ignore[arg-type]
@@ -319,7 +343,7 @@ def _failure_from_json(value: dict[str, object]) -> dict[str, object] | None:
         or (error is not None and (
             not isinstance(error, str) or ERROR_PATTERN.fullmatch(error) is None
         ))
-        or not _aware_time(value["at"])
+        or not aware_time(value["at"])
     ):
         return None
     return value

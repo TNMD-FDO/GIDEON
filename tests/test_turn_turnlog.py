@@ -33,6 +33,7 @@ from gideon.turn import (
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
 from gideon.turn.provenance import plan_provenance
 from gideon.turn.research import ANALYSIS_REPAIR, AnalysisRepairArm
+from gideon.turn.snapshot import SNAPSHOT_VERDICTS
 
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATION = ROOT / "migrations/0034_turn_log.sql"
@@ -46,6 +47,43 @@ class TurnLog(unittest.TestCase):
             source=guardrail.EVAL_SOURCE, chat_id="fixture-chat_1", message_id="fixture-message_2",
             stop_after=None, retrieval_config_hash="fixture-config-hash", overrides=None, plan_mode="off",
         )
+
+    def test_out_of_corpus_snapshot_and_court_keep_only_the_case_cite_vocabulary(self) -> None:
+        private = "[FICTIONAL TEST ONLY] violet snapshot citation sentinel"
+        cite = {"type": "case_cite", "resolved": "unresolved"}
+        court = "fictional-court"
+        section = {"type": "bare_section", "resolved": "unresolved"}
+        self.turn.provenance = {"out_of_corpus_objects": [
+            *({**cite, "snapshot": verdict, "court": court, "volume": 999, "year": 2098, "reporter": private}
+              for verdict in SNAPSHOT_VERDICTS),
+            {**cite, "snapshot": private, "court": court},
+            {**cite, "snapshot": SNAPSHOT_VERDICTS[0], "court": private},
+            {**cite, "snapshot": None, "court": "x" * 129},
+            {**section, "snapshot": SNAPSHOT_VERDICTS[0], "court": court},
+        ]}
+
+        kept = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        assert kept is not None
+        self.assertEqual(kept["out_of_corpus_objects"], [
+            *({**cite, "snapshot": verdict, "court": court} for verdict in SNAPSHOT_VERDICTS),
+            {**cite, "court": court},
+            {**cite, "snapshot": SNAPSHOT_VERDICTS[0]},
+            cite,
+            section,
+        ])
+        self.assertEqual(kept["provenance"], {})
+        self.assertNotIn(private, repr(self.dispatch.call_args.args))
+
+    def test_volume_wait_is_projected_into_the_row_timings_only(self) -> None:
+        self.turn.outcome = "reply"
+        self.turn.timings_ms = {"total": 17.0}
+        for wait, value in ((None, {}), (4.25, {"snapshot_volumes": 4.25}), (-1.0, {"snapshot_volumes": 0.0}),
+                            (float("inf"), {})):
+            with self.subTest(wait=wait):
+                self.turn.snapshot_volumes_ms = wait
+                kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+                self.assertEqual(kept["timings_ms"], {"total": 17.0, **value})
+                self.assertEqual(self.turn.timings_ms, {"total": 17.0})
 
     def test_dispatched_columns_follow_the_migration_in_order(self) -> None:
         sql = MIGRATION.read_text(encoding="utf-8")
@@ -737,6 +775,6 @@ class Imports(unittest.TestCase):
                             "gideon.turn.repair.RepairOutcome", "gideon.turn.repair.RepairWord",
                             "gideon.turn.repair.RewriteTagCounts", "gideon.turn.research.valid_thinking_budget",
                             "gideon.turn.research.ANALYSIS_REPAIR_ARMS",
-                            "gideon.turn.tier.AUTHORITY_TIERS",
+                            "gideon.turn.snapshot.SNAPSHOT_VERDICTS", "gideon.turn.tier.AUTHORITY_TIERS",
                         },
                     )

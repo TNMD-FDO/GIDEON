@@ -39,6 +39,7 @@ from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import (
     candidatesfile,
+    demandmap,
     keptfeedback,
     omissionruns,
     owuifeedback,
@@ -70,6 +71,7 @@ TRIGGERS_ONLY = (triggers_section.TRIGGERS_SECTION,)
 REGISTRY_PATH = ROOT / "config" / "triggers.yaml"
 OMISSION_RUNS_PATH = ROOT / "tests/fixtures/improvement/omission-runs.txt"
 SUPPORT_RUNS_PATH = ROOT / "tests/fixtures/improvement/support-runs.txt"
+DEMAND_MAP_ROWS_PATH = ROOT / "tests/fixtures/improvement/demand-map-rows.jsonl"
 RENDERED = Path("/etc/gideon/rendered")
 DIAGNOSTIC = "FICTIONAL_DATABASE_DIAGNOSTIC"
 QUERY = "SELECT 'fictional query';\n"
@@ -398,9 +400,12 @@ class ReportCase(unittest.TestCase):
         support_lines = SUPPORT_RUNS_PATH.read_text(encoding="utf-8").split("\n\n")[0]
         support_columns = [line.split("|") for line in support_lines.splitlines()]
         support_version, support_sha = support_columns[0][3:5]
+        # [FICTIONAL TEST ONLY] Complete readings for the two newest windows.
+        demand_lines = DEMAND_MAP_ROWS_PATH.read_text(encoding="utf-8").splitlines()[:2]
         host = self._host(build_box=True, run_stdout_by_sql={
             "count(omission)": run_line,
             "count(support_claims)": support_lines,
+            "ORDER BY window_index": "\n".join(demand_lines),
         })
         host.tag_stdout = (
             f"v{version}\tcommit\t{sha}\t\t\n"
@@ -424,6 +429,10 @@ class ReportCase(unittest.TestCase):
         graded = sum(int(row[-3]) for row in support_columns)
         unsupported = sum(int(row[-2]) for row in support_columns)
         support_share = round(unsupported / graded, 4)
+        slip = registry.by_id["slip-path"]
+        assert slip.condition is not None
+        slip_clause, = slip.condition.clauses
+        demand_counts = tuple(json.loads(line)["after"] for line in demand_lines)
         figures: dict[str, Figures] = {
             "panel": {},
             "eval-set": {"judged_queries": (0,), "held_out_ids": (0,)},
@@ -433,6 +442,7 @@ class ReportCase(unittest.TestCase):
             },
             "span-grounding": {"unsupported_claim_share": (support_share,)},
             "candidates": {"accepted_waiting": (1,), "oldest_waiting_days": (0,)},
+            "demand-map": {slip_clause.figure: demand_counts},
         }
         verdicts = tuple(
             triggers_section.evaluate_trigger(
@@ -473,15 +483,37 @@ class ReportCase(unittest.TestCase):
             f"on {clause.runs} runs (1 of {clause.runs} measured)",
             stdout,
         )
-        self.assertEqual(len(host.calls), 4)
+        self.assertIn(
+            f"  {slip.id}: not fired — {slip_clause.figure} {demand_counts[0]} {slip_clause.op} {slip_clause.value} "
+            f"on {slip_clause.runs} runs ({len(demand_counts)} of {slip_clause.runs} measured)",
+            stdout,
+        )
+        self.assertEqual(len(host.calls), 5)
         self.assertEqual(host.calls[0], (_reader_argv(), panel_record.SITTINGS_SQL))
-        self.assertIn("count(omission)", host.calls[1][1] or "")
-        self.assertEqual(host.calls[2], (_tag_argv(), None))
-        self.assertIn("count(support_claims)", host.calls[3][1] or "")
+        self.assertEqual(host.calls[1], (_reader_argv(), demandmap.statement(fixed_now, slip_clause.runs)))
+        self.assertIn("count(omission)", host.calls[2][1] or "")
+        self.assertEqual(host.calls[3], (_tag_argv(), None))
+        self.assertIn("count(support_claims)", host.calls[4][1] or "")
         self.assertTrue(
             stdout.rstrip().endswith(
                 f"proposals: {fired} fired, {len(TRIGGERS_ONLY)} sections, 0 skipped"
             )
+        )
+
+    def test_build_box_reports_slip_path_unmeasurable_with_an_unverdicted_older_window(self) -> None:
+        # [FICTIONAL TEST ONLY] The second window has a case cite without a verdict.
+        newest, _, _, unverdicted, *_ = DEMAND_MAP_ROWS_PATH.read_text(encoding="utf-8").splitlines()
+        host = self._host(build_box=True, run_stdout_by_sql={"ORDER BY window_index": f"{newest}\n{unverdicted}"})
+        slip = self._registry(host).by_id["slip-path"]
+        assert slip.condition is not None
+        clause, = slip.condition.clauses
+        code, stdout, stderr = self._cli(host, ["proposals"])
+
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn(
+            f"  {slip.id}: not yet measurable — {clause.figure} {json.loads(newest)['after']} {clause.op} {clause.value} "
+            f"on {clause.runs} runs (1 of {clause.runs} measured)",
+            stdout,
         )
 
     def test_product_section_is_skipped_without_the_build_box_marker(self) -> None:

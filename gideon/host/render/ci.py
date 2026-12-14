@@ -8,8 +8,8 @@ import hashlib
 from collections.abc import Mapping
 from typing import Final
 
+from gideon.host import secrets
 from gideon.host.cas import ROOT as CAS_ROOT
-from gideon.host.images import parse_registry
 from gideon.host.models import GIGABYTE
 from gideon.host.render import RenderInputs, relay
 from gideon.host.render.api import (
@@ -23,16 +23,15 @@ from gideon.host.render.api import (
     TURN_READER_SECRET_NAME,
 )
 from gideon.host.render.compose import (
-    INTERNAL_NETWORK_NAME,
     NETWORK_NAME,
     container_name,
     integration_network_name,
-    memory_limit_bytes,
-    mounted_secret_names,
+    limited_services,
     network_name,
-    with_memory_limit,
+    secret_entries,
 )
 from gideon.host.render.courts import ApiCourtsArtifact
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
     EMBED,
     EMBED_SECRET_NAME,
@@ -60,6 +59,7 @@ from gideon.host.render.qdrant import (
     QDRANT_STORAGE_MOUNT,
 )
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
+from gideon.host.render.services import registry_target
 from gideon.host.render.services.api import ApiService, api_service
 from gideon.host.render.services.model_server import has_reranker
 from gideon.host.render.services.open_webui import OpenWebuiService
@@ -235,7 +235,7 @@ def _ci_secret_file(name: str) -> str:
         CI_API_CORPUS_SECRET_NAME: TURN_READER_SECRET_NAME,
     }
     if name in shared:
-        return f"/etc/gideon/secrets/{shared[name]}"
+        return str(secrets.PRODUCTION_SECRETS_DIR / shared[name])
     return f"{CI_SECRETS_DIR}/{name}"
 
 
@@ -246,19 +246,21 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     replaced or dropped; nothing here touches the host.
     """
 
-    target = parse_registry(inputs.site.registry)
-    if target is None:
-        raise ValueError(
-            "Cannot render CI Compose: the registry key is not usable. "
-            "Correct registry in /etc/gideon/site.yaml, then re-run render."
-        )
+    target = registry_target(inputs, "CI Compose")
+    memory_overrides = {
+        PostgresService.name: CI_POSTGRES_MEMORY_GB * GIGABYTE,
+        QdrantService.name: CI_QDRANT_MEMORY_GB * GIGABYTE,
+        OpensearchService.name: CI_OPENSEARCH_MEMORY_GB * GIGABYTE,
+    }
 
-    postgres = dict(PostgresService().block(inputs, target))
+    postgres_definition = PostgresService()
+    postgres = dict(postgres_definition.block(inputs, target))
     postgres["volumes"] = [f"{CI_ROOT}/postgres:/var/lib/postgresql"]
     postgres["networks"] = [NETWORK_NAME]
     del postgres["command"]
 
-    open_webui = dict(OpenWebuiService().block(inputs, target))
+    open_webui_definition = OpenWebuiService()
+    open_webui = dict(open_webui_definition.block(inputs, target))
     open_webui_env_file = open_webui["env_file"]
     assert isinstance(open_webui_env_file, list)
     open_webui["env_file"] = [
@@ -270,13 +272,14 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     open_webui["volumes"] = [f"{CI_ROOT}/openwebui:/app/backend/data"]
     open_webui["ports"] = [f"127.0.0.1:{CI_PORT}:8080"]
 
-    qdrant = dict(QdrantService().block(inputs, target))
+    qdrant_definition = QdrantService()
+    qdrant = dict(qdrant_definition.block(inputs, target))
     qdrant["networks"] = [NETWORK_NAME]
     qdrant["volumes"] = [f"{CI_QDRANT_DATA_ROOT}:{QDRANT_STORAGE_MOUNT}"]
 
     opensearch = dict(
         opensearch_service(
-            inputs, target, limit_bytes=CI_OPENSEARCH_MEMORY_GB * GIGABYTE
+            inputs, target, limit_bytes=memory_overrides[OpensearchService.name]
         )
     )
     opensearch["networks"] = [NETWORK_NAME]
@@ -327,7 +330,8 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         RELAY_SERVICE_NAME: {"condition": "service_started"},
     }
 
-    worker = dict(WorkerService().block(inputs, target))
+    worker_definition = WorkerService()
+    worker = dict(worker_definition.block(inputs, target))
     worker_volumes = worker["volumes"]
     assert isinstance(worker_volumes, list)
     worker["volumes"] = [
@@ -352,46 +356,22 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     worker["secrets"] = [*worker_secrets, CI_CORPUS_SECRET_NAME]
     worker["networks"] = [NETWORK_NAME]
 
-    services: dict[str, object] = {
-        PostgresService.name: with_memory_limit(
-            postgres,
-            CI_POSTGRES_MEMORY_GB * GIGABYTE,
-            swap=PostgresService.swap,
+    services = limited_services(
+        inputs.profile,
+        (
+            (postgres_definition, postgres),
+            (open_webui_definition, open_webui),
+            (qdrant_definition, qdrant),
+            (OpensearchService(), opensearch),
+            (ApiService(), api),
+            (worker_definition, worker),
         ),
-        OpenWebuiService.name: with_memory_limit(
-            open_webui,
-            memory_limit_bytes(inputs.profile, OpenWebuiService.name),
-            swap=OpenWebuiService.swap,
-        ),
-        QdrantService.name: with_memory_limit(
-            qdrant,
-            CI_QDRANT_MEMORY_GB * GIGABYTE,
-            swap=QdrantService.swap,
-        ),
-        OpensearchService.name: with_memory_limit(
-            opensearch,
-            CI_OPENSEARCH_MEMORY_GB * GIGABYTE,
-            swap=OpensearchService.swap,
-        ),
-        API_SERVICE_NAME: with_memory_limit(
-            api,
-            memory_limit_bytes(inputs.profile, API_SERVICE_NAME),
-            swap=ApiService.swap,
-        ),
-        WorkerService.name: with_memory_limit(
-            worker,
-            memory_limit_bytes(inputs.profile, WorkerService.name),
-            swap=WorkerService.swap,
-        ),
-    }
+        overrides=memory_overrides,
+    )
     services.update(
         relay.relay_service(inputs, target, row.service_name, row.target_host, row.target_port, row.networks)
         for row in relays
     )
-
-    secrets = {
-        name: {"file": _ci_secret_file(name)} for name in mounted_secret_names(services)
-    }
 
     return {
         "name": CI_PROJECT,
@@ -407,7 +387,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
                 "name": network_name(INTERNAL_NETWORK_NAME),
             },
         },
-        "secrets": secrets,
+        "secrets": secret_entries(services, _ci_secret_file),
     }
 
 

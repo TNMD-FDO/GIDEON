@@ -4,9 +4,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from shlex import quote
 
-from gideon.host.images import ImagePin, RegistryTarget
+from gideon.host.images import ImagePin, RegistryTarget, parse_registry
 from gideon.host.models import HardwareProfile
 from gideon.host.render import RenderInputs
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 
 
 class ServiceDefinition:
@@ -19,6 +20,8 @@ class ServiceDefinition:
     healthcheck.
     ``turn_path`` marks a service a user's turn passes through, whose recreate
     or absence makes apply announce.
+    ``internal`` marks a service on the internal network, where the worker can
+    reach it by name without the proxy.
     ``swap`` is false for a container that may swap no more than one page, the
     document's swap ceiling one page above its memory limit.
     ``sources`` lists package directories or single module files the container
@@ -28,6 +31,7 @@ class ServiceDefinition:
     name: str = ""
     store: bool = False
     turn_path: bool = False
+    internal: bool = False
     slow_start_seconds: int | None = None
     swap: bool = True
     sources: tuple[str, ...] = ()
@@ -43,6 +47,11 @@ class ServiceDefinition:
 
         del profile
         return True
+
+    def networks(self) -> list[str]:
+        """The Compose network, then the internal one where the service joins it."""
+
+        return ["gideon", INTERNAL_NETWORK_NAME] if self.internal else ["gideon"]
 
     def block(
         self, inputs: RenderInputs, target: RegistryTarget
@@ -61,6 +70,24 @@ def image_pin(inputs: RenderInputs, name: str) -> ImagePin:
             f"Add the {name} image to images.lock, then re-run render."
         )
     return pin
+
+
+def registry_target(inputs: RenderInputs, document: str) -> RegistryTarget:
+    """Return the registry target or refuse with the document's name."""
+
+    target = parse_registry(inputs.site.registry)
+    if target is None:
+        raise ValueError(
+            f"Cannot render {document}: the registry key is not usable. "
+            "Correct registry in /etc/gideon/site.yaml, then re-run render."
+        )
+    return target
+
+
+def internal_members(inputs: RenderInputs) -> tuple[str, ...]:
+    """Names of applying services on the internal network, in registry order."""
+
+    return tuple(service.name for service in applying_services(inputs) if service.internal)
 
 
 def source_digest(inputs: RenderInputs, service_name: str) -> str:

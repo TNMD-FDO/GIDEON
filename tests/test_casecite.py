@@ -9,12 +9,23 @@ import re
 import sys
 import unittest
 import warnings
+from dataclasses import astuple, fields
+from datetime import date
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
 from gideon.casecite.__main__ import main
-from gideon.casecite.found import EDGE_PATTERN_ID, FoundCitation, fold_whitespace
+from gideon.casecite.found import (
+    EDGE_PATTERN_ID,
+    CaseCiteExtraction,
+    CaseCiteFacts,
+    FoundCitation,
+    fold_whitespace,
+    own_parentheticals,
+    stated_date,
+    stated_year,
+)
 from gideon.extraction.contract import ExactObject, object_from_wire
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -146,6 +157,97 @@ class WhitespaceFold(unittest.TestCase):
         self.assertNotIn(sentinel, repr(fold_whitespace(f"{sentinel}  ")))
 
 
+class StatedFacts(unittest.TestCase):
+    """Read a full cite's parenthetical without eyecite."""
+
+    def test_own_parenthetical_follows_the_full_cite_or_parallel_group(self) -> None:
+        for text, cites, expected in (
+            ("601 U.S. 111 (2026)", (("601 U.S. 111", "U.S."),), ("2026",)),
+            ("601 U.S. 111, 115 (2026)", (("601 U.S. 111, 115", "U.S."),), ("2026",)),
+            (
+                "601 U.S. 111, 115, 145 S. Ct. 987, 990 (Nov. 2, 2026)",
+                (("601 U.S. 111, 115", "U.S."), ("145 S. Ct. 987, 990", "S. Ct.")),
+                ("Nov. 2, 2026", "Nov. 2, 2026"),
+            ),
+            (
+                "601 U.S. 111, 605 U.S. 300 (Nov. 2, 2026)",
+                (("601 U.S. 111", "U.S."), ("605 U.S. 300", "U.S.")),
+                (None, "Nov. 2, 2026"),
+            ),
+            (
+                "601 U.S. 111, 605 U.S. 300, 145 S. Ct. 987 (Nov. 2, 2026)",
+                (("601 U.S. 111", "U.S."), ("605 U.S. 300", "U.S."), ("145 S. Ct. 987", "S. Ct.")),
+                (None, None, "Nov. 2, 2026"),
+            ),
+            (
+                "Compare 123 F.3d 456 and 100 F.4th 789 (6th Cir. Nov. 2, 2026)",
+                (("123 F.3d 456", "F.3d"), ("100 F.4th 789", "F.4th")),
+                (None, "6th Cir. Nov. 2, 2026"),
+            ),
+            (
+                "123 F.3d 456 (en banc). See 100 F.4th 789 (6th Cir. 2025)",
+                (("123 F.3d 456", "F.3d"), ("100 F.4th 789", "F.4th")),
+                ("en banc", "6th Cir. 2025"),
+            ),
+            ("601 U.S. 111", (("601 U.S. 111", "U.S."),), (None,)),
+            # The library's pin stops before an en-dash range or a footnote.
+            ("100 F.4th 789, 791–92 (6th Cir. 2026)", (("100 F.4th 789", "F.4th"),), ("6th Cir. 2026",)),
+            ("100 F.4th 789, 791 & n.2 (6th Cir. 2026)", (("100 F.4th 789", "F.4th"),), ("6th Cir. 2026",)),
+            (
+                "601 U.S. 111, 115–16, 145 S. Ct. 987, 990 n.3 (Nov. 2, 2026)",
+                (("601 U.S. 111", "U.S."), ("145 S. Ct. 987", "S. Ct.")),
+                ("Nov. 2, 2026", "Nov. 2, 2026"),
+            ),
+        ):
+            source = f"[FICTIONAL TEST ONLY] {text}"
+            with self.subTest(source=source):
+                spans = tuple((source.index(cite), source.index(cite) + len(cite), reporter) for cite, reporter in cites)
+                self.assertEqual(own_parentheticals(source, spans), expected)
+
+    def test_pin_grammar_equals_the_turns_attached_parenthesis_pin(self) -> None:
+        from gideon.casecite import found
+        from gideon.turn import scope
+
+        self.assertEqual((found._PIN_NOTE, found._PIN_PAGE), (scope._NOTE, scope._PIN_PAGE))
+
+    def test_only_a_matching_closing_year_is_kept(self) -> None:
+        self.assertEqual(stated_year("6th Cir. 2026", 2026), 2026)
+        self.assertIsNone(stated_year("6th Cir. 2026", 2025))
+        self.assertIsNone(stated_year("en banc", 2026))
+        self.assertIsNone(stated_year("2026 en banc", 2026))
+        self.assertIsNone(stated_year("12026", 2026))
+        self.assertIsNone(stated_year("2026", None))
+        self.assertIsNone(stated_year(None, 2026))
+        self.assertIsNone(stated_year("Fictitious explanation. " * 100 + "2026", 2026))
+
+    def test_bluebook_abbreviations_and_full_month_names(self) -> None:
+        for number, names in enumerate((
+            ("Jan.", "January"), ("Feb.", "February"), ("Mar.", "March"),
+            ("Apr.", "April"), ("May",), ("June",), ("July",), ("Aug.", "August"),
+            ("Sept.", "September"), ("Oct.", "October"), ("Nov.", "November"), ("Dec.", "December"),
+        ), 1):
+            for name in names:
+                with self.subTest(month=name):
+                    self.assertEqual(stated_date(f"{name} 2, 2026", 2026), date(2026, number, 2))
+
+    def test_full_date_requires_a_known_month_and_a_valid_day(self) -> None:
+        self.assertEqual(stated_date("6th Cir. Nov. 2, 2026", 2026), date(2026, 11, 2))
+        for parenthetical in ("6th Cir. 2026", "Feb. 29, 2026", "Nov. 31, 2026", "Fictober 2, 2026"):
+            with self.subTest(parenthetical=parenthetical):
+                self.assertIsNone(stated_date(parenthetical, 2026))
+        self.assertIsNone(stated_date("Nov. 2, 2026", None))
+        self.assertIsNone(stated_date("Nov. 2, 2026", 2025))
+
+    def test_facts_and_extraction_fields_are_hidden_from_repr(self) -> None:
+        self.assertTrue(all(not fact.repr for fact in fields(CaseCiteFacts)))
+        typed = "Fictitious full citation"
+        obj = ExactObject("case_cite", 0, len(typed), typed)
+        facts = CaseCiteFacts(reporter="Fictitious corrected reporter")
+        extraction = CaseCiteExtraction(((obj, obj.text),), (), {obj: facts})
+        self.assertNotIn("case_cite_facts", repr(extraction))
+        self.assertNotIn(obj.text, repr(extraction))
+
+
 class Entry(unittest.TestCase):
     """The JSON-lines entry runs in a dev venv with no eyecite installed."""
 
@@ -260,6 +362,54 @@ class Entry(unittest.TestCase):
 @unittest.skipUnless(EYECITE_AVAILABLE, "eyecite runs only inside the pinned image")
 class EyeciteAdapter(unittest.TestCase):
     """The pinned library's citation kinds and spans determine the objects."""
+
+    def test_turn_case_cites_keep_only_the_facts_stated_by_each_cite(self) -> None:
+        from gideon.casecite.adapter import extract_turn_case_cites
+
+        november_date = date(2026, 11, 2)
+        scotus = CaseCiteFacts("scotus", 2026, november_date, "601", "U.S.")
+        sixth_circuit = CaseCiteFacts("ca6", 2026, november_date, "100", "F.4th")
+        unstated = CaseCiteFacts(volume="123", reporter="F.3d")
+        for text, expected in (
+            ("601 U.S. 111 (Nov. 2, 2026)", (("601 U.S. 111", scotus),)),
+            (
+                "Compare 123 F.3d 456 and 100 F.4th 789 (6th Cir. Nov. 2, 2026)",
+                (("123 F.3d 456", unstated), ("100 F.4th 789", sixth_circuit)),
+            ),
+            (
+                "123 F.3d 456 (en banc). See 100 F.4th 789 (6th Cir. 2025)",
+                (("123 F.3d 456", unstated), ("100 F.4th 789", CaseCiteFacts("ca6", 2025, None, "100", "F.4th"))),
+            ),
+            (
+                "601 U.S. 111, 605 U.S. 300 (Nov. 2, 2026)",
+                (
+                    ("601 U.S. 111", CaseCiteFacts(volume="601", reporter="U.S.")),
+                    ("605 U.S. 300", CaseCiteFacts("scotus", 2026, november_date, "605", "U.S.")),
+                ),
+            ),
+            ("100 F.4th\t789, 795 (6th Cir. November\n2, 2026)", (("100 F.4th\t789", sixth_circuit),)),
+            ("100 F.4th 789, 791–92 (6th Cir. Nov. 2, 2026)", (("100 F.4th 789", sixth_circuit),)),
+            ("100 F.4th 789, 791 n.2 (6th Cir. Nov. 2, 2026)", (("100 F.4th 789", sixth_circuit),)),
+            ("100 F.4th 789 (6th Cir. 2026)", (("100 F.4th 789", CaseCiteFacts("ca6", 2026, None, "100", "F.4th")),)),
+            ("601 U.S. 111", (("601 U.S. 111", CaseCiteFacts(volume="601", reporter="U.S.")),)),
+            ("601 U. S. 111 (2026)", (("601 U. S. 111", CaseCiteFacts("scotus", 2026, None, "601", "U.S.")),)),
+            (
+                "601 U.S. 111, 115, 145 S. Ct. 987, 990 (Nov. 2, 2026)",
+                (("601 U.S. 111", scotus), ("145 S. Ct. 987", CaseCiteFacts("scotus", 2026, november_date, "145", "S. Ct."))),
+            ),
+            (
+                "2026 WL 987654, at *4 (E.D. Tenn. 2026)",
+                (("2026 WL 987654", CaseCiteFacts("tned", 2026, None, "2026", "WL")),),
+            ),
+        ):
+            source = f"[FICTIONAL TEST ONLY] {text}"
+            with self.subTest(source=source):
+                extraction = extract_turn_case_cites(source)
+                self.assertEqual(set(extraction.case_cite_facts), {obj for obj, _ in extraction.cites})
+                self.assertEqual(
+                    tuple((obj.text, astuple(extraction.case_cite_facts[obj])) for obj, _ in extraction.cites),
+                    tuple((cite, astuple(facts)) for cite, facts in expected),
+                )
 
     def test_full_case_spans_and_determinism(self) -> None:
         from gideon.casecite.adapter import PATTERN_ID, extract_case_cites

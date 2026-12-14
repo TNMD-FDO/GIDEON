@@ -97,6 +97,54 @@ def failure_for(
     }
 
 
+class CourtFailureValidation(unittest.TestCase):
+    def test_court_failure_fields(self) -> None:
+        reasons = identity.AGREEMENT_FAILURE_REASONS
+        tables = (*identity.STAGE_TABLES, identity.AGREEMENT_TABLE)
+        court = "court1"
+        job_id = 1
+        failure = failure_for(min(reasons), court=court, job=job_id)
+
+        for table in (None, identity.AGREEMENT_TABLE):
+            for error in (None, "ExampleError"):
+                with self.subTest(table=table, error=error):
+                    self.assertTrue(staging.court_failure_valid(
+                        failure | {"table": table, "error": error},
+                        job_id, court, reasons=reasons, tables=tables,
+                    ))
+
+        invalid_cases: tuple[tuple[str, object], ...] = (
+            ("missing key", {key: value for key, value in failure.items() if key != "error"}),
+            ("extra key", failure | {"extra": None}),
+            ("wrong schema", failure | {"schema": 2}),
+            ("boolean schema", failure | {"schema": True}),
+            ("other job", failure | {"job": job_id + 1}),
+            ("boolean job", failure | {"job": True}),
+            ("other court", failure | {"court": "court2"}),
+            ("unknown reason", failure | {"reason": "fictitious-reason"}),
+            ("unhashable reason", failure | {"reason": [failure["reason"]]}),
+            ("unknown table", failure | {"table": "fictitious-table"}),
+            ("invalid error", failure | {"error": "not an error name"}),
+            ("missing offset", failure | {"at": "2099-01-03T12:00:00"}),
+            ("not a mapping", []),
+        )
+        for case, value in invalid_cases:
+            with self.subTest(case=case):
+                self.assertFalse(staging.court_failure_valid(
+                    value, job_id, court, reasons=reasons, tables=tables,
+                ))
+
+    def test_aware_time_requires_an_iso_string_with_offset(self) -> None:
+        for value, expected in (
+            ("2099-01-03T12:00:00+05:30", True),
+            ("2099-01-03T12:00:00", False),
+            ("not a timestamp", False),
+            (None, False),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(staging.aware_time(value), expected)
+
+
 class StagingHost(unittest.TestCase):
     """The host validates queue arguments and reads durable stage outcomes."""
 

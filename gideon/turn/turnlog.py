@@ -5,6 +5,7 @@ import json
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from math import isfinite
 from pathlib import Path
 from typing import Final, Literal, Protocol, TypedDict, get_args
 
@@ -37,6 +38,7 @@ from gideon.turn.pincite import PINCITE_RULE
 from gideon.turn.quotes import QUOTE_RULE
 from gideon.turn.repair import RepairOutcome, RepairWord, RewriteTagCounts
 from gideon.turn.research import ANALYSIS_REPAIR_ARMS, valid_thinking_budget
+from gideon.turn.snapshot import SNAPSHOT_VERDICTS
 from gideon.turn.tier import AUTHORITY_TIERS
 
 TURN_LOG_TABLE: Final[str] = "turn_log"
@@ -190,6 +192,7 @@ class TurnLog:
     repair: RepairOutcome | None = None
     miss: AbstentionMiss | None = None
     sent_count: int = 0
+    snapshot_volumes_ms: float | None = field(default=None, repr=False)
 
 
 def product_version() -> str:
@@ -212,10 +215,16 @@ def _out_of_corpus(entries: object) -> list[dict[str, str]] | None:
     projected = []
     for entry in entries:
         fields = entry if isinstance(entry, Mapping) else {}
-        projected.append({
+        kept = {
             "type": guardrail.bounded_id(fields.get("type")) or "unknown",
             "resolved": guardrail.bounded_id(fields.get("resolved")) or "unresolved",
-        })
+        }
+        if kept["type"] == "case_cite":
+            if (verdict := _word(fields.get("snapshot"), SNAPSHOT_VERDICTS)) is not None:
+                kept["snapshot"] = verdict
+            if (court := guardrail.bounded_id(fields.get("court"))) is not None:
+                kept["court"] = court
+        projected.append(kept)
     return projected
 
 
@@ -502,6 +511,8 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
 
     outcome = turn.outcome or "disconnected"
     timings = dict(turn.timings_ms)
+    if turn.snapshot_volumes_ms is not None and isfinite(turn.snapshot_volumes_ms):
+        timings["snapshot_volumes"] = max(0.0, turn.snapshot_volumes_ms)
     if outcome in ("failed", "disconnected"):
         timings["total"] = elapsed_ms()
 

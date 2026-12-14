@@ -7,7 +7,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Set
 from contextlib import suppress
-from dataclasses import asdict, astuple, dataclass, replace
+from dataclasses import astuple, dataclass, replace
 from datetime import UTC, date, datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -150,19 +150,6 @@ class OverruledCounts:
     inserted: int
     present: int
     seconds: float
-
-
-@dataclass(frozen=True, slots=True)
-class OverruledFailureRecord:
-    """A content-free failed-job outcome in the treatment work directory."""
-
-    job: int
-    court: str
-    reason: str
-    table: str | None
-    error: str | None
-    at: str
-    schema: int = 1
 
 
 class OverruledRecord(Protocol):
@@ -470,27 +457,11 @@ def resolve(
     return tuple(rows)
 
 
-@dataclass
-class _Progress:
-    job: int
-    label: str
-    monotonic: Callable[[], float]
-    started: float
-    last_progress: float
-    records: int = 0
-
-    def seconds(self) -> float:
-        return max(0.0, self.monotonic() - self.started)
-
-    def row(self, table: str) -> None:
-        self.records += 1
-        now = self.monotonic()
-        if now - self.last_progress >= PROGRESS_INTERVAL_SECONDS:
-            logger.info(
-                "action=overruled_progress job_id=%d label=%s table=%s records=%d seconds=%.3f",
-                self.job, self.label, table, self.records, self.seconds(),
-            )
-            self.last_progress = now
+def _log_progress(progress: staging.Progress, table: str) -> None:
+    logger.info(
+        "action=overruled_progress job_id=%d label=%s table=%s records=%d seconds=%.3f",
+        progress.job, progress.label, table, progress.total(), progress.seconds(),
+    )
 
 
 def validate_arguments(
@@ -500,11 +471,11 @@ def validate_arguments(
     """Refuse queue arguments outside the snapshot and input grammars."""
 
     if (
-        not staging._dated_name(label, staging.LABEL_PATTERN)
-        or not staging._dated_name(snapshot, staging.SNAPSHOT_PATTERN)
+        not staging.dated_name(label, staging.LABEL_PATTERN)
+        or not staging.dated_name(snapshot, staging.SNAPSHOT_PATTERN)
         or not isinstance(snapshot, str)
         or snapshot[:-staging.DATE_SUFFIX_LENGTH] != OVERRULED_SOURCE
-        or not staging._dated_name(caselaw_snapshot, staging.SNAPSHOT_PATTERN)
+        or not staging.dated_name(caselaw_snapshot, staging.SNAPSHOT_PATTERN)
         or court != OVERRULED_COURT
         or not staging.valid_input(input)
         or type(job) is not int or job < 1
@@ -512,7 +483,7 @@ def validate_arguments(
         raise OverruledFailure("invalid")
 
 
-def _load_names(work_dir: Path, court: str, progress: _Progress) -> dict[tuple[str, int], set[int]]:
+def _load_names(work_dir: Path, court: str, progress: staging.Progress) -> dict[tuple[str, int], set[int]]:
     table = "opinion-clusters"
     court_dir = work_dir / court
     if court_dir.is_symlink() or not court_dir.is_dir():
@@ -555,15 +526,18 @@ def overruled(
     """Resolve and record every pair in one captured overrulings table."""
 
     started = monotonic()
-    progress = _Progress(job if type(job) is int else 0, label, monotonic, started, started)
+    progress = staging.Progress(
+        job if type(job) is int else 0, label, monotonic, started, {}, started,
+        PROGRESS_INTERVAL_SECONDS, _log_progress,
+    )
     try:
         validate_arguments(label, snapshot, caselaw_snapshot, court, input, job)
         snapshot_dir = staging.snapshot_path(snapshots_root, snapshot)
         work_dir = staging.work_path(work_root, label, snapshot)
         if not work_dir.parent.is_dir():
-            staging._make_directory(work_dir.parent)
+            staging.make_directory(work_dir.parent)
         if not work_dir.is_dir():
-            staging._make_directory(work_dir)
+            staging.make_directory(work_dir)
         try:
             stage_dir = staging.work_path(work_root, label, caselaw_snapshot)
             staged = staging.read_record(stage_dir / staging.STAGE_RECORD_NAME)
@@ -641,7 +615,7 @@ def overruled(
         raise failure from exc
 
 
-def _log_failed(progress: _Progress, failure: OverruledFailure) -> None:
+def _log_failed(progress: staging.Progress, failure: OverruledFailure) -> None:
     # Refused arguments may contain text, so the failure line names none of them.
     logger.info(
         "action=overruled_failed job_id=%d reason=%s table=%s error=%s seconds=%.3f",
@@ -655,24 +629,7 @@ def write_job_failure(
 ) -> None:
     """Atomically file a safe failure inside an existing treatment directory."""
 
-    if failure.reason == "busy":
-        return
-    if not isinstance(court, str) or re.fullmatch(staging.COURT_PATTERN, court) is None:
-        return
-    if not staging._dated_name(snapshot, staging.SNAPSHOT_PATTERN):
-        return
-    if snapshot[:-staging.DATE_SUFFIX_LENGTH] != OVERRULED_SOURCE:
-        return
-    try:
-        whole = staging.work_path(work_root, label, snapshot)
-        if not whole.is_dir():
-            return
-        path = whole / OVERRULED_FAILURE_NAME
-        if path.is_symlink():
-            return
-        staging.write_failure(path, asdict(OverruledFailureRecord(
-            job, court, failure.reason, failure.table, failure.error,
-            clock().astimezone(UTC).isoformat(),
-        )))
-    except (staging.StageFailure, OSError):
-        return
+    staging.write_court_failure(
+        work_root, label, snapshot, court, job, failure,
+        filename=OVERRULED_FAILURE_NAME, prefix_court=False, required_source=OVERRULED_SOURCE, clock=clock,
+    )

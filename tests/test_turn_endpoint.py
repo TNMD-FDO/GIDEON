@@ -12,7 +12,8 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
+from decimal import Decimal
 from functools import partial
 from hashlib import sha256
 from itertools import count
@@ -31,6 +32,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
 from test_api_completions import ASGISession, FixtureStream, GatedStream
+from test_casecite import EYECITE_AVAILABLE
 from test_lock_coupling import MODELS_LOCK_PATH
 from test_turn_answer import (
     ENGINE_ERROR,
@@ -64,7 +66,7 @@ from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.settings import RecordCoordinates, Settings
 from gideon.api.sse import DONE_EVENT, SSE_EVENT_BUFFER_LIMIT_BYTES, EventReassembler
-from gideon.casecite.found import CaseCiteExtraction, FoundCitation
+from gideon.casecite.found import CaseCiteExtraction, CaseCiteFacts, FoundCitation
 from gideon.evaluation import baselines
 from gideon.extraction import ExactObject, extract
 from gideon.host import cas
@@ -95,6 +97,7 @@ from gideon.turn import (
     repair,
     research,
     risk,
+    snapshotvolumes,
     turnaudit,
     turnlog,
 )
@@ -385,6 +388,8 @@ class TurnEndpointFixture(unittest.TestCase):
         self.treatment_rows: Sequence[tuple[object, ...]] | Exception = ()
         self.treatment_findings: Sequence[tuple[object, ...]] = ()
         self.treatment_opinions: dict[str, tuple[str, str | None, str, date, bool]] = {}
+        self.snapshot_volume_rows: Sequence[tuple[str, Decimal]] | Exception = ()
+        self.snapshot_volume_release: asyncio.Event | None = None
         self.generator_listing = turn_fixture("generator-listing.json")
         self.capture = (FIXTURES / "generator-thinking-off.sse").read_bytes()
         self.generator_stream = FixtureStream(self.capture)
@@ -591,6 +596,7 @@ class TurnEndpointFixture(unittest.TestCase):
         self.clock = count()
         self.connection, self.cursor = record_with_rows(self.live_rows if rows is None else rows)
         self.treatment_cursor: AsyncMock | None = None
+        self.snapshot_volume_reads: list[tuple[Any, ...]] = []
 
         def connect_record(*, dbname: str, **_: object) -> object:
             if dbname == settings.record.database_name:
@@ -656,6 +662,13 @@ class TurnEndpointFixture(unittest.TestCase):
                     cursor.fetchall.return_value = [
                         (*key, *self.document_pages[key]) for key in documents if key in self.document_pages
                     ]
+                elif "unnest(o.reporter_cites)" in query:
+                    self.snapshot_volume_reads.append(params)
+                    if self.snapshot_volume_release is not None:
+                        await self.snapshot_volume_release.wait()
+                    if isinstance(self.snapshot_volume_rows, Exception):
+                        raise self.snapshot_volume_rows
+                    cursor.fetchall.return_value = self.snapshot_volume_rows
                 else:
                     self.assertIn("FROM public.opinions ", query)
                     self.opinion_cursor = cursor
@@ -1704,12 +1717,16 @@ class TurnEndpoint(TurnEndpointFixture):
             **dense_body, "limit": RETRIEVAL_CONFIG["reservations.controlling"],
             "filter": {"must": [{"key": "court", "match": {"any": courts}}]},
         })
-        self.connect.assert_awaited_once()
+        self.assertEqual([call.kwargs["dbname"] for call in self.connect.await_args_list], [
+            self.settings.record.database_name, self.settings.corpus_record.database_name,
+        ])
+        self.assertEqual(len(self.snapshot_volume_reads), 1)
         self.cursor.execute.assert_awaited_once()
         self.connection.close.assert_awaited_once()
 
         body = response.json()
         self.assertEqual(body["stage"], "retrieve")
+        self.assertNotIn("snapshot_volumes", json.loads(self.turn_row()["timings_ms"]))
         self.assertEqual(body["timings_ms"]["objects"], 0)
         self.assertEqual(body["timings_ms"]["passages"], 1000.0)
         for stage in ("history", "plan", "rerank_passages", "rerank_queue", "rerank"):
@@ -2155,7 +2172,8 @@ class TurnEndpoint(TurnEndpointFixture):
             for index, obj in enumerate(citations)
         ])
         self.assertEqual(provenance["out_of_corpus_objects"], [
-            {"index": index, "type": obj.type, "resolved": "unresolved", "citing_hits": len(citing_rows)}
+            {"index": index, "type": obj.type, "resolved": "unresolved",
+             "citing_hits": len(citing_rows), "snapshot": "undecided"}
             for index, obj in enumerate(citations)
         ])
         self.assertEqual(provenance["legs"]["objects"], {
@@ -2208,9 +2226,156 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertIs(entry["out_of_corpus"], True)
                 self.assertEqual(entry["seats"], len(kept))
                 self.assertEqual(reply_body["provenance"]["out_of_corpus_objects"], [
-                    {"type": "case_cite", "index": 0, "resolved": resolved, "citing_hits": len(kept)},
+                    {"type": "case_cite", "index": 0, "resolved": resolved, "citing_hits": len(kept), "snapshot": "undecided"},
                 ])
                 self.assertEqual([hit["chunk_id"] for hit in reply_body["pool"] if hit["pinned"]], [row["_id"] for row in kept])
+
+    def snapshot_citation_message(self) -> tuple[str, tuple[str, ...]]:
+        pinned = date.fromisoformat(self.searched_fixture_corpus((self.lockfile,)).case_law_date)
+        reporter = "Fict. Violet Snapshot Rep."
+        newest = 87654
+        year_only = f"{newest + 1} {reporter} 321"
+        dated = "321 Fict. Copper Date Rep. 456"
+        later = pinned + timedelta(days=1)
+        unknown = "fictional-unlisted-court"
+        message = f"[FICTIONAL TEST ONLY] {year_only} ({pinned.year}); {dated} ({later:%b %d, %Y})."
+        cites = tuple(
+            ExactObject("case_cite", start, start + len(spelling), spelling)
+            for spelling in (year_only, dated) for start in (message.index(spelling),)
+        )
+        facts = (
+            CaseCiteFacts(court=self.opinion_court, year=pinned.year, volume=str(newest + 1), reporter=reporter),
+            CaseCiteFacts(court=unknown, year=later.year, full_date=later, volume="321", reporter="Fict. Copper Date Rep."),
+        )
+        extraction = CaseCiteExtraction(
+            tuple((obj, obj.text) for obj in cites), (), dict(zip(cites, facts, strict=True)),
+        )
+        self.case_extractor = lambda text: extraction if text == message else CaseCiteExtraction((), ())
+        empty = turn_fixture("objects-msearch-empty.json")
+        self.upstream_replies[self.msearch_path] = {**empty, "responses": empty["responses"] * len(cites)}
+        self.snapshot_volume_rows = ((reporter, Decimal(newest)),)
+        return message, (message, year_only, dated, reporter, unknown)
+
+    def test_live_and_named_turns_share_the_read_and_keep_wait_out_of_answer_timings(self) -> None:
+        message, private_values = self.snapshot_citation_message()
+        app = self.app(self.settings)
+        cache_wait = snapshotvolumes.SnapshotVolumeCache.wait
+
+        async def release_then_wait(
+            cache: snapshotvolumes.SnapshotVolumeCache, labels: Sequence[str], **bound: float,
+        ) -> Mapping[str, int] | None:
+            # The read finishes only once a turn waits, so the first turn finds it under way.
+            assert self.snapshot_volume_release is not None
+            self.snapshot_volume_release.set()
+            return await cache_wait(cache, labels, **bound)
+
+        async def run() -> list[tuple[httpx.Response, dict[str, Any], dict[str, Any]]]:
+            self.snapshot_volume_release = asyncio.Event()
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://fixture-api",
+            ) as client:
+                headers = self.headers(self.settings)
+                with patch.dict(self.upstream_replies):
+                    self.empty_retrieval_legs()
+                    fixed = await client.post("/turn", headers=headers, json={"message": message})
+                fixed_row, fixed_audit = self.turn_row(), self.audit_row()
+                self.requests.clear()
+                self.dispatch.reset_mock()
+                self.audit_connection.reset_mock()
+                self.audit_connect.reset_mock()
+                generated = await client.post("/turn", headers=headers, json={"message": message, "generation": self.generation})
+                return [(fixed, fixed_row, fixed_audit), (generated, self.turn_row(), self.audit_row())]
+
+        with (
+            self.assertLogs(level="INFO") as logged,
+            patch.object(snapshotvolumes.SnapshotVolumeCache, "wait", release_then_wait),
+        ):
+            turns = asyncio.run(run())
+        courts, dates = read_court_file(self.settings.courts_file).pinned_corpus((self.lockfile,))
+        self.assertEqual(self.snapshot_volume_reads, [(sorted(dates), sorted(courts))])
+        base = {"type": "case_cite", "resolved": "unresolved", "snapshot": "after"}
+        expected = [{**base, "court": self.opinion_court}, base]
+        # The first turn finds the read under way and waits; the second finds it finished.
+        waits: tuple[dict[str, float], ...] = ({"snapshot_volumes": 1000.0}, {})
+        for (response, row, audit), end, wait in zip(turns, ("abstained", "complete"), waits, strict=True):
+            with self.subTest(end=end):
+                events = self.read_events(response)
+                kind, answer = events[-1]
+                self.assertEqual((kind, answer["end"], row["outcome"]), ("answer", end, end))
+                retrieval = next(item["retrieval"] for kind, item in events if kind == "phase" and item["stage"] == "retrieve")
+                # The row's timing is measured against the fixture's one-second clock.
+                self.assertEqual(json.loads(row["timings_ms"]), {**answer["timings_ms"], **wait})
+                self.assertNotIn("snapshot_volumes", answer["timings_ms"])
+                self.assertNotIn("snapshot_volumes", retrieval["timings_ms"])
+                self.assertEqual(json.loads(row["out_of_corpus_objects"]), expected)
+                self.assertEqual(retrieval["provenance"]["out_of_corpus_objects"], [
+                    {"index": index, **entry, "citing_hits": 0} for index, entry in enumerate(expected)
+                ])
+                for value in private_values:
+                    self.assertNotIn(value, response.text)
+                    self.assertNotIn(value, repr((row, audit, logged.output)))
+
+    def test_failed_snapshot_read_preserves_court_and_verdicts_that_need_no_volume(self) -> None:
+        message, private_values = self.snapshot_citation_message()
+        sentinel = "[FICTIONAL TEST ONLY] private snapshot database diagnostic"
+        self.snapshot_volume_rows = OperationalError(sentinel)
+        with self.assertLogs(snapshotvolumes.__name__, level="WARNING") as logged:
+            response = self.request(payload={**RETRIEVE, "message": message}, private_values=(*private_values, sentinel))
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(logged.output, [f"WARNING:{snapshotvolumes.__name__}:snapshot volumes read failed error=OperationalError"])
+        row = self.turn_row()
+        base = {"type": "case_cite", "resolved": "unresolved"}
+        self.assertEqual(json.loads(row["out_of_corpus_objects"]), [
+            {**base, "court": self.opinion_court}, {**base, "snapshot": "after"},
+        ])
+        # A read that failed before the turn's wait cost the turn no wait.
+        self.assertNotIn("snapshot_volumes", json.loads(row["timings_ms"]))
+        self.assertNotIn("snapshot_volumes", response.json()["timings_ms"])
+
+    @unittest.skipUnless(EYECITE_AVAILABLE, "eyecite runs only inside the pinned image")
+    def test_snapshot_rows_follow_the_cites_own_parentheticals(self) -> None:
+        from gideon.casecite.adapter import extract_turn_case_cites
+
+        self.case_extractor = extract_turn_case_cites
+        fixture = turn_fixture("courts.json")
+        fixture["lockfiles"][self.lockfile]["case_law_date"] = "2026-09-30"
+        fixture["courts"]["ca6"] = {
+            **fixture["courts"]["ca11"], "circuit": "ca6", "name": "Court of Appeals for the Sixth Circuit",
+        }
+        path = self.settings.record.password_file.with_name("courts.json")
+        path.write_text(json.dumps(fixture), encoding="utf-8")
+        settings = replace(self.settings, courts_file=path)
+        empty = turn_fixture("objects-msearch-empty.json")
+        base = {"type": "case_cite", "resolved": "unresolved"}
+        # The known circuit in the court file lets the second citation carry its court id.
+        for text, expected in (
+            ("601 U.S. 111 (Nov. 2, 2026)", ({**base, "snapshot": "after", "court": "scotus"},)),
+            (
+                "Compare 123 F.3d 456 and 100 F.4th 789 (6th Cir. Nov. 2, 2026)",
+                ({**base, "snapshot": "undecided"}, {**base, "snapshot": "after", "court": "ca6"}),
+            ),
+            (
+                "123 F.3d 456 (en banc). See 100 F.4th 789 (6th Cir. 2025)",
+                ({**base, "snapshot": "undecided"}, {**base, "snapshot": "before", "court": "ca6"}),
+            ),
+            (
+                "601 U.S. 111, 605 U.S. 300 (Nov. 2, 2026)",
+                ({**base, "snapshot": "undecided"}, {**base, "snapshot": "after", "court": "scotus"}),
+            ),
+            (
+                "601 U.S. 111, 145 S. Ct. 987 (Nov. 2, 2026)",
+                ({**base, "snapshot": "after", "court": "scotus"},) * 2,
+            ),
+        ):
+            with self.subTest(text=text):
+                message = f"[FICTIONAL TEST ONLY] {text}"
+                self.upstream_replies[self.msearch_path] = {**empty, "responses": empty["responses"] * len(expected)}
+                response = self.request(settings=settings, payload={**RETRIEVE, "message": message}, private_values=(text,))
+                self.assertEqual(response.status_code, 200, response.text)
+                row = self.turn_row()
+                self.assertEqual(json.loads(row["out_of_corpus_objects"]), list(expected))
+                self.assertNotIn("snapshot_volumes", json.loads(row["timings_ms"]))
 
     def test_full_turn_reports_the_reference_left_without_evidence_by_the_budget(self) -> None:
         citations = ("444 U. S. 987", "444 U. S. 988")  # Fictitious reporter cites.
@@ -2535,6 +2700,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["generation"]["lockfiles"], [missing])
         self.assertIsNone(response.json()["provenance"]["filters"]["user_stated_scope"])
+        self.assertEqual(self.snapshot_volume_reads, [])
         self.assertEqual(self.turn_row()["outcome"], "reply")
 
     def test_record_read_and_deadline_refusals_write_failed_rows(self) -> None:
@@ -3087,6 +3253,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertTrue(any(kind == "answer" for kind, _ in emitted))
         self.assertEqual([call.kwargs["dbname"] for call in self.connect.await_args_list], [
             self.settings.record.database_name, self.settings.corpus_record.database_name,
+            self.settings.corpus_record.database_name,
             self.settings.record.database_name, self.settings.corpus_record.database_name,
             self.settings.corpus_record.database_name,
         ])
@@ -4021,7 +4188,9 @@ class TurnEndpoint(TurnEndpointFixture):
         support = retrieval["provenance"]["support"]
         self.assertIs(support["out_of_corpus_scope"], True)
         self.assertEqual(self.engine_requests, [])
-        self.connect.assert_awaited_once()  # Retrieval pins the generation before the rule can apply.
+        self.assertEqual([call.kwargs["dbname"] for call in self.connect.await_args_list], [
+            self.settings.record.database_name, self.settings.corpus_record.database_name,
+        ])
         self.assertEqual(self.requests.keys(), {
             MODELS_ROUTE, "/v1/embeddings", self.dense_path, self.lexical_path, "controlling", self.mget_path,
         })
@@ -4628,7 +4797,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertIsNone(self.treatment_cursor)
         self.assertEqual([call.kwargs["dbname"] for call in self.connect.await_args_list], [
             self.settings.record.database_name, self.settings.corpus_record.database_name,
-            self.settings.corpus_record.database_name,
+            self.settings.corpus_record.database_name, self.settings.corpus_record.database_name,
         ])
         row = self.assert_answer_row(emitted, "complete")
         self.assertNotIn("treatment", json.loads(row["timings_ms"]))
@@ -5316,6 +5485,7 @@ class TurnEndpoint(TurnEndpointFixture):
             patch.object(self, "app", side_effect=app_without_record),
             patch.object(self, "upstream", forbidden_client),
             patch.object(self, "frontend_upstream", forbidden_client),
+            patch.object(snapshotvolumes.SnapshotVolumeCache, "start") as start_volumes,
         ):
             response = self.request(
                 settings=settings, rows=(), payload={**FULL_TURN, "evidence": evidence}, scrape=True,
@@ -5323,6 +5493,7 @@ class TurnEndpoint(TurnEndpointFixture):
             )
         forbidden_client.assert_not_called()
         self.connect.assert_not_called()
+        start_volumes.assert_not_called()
         self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
 
         emitted = self.read_events(response, passage_sources={passage["chunk_id"]: passage for passage in carried})
@@ -5334,6 +5505,7 @@ class TurnEndpoint(TurnEndpointFixture):
         row = self.assert_answer_row(emitted, "complete")
         self.assertEqual(row["source"], "eval")
         self.assertEqual((row["generation_id"], row["embedding_space"], row["pool"]), (None, None, None))
+        self.assertNotIn("snapshot_volumes", json.loads(row["timings_ms"]))
         self.assertEqual(json.loads(row["corpus_lockfiles"]), evidence["lockfiles"])
         self.assertIsNone(self.audit_row()["user_id"])
 

@@ -347,7 +347,7 @@ def _preconditions(
         resume_generation = generation.gen_id
     if sample is not None:
         name = sample_name(inputs.name)
-        if lexical._name_problem(name, command_path) is not None:
+        if lexical.name_problem(name, command_path) is not None:
             return Problem("generation name exceeds the store's grammar or byte limit",
                            f"Restore a valid embedding space id in models.lock, then run {report.command(command_path)} again.")
         inputs = replace(

@@ -72,6 +72,7 @@ from gideon.host.render.engine import (
     ENGINE_PORT,
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
+    GENERATOR,
     RERANK,
 )
 from gideon.host.render.opensearch import (
@@ -84,7 +85,7 @@ from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.qdrant import QDRANT_READ_ONLY_SECRET_NAME, qdrant_rest_url
 from gideon.host.render.services import declared_sources
 from gideon.host.render.services.api import api_service
-from gideon.host.render.services.generator import engine_service
+from gideon.host.render.services.model_server import model_service
 from gideon.host.site import Jurisdiction
 from gideon.host.stores import ROLE_SPECS, RoleSpec
 from gideon.host.sysio import PathLike
@@ -571,8 +572,8 @@ class ApiRender(unittest.TestCase):
             {key: value for key, value in after_api.items() if key != "environment"},
         )
 
-        before_engine = engine_service(original, target)
-        after_engine = engine_service(moved, target)
+        before_engine = model_service(original, GENERATOR, target)
+        after_engine = model_service(moved, GENERATOR, target)
         before_command = before_engine["command"]
         after_command = after_engine["command"]
         assert isinstance(before_command, list) and isinstance(after_command, list)

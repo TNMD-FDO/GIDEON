@@ -9,6 +9,7 @@ import unittest
 import warnings
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 from functools import partial
 from threading import Event, Lock, get_ident
@@ -25,7 +26,7 @@ from test_turn_history import (
     history_fixture,
 )
 
-from gideon.casecite.found import CaseCiteExtraction, FoundCitation
+from gideon.casecite.found import CaseCiteExtraction, CaseCiteFacts, FoundCitation
 from gideon.extraction import OBJECT_TYPES, ExactObject, contract, extract
 from gideon.extraction.grammar import registry_types
 from gideon.extraction.scoring import active_cases
@@ -129,14 +130,18 @@ class LegTable(unittest.TestCase):
 class CaptionObjects(unittest.TestCase):
     """Verbatim plan names become exact objects in message order."""
 
-    def test_each_occurrence_is_added_and_case_cite_spellings_survive_renumbering(self) -> None:
+    def test_each_occurrence_is_added_and_case_cite_details_survive_renumbering(self) -> None:
         names = ("Moonbell v. Paperwharf", "MOONBELL v.\tPAPERWHARF")
         cites = ("444 U. S. 987", "555 F. 3d 987")  # Fictitious reporter cites.
         indexed = ("444 U.S. 987", "555 F.3d 987")
-        message = f"[FICTIONAL TEST ONLY] {names[0]}, {cites[0]}; {names[1]}, {cites[1]}"
+        message = f"[FICTIONAL TEST ONLY] {names[0]}, {cites[0]} (Nov. 2, 2026); {names[1]}, {cites[1]} (6th Cir. 2025)"
+        facts = (
+            CaseCiteFacts("scotus", 2026, date(2026, 11, 2), "444", "U.S."),
+            CaseCiteFacts("ca6", 2025, None, "555", "F.3d"),
+        )
         extracted = tuple(
-            objects.TurnObject(index, ExactObject("case_cite", start, start + len(typed), typed), spelling)
-            for index, (typed, spelling) in enumerate(zip(cites, indexed, strict=True))
+            objects.TurnObject(index, ExactObject("case_cite", start, start + len(typed), typed), spelling, record)
+            for index, (typed, spelling, record) in enumerate(zip(cites, indexed, facts, strict=True))
             for start in (message.index(typed),)
         )
         captions = tuple(
@@ -150,10 +155,9 @@ class CaptionObjects(unittest.TestCase):
         first, cite_one, second, cite_two = objects.add_captions(message, names[:1], objects.TurnExtraction(extracted, ()))
 
         self.assertEqual((first, second), captions)
-        self.assertEqual((cite_one, cite_two), (
-            objects.TurnObject(1, extracted[0].exact, indexed[0]),
-            objects.TurnObject(3, extracted[1].exact, indexed[1]),
-        ))
+        self.assertEqual((cite_one, cite_two), (replace(extracted[0], index=1), replace(extracted[1], index=3)))
+        self.assertIs(cite_one.case_cite_facts, facts[0])
+        self.assertIs(cite_two.case_cite_facts, facts[1])
 
     def test_absent_name_and_name_overlapping_an_extracted_object_add_nothing(self) -> None:
         typed = "444 U. S. 987"  # Fictitious reporter cite.
@@ -184,11 +188,13 @@ class CaptionObjects(unittest.TestCase):
     def test_turn_extraction_repr_hides_citation_text_and_indexed_spelling(self) -> None:
         typed = "Fictitious typed citation sentinel"
         indexed = "Fictitious indexed citation sentinel"
-        cite = objects.TurnObject(0, ExactObject("case_cite", 0, len(typed), typed), indexed)
+        facts = CaseCiteFacts(reporter="Fictitious reporter sentinel")
+        cite = objects.TurnObject(0, ExactObject("case_cite", 0, len(typed), typed), indexed, facts)
         extraction = objects.TurnExtraction((cite,), ((0, len(typed)),))
 
         self.assertFalse(typed in repr(extraction), "The extraction repr exposed the typed citation.")
         self.assertFalse(indexed in repr(extraction), "The extraction repr exposed the indexed citation.")
+        self.assertNotIn("case_cite_facts", repr(cite))
 
     def test_overlapping_names_choose_the_earliest_start_then_the_longest(self) -> None:
         winner = "Copper Bell"
@@ -528,21 +534,25 @@ class CitationEvidenceRead(unittest.TestCase):
 class Extraction(unittest.TestCase):
     def test_grammar_wins_the_overlap_and_objects_keep_message_order(self) -> None:
         typed = "444 U. S. 987"
-        message = f"[FICTIONAL TEST ONLY] {typed}; 18 U.S.C. § 9999"
+        message = f"[FICTIONAL TEST ONLY] {typed} (Nov. 2, 2026); 18 U.S.C. § 9999"
         (statute,) = extract(message)
         overlap = ExactObject("case_cite", statute.start, statute.end, statute.text)
         start = message.index(typed)
         cite = ExactObject("case_cite", start, start + len(typed), typed)
         indexed = "444 U.S. 987"
+        facts = CaseCiteFacts("scotus", 2026, date(2026, 11, 2), "444", "U.S.")
 
         extracted = asyncio.run(objects.extract_objects(
-            message, lambda _: CaseCiteExtraction(((overlap, None), (cite, indexed)), ()),
+            message, lambda _: CaseCiteExtraction(
+                ((overlap, None), (cite, indexed)), (), {overlap: CaseCiteFacts(), cite: facts},
+            ),
         ))
 
         self.assertEqual(extracted.objects, (
-            objects.TurnObject(0, cite, indexed),
+            objects.TurnObject(0, cite, indexed, facts),
             objects.TurnObject(1, statute, None),
         ))
+        self.assertIs(extracted.objects[0].case_cite_facts, facts)
 
     def test_contract_violation_is_refused(self) -> None:
         message = "[FICTIONAL TEST ONLY]"

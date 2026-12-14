@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import BinaryIO, Final, Literal
+from typing import BinaryIO, Final, Literal, Protocol
 
 from . import fetch
 from .fetch import (
@@ -107,7 +107,28 @@ class StageFailureRecord:
     schema: int = 1
 
 
-def _dated_name(value: object, pattern: str) -> bool:
+@dataclass(frozen=True, slots=True)
+class CourtFailureRecord:
+    """The content-free failed-job outcome beside a staged court."""
+
+    job: int
+    court: str
+    reason: str
+    table: str | None
+    error: str | None
+    at: str
+    schema: int = 1
+
+
+class _CourtFailure(Protocol):
+    reason: str
+    table: str | None
+    error: str | None
+
+
+def dated_name(value: object, pattern: str) -> bool:
+    """Check a name against its grammar and calendar date."""
+
     if not isinstance(value, str):
         return False
     match = re.fullmatch(pattern, value)
@@ -160,8 +181,8 @@ def validate_arguments(
     """Refuse queue arguments outside the lockfile and kept-fetch grammars."""
 
     if (
-        not _dated_name(label, LABEL_PATTERN)
-        or not _dated_name(snapshot, SNAPSHOT_PATTERN)
+        not dated_name(label, LABEL_PATTERN)
+        or not dated_name(snapshot, SNAPSHOT_PATTERN)
         or not _valid_courts(courts)
         or not _valid_inputs(inputs, sizes=False)
     ):
@@ -186,7 +207,7 @@ def _safe_path(root: Path, parts: tuple[str, ...], siblings: tuple[str, ...] = (
 def snapshot_path(root: Path, snapshot: str) -> Path:
     """Resolve a kept snapshot directory without following a symbolic link."""
 
-    if not _dated_name(snapshot, SNAPSHOT_PATTERN):
+    if not dated_name(snapshot, SNAPSHOT_PATTERN):
         raise StageFailure("invalid")
     return _safe_path(root, (snapshot,))
 
@@ -194,9 +215,9 @@ def snapshot_path(root: Path, snapshot: str) -> Path:
 def work_path(root: Path, label: str, snapshot: str) -> Path:
     """Resolve a label's source directory and its sidecars without symlinks."""
 
-    if not _dated_name(label, LABEL_PATTERN):
+    if not dated_name(label, LABEL_PATTERN):
         raise StageFailure("invalid")
-    if not _dated_name(snapshot, SNAPSHOT_PATTERN):
+    if not dated_name(snapshot, SNAPSHOT_PATTERN):
         raise StageFailure("invalid")
     path = _safe_path(
         root, (label, snapshot[:-DATE_SUFFIX_LENGTH]),
@@ -265,7 +286,9 @@ def lock_partial(path: Path, *, waiting: bool = False) -> Iterator[None]:
         os.close(descriptor)
 
 
-def _write_json(path: Path, value: Mapping[str, object], mode: int) -> None:
+def write_json(path: Path, value: Mapping[str, object], mode: int) -> None:
+    """Atomically write a JSON record with the requested mode."""
+
     temporary = path.with_name(path.name + TEMP_SUFFIX)
     temporary.unlink(missing_ok=True)
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -276,19 +299,50 @@ def _write_json(path: Path, value: Mapping[str, object], mode: int) -> None:
         output.flush()
         os.fsync(output.fileno())
     os.replace(temporary, path)
-    fetch._flush_directory(path.parent)
+    fetch.flush_directory(path.parent)
 
 
 def write_record(path: Path, record: StageRecord) -> None:
     """Atomically write a whole stage record inside the partial directory."""
 
-    _write_json(path, asdict(record), FILE_MODE)
+    write_json(path, asdict(record), FILE_MODE)
 
 
 def write_failure(path: Path, fields: Mapping[str, object]) -> None:
     """Atomically write a failed job's outcome, the stage's or the ingest's fields."""
 
-    _write_json(path, fields, PARTIAL_MODE)
+    write_json(path, fields, PARTIAL_MODE)
+
+
+def write_court_failure(
+    work_root: Path, label: str, snapshot: str, court: object, job: int,
+    failure: _CourtFailure, *, filename: str, prefix_court: bool,
+    required_source: str | None = None, clock: Callable[[], datetime] = _clock,
+) -> None:
+    """Atomically file a court failure in an existing safe work directory."""
+
+    if failure.reason == "busy":
+        return
+    if not isinstance(court, str) or re.fullmatch(COURT_PATTERN, court) is None:
+        return
+    if required_source is not None and (
+        not dated_name(snapshot, SNAPSHOT_PATTERN)
+        or snapshot[:-DATE_SUFFIX_LENGTH] != required_source
+    ):
+        return
+    try:
+        whole = work_path(work_root, label, snapshot)
+        if not whole.is_dir():
+            return
+        path = whole / (f"{court}.{filename}" if prefix_court else filename)
+        if path.is_symlink():
+            return
+        write_failure(path, asdict(CourtFailureRecord(
+            job, court, failure.reason, failure.table, failure.error,
+            clock().astimezone(UTC).isoformat(),
+        )))
+    except (StageFailure, OSError):
+        return
 
 
 def read_record(path: Path) -> StageRecord | None:
@@ -311,10 +365,10 @@ def read_record(path: Path) -> StageRecord | None:
         raise StageFailure("invalid") from exc
     if (
         type(record.schema) is not int or record.schema != 1
-        or not _dated_name(record.label, LABEL_PATTERN)
+        or not dated_name(record.label, LABEL_PATTERN)
         or not isinstance(record.source, str)
         or re.fullmatch(SEGMENT_PATTERN, record.source) is None
-        or not _dated_name(record.snapshot, SNAPSHOT_PATTERN)
+        or not dated_name(record.snapshot, SNAPSHOT_PATTERN)
         or record.source != record.snapshot[:-DATE_SUFFIX_LENGTH]
         or not _valid_courts(record.courts)
         or not _valid_inputs(record.inputs, sizes=True)
@@ -337,36 +391,39 @@ def read_record(path: Path) -> StageRecord | None:
 
 
 @dataclass
-class _Progress:
+class Progress:
+    """Count rows by table and pace a job's progress log."""
+
     job: int
     label: str
     monotonic: Callable[[], float]
     started: float
     records: dict[str, int]
     last_progress: float
+    interval: float
+    log_progress: Callable[["Progress", str], None]
 
     def seconds(self) -> float:
         return max(0.0, self.monotonic() - self.started)
 
+    def total(self) -> int:
+        return sum(self.records.values())
+
     def row(self, table: str) -> None:
-        self.records[table] += 1
-        _log_progress(self, table)
+        self.records[table] = self.records.get(table, 0) + 1
+        now = self.monotonic()
+        if now - self.last_progress >= self.interval:
+            self.log_progress(self, table)
+            self.last_progress = now
 
 
-def _log(progress: _Progress, action: str, *, table: str = "-", error: str = "-") -> None:
+def _log(progress: Progress, action: str, *, table: str = "-", error: str = "-") -> None:
     logger.info(
         "action=stage_%s job_id=%d label=%s table=%s records=%d seconds=%.3f error=%s",
         action, progress.job, progress.label, table,
-        progress.records.get(table, sum(progress.records.values())),
+        progress.records.get(table, progress.total()),
         progress.seconds(), error,
     )
-
-
-def _log_progress(progress: _Progress, table: str) -> None:
-    now = progress.monotonic()
-    if now - progress.last_progress >= fetch.LOG_INTERVAL_SECONDS:
-        _log(progress, "progress", table=table)
-        progress.last_progress = now
 
 
 def read_rows(
@@ -460,13 +517,15 @@ def staged_rows(
         rows.close()
 
 
-def _make_directory(path: Path) -> None:
+def make_directory(path: Path) -> None:
+    """Ensure a work directory exists with the worker's directory mode."""
+
     path.mkdir(mode=DIR_MODE, exist_ok=True)
     os.chmod(path, DIR_MODE, follow_symlinks=False)
 
 
 @contextmanager
-def _outputs(paths: list[Path]) -> Iterator[list[BinaryIO]]:
+def open_outputs(paths: list[Path]) -> Iterator[list[BinaryIO]]:
     """Create one exclusive file per court and flush each before closing."""
 
     opened: list[BinaryIO] = []
@@ -489,7 +548,7 @@ def _outputs(paths: list[Path]) -> Iterator[list[BinaryIO]]:
 
 
 def _scan_courts(
-    path: Path, courts: list[str], progress: _Progress,
+    path: Path, courts: list[str], progress: Progress,
 ) -> dict[str, int]:
     table = STAGE_TABLES[0]
     rows = read_rows(path, table, bz2.open)
@@ -511,7 +570,7 @@ def _scan_courts(
 
 def _stream_related(
     path: Path, directory: Path, courts: list[str], table: str,
-    lookup: dict[str, int], reference: str, progress: _Progress,
+    lookup: dict[str, int], reference: str, progress: Progress,
     counts: dict[str, dict[str, int]],
     ids: dict[str, int] | None = None,
 ) -> None:
@@ -519,7 +578,7 @@ def _stream_related(
     try:
         columns, width, header = read_header(rows, table)
         paths = [directory / court / f"{table}.csv" for court in courts]
-        with _outputs(paths) as outputs:
+        with open_outputs(paths) as outputs:
             for output in outputs:
                 output.write(header)
             for fields, lines in checked_rows(rows, width, table, progress.row):
@@ -556,7 +615,7 @@ def _matching_record(
 
 def _stage_files(
     snapshot_dir: Path, partial: Path, courts: list[str],
-    inputs: dict[str, dict[str, str]], progress: _Progress,
+    inputs: dict[str, dict[str, str]], progress: Progress,
 ) -> dict[str, dict[str, int]]:
     counts = {court: dict.fromkeys(STAGE_TABLES[1:], 0) for court in courts}
     court_index = _scan_courts(snapshot_dir / inputs["courts"]["path"], courts, progress)
@@ -584,7 +643,10 @@ def stage(
     """Build one source's per-court stage from its pinned whole snapshot files."""
 
     started = monotonic()
-    progress = _Progress(job, "-", monotonic, started, dict.fromkeys(STAGE_TABLES, 0), started)
+    progress = Progress(
+        job, "-", monotonic, started, dict.fromkeys(STAGE_TABLES, 0), started,
+        fetch.LOG_INTERVAL_SECONDS, lambda progress, table: _log(progress, "progress", table=table),
+    )
     try:
         validate_arguments(label, snapshot, courts, inputs)
         progress.label = label
@@ -592,7 +654,7 @@ def stage(
         whole = work_path(work_root, label, snapshot)
         label_dir = whole.parent
         if not label_dir.is_dir():
-            _make_directory(label_dir)
+            make_directory(label_dir)
         existing = _matching_record(whole, label, snapshot, courts, inputs)
         if existing is not None:
             return existing
@@ -610,12 +672,12 @@ def stage(
             recorded_inputs = input_records(snapshot_dir, inputs)
             if partial.exists():
                 shutil.rmtree(partial)
-            _make_directory(partial)
+            make_directory(partial)
             for court in courts:
-                _make_directory(partial / court)
+                make_directory(partial / court)
             counts = _stage_files(snapshot_dir, partial, courts, inputs, progress)
             for court in courts:
-                fetch._flush_directory(partial / court)
+                fetch.flush_directory(partial / court)
             record = StageRecord(
                 label, snapshot[:-DATE_SUFFIX_LENGTH], snapshot, courts,
                 recorded_inputs, progress.records, counts, job, progress.seconds(),
@@ -623,7 +685,7 @@ def stage(
             )
             write_record(partial / STAGE_RECORD_NAME, record)
             os.replace(partial, whole)
-            fetch._flush_directory(label_dir)
+            fetch.flush_directory(label_dir)
             _log(progress, "end")
             return record
     except StageFailure as exc:
@@ -644,7 +706,7 @@ def write_job_failure(
         return
     try:
         whole = work_path(work_root, label, snapshot)
-        _make_directory(whole.parent)
+        make_directory(whole.parent)
         write_failure(
             whole.with_name(whole.name + f".{STAGE_FAILURE_NAME}"),
             asdict(StageFailureRecord(

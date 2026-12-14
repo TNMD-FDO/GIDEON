@@ -1,5 +1,6 @@
 """Behavior of the ordered Compose service definitions."""
 
+import ast
 import hashlib
 import json
 import unittest
@@ -20,13 +21,26 @@ from test_apply import (
     ps_rows,
     running_rows,
 )
-from test_render import EXAMPLE, ROOT, SECOND, DirHost, inputs
+from test_no_self_update import check_self_update_service_names
+from test_render import (
+    EXAMPLE,
+    FIXTURE_CASES,
+    FIXTURES,
+    ROOT,
+    SECOND,
+    DirHost,
+    inputs,
+    trial_inputs,
+)
+from test_render_egress import assert_no_proxy_matches_internal_peers
 
 from gideon.host import apply as apply_module
+from gideon.host import secrets
 from gideon.host.images import RegistryTarget, parse_registry, reference
-from gideon.host.models import MemoryRow
+from gideon.host.models import GIGABYTE, MemoryRow
 from gideon.host.render import RenderedFile, RenderedSet, RenderInputs
 from gideon.host.render.api import (
+    API_IMAGE_NAME,
     API_SECRET_NAME,
     API_SERVICE_NAME,
     TURN_READER_SECRET_NAME,
@@ -45,18 +59,20 @@ from gideon.host.render.command import (
     recreate_judgment,
 )
 from gideon.host.render.compose import (
+    NETWORK_NAME,
     PROJECT_NAME,
     STORE_SERVICES,
     TURN_PATH_SERVICES,
     ComposeArtifact,
     compose_top_level,
     container_name,
+    network_members,
     service_blocks,
     service_images,
     service_names,
 )
 from gideon.host.render.consumers import secret_consumers
-from gideon.host.render.egress import EGRESS_SERVICE_NAME
+from gideon.host.render.egress import EGRESS_SERVICE_NAME, INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
     EMBED,
     EMBED_SECRET_NAME,
@@ -71,22 +87,29 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_TURN_SECRET_NAME,
 )
-from gideon.host.render.searxng import SEARXNG_SERVICE_NAME
 from gideon.host.render.services import (
     SERVICES,
     ServiceDefinition,
     all_service_names,
     applying_services,
     declared_sources,
+    image_pin,
+    internal_members,
     slow_start_services,
     source_digest,
     store_services,
     turn_path_services,
 )
 from gideon.host.render.services.api import ApiService
+from gideon.host.render.services.caddy import CaddyService
 from gideon.host.render.services.dcgm_exporter import DcgmExporterService
 from gideon.host.render.services.embed import EmbedService
 from gideon.host.render.services.generator import GeneratorService
+from gideon.host.render.services.open_webui import OpenWebuiService
+from gideon.host.render.services.opensearch import OpensearchService
+from gideon.host.render.services.postgres import PostgresService
+from gideon.host.render.services.qdrant import QdrantService
+from gideon.host.render.services.rerank import RerankService
 from gideon.host.render.services.searxng import SearxngService
 from gideon.host.render.services.worker import WorkerService
 from gideon.host.render.worker import WORKER_SERVICE_NAME
@@ -94,6 +117,28 @@ from gideon.host.render.worker import WORKER_SERVICE_NAME
 
 def host_inputs() -> tuple[RenderInputs, ...]:
     return (inputs(EXAMPLE), inputs(SECOND), inputs(EXAMPLE, no_gpu=True))
+
+
+def assert_applying_definitions_match_rendered_blocks(
+    case: unittest.TestCase, rendered_inputs: RenderInputs
+) -> None:
+    definitions = applying_services(rendered_inputs)
+    case.assertEqual(
+        tuple(definition.name for definition in definitions),
+        service_names(rendered_inputs),
+    )
+    target = parse_registry(rendered_inputs.site.registry)
+    assert target is not None
+    blocks = service_blocks(rendered_inputs)
+    for definition in definitions:
+        with case.subTest(service=definition.name):
+            block = blocks[definition.name]
+            case.assertIsInstance(block, Mapping)
+            assert isinstance(block, Mapping)
+            rendered_block = dict(block)
+            del rendered_block["mem_limit"]
+            rendered_block.pop("memswap_limit", None)
+            case.assertEqual(definition.block(rendered_inputs, target), rendered_block)
 
 
 class Registry(unittest.TestCase):
@@ -492,36 +537,124 @@ class Registry(unittest.TestCase):
         self.assertTrue(names)
         self.assertTrue(all(names))
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(names.index(EMBED_SERVICE_NAME), names.index(ENGINE_SERVICE_NAME) + 1)
 
     def test_applying_definitions_match_rendered_blocks_on_each_host(self) -> None:
-        for rendered_inputs in host_inputs():
+        for rendered_inputs in (*host_inputs(), trial_inputs()):
             with self.subTest(
-                site=rendered_inputs.site.hostname, no_gpu=rendered_inputs.no_gpu
+                site=rendered_inputs.site.hostname,
+                profile=rendered_inputs.profile.name,
+                no_gpu=rendered_inputs.no_gpu,
             ):
-                definitions = applying_services(rendered_inputs)
+                assert_applying_definitions_match_rendered_blocks(self, rendered_inputs)
+
+    def test_service_arrival_moves_the_render_and_trips_the_literal_table(self) -> None:
+        """A service arrival updates the render and the worker's peer list."""
+
+        class FixtureService(ServiceDefinition):
+            name = "fictitious-arrival"
+            internal = True
+
+            def block(
+                self, inputs: RenderInputs, target: RegistryTarget
+            ) -> Mapping[str, object]:
+                return {
+                    "image": reference(target, image_pin(inputs, API_IMAGE_NAME)),
+                    "networks": self.networks(),
+                }
+
+        arrival = FixtureService()
+        position = all_service_names().index(EGRESS_SERVICE_NAME)
+        preceding = SERVICES[:position]
+        registry = [*preceding, arrival, *SERVICES[position:]]
+        # Compared with the unpatched registry's errors, so an arrival already
+        # under way trips the tripwire alone and leaves this test green.
+        before = set(check_self_update_service_names(all_service_names()))
+        with patch("gideon.host.render.services.SERVICES", registry):
+            errors = set(check_self_update_service_names(all_service_names())) - before
+            self.assertEqual({error.partition(":")[0] for error in errors}, {arrival.name})
+
+            for fixture, site_path, no_gpu, build_box in FIXTURE_CASES:
+                with self.subTest(fixture=fixture):
+                    base = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                    worker_row = base.profile.memory_row(WORKER_SERVICE_NAME)
+                    assert worker_row is not None
+                    row = replace(worker_row, service=arrival.name)
+                    profile = replace(base.profile, memory=(*base.profile.memory, row))
+                    rendered_inputs = replace(base, profile=profile)
+                    preceding_on_host = tuple(
+                        definition for definition in preceding if definition.applies(rendered_inputs)
+                    )
+
+                    rendered = ComposeArtifact().emit(rendered_inputs)
+                    committed = (FIXTURES / fixture / "compose.yaml").read_text()
+                    self.assertNotEqual(rendered, committed)
+                    blocks = yaml.safe_load(rendered)["services"]
+                    self.assertEqual(tuple(blocks).index(arrival.name), len(preceding_on_host))
+                    self.assertEqual(blocks[arrival.name]["mem_limit"], row.gb * GIGABYTE)
+                    self.assertEqual(
+                        blocks[arrival.name]["networks"], [NETWORK_NAME, INTERNAL_NETWORK_NAME]
+                    )
+
+                    preceding_peers = sum(
+                        definition.internal and definition.name != WORKER_SERVICE_NAME
+                        for definition in preceding_on_host
+                    )
+                    no_proxy = blocks[WORKER_SERVICE_NAME]["environment"]["NO_PROXY"].split(",")
+                    self.assertEqual(no_proxy.index(arrival.name), preceding_peers)
+
+                    assert_applying_definitions_match_rendered_blocks(self, rendered_inputs)
+                    assert_no_proxy_matches_internal_peers(self, rendered_inputs)
+
+    def test_internal_members_match_rendered_blocks_on_each_host(self) -> None:
+        for rendered_inputs in (*host_inputs(), trial_inputs()):
+            with self.subTest(
+                site=rendered_inputs.site.hostname,
+                profile=rendered_inputs.profile.name,
+                no_gpu=rendered_inputs.no_gpu,
+            ):
                 self.assertEqual(
-                    tuple(definition.name for definition in definitions),
-                    service_names(rendered_inputs),
+                    internal_members(rendered_inputs),
+                    network_members(rendered_inputs, INTERNAL_NETWORK_NAME),
                 )
-                target = parse_registry(rendered_inputs.site.registry)
-                assert target is not None
-                blocks = service_blocks(rendered_inputs)
-                for definition in definitions:
-                    with self.subTest(service=definition.name):
-                        block = blocks[definition.name]
-                        self.assertIsInstance(block, Mapping)
-                        assert isinstance(block, Mapping)
-                        rendered_block = dict(block)
-                        del rendered_block["mem_limit"]
-                        rendered_block.pop("memswap_limit", None)
-                        self.assertEqual(
-                            definition.block(rendered_inputs, target), rendered_block
-                        )
+
+    def test_compose_does_not_assign_internal_network_name(self) -> None:
+        source = (ROOT / "gideon/host/render/compose.py").read_text()
+        assignments = [
+            node.lineno
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Store)
+            and node.id == "INTERNAL_NETWORK_NAME"
+        ]
+        self.assertEqual(assignments, [])
+
+    def test_render_modules_do_not_embed_the_production_secrets_directory(self) -> None:
+        production_directory = str(secrets.PRODUCTION_SECRETS_DIR)
+        render_root = ROOT / "gideon/host/render"
+        offenders = sorted(
+            path.relative_to(ROOT)
+            for path in render_root.rglob("*.py")
+            if production_directory in path.read_text(encoding="utf-8")
+        )
+        self.assertEqual(offenders, [])
+
+    def test_generator_module_has_no_aliased_imports_or_top_level_functions(self) -> None:
+        source = (ROOT / "gideon/host/render/services/generator.py").read_text()
+        module = ast.parse(source)
+        aliased_imports = [
+            node.name for node in ast.walk(module)
+            if isinstance(node, ast.alias) and node.asname is not None
+        ]
+        functions = [
+            node.name for node in module.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        self.assertEqual(aliased_imports, [])
+        self.assertEqual(functions, [])
 
     def test_store_members_apply_on_every_host(self) -> None:
         stores = store_services()
-        self.assertEqual(stores, ("postgres", "qdrant", "opensearch"))
+        self.assertEqual(stores, tuple(definition.name for definition in SERVICES if definition.store))
         self.assertEqual(stores, STORE_SERVICES)
         for rendered_inputs in host_inputs():
             with self.subTest(
@@ -532,19 +665,20 @@ class Registry(unittest.TestCase):
                 }
                 self.assertTrue(set(stores) <= applying)
 
+    def test_store_definitions_declare_the_store_tier(self) -> None:
+        for definition in (PostgresService, QdrantService, OpensearchService):
+            with self.subTest(service=definition.name):
+                self.assertTrue(definition.store)
+
     def test_turn_path_services_are_projected_in_registry_order(self) -> None:
-        expected = (
-            "caddy",
-            "postgres",
-            "qdrant",
-            "opensearch",
-            "open-webui",
-            ENGINE_SERVICE_NAME,
-            EMBED_SERVICE_NAME,
-            RERANK.service_name,
-            API_SERVICE_NAME,
-            SEARXNG_SERVICE_NAME,
-        )
+        for definition in (
+            CaddyService, PostgresService, QdrantService, OpensearchService,
+            OpenWebuiService, GeneratorService, EmbedService, RerankService,
+            ApiService, SearxngService,
+        ):
+            with self.subTest(service=definition.name):
+                self.assertTrue(definition.turn_path)
+        expected = tuple(definition.name for definition in SERVICES if definition.turn_path)
         self.assertEqual(turn_path_services(), expected)
         self.assertEqual(TURN_PATH_SERVICES, expected)
         self.assertFalse(ServiceDefinition.turn_path)

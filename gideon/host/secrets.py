@@ -30,7 +30,8 @@ the stored value without the old one before rewriting the file.
 # seeded entry: the command resets the stored value through the consumer's own
 # CLI, needing no old value, then rewrites the file. The order is the help's.
 ROTATABLE_CLASSES: Final[tuple[RotationClass, ...]] = ("rewrite", "remint", "seeded")
-SECRETS_DIR = Path("/etc/gideon/secrets")
+PRODUCTION_SECRETS_DIR: Final[Path] = Path("/etc/gideon/secrets")
+SECRETS_DIR = PRODUCTION_SECRETS_DIR
 SERVICE_GROUP: Final = "gideon"
 SERVICE_GROUP_PROBLEM: Final = f"the {SERVICE_GROUP} service group is missing or invalid"
 
@@ -45,6 +46,7 @@ def select_directory(path: Path) -> None:
     The one sanctioned way to move the module off ``/etc/gideon/secrets``:
     ``tools.cistack`` and ``tools.turns --stack ci`` call it once per process
     for the sibling's directory, and the contract harnesses for their stack's.
+    ``PRODUCTION_SECRETS_DIR`` stays fixed for documents that mount production files.
     """
 
     global SECRETS_DIR

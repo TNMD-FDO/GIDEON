@@ -6,7 +6,6 @@ The blocks are the service definitions' with the drill's differences stated.
 from collections.abc import Mapping
 from typing import Final
 
-from gideon.host.images import parse_registry
 from gideon.host.render import RenderInputs, relay
 from gideon.host.render.api import (
     API_EMBED_URL_ENV,
@@ -14,15 +13,14 @@ from gideon.host.render.api import (
     API_RERANK_URL_ENV,
 )
 from gideon.host.render.compose import (
-    INTERNAL_NETWORK_NAME,
     NETWORK_NAME,
     container_name,
     integration_network_name,
-    memory_limit_bytes,
-    mounted_secret_names,
+    limited_services,
     network_name,
-    with_memory_limit,
+    secret_entries,
 )
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
     EMBED,
     ENGINE_PORT,
@@ -40,6 +38,7 @@ from gideon.host.render.pgbackrest import (
     REPOSITORY_PATH,
 )
 from gideon.host.render.qdrant import QDRANT_SNAPSHOTS_MOUNT, QDRANT_STORAGE_MOUNT
+from gideon.host.render.services import registry_target
 from gideon.host.render.services.api import ApiService, api_service
 from gideon.host.render.services.model_server import has_reranker
 from gideon.host.render.services.open_webui import OpenWebuiService
@@ -120,14 +119,10 @@ def _drill_sources(volumes: object, sources: Mapping[str, str]) -> list[str]:
 def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     """Build the isolated drill Compose document without host I/O."""
 
-    target = parse_registry(inputs.site.registry)
-    if target is None:
-        raise ValueError(
-            "Cannot render drill Compose: the registry key is not usable. "
-            "Correct registry in /etc/gideon/site.yaml, then re-run render."
-        )
+    target = registry_target(inputs, "drill Compose")
 
-    postgres = dict(PostgresService().block(inputs, target))
+    postgres_definition = PostgresService()
+    postgres = dict(postgres_definition.block(inputs, target))
     postgres["volumes"] = [
         f"{DRILL_ROOT}/postgres:/var/lib/postgresql",
         f"{REPOSITORY_PATH}:{REPOSITORY_PATH}:ro",
@@ -136,7 +131,8 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     postgres["networks"] = [NETWORK_NAME]
     postgres["command"] = postgres_argv(archive=False)
 
-    open_webui = dict(OpenWebuiService().block(inputs, target))
+    open_webui_definition = OpenWebuiService()
+    open_webui = dict(open_webui_definition.block(inputs, target))
     open_webui["environment"] = owui_environment(
         inputs, engine=False, store=False, webui_url=f"http://127.0.0.1:{DRILL_PORT}"
     )
@@ -146,22 +142,15 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     ]
     open_webui["ports"] = [f"127.0.0.1:{DRILL_PORT}:8080"]
 
-    services: dict[str, object] = {
-        PostgresService.name: with_memory_limit(
-            postgres,
-            memory_limit_bytes(inputs.profile, PostgresService.name),
-            swap=PostgresService.swap,
-        ),
-        OpenWebuiService.name: with_memory_limit(
-            open_webui,
-            memory_limit_bytes(inputs.profile, OpenWebuiService.name),
-            swap=OpenWebuiService.swap,
-        ),
-    }
+    services = limited_services(
+        inputs.profile,
+        ((postgres_definition, postgres), (open_webui_definition, open_webui)),
+    )
     networks: dict[str, object] = {NETWORK_NAME: {}}
 
     if not inputs.no_gpu:
-        qdrant = dict(QdrantService().block(inputs, target))
+        qdrant_definition = QdrantService()
+        qdrant = dict(qdrant_definition.block(inputs, target))
         qdrant["networks"] = [NETWORK_NAME]
         qdrant["volumes"] = _drill_sources(
             qdrant["volumes"],
@@ -196,14 +185,16 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
             environment[API_RERANK_URL_ENV] = f"http://{DRILL_RERANK_RELAY_SERVICE_NAME}:{RERANK.port}"
         api["environment"] = environment
 
-        for definition, block in (
-            (QdrantService, qdrant), (OpensearchService, opensearch), (ApiService, api),
-        ):
-            services[definition.name] = with_memory_limit(
-                block,
-                memory_limit_bytes(inputs.profile, definition.name),
-                swap=definition.swap,
+        services.update(
+            limited_services(
+                inputs.profile,
+                (
+                    (qdrant_definition, qdrant),
+                    (OpensearchService(), opensearch),
+                    (ApiService(), api),
+                ),
             )
+        )
         services.update(
             relay.relay_service(inputs, target, row.service_name, row.target_host, row.target_port, row.networks)
             for row in drill_relays(inputs)
@@ -219,14 +210,9 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
             },
         })
 
-    secrets = {
-        name: {"file": f"/etc/gideon/secrets/{name}"}
-        for name in mounted_secret_names(services)
-    }
-
     return {
         "name": DRILL_PROJECT,
         "services": services,
         "networks": networks,
-        "secrets": secrets,
+        "secrets": secret_entries(services),
     }

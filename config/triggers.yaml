@@ -46,7 +46,7 @@ triggers:
   - id: slip-path
     reopens: §8.10
     register: M20
-    measure: unavailable
+    measure: demand-map
     state: watching
     condition:
       figure: post_snapshot_case_cites

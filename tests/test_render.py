@@ -56,6 +56,7 @@ from gideon.host.render.api import (
     api_health_url,
 )
 from gideon.host.render.caddy import CaddyfileArtifact
+from gideon.host.render.ci import ci_compose_document
 from gideon.host.render.command import (
     _GENERATED_SECRET_PLACEHOLDER,
     GENERATED_SECRETS_LABEL,
@@ -73,7 +74,6 @@ from gideon.host.render.command import (
     run_render,
 )
 from gideon.host.render.compose import (
-    INTERNAL_NETWORK_NAME,
     NETWORK_NAME,
     PROJECT_NAME,
     ComposeArtifact,
@@ -86,13 +86,14 @@ from gideon.host.render.compose import (
 )
 from gideon.host.render.consumers import secret_consumers
 from gideon.host.render.drill import drill_compose_document
+from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
-    EMBED_SERVICE_NAME,
     ENGINE_JOB_NAME,
     ENGINE_PORT,
     ENGINE_READY_SECONDS,
     ENGINE_SECRET_NAME,
     ENGINE_SERVICE_NAME,
+    GENERATOR,
     INTEGRATION_NETWORK_NAME,
     MODEL_SERVERS,
     RERANK,
@@ -128,7 +129,6 @@ from gideon.host.render.prometheus import (
     BlackboxConfigArtifact,
     PrometheusConfigArtifact,
 )
-from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.render.routeguard import (
     ROUTE_GUARD_MOUNT_DIR,
     ROUTE_GUARD_RENDERED_PATH,
@@ -143,17 +143,18 @@ from gideon.host.render.searxng import (
     searxng_health_url,
     searxng_upstream_address,
 )
-from gideon.host.render.services import declared_sources
+from gideon.host.render.services import declared_sources, internal_members
 from gideon.host.render.services.caddy import CaddyService
-from gideon.host.render.services.generator import (
+from gideon.host.render.services.grafana import grafana_environment
+from gideon.host.render.services.model_server import (
     ENGINE_ACCESS_LOG_EXCLUDED_PATHS,
     ENGINE_HEALTHCHECK,
     ENGINE_USAGE_SWITCHES,
-    engine_command,
-    engine_service,
-    engine_wrapper,
+    model_command,
+    model_pin,
+    model_service,
+    model_wrapper,
 )
-from gideon.host.render.services.grafana import grafana_environment
 from gideon.host.render.services.node_exporter import (
     BUILD_BOX_UNIT_PATTERN,
     UNIT_PATTERN,
@@ -665,8 +666,7 @@ class Compose(unittest.TestCase):
                 internal = network_members(rendered_inputs, INTERNAL_NETWORK_NAME)
                 self.assertEqual(
                     set(internal),
-                    {"prometheus", "postgres", QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME, "gideon-worker", "gideon-egress"}
-                    | (set() if no_gpu else {EMBED_SERVICE_NAME, RERANK.service_name}),
+                    set(internal_members(rendered_inputs)),
                 )
                 self.assertEqual(
                     internal, tuple(name for name in blocks if name in internal)
@@ -896,7 +896,7 @@ class Engine(unittest.TestCase):
         model = rendered_inputs.profile.model("generator")
         self.assertIsNotNone(model)
         assert model is not None
-        service = engine_service(rendered_inputs)
+        service = model_service(rendered_inputs, GENERATOR)
 
         expected_command = [
             model.repo,
@@ -918,7 +918,7 @@ class Engine(unittest.TestCase):
             if value is not True:
                 expected_command.append(str(value))
         self.assertEqual(service["command"], expected_command)
-        self.assertEqual(service["command"], engine_command(model))
+        self.assertEqual(service["command"], model_command(model, GENERATOR))
         command = service["command"]
         assert isinstance(command, list)
         for forbidden in (
@@ -979,7 +979,7 @@ class Engine(unittest.TestCase):
         self.assertEqual(frontend_environment["OPENAI_API_BASE_URLS"], api_base_url())
 
     def test_wrapper_has_its_dollar_zero_element_so_arguments_start_at_the_repository(self) -> None:
-        wrapper = engine_wrapper("/run/secrets/engine_api_key", "vllm serve")
+        wrapper = model_wrapper("/run/secrets/engine_api_key", "vllm serve", GENERATOR)
         self.assertEqual(len(wrapper), 4)
         self.assertEqual(wrapper[:2], ["sh", "-c"])
         self.assertEqual(wrapper[3], ENGINE_SERVICE_NAME)
@@ -992,7 +992,7 @@ class Engine(unittest.TestCase):
             secret.write_text("fixture-engine-key\n")
             server = sys.executable
             result = subprocess.run(
-                engine_wrapper(str(secret), server)
+                model_wrapper(str(secret), server, GENERATOR)
                 + [
                     "-c",
                     "import os; raise SystemExit(os.environ['VLLM_API_KEY'] != 'fixture-engine-key')",
@@ -1012,7 +1012,7 @@ class Engine(unittest.TestCase):
             for secret in (absent, empty):
                 with self.subTest(secret=secret):
                     result = subprocess.run(
-                        engine_wrapper(str(secret), server) + ["-c", "raise SystemExit(23)"],
+                        model_wrapper(str(secret), server, GENERATOR) + ["-c", "raise SystemExit(23)"],
                         check=False,
                         capture_output=True,
                         text=True,
@@ -1024,26 +1024,28 @@ class Engine(unittest.TestCase):
 
     def test_missing_generator_pin_gpu_and_home_refuse_with_fixes(self) -> None:
         rendered_inputs = inputs()
-        model = rendered_inputs.profile.model("generator")
-        assert model is not None
+        model = model_pin(rendered_inputs, GENERATOR)
         with self.assertRaises(ValueError) as missing_model:
-            engine_service(
+            model_service(
                 replace(
                     rendered_inputs,
                     profile=replace(rendered_inputs.profile, models=()),
-                )
+                ),
+                GENERATOR,
             )
         self.assertIn("models.lock", str(missing_model.exception))
 
         with self.assertRaises(ValueError) as missing_gpu:
-            engine_service(replace(rendered_inputs, facts=HostFacts((), FACTS.service_gid)))
+            model_service(
+                replace(rendered_inputs, facts=HostFacts((), FACTS.service_gid)), GENERATOR
+            )
         self.assertIn("nvidia-smi -L", str(missing_gpu.exception))
         self.assertIn("hardware-profile", str(missing_gpu.exception))
 
         without_home = replace(model.serve, env={key: value for key, value in model.serve.env.items() if key != "HF_HOME"})
         profile = replace(rendered_inputs.profile, models=(replace(model, serve=without_home),))
         with self.assertRaises(ValueError) as missing_home:
-            engine_service(replace(rendered_inputs, profile=profile))
+            model_service(replace(rendered_inputs, profile=profile), GENERATOR)
         self.assertIn("models.lock's serve.env", str(missing_home.exception))
 
     def test_missing_engine_image_pin_refuses_with_image_pin_shape(self) -> None:
@@ -1053,7 +1055,7 @@ class Engine(unittest.TestCase):
             tuple(pin for pin in rendered_inputs.images.images if pin.name != "vllm-openai"),
         )
         with self.assertRaises(ValueError) as missing_pin:
-            engine_service(replace(rendered_inputs, images=images))
+            model_service(replace(rendered_inputs, images=images), GENERATOR)
         self.assertIn("vllm-openai", str(missing_pin.exception))
 
     def test_public_registry_reference_and_ingress_shape(self) -> None:
@@ -1215,6 +1217,21 @@ class Engine(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             ComposeArtifact().emit(inputs(site=bad))
         self.assertIn("registry in /etc/gideon/site.yaml", str(ctx.exception))
+
+    def test_drill_and_ci_registry_refusals_name_the_document_and_fix(self) -> None:
+        rendered_inputs = inputs(site=replace(site(), registry="fictitious invalid registry"))
+        for document, build in (
+            ("drill Compose", drill_compose_document),
+            ("CI Compose", ci_compose_document),
+        ):
+            with self.subTest(document=document):
+                with self.assertRaises(ValueError) as caught:
+                    build(rendered_inputs)
+                self.assertEqual(
+                    str(caught.exception),
+                    f"Cannot render {document}: the registry key is not usable. "
+                    "Correct registry in /etc/gideon/site.yaml, then re-run render.",
+                )
 
     def test_unbuilt_built_pin_refuses_naming_the_build_tool(self) -> None:
         """A built pin at its `unbuilt` sentinels cannot render a reference."""

@@ -52,6 +52,7 @@ from gideon.turn import (
     risk,
     scope,
     servable,
+    snapshot,
     statusline,
     turnaudit,
 )
@@ -89,11 +90,13 @@ from gideon.turn.hold import ParagraphHold
 from gideon.turn.kinds import read_user_details
 from gideon.turn.opinions import SECTION_READ_TYPES, read_opinions
 from gideon.turn.provenance import (
+    CaseCiteOutcome,
     ControllingLegRun,
     LegRun,
     RequestSpan,
     TurnTimings,
     frozen_reply_body,
+    out_of_corpus_case_cites,
     plan_provenance,
     prompt_provenance,
     reply_body,
@@ -111,6 +114,7 @@ from gideon.turn.research import (
     valid_thinking_budget,
 )
 from gideon.turn.scope import LockfileOutsideRelease
+from gideon.turn.snapshotvolumes import SnapshotVolumeCache
 from gideon.turn.states import LegWord, State, TurnFailure
 from gideon.turn.tier import Jurisdiction, authority_tier
 from gideon.turn.turnlog import (
@@ -252,6 +256,10 @@ class TurnEndpoint:
         self._read_opinions = read_opinions if connect is None else partial(read_opinions, connect=connect)
         self._read_treatment = risk.read_treatment if connect is None else partial(risk.read_treatment, connect=connect)
         self._read_canonical = read_canonical if connect is None else partial(read_canonical, connect=connect)
+        self._snapshot_volumes = (
+            SnapshotVolumeCache(settings.corpus_record) if connect is None
+            else SnapshotVolumeCache(settings.corpus_record, connect=connect)
+        )
         self._write_audit = (
             auditlog.write_row if audit_connect is None else partial(auditlog.write_row, connect=audit_connect)
         )
@@ -337,7 +345,7 @@ class TurnEndpoint:
             stream = None
             with suppress(ClientDisconnect):
                 try:
-                    async def pin_generation() -> float:
+                    async def pin_generation() -> tuple[float, snapshot.SnapshotDates | None]:
                         nonlocal generation
                         record_started = self._clock()
                         generation = await self._read_generation(settings.record, name=turn.generation)
@@ -346,7 +354,7 @@ class TurnEndpoint:
                         turn_log.generation_id = generation.gen_id
                         turn_log.corpus_lockfiles = generation.lockfiles
                         turn_log.embedding_space = generation.embedding_space
-                        return record_seconds
+                        return record_seconds, self._start_snapshot_read(generation.lockfiles)
 
                     case_extractor: objects.CaseExtractor | None = request.app.state.case_extractor
 
@@ -364,7 +372,9 @@ class TurnEndpoint:
                         extraction_task = asyncio.create_task(extract_message())
                         record_task = asyncio.create_task(pin_generation())
                         try:
-                            (extraction, extraction_seconds), record_seconds = await asyncio.gather(extraction_task, record_task)
+                            (extraction, extraction_seconds), (record_seconds, snapshot_dates) = await asyncio.gather(
+                                extraction_task, record_task,
+                            )
                         finally:
                             with anyio.CancelScope(shield=True):
                                 await _cancel_pending(extraction_task, record_task)
@@ -437,7 +447,8 @@ class TurnEndpoint:
                         retrieval = await self._retrieve(
                             clients, generation, turn.message, extracted, config, started, record_seconds,
                             extraction_seconds, turn_log, rerank_gate=request.app.state.rerank_gate,
-                            stated_scope=stated_scope, plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
+                            snapshot_dates=snapshot_dates, stated_scope=stated_scope,
+                            plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
                             history_counts=history_counts, history_seconds=history_seconds,
                             every_instance=every_instance,
                         )
@@ -572,6 +583,63 @@ class TurnEndpoint:
         except LockfileOutsideRelease:
             raise TurnFailure(State.LOCKFILE_OUTSIDE_RELEASE) from None
 
+    def _start_snapshot_read(self, lockfiles: Sequence[str]) -> snapshot.SnapshotDates | None:
+        dates = None
+        try:
+            courts, case_law_dates = self._court_file.pinned_corpus(lockfiles)
+            dates = snapshot.pinned_dates(case_law_dates)
+            self._snapshot_volumes.start(lockfiles, snapshot_dates=case_law_dates, court_ids=courts)
+        except LockfileOutsideRelease:
+            # The existing scope and answer checks decide whether an unknown label refuses the turn.
+            return None
+        except Exception as error:  # noqa: BLE001 - a missing snapshot reading must leave retrieval available.
+            _LOG.warning("snapshot volume start failed error=%s", type(error).__name__)
+        return dates
+
+    async def _case_cite_outcomes(
+        self, extracted: Sequence[objects.TurnObject], object_leg_result: objectleg.ObjectLegResult,
+        stated_scope: scope.StatedScope | None, lockfiles: Sequence[str], dates: snapshot.SnapshotDates | None,
+        turn_log: TurnLog,
+    ) -> dict[int, CaseCiteOutcome]:
+        outcomes: dict[int, CaseCiteOutcome] = {}
+        pending = []
+        for obj in out_of_corpus_case_cites(extracted, object_leg_result, stated_scope):
+            try:
+                cite = obj.case_cite_facts
+                court = cite.court if cite is not None else None
+                if court is not None and self._court_file.find_court_name(court) is None:
+                    court = None
+                outcomes[obj.index] = CaseCiteOutcome(None, court)
+                if dates is not None:
+                    if snapshot.needs_volumes(cite, dates):
+                        pending.append(obj)
+                    else:
+                        outcomes[obj.index] = CaseCiteOutcome(snapshot.snapshot_verdict(cite, dates), court)
+            except Exception as error:  # noqa: BLE001 - a failed verdict leaves the cite unresolved.
+                _LOG.warning("snapshot verdict failed error=%s", type(error).__name__)
+        if dates is None or not pending:
+            return outcomes
+
+        # Only a turn that found the read under way waited on it; a finished or failed read costs none.
+        waited = self._snapshot_volumes.running(lockfiles)
+        wait_started = self._clock()
+        try:
+            volumes = await self._snapshot_volumes.wait(lockfiles)
+        except Exception as error:  # noqa: BLE001 - a failed wait leaves the pending verdicts unavailable.
+            _LOG.warning("snapshot volume wait failed error=%s", type(error).__name__)
+            return outcomes
+        finally:
+            if waited:
+                turn_log.snapshot_volumes_ms = (self._clock() - wait_started) * 1000
+        if volumes is not None:
+            for obj in pending:
+                try:
+                    verdict = snapshot.snapshot_verdict(obj.case_cite_facts, dates, volumes)
+                    outcomes[obj.index] = replace(outcomes[obj.index], snapshot=verdict)
+                except Exception as error:  # noqa: BLE001 - a failed verdict leaves the cite unresolved.
+                    _LOG.warning("snapshot verdict failed error=%s", type(error).__name__)
+        return outcomes
+
     async def _plan(
         self, engine: EngineClient, generation: PinnedGeneration, history: Sequence[str], message: str,
     ) -> tuple[plan.PlanOutcome, float]:
@@ -616,7 +684,8 @@ class TurnEndpoint:
         self, clients: TurnClients, generation: PinnedGeneration, message: str,
         extracted: tuple[objects.TurnObject, ...], config: RetrievalConfig, started: float, record_seconds: float,
         extraction_seconds: float, turn_log: TurnLog, *, rerank_gate: rerank.Gate,
-        stated_scope: scope.StatedScope | None, plan_outcome: plan.PlanOutcome | None, route: plan.PlanIntent | None,
+        snapshot_dates: snapshot.SnapshotDates | None, stated_scope: scope.StatedScope | None,
+        plan_outcome: plan.PlanOutcome | None, route: plan.PlanIntent | None,
         plan_seconds: float, history_counts: HistoryCounts, history_seconds: float, every_instance: bool,
     ) -> _Retrieval:
         settings = self._settings
@@ -825,6 +894,9 @@ class TurnEndpoint:
                 scope_courts=scope_courts,
             )
 
+        case_cite_outcomes = await self._case_cite_outcomes(
+            extracted, object_leg, stated_scope, generation.lockfiles, snapshot_dates, turn_log,
+        )
         finished = self._clock()
         body = reply_body(
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
@@ -840,6 +912,7 @@ class TurnEndpoint:
                 ),
             },
             objects=extracted, object_leg=object_leg, stated_scope=stated_scope,
+            case_cite_outcomes=case_cite_outcomes,
             retrieval_config_hash=turn_log.retrieval_config_hash,
             timings=TurnTimings(
                 record=record_seconds, extraction=extraction_seconds, history=history_seconds, embedding=embedding_seconds,

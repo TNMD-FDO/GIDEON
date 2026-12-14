@@ -16,7 +16,7 @@ from unittest.mock import patch
 import test_worker_caselaw
 import test_worker_staging
 
-from gideon.worker import agreement, fetch, settings
+from gideon.worker import agreement, fetch, settings, staging
 from gideon.worker.pipeline import PIPELINE_VERSION
 
 
@@ -109,8 +109,11 @@ class WorkerAgreement(unittest.TestCase):
         ))
         return {"path": self.map_path.name, "sha256": digest}
 
-    def progress(self, job: int = 42) -> agreement._Progress:
-        return agreement._Progress(job, self.fixture.label, lambda: 10.0, 10.0, 10.0, {})
+    def progress(self, job: int = 42) -> staging.Progress:
+        return staging.Progress(
+            job, self.fixture.label, lambda: 10.0, 10.0, {}, 10.0,
+            agreement.PROGRESS_INTERVAL_SECONDS, agreement._log_progress,
+        )
 
     def stage_map(self, *, input: dict[str, str] | None = None) -> agreement.MapRecord:
         progress = self.progress()
@@ -377,7 +380,7 @@ class WorkerAgreement(unittest.TestCase):
                     self.fixture.courts[0], 42, failure, clock=lambda: self.fixture.instant,
                 )
                 value = json.loads(path.read_text())
-                self.assertEqual(value, asdict(agreement.AgreementFailureRecord(
+                self.assertEqual(value, asdict(staging.CourtFailureRecord(
                     42, self.fixture.courts[0], reason, "fictional-table", None,
                     self.fixture.instant.isoformat(),
                 )))
@@ -453,7 +456,7 @@ class WorkerAgreement(unittest.TestCase):
               self.assertRaises(agreement.AgreementFailure) as raised):
             self.run_agreement(edges)
         self.assertIs(raised.exception, failure)
-        with (patch("gideon.worker.agreement.staging._write_json", side_effect=OSError("private")),
+        with (patch("gideon.worker.agreement.staging.write_json", side_effect=OSError("private")),
               self.assertRaises(agreement.AgreementFailure) as raised):
             self.run_agreement()
         self.assertEqual(raised.exception.reason, "local")

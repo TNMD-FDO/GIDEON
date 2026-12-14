@@ -5,7 +5,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 
-from gideon.host import agreement, caselaw, report, stack, staging, worker
+from gideon.host import agreement, caselaw, report, staging, worker
 from gideon.host.corpus import sources
 from gideon.host.render.worker import (
     OVERRULED_COURT,
@@ -20,7 +20,6 @@ from gideon.host.render.worker import (
     SNAPSHOTS_ROOT,
     STAGE_TABLES,
     WORK_ROOT,
-    WORKER_SERVICE_NAME,
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
@@ -74,13 +73,6 @@ class OverruledRead:
     done: bool
     failure: Problem | None
     reason: str | None
-
-
-def _logs_fix(rendered_dir: PathLike, command_path: str) -> str:
-    return (
-        f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, "
-        f"then run {report.command(command_path)} again."
-    )
 
 
 def _snapshot_problem(snapshot: object, command_path: str) -> Problem | None:
@@ -137,7 +129,7 @@ def defer_overruled(
         lock=f"overruled-{label}",
     )
     if isinstance(result, Problem):
-        return Problem(result.problem, _logs_fix(rendered_dir, command_path))
+        return Problem(result.problem, worker.logs_fix(rendered_dir, command_path))
     return result
 
 
@@ -196,35 +188,18 @@ def read_overruled_counts(
         result = host.run(worker.psql_argv(rendered_dir), input=sql)
     except (OSError, subprocess.SubprocessError) as exc:
         return Problem(f"overruled counts command could not run ({type(exc).__name__})",
-                       _logs_fix(rendered_dir, command_path))
+                       worker.logs_fix(rendered_dir, command_path))
     if result.returncode != 0:
         return Problem(f"overruled counts read failed (exit {result.returncode})",
-                       _logs_fix(rendered_dir, command_path))
+                       worker.logs_fix(rendered_dir, command_path))
     try:
         value: object = json.loads(result.stdout.strip())
     except ValueError:
-        return Problem("overruled counts row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("overruled counts row is invalid", worker.logs_fix(rendered_dir, command_path))
     counts = _counts_from_json(value)
     if counts is None:
-        return Problem("overruled counts row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("overruled counts row is invalid", worker.logs_fix(rendered_dir, command_path))
     return counts
-
-
-def _failure_valid(value: object, job_id: int, capture_file: str) -> bool:
-    if not isinstance(value, dict) or set(value) != {
-        "schema", "job", "court", "reason", "table", "error", "at",
-    }:
-        return False
-    reason, table, error = value["reason"], value["table"], value["error"]
-    return (
-        type(value["schema"]) is int and value["schema"] == 1
-        and type(value["job"]) is int and value["job"] == job_id
-        and value["court"] == OVERRULED_COURT
-        and isinstance(reason, str) and reason in OVERRULED_FAILURE_REASONS
-        and (table is None or isinstance(table, str) and table in (*STAGE_TABLES, capture_file))
-        and (error is None or isinstance(error, str) and staging.ERROR_PATTERN.fullmatch(error) is not None)
-        and agreement.aware_time(value["at"])
-    )
 
 
 def _stage_fix(label: str, work_root: PathLike, command_path: str) -> str:
@@ -259,7 +234,7 @@ def _failure_problem(
         return Problem(f"overruled {table} table is malformed", _stage_fix(label, work_root, command_path))
     if reason == "busy":
         return Problem("overruled is busy with another job", f"Wait, then run {install} again.")
-    return Problem(f"overruled {reason} failure ({error or 'unknown error'})", _logs_fix(rendered_dir, command_path))
+    return Problem(f"overruled {reason} failure ({error or 'unknown error'})", worker.logs_fix(rendered_dir, command_path))
 
 
 def read_overruled(
@@ -276,27 +251,30 @@ def read_overruled(
             return problem
     row = worker.read_job(host, rendered_dir, job_id)
     if isinstance(row, Problem):
-        return Problem(row.problem, _logs_fix(rendered_dir, command_path))
+        return Problem(row.problem, worker.logs_fix(rendered_dir, command_path))
     if row.status in {"todo", "doing", "succeeded"}:
         return OverruledRead(row, row.status == "succeeded", None, None)
     if row.status not in {"failed", "aborted", "cancelled"}:
-        return Problem("overruled job has an unknown status", _logs_fix(rendered_dir, command_path))
+        return Problem("overruled job has an unknown status", worker.logs_fix(rendered_dir, command_path))
     definition = sources.source_by_name(OVERRULED_SOURCE)
     if definition is None or definition.captured_file is None:
-        return Problem("overruled captured source is not registered", _logs_fix(rendered_dir, command_path))
+        return Problem("overruled captured source is not registered", worker.logs_fix(rendered_dir, command_path))
     work_dir = staging.work_directory(label, OVERRULED_WORK_DIRECTORY, work_root=work_root)
     path = work_dir / OVERRULED_FAILURE_NAME
     try:
         value: object = json.loads(host.read_text(path)) if host.exists(path) else None
     except (OSError, UnicodeError, ValueError):
-        return Problem("overruled failure file could not be read", _logs_fix(rendered_dir, command_path))
+        return Problem("overruled failure file could not be read", worker.logs_fix(rendered_dir, command_path))
     if value is not None and not isinstance(value, dict):
-        return Problem("overruled failure file is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("overruled failure file is invalid", worker.logs_fix(rendered_dir, command_path))
     if value is None or value.get("job") != job_id:
         reason, table, error = "local", None, None
     else:
-        if not _failure_valid(value, job_id, definition.captured_file):
-            return Problem("overruled failure file is invalid", _logs_fix(rendered_dir, command_path))
+        if not staging.court_failure_valid(
+            value, job_id, OVERRULED_COURT,
+            reasons=OVERRULED_FAILURE_REASONS, tables=(*STAGE_TABLES, definition.captured_file),
+        ):
+            return Problem("overruled failure file is invalid", worker.logs_fix(rendered_dir, command_path))
         reason, table, error = value["reason"], value["table"], value["error"]
     return OverruledRead(
         row, False,

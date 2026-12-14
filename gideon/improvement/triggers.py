@@ -16,15 +16,16 @@ clause holds; ``any`` fires when one holds, and is not fired only when every
 clause fails.
 
 The measure vocabulary is ``unavailable``, ``eval-set``, ``omission``,
-``span-grounding``, ``panel``, and ``candidates``. The ``eval-set`` measure
-supplies ``judged_queries`` and ``held_out_ids``.
+``span-grounding``, ``panel``, ``candidates``, and ``demand-map``. The
+``eval-set`` measure supplies ``judged_queries`` and ``held_out_ids``.
 The ``omission`` measure supplies ``false_abstentions_absent_from_pool``,
 ``judgments_gate_failed``, and ``judgments_gold_beyond_depth``.
 The ``span-grounding`` measure supplies ``unsupported_claim_share``.
 The ``panel`` measure supplies ``panel_disagreement_pct`` as 100 times M18
 of each release's standing sitting to one decimal, newest version first.
 The ``candidates`` measure supplies ``accepted_waiting`` and
-``oldest_waiting_days``. A clause under ``unavailable`` may name any
+``oldest_waiting_days``. The ``demand-map`` measure supplies
+``post_snapshot_case_cites``. A clause under ``unavailable`` may name any
 well-formed figure because that measure has no figures yet. Every finding
 directs the reader to edit the file and consult the improvement leaf.
 """
@@ -44,7 +45,13 @@ from gideon.host.sysio import Host, PathLike, RealHost
 type TriggerState = Literal["watching", "acted", "retired"]
 type TriggerOp = Literal["above", "at-least", "below"]
 type TriggerMeasure = Literal[
-    "unavailable", "eval-set", "omission", "span-grounding", "panel", "candidates"
+    "unavailable",
+    "eval-set",
+    "omission",
+    "span-grounding",
+    "panel",
+    "candidates",
+    "demand-map",
 ]
 type ConditionCombinator = Literal["all", "any"]
 
@@ -175,6 +182,7 @@ MEASURES: Final[Mapping[TriggerMeasure, tuple[str, ...]]] = {
     "span-grounding": ("unsupported_claim_share",),
     "panel": ("panel_disagreement_pct",),
     "candidates": ("accepted_waiting", "oldest_waiting_days"),
+    "demand-map": ("post_snapshot_case_cites",),
 }
 ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 FIGURE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")

@@ -372,13 +372,6 @@ class ChunkCounts:
     under_minimum: int
 
 
-def _logs_fix(rendered_dir: PathLike, command_path: str) -> str:
-    return (
-        f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, "
-        f"then run {report.command(command_path)} again."
-    )
-
-
 def court_problem(
     court: object, command_path: str, *, subject: str = "caselaw",
 ) -> Problem | None:
@@ -492,33 +485,6 @@ def defer_caselaw(
     )
 
 
-def _failure_valid(value: object, job_id: int, court: str) -> bool:
-    if not isinstance(value, dict) or set(value) != {
-        "schema", "job", "court", "reason", "table", "error", "at",
-    }:
-        return False
-    reason, table, error, at = (
-        value["reason"], value["table"], value["error"], value["at"]
-    )
-    if (
-        type(value["schema"]) is not int or value["schema"] != 1
-        or type(value["job"]) is not int or value["job"] != job_id
-        or value["court"] != court
-        or not isinstance(reason, str) or reason not in CASELAW_FAILURE_REASONS
-        or (table is not None and (not isinstance(table, str) or table not in STAGE_TABLES))
-        or (error is not None and (
-            not isinstance(error, str) or staging.ERROR_PATTERN.fullmatch(error) is None
-        ))
-        or not isinstance(at, str)
-    ):
-        return False
-    try:
-        parsed = datetime.datetime.fromisoformat(at)
-    except ValueError:
-        return False
-    return parsed.tzinfo is not None and parsed.utcoffset() is not None
-
-
 def _failure_problem(
     reason: str, table: str | None, error: str | None,
     rendered_dir: PathLike, work_dir: Path, command_path: str,
@@ -530,7 +496,7 @@ def _failure_problem(
             f"Remove {work_dir}, then run {install} again.",
         )
     if reason == "malformed":
-        return Problem(f"caselaw {table or 'stage'} file is malformed", _logs_fix(rendered_dir, command_path))
+        return Problem(f"caselaw {table or 'stage'} file is malformed", worker.logs_fix(rendered_dir, command_path))
     if reason == "store":
         return Problem(
             "caselaw store failed",
@@ -576,7 +542,7 @@ def _failure_problem(
             f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, make a new corpus cut "
             f"with {report.command('corpus cut')}, then run {install} for its new label.",
         )
-    return Problem(f"caselaw failed: {reason}", _logs_fix(rendered_dir, command_path))
+    return Problem(f"caselaw failed: {reason}", worker.logs_fix(rendered_dir, command_path))
 
 
 def read_caselaw(
@@ -601,23 +567,25 @@ def read_caselaw(
     if row.status == "succeeded":
         return CaselawRead(row, True, None, None)
     if row.status not in {"failed", "aborted", "cancelled"}:
-        return Problem("caselaw job has an unknown status", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw job has an unknown status", worker.logs_fix(rendered_dir, command_path))
     source = snapshot[:-staging.DATE_SUFFIX_LENGTH]
     work_dir = staging.work_directory(label, source, work_root=work_root)
     path = work_dir / f"{court}.{CASELAW_FAILURE_NAME}"
     try:
         value: object = json.loads(host.read_text(path)) if host.exists(path) else None
     except (OSError, UnicodeError, ValueError):
-        return Problem("caselaw failure file could not be read", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw failure file could not be read", worker.logs_fix(rendered_dir, command_path))
     if value is not None and not isinstance(value, dict):
-        return Problem("caselaw failure file is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw failure file is invalid", worker.logs_fix(rendered_dir, command_path))
     # A prior job's file does not describe this queue row.
     if value is None or value.get("job") != job_id:
         reason = "local"
         failure = _failure_problem(reason, None, None, rendered_dir, work_dir, command_path)
         return CaselawRead(row, False, failure, reason)
-    if not _failure_valid(value, job_id, court):
-        return Problem("caselaw failure file is invalid", _logs_fix(rendered_dir, command_path))
+    if not staging.court_failure_valid(
+        value, job_id, court, reasons=CASELAW_FAILURE_REASONS, tables=STAGE_TABLES,
+    ):
+        return Problem("caselaw failure file is invalid", worker.logs_fix(rendered_dir, command_path))
     reason = value["reason"]
     assert isinstance(reason, str)
     failure = _failure_problem(
@@ -638,7 +606,9 @@ def counts_map(value: object, allowed: frozenset[str]) -> dict[str, int] | None:
     return value
 
 
-def _counts_from_json(value: object) -> CourtCounts | None:
+def counts_from_json(value: object) -> CourtCounts | None:
+    """Validate a court's opinion counts read from JSON."""
+
     if not isinstance(value, dict) or set(value) != {
         "opinions", "by_status", "by_text_source", "by_precedential", "by_failure_reason",
     } or type(value["opinions"]) is not int or value["opinions"] < 0:
@@ -709,12 +679,12 @@ def _read_court_row(
         return Problem(
             f"caselaw {noun} read failed (exit {result.returncode}): "
             f"{report.command_detail(result)}",
-            _logs_fix(rendered_dir, command_path),
+            worker.logs_fix(rendered_dir, command_path),
         )
     try:
         value: object = json.loads(result.stdout.strip())
     except ValueError:
-        return Problem(f"caselaw {noun} row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem(f"caselaw {noun} row is invalid", worker.logs_fix(rendered_dir, command_path))
     return value
 
 
@@ -730,9 +700,9 @@ def read_counts(
     )
     if isinstance(value, Problem):
         return value
-    counts = _counts_from_json(value)
+    counts = counts_from_json(value)
     if counts is None:
-        return Problem("caselaw counts row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw counts row is invalid", worker.logs_fix(rendered_dir, command_path))
     return counts
 
 
@@ -771,11 +741,13 @@ def read_section_counts(
         return value
     counts = _section_counts_from_json(value)
     if counts is None:
-        return Problem("caselaw sections row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw sections row is invalid", worker.logs_fix(rendered_dir, command_path))
     return counts
 
 
-def _anchor_counts_from_json(value: object) -> AnchorCounts | None:
+def anchor_counts_from_json(value: object) -> AnchorCounts | None:
+    """Validate a court's anchor coverage counts read from JSON."""
+
     if not isinstance(value, dict) or set(value) != {
         "ready", "anchored", "by_text_source",
     }:
@@ -819,9 +791,9 @@ def read_anchor_counts(
     )
     if isinstance(value, Problem):
         return value
-    counts = _anchor_counts_from_json(value)
+    counts = anchor_counts_from_json(value)
     if counts is None:
-        return Problem("caselaw anchors row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw anchors row is invalid", worker.logs_fix(rendered_dir, command_path))
     return counts
 
 
@@ -864,7 +836,7 @@ def read_citation_counts(
         return value
     counts = _citation_counts_from_json(value)
     if counts is None:
-        return Problem("caselaw citations row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw citations row is invalid", worker.logs_fix(rendered_dir, command_path))
     return counts
 
 
@@ -919,7 +891,7 @@ def read_treatment_counts(
         return value
     counts = _treatment_counts_from_json(value)
     if counts is None:
-        return Problem("caselaw treatment row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw treatment row is invalid", worker.logs_fix(rendered_dir, command_path))
     return counts
 
 
@@ -980,5 +952,5 @@ def read_chunk_counts(
         return value
     counts = _chunk_counts_from_json(value)
     if counts is None:
-        return Problem("caselaw chunks row is invalid", _logs_fix(rendered_dir, command_path))
+        return Problem("caselaw chunks row is invalid", worker.logs_fix(rendered_dir, command_path))
     return counts

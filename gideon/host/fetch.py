@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TypeGuard
 from urllib.parse import urlsplit
 
-from gideon.host import report, stack, worker
+from gideon.host import report, worker
 from gideon.host.render.worker import (
     DNS_PATTERN,
     FAILURE_REASONS,
@@ -29,7 +29,6 @@ from gideon.host.render.worker import (
     SNAPSHOTS_ROOT,
     SOURCE_PATTERN,
     URL_MAX_LENGTH,
-    WORKER_SERVICE_NAME,
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
@@ -197,10 +196,6 @@ def defer_fetch(
     )
 
 
-def _logs_fix(rendered_dir: PathLike) -> str:
-    return f"Run {stack.logs_fix(rendered_dir, WORKER_SERVICE_NAME)}, then retry."
-
-
 def _record_path(snapshots_root: PathLike, destination: str, suffix: str) -> Path:
     return Path(snapshots_root) / f"{destination}{suffix}"
 
@@ -217,9 +212,9 @@ def _read_json(
             return None
         value: object = json.loads(host.read_text(path))
     except (OSError, UnicodeError, ValueError):
-        return Problem(f"fetch {kind} file could not be read", _logs_fix(rendered_dir))
+        return Problem(f"fetch {kind} file could not be read", worker.logs_retry_fix(rendered_dir))
     if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        return Problem(f"fetch {kind} file is invalid", _logs_fix(rendered_dir))
+        return Problem(f"fetch {kind} file is invalid", worker.logs_retry_fix(rendered_dir))
     return value
 
 
@@ -332,20 +327,20 @@ def read_record(
             or value["size"] is not None or value["sha256"] is not None
             or value["fetched_at"] is not None
         ):
-            return Problem("fetch record file is invalid", _logs_fix(rendered_dir))
+            return Problem("fetch record file is invalid", worker.logs_retry_fix(rendered_dir))
         return None
     record = _record_from_json(value, form)
     if record is None:
-        return Problem("fetch record file is invalid", _logs_fix(rendered_dir))
+        return Problem("fetch record file is invalid", worker.logs_retry_fix(rendered_dir))
     target = _record_path(snapshots_root, destination, "")
     try:
         if not host.exists(target):
             return None
         info = host.stat(target)
     except OSError:
-        return Problem("fetch file could not be read", _logs_fix(rendered_dir))
+        return Problem("fetch file could not be read", worker.logs_retry_fix(rendered_dir))
     if not stat.S_ISREG(info.st_mode) or info.st_size != record.size:
-        return Problem("fetch file does not match its record", _logs_fix(rendered_dir))
+        return Problem("fetch file does not match its record", worker.logs_retry_fix(rendered_dir))
     return record
 
 
@@ -399,7 +394,7 @@ def _failure_problem(value: dict[str, object], rendered_dir: PathLike) -> Proble
         )
     location = f" host {host}" if host is not None else ""
     outcome = f" status {status}" if status is not None else ""
-    return Problem(f"fetch failed: {reason}{location}{outcome}", _logs_fix(rendered_dir))
+    return Problem(f"fetch failed: {reason}{location}{outcome}", worker.logs_retry_fix(rendered_dir))
 
 
 def read_fetch(
@@ -426,10 +421,10 @@ def read_fetch(
             host, destination, snapshots_root=snapshots_root, rendered_dir=rendered_dir,
         )
         if isinstance(record, Problem):
-            return Problem(record.problem, _logs_fix(rendered_dir))
+            return Problem(record.problem, worker.logs_retry_fix(rendered_dir))
         if record is None:
             return MissingFetchRecord(
-                "fetch job succeeded without a whole file and record", _logs_fix(rendered_dir)
+                "fetch job succeeded without a whole file and record", worker.logs_retry_fix(rendered_dir)
             )
         return FetchRead(row, record, None, None)
     if row.status in {"failed", "aborted", "cancelled"}:
@@ -441,13 +436,13 @@ def read_fetch(
         if value is not None and value.get("job") == job_id:
             failure = _failure_from_json(value)
             if failure is None:
-                return Problem("fetch failure file is invalid", _logs_fix(rendered_dir))
+                return Problem("fetch failure file is invalid", worker.logs_retry_fix(rendered_dir))
             return FetchRead(
                 row, None, _failure_problem(failure, rendered_dir), str(failure["reason"])
             )
         return FetchRead(
             row, None,
-            Problem(f"fetch job {job_id} {row.status} without its failure file", _logs_fix(rendered_dir)),
+            Problem(f"fetch job {job_id} {row.status} without its failure file", worker.logs_retry_fix(rendered_dir)),
             "local",
         )
-    return Problem("fetch job has an unknown status", _logs_fix(rendered_dir))
+    return Problem("fetch job has an unknown status", worker.logs_retry_fix(rendered_dir))

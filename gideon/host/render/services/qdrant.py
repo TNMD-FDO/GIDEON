@@ -5,7 +5,6 @@ from typing import Final
 
 from gideon.host.images import RegistryTarget, reference
 from gideon.host.render import RenderInputs
-from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.qdrant import (
     QDRANT_DATA_ROOT,
     QDRANT_METRICS_PORT,
@@ -52,6 +51,7 @@ class QdrantService(ServiceDefinition):
     swap = False
     store = True
     turn_path = True
+    internal = True
 
     def block(
         self, inputs: RenderInputs, target: RegistryTarget
@@ -92,5 +92,5 @@ class QdrantService(ServiceDefinition):
             ],
             "secrets": [QDRANT_SECRET_NAME, QDRANT_READ_ONLY_SECRET_NAME],
             "healthcheck": dict(QDRANT_HEALTHCHECK),
-            "networks": ["gideon", INTERNAL_NETWORK_NAME],
+            "networks": self.networks(),
         }

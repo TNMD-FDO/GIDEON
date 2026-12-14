@@ -13,12 +13,22 @@ from typing import cast
 from unittest.mock import patch
 
 from test_opinion_text import FICTIONAL_OPINION, cipher_text
+from test_service_import_boundary import (
+    ALLOWED_DEPENDENCIES,
+    REPO_ROOT,
+    declared_modules,
+    import_violations,
+    service_files,
+)
 
 from gideon.evaluation import evalset, segmenter_leg
 from gideon.evaluation.results import ImageAccess, RunContext
+from gideon.host.render.services import declared_sources
+from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
-from gideon.worker import anchors, opiniontext, sections
+from gideon.worker import anchors, opiniontext, sections, segmenter_wire
+from gideon.worker import segmenter_leg as entry
 
 SENTINEL = "Fictional opinion paragraph that must not appear in output"
 
@@ -85,7 +95,7 @@ class Entry(unittest.TestCase):
                 }) + "\n"
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with patch("sys.stdin", io.StringIO(request)), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    code = segmenter_leg.main()
+                    code = entry.main()
                 self.assertEqual((code, stderr.getvalue()), (0, ""))
                 self.assertNotIn(SENTINEL, stdout.getvalue())
                 answer = json.loads(stdout.getvalue())
@@ -128,7 +138,7 @@ class Entry(unittest.TestCase):
         }) + "\n"
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch("sys.stdin", io.StringIO(request)), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = segmenter_leg.main()
+            code = entry.main()
         self.assertEqual((code, stderr.getvalue()), (0, ""))
         parsed = opiniontext.walk("plain_text", cipher)
         self.assertEqual(json.loads(stdout.getvalue()), {
@@ -153,18 +163,58 @@ class Entry(unittest.TestCase):
             with self.subTest(request=request[:10]):
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with patch("sys.stdin", io.StringIO(request)), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    code = segmenter_leg.main()
+                    code = entry.main()
                 self.assertNotEqual(code, 0)
                 self.assertEqual(stdout.getvalue(), "")
                 self.assertIn("segmenter leg:", stderr.getvalue())
                 self.assertNotIn(SENTINEL, stderr.getvalue())
 
-    def test_worker_imports_live_inside_entry_function(self) -> None:
-        tree = ast.parse(Path(segmenter_leg.__file__).read_text(encoding="utf-8"))
-        top_level = (node for node in tree.body if isinstance(node, (ast.Import, ast.ImportFrom)))
-        self.assertFalse(any(
-            "gideon.worker" in ast.unparse(node) for node in top_level
-        ))
+    def test_entry_and_wire_follow_the_worker_import_boundary(self) -> None:
+        entry_path = Path(entry.__file__).resolve()
+        wire_path = Path(segmenter_wire.__file__).resolve()
+        entry_source = entry_path.read_text(encoding="utf-8")
+        wire_source = wire_path.read_text(encoding="utf-8")
+        sources = declared_sources()[WORKER_SERVICE_NAME]
+        files = service_files(sources)
+        modules = declared_modules(sources)
+        for path, source in ((entry_path, entry_source), (wire_path, wire_source)):
+            with self.subTest(path=path):
+                self.assertIn(path, files)
+                self.assertEqual(import_violations(path, source, modules), [])
+        tree = ast.parse(entry_source)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                with self.subTest(line=node.lineno):
+                    self.assertIn(node, tree.body)
+
+    def test_wire_imports_only_the_standard_library(self) -> None:
+        tree = ast.parse(Path(segmenter_wire.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots = {alias.name.partition(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                roots = {(node.module or "").partition(".")[0]}
+            else:
+                continue
+            with self.subTest(line=node.lineno):
+                self.assertLessEqual(roots, sys.stdlib_module_names)
+
+    def test_slice_import_loads_only_the_worker_package_and_wire(self) -> None:
+        script = (
+            "import json, sys\n"
+            f"for name in {sorted(ALLOWED_DEPENDENCIES)!r}:\n"
+            "    sys.modules[name] = None\n"
+            "import gideon.evaluation.segmenter_slice\n"
+            "print(json.dumps(sorted(name for name in sys.modules "
+            "if name == 'gideon.worker' or name.startswith('gideon.worker.'))))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True,
+            check=False, cwd=REPO_ROOT,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), ["gideon.worker", "gideon.worker.segmenter_wire"])
 
     def test_entry_runs_where_the_host_yaml_loader_is_absent(self) -> None:
         # The service image has no YAML loader; a module-level import that reached
@@ -172,7 +222,7 @@ class Entry(unittest.TestCase):
         script = (
             "import runpy, sys\n"
             "sys.modules['yaml'] = None\n"
-            "runpy.run_module('gideon.evaluation.segmenter_leg', run_name='__main__')\n"
+            "runpy.run_module('gideon.worker.segmenter_leg', run_name='__main__')\n"
         )
         request = json.dumps({
             "id": "segmenter-001", "column": "plain_text", "opinion_type": "010combined",
@@ -180,13 +230,13 @@ class Entry(unittest.TestCase):
         }) + "\n"
         result = subprocess.run(
             [sys.executable, "-c", script], input=request, capture_output=True, text=True,
-            check=False, cwd=Path(segmenter_leg.__file__).resolve().parents[2],
+            check=False, cwd=REPO_ROOT,
         )
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertEqual(json.loads(result.stdout)["id"], "segmenter-001")
 
     def test_case_id_rule_is_the_evaluation_sets(self) -> None:
-        self.assertEqual(segmenter_leg.CASE_ID_PATTERN.pattern, evalset.SEGMENTER_ID_PATTERN.pattern)
+        self.assertEqual(segmenter_wire.CASE_ID_PATTERN.pattern, evalset.SEGMENTER_ID_PATTERN.pattern)
 
 
 class HostSide(unittest.TestCase):
@@ -237,7 +287,7 @@ class HostSide(unittest.TestCase):
         self.assertEqual(argv[argv.index("--log-driver") + 1], "none")
         self.assertTrue(argv[argv.index("--name") + 1].startswith(segmenter_leg.CONTAINER_PREFIX))
         self.assertTrue(argv[argv.index("-v") + 1].endswith(":ro"))
-        self.assertEqual(argv[-2:], ("-m", "gideon.evaluation.segmenter_leg"))
+        self.assertEqual(argv[-2:], ("-m", "gideon.worker.segmenter_leg"))
         self.assertEqual(timeout, segmenter_leg.IMAGE_TIMEOUT_SECONDS)
         assert request is not None
         self.assertEqual(json.loads(request), {

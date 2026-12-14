@@ -96,19 +96,6 @@ class MapRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class AgreementFailureRecord:
-    """The content-free failed-job outcome beside a staged court."""
-
-    job: int
-    court: str
-    reason: str
-    table: str | None
-    error: str | None
-    at: str
-    schema: int = 1
-
-
-@dataclass(frozen=True, slots=True)
 class Comparison:
     """The nine counts comparing resolved and staged-map citation pairs."""
 
@@ -224,35 +211,19 @@ class PsycopgEdges:
                 self._connection = None
 
 
-@dataclass
-class _Progress:
-    job: int
-    label: str
-    monotonic: Callable[[], float]
-    started: float
-    last_progress: float
-    records: dict[str, int]
-
-    def seconds(self) -> float:
-        return max(0.0, self.monotonic() - self.started)
-
-    def row(self, table: str) -> None:
-        self.records[table] = self.records.get(table, 0) + 1
-        now = self.monotonic()
-        if now - self.last_progress >= PROGRESS_INTERVAL_SECONDS:
-            logger.info(
-                "action=agreement_progress job_id=%d label=%s table=%s records=%d seconds=%.3f",
-                self.job, self.label, table, self.records[table], self.seconds(),
-            )
-            self.last_progress = now
+def _log_progress(progress: staging.Progress, table: str) -> None:
+    logger.info(
+        "action=agreement_progress job_id=%d label=%s table=%s records=%d seconds=%.3f",
+        progress.job, progress.label, table, progress.records[table], progress.seconds(),
+    )
 
 
 def validate_arguments(label: object, snapshot: object, court: object, input: object, pipeline: object) -> None:
     """Refuse queue arguments outside the staged-corpus and input grammars."""
 
     if (
-        not staging._dated_name(label, staging.LABEL_PATTERN)
-        or not staging._dated_name(snapshot, staging.SNAPSHOT_PATTERN)
+        not staging.dated_name(label, staging.LABEL_PATTERN)
+        or not staging.dated_name(snapshot, staging.SNAPSHOT_PATTERN)
         or not isinstance(court, str)
         or re.fullmatch(staging.COURT_PATTERN, court) is None
         or not staging.valid_input(input)
@@ -285,7 +256,7 @@ def _staged_failure(
 
 
 def _load_opinions(
-    work_dir: Path, staged: staging.StageRecord, progress: _Progress,
+    work_dir: Path, staged: staging.StageRecord, progress: staging.Progress,
 ) -> dict[int, tuple[int, int]]:
     """Index staged opinion ids by court position and cluster id."""
 
@@ -312,7 +283,9 @@ def _load_opinions(
     return opinions
 
 
-def _read_map_record(path: Path, courts: list[str]) -> MapRecord:
+def read_map_record(path: Path, courts: list[str]) -> MapRecord:
+    """Read and validate a staged citation-map record for the supplied courts."""
+
     if path.is_symlink() or not path.is_file():
         raise AgreementFailure("invalid")
     try:
@@ -328,10 +301,10 @@ def _read_map_record(path: Path, courts: list[str]) -> MapRecord:
         raise AgreementFailure("invalid") from exc
     if (
         type(record.schema) is not int or record.schema != 1
-        or not staging._dated_name(record.label, staging.LABEL_PATTERN)
+        or not staging.dated_name(record.label, staging.LABEL_PATTERN)
         or not isinstance(record.source, str)
         or re.fullmatch(staging.SEGMENT_PATTERN, record.source) is None
-        or not staging._dated_name(record.snapshot, staging.SNAPSHOT_PATTERN)
+        or not staging.dated_name(record.snapshot, staging.SNAPSHOT_PATTERN)
         or record.source != record.snapshot[:-staging.DATE_SUFFIX_LENGTH]
         or record.courts != courts
         or not staging.valid_input(record.input, sizes=True)
@@ -359,7 +332,7 @@ def _matching_map(
         return None
     if not map_dir.is_dir():
         raise AgreementFailure("invalid")
-    record = _read_map_record(map_dir / AGREEMENT_MAP_RECORD_NAME, staged.courts)
+    record = read_map_record(map_dir / AGREEMENT_MAP_RECORD_NAME, staged.courts)
     if (
         record.label != staged.label or record.source != staged.source
         or record.snapshot != staged.snapshot or record.input != input
@@ -375,7 +348,7 @@ def _matching_map(
 
 def _stage_map(
     snapshot_dir: Path, work_dir: Path, staged: staging.StageRecord,
-    input: dict[str, str], opinions: dict[int, tuple[int, int]], progress: _Progress,
+    input: dict[str, str], opinions: dict[int, tuple[int, int]], progress: staging.Progress,
     *, clock: Callable[[], datetime] = _clock,
 ) -> MapRecord:
     """Stage the map once per label, preserving selected CSV record bytes."""
@@ -392,7 +365,7 @@ def _stage_map(
                 raise AgreementFailure("invalid")
             if partial.exists():
                 shutil.rmtree(partial)
-            staging._make_directory(partial)
+            staging.make_directory(partial)
             started = progress.monotonic()
             counts = dict.fromkeys(staged.courts, 0)
             opinion_counts = dict.fromkeys(staged.courts, 0)
@@ -404,7 +377,7 @@ def _stage_map(
                     rows, AGREEMENT_TABLE, columns=MAP_COLUMNS,
                 )
                 paths = [partial / f"{court}.csv" for court in staged.courts]
-                with staging._outputs(paths) as outputs:
+                with staging.open_outputs(paths) as outputs:
                     for output in outputs:
                         output.write(header)
                     for fields, lines in staging.checked_rows(
@@ -427,9 +400,9 @@ def _stage_map(
                 max(0.0, progress.monotonic() - started),
                 clock().astimezone(UTC).isoformat(),
             )
-            staging._write_json(partial / AGREEMENT_MAP_RECORD_NAME, asdict(record), fetch.FILE_MODE)
+            staging.write_json(partial / AGREEMENT_MAP_RECORD_NAME, asdict(record), fetch.FILE_MODE)
             os.replace(partial, map_dir)
-            fetch._flush_directory(work_dir)
+            fetch.flush_directory(work_dir)
             return record
     except staging.StageFailure as exc:
         raise AgreementFailure(
@@ -441,7 +414,7 @@ def _stage_map(
 
 
 def _load_cluster_cites(
-    work_dir: Path, staged: staging.StageRecord, progress: _Progress,
+    work_dir: Path, staged: staging.StageRecord, progress: staging.Progress,
 ) -> dict[int, set[str]]:
     """Collect staged reporter cites by cluster across the label's courts."""
 
@@ -510,7 +483,10 @@ def agreement(
     """Measure one court's resolved edges against its staged citation map."""
 
     started = monotonic()
-    progress = _Progress(job, label, monotonic, started, started, {})
+    progress = staging.Progress(
+        job, label, monotonic, started, {}, started,
+        PROGRESS_INTERVAL_SECONDS, _log_progress,
+    )
     try:
         validate_arguments(label, snapshot, court, input, pipeline)
         try:
@@ -572,7 +548,7 @@ def agreement(
                 path = work_dir / f"{court}.{AGREEMENT_RECORD_NAME}"
                 if path.is_symlink():
                     raise AgreementFailure("invalid")
-                staging._write_json(path, asdict(figure), fetch.FILE_MODE)
+                staging.write_json(path, asdict(figure), fetch.FILE_MODE)
             except BaseException:
                 with suppress(Exception):
                     record.close()
@@ -602,7 +578,7 @@ def agreement(
         raise failure from exc
 
 
-def _log_failed(progress: _Progress, failure: AgreementFailure) -> None:
+def _log_failed(progress: staging.Progress, failure: AgreementFailure) -> None:
     # The arguments may be the refused ones, so the line names none of them.
     logger.info(
         "action=agreement_failed job_id=%d reason=%s table=%s error=%s seconds=%.3f",
@@ -617,20 +593,7 @@ def write_job_failure(
 ) -> None:
     """Atomically file a safe failure beside a staged court when possible."""
 
-    if failure.reason == "busy":
-        return
-    if not isinstance(court, str) or re.fullmatch(staging.COURT_PATTERN, court) is None:
-        return
-    try:
-        whole = staging.work_path(work_root, label, snapshot)
-        if not whole.is_dir():
-            return
-        path = whole / f"{court}.{AGREEMENT_FAILURE_NAME}"
-        if path.is_symlink():
-            return
-        staging.write_failure(path, asdict(AgreementFailureRecord(
-            job, court, failure.reason, failure.table, failure.error,
-            clock().astimezone(UTC).isoformat(),
-        )))
-    except (staging.StageFailure, OSError):
-        return
+    staging.write_court_failure(
+        work_root, label, snapshot, court, job, failure,
+        filename=AGREEMENT_FAILURE_NAME, prefix_court=True, clock=clock,
+    )

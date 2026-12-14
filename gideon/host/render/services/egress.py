@@ -17,7 +17,6 @@ from gideon.host.render.egress import (
     EGRESS_SERVICE_NAME,
     EGRESS_SOURCES_DIGEST_LABEL,
     HOSTS_ENV,
-    INTERNAL_NETWORK_NAME,
     PORT_ENV,
 )
 from gideon.host.render.services import ServiceDefinition, image_pin, source_digest
@@ -42,6 +41,7 @@ class EgressService(ServiceDefinition):
     """The mounted egress package on every host."""
 
     name = EGRESS_SERVICE_NAME
+    internal = True
     sources = ("gideon/egress",)
 
     def block(
@@ -79,7 +79,7 @@ class EgressService(ServiceDefinition):
                 EGRESS_SOURCES_DIGEST_LABEL: source_digest(inputs, self.name)
             },
             "healthcheck": dict(EGRESS_HEALTHCHECK),
-            "networks": ["gideon", INTERNAL_NETWORK_NAME],
+            "networks": self.networks(),
         }
         if inputs.site.egress_proxy:
             block["env_file"] = [dict(entry) for entry in EGRESS_ENV_FILE]

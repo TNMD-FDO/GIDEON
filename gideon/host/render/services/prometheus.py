@@ -4,7 +4,6 @@ from collections.abc import Mapping
 
 from gideon.host.images import RegistryTarget, reference
 from gideon.host.render import RenderInputs
-from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.opensearch import OPENSEARCH_METRICS_SECRET_NAME
 from gideon.host.render.services import ServiceDefinition, image_pin
 
@@ -15,6 +14,7 @@ class PrometheusService(ServiceDefinition):
     """The prometheus service in the Compose project."""
 
     name = "prometheus"
+    internal = True
 
     def block(
         self, inputs: RenderInputs, target: RegistryTarget
@@ -39,5 +39,5 @@ class PrometheusService(ServiceDefinition):
             # The internal network is for the worker's scrape alone; the
             # worker gains reach to this port, a read-only query API with its
             # admin and lifecycle switches off, and nothing else.
-            "networks": ["gideon", INTERNAL_NETWORK_NAME],
+            "networks": self.networks(),
         }
