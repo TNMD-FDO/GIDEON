@@ -15,7 +15,7 @@ import time
 import unittest
 from collections.abc import Callable
 from dataclasses import astuple, dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,6 +40,7 @@ from gideon.worker import (
     settings,
     staging,
     treatment,
+    volumedates,
 )
 from gideon.worker.tokens import TokenizerProblem
 
@@ -82,6 +83,8 @@ OPINION_COLUMNS = (
     "author_id", "cluster_id",
 )
 EN_BANC_HEADMATTER = "The fictitious court is sitting en banc."
+FICTITIOUS_CITATION_COUNT = 7
+VOLUME_DATE_REPORTERS = ("F.3d", "F.2d")
 
 
 def _cluster(**fields: str) -> dict[str, str]:
@@ -90,6 +93,7 @@ def _cluster(**fields: str) -> dict[str, str]:
         "precedential_status": "Published", "docket_id": "10",
         "case_name": "Fictitious Case", "case_name_full": "Fictitious Full Case",
         "case_name_short": "Fictitious", "judges": "", "other_dates": "", "headmatter": "",
+        "citation_count": str(FICTITIOUS_CITATION_COUNT),
         **fields,
     }
 
@@ -139,6 +143,8 @@ class _Row:
     per_curiam: bool | None = None
     author: str | None = field(default=None, repr=False)
     en_banc: bool | None = field(default=None, repr=False)
+    citation_count: int | None = None
+    decided_date_contradicted: bool | None = None
 
 
 class _Record:
@@ -148,6 +154,8 @@ class _Record:
         self.rows: dict[int, _Row] = {}
         self.events: list[tuple[str, str]] = []
         self.present_calls: list[tuple[str, date, str, str]] = []
+        self.volume_date_reads: list[tuple[str, date, str]] = []
+        self.date_contradiction_writes: list[tuple[list[str], list[str]]] = []
         self.closed = 0
         self.fail_present: caselaw.CaselawFailure | None = None
 
@@ -224,6 +232,7 @@ class _Record:
             per_curiam=False if status == "ready" else None,
             author="" if status == "ready" else None,
             en_banc=False if status in {"ready", "processing"} else None,
+            citation_count=FICTITIOUS_CITATION_COUNT,
         )
         if sectioned is None:
             sectioned = status == "ready"
@@ -269,6 +278,7 @@ class _Record:
                 row.per_curiam is not None,
                 row.author is not None,
                 row.en_banc is not None,
+                row.citation_count is not None,
                 bool({
                     section.section_id for section in row.sections.get(pipeline_version, ())
                     if section.typed_by == "line" and section.section_type in {"concurrence", "dissent", "concurrence_dissent"}
@@ -285,7 +295,7 @@ class _Record:
         row = _Row(
             opinion.opinion_id, opinion.court, document, opinion, "processing", 1,
             case_name=opinion.case_name, per_curiam=opinion.per_curiam, author=opinion.author,
-            en_banc=opinion.en_banc,
+            en_banc=opinion.en_banc, citation_count=opinion.citation_count,
         )
         self._check(row)
         self.rows[opinion.opinion_id] = row
@@ -322,6 +332,14 @@ class _Record:
         self._check(row)
         self.events.append(("en_banc", doc_id))
 
+    def write_citation_count(self, doc_id: str, citation_count: int) -> None:
+        row = self._row(doc_id)
+        assert row.citation_count is None
+        assert type(citation_count) is int
+        row.citation_count = citation_count
+        self._check(row)
+        self.events.append(("citation_count", doc_id))
+
     def write_precedential(self, doc_id: str, precedential: str) -> None:
         row = self._row(doc_id)
         assert row.status in {"ready", "processing"} and row.opinion is not None
@@ -346,6 +364,27 @@ class _Record:
                    for section in rows)
         row.section_authors[pipeline] = rows
         self.events.append(("section_authored", doc_id))
+
+    def read_volume_dates(
+        self, source: str, snapshot_date: date, court: str,
+    ) -> tuple[tuple[volumedates.VolumeDateRow, bool | None], ...]:
+        self.volume_date_reads.append((source, snapshot_date, court))
+        return tuple(
+            (volumedates.VolumeDateRow(opinion.doc_id, opinion.cluster_id, opinion.decided_date, opinion.reporter_cites),
+             row.decided_date_contradicted)
+            for row in self.rows.values()
+            if (opinion := row.opinion) is not None and opinion.court == court
+            and row.document.source == source and row.document.source_snapshot == snapshot_date
+        )
+
+    def write_date_contradictions(self, contradicted: list[str], uncontradicted: list[str]) -> None:
+        assert contradicted or uncontradicted
+        self.date_contradiction_writes.append((contradicted.copy(), uncontradicted.copy()))
+        for verdict, doc_ids in ((True, contradicted), (False, uncontradicted)):
+            for doc_id in doc_ids:
+                row = self._row(doc_id)
+                assert row.opinion is not None and row.decided_date_contradicted is not verdict
+                row.decided_date_contradicted = verdict
 
     def retry(self, doc_id: str) -> None:
         row = self._row(doc_id)
@@ -644,6 +683,20 @@ class WorkerCaselaw(unittest.TestCase):
         self.record.events.clear()
         return rows
 
+    def _stage_volume_dates(self) -> None:
+        middle = date.fromisoformat(_cluster()["date_filed"])
+        late = middle + timedelta(days=volumedates.NEAR_DAYS + 1)
+        floor = volumedates.VOLUME_FLOOR
+        opinion_ids = range(1, floor + 1)
+        self.stage(
+            clusters=[_cluster(id=str(100 + i), date_filed=(late if i == 1 else middle).isoformat())
+                      for i in opinion_ids],
+            citations=[{"cluster_id": str(100 + i), "volume": "98765", "reporter": reporter, "page": str(i)}
+                       for i in opinion_ids for reporter in VOLUME_DATE_REPORTERS],
+            opinions=[_opinion(str(i), str(100 + i), plain_text="Fictitious opinion." if i < floor else "")
+                      for i in opinion_ids],
+        )
+
     def _stage_two_pipelines(
         self, *, opinion: dict[str, str] | None = None,
         clusters: list[dict[str, str]] | None = None,
@@ -889,7 +942,21 @@ class WorkerCaselaw(unittest.TestCase):
             _opinion("2", "100", type="040dissent", author_str=name, plain_text="Fictitious row dissent."),
             _opinion("3", "100", plain_text="Justice Mosswicket, concurring.\n\nFictitious reasoning."),
         ])
-        counts = self.run_ingest()
+        read_volume_dates = self.record.read_volume_dates
+
+        def read_while_locked(
+            source: str, snapshot_date: date, court: str,
+        ) -> tuple[tuple[volumedates.VolumeDateRow, bool | None], ...]:
+            self.assertEqual(self.record.closed, 0)
+            self.assertEqual(set(self.record.rows), {1, 2, 3})
+            self.assertTrue(all(self.record.rows[i].section_authors[self.pipeline] for i in (1, 3)))
+            with self.lock_path.open("r+") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return read_volume_dates(source, snapshot_date, court)
+
+        with patch.object(self.record, "read_volume_dates", side_effect=read_while_locked) as read:
+            counts = self.run_ingest()
+        read.assert_called_once_with(self.source, self.snapshot_date, self.court)
         self.assertEqual((counts.ready, counts.section_authored, counts.section_author_mismatched), (3, 2, 0))
         first, second, third = (self.record.rows[opinion_id] for opinion_id in (1, 2, 3))
         majority, dissent, concurrence = first.sections[self.pipeline]
@@ -911,6 +978,79 @@ class WorkerCaselaw(unittest.TestCase):
             ("section_authored", third.document.doc_id),
         ])
         self.assertEqual(self.record.closed, 1)
+
+    def test_marks_an_installed_circuit_and_keeps_the_reporter_counts_on_replay(self) -> None:
+        self._stage_volume_dates()
+        self.run_ingest()
+        rows = list(self.record.rows.values())
+        opinions = [row.opinion for row in rows]
+        for row in rows:
+            row.decided_date_contradicted = None
+        self.record.volume_date_reads.clear()
+        self.record.date_contradiction_writes.clear()
+
+        expected_counts = {volumedates.REPORTERS[reporter]: 1 for reporter in VOLUME_DATE_REPORTERS}
+        with (
+            patch.object(cas, "get", side_effect=AssertionError("no store read")),
+            patch.object(opiniontext, "choose", side_effect=AssertionError("no staged text read")),
+            self.assertLogs(caselaw.logger, level="INFO") as logged,
+        ):
+            first = self.run_ingest()
+            replay = self.run_ingest()
+
+        self.assertEqual(first.present, len(rows))
+        self.assertEqual(first.date_contradiction_rows_written, len(rows))
+        self.assertEqual(replay.date_contradiction_rows_written, 0)
+        self.assertEqual(first.date_contradicted_by_reporter, expected_counts)
+        self.assertEqual(replay.date_contradicted_by_reporter, expected_counts)
+        self.assertEqual([row.decided_date_contradicted for row in rows], [True] + [False] * (len(rows) - 1))
+        self.assertEqual([row.opinion for row in rows], opinions)
+        self.assertEqual(rows[-1].status, "failed")
+        self.assertEqual(self.record.volume_date_reads, [(self.source, self.snapshot_date, self.court)] * 2)
+        self.assertEqual(self.record.date_contradiction_writes, [
+            ([rows[0].document.doc_id], [row.document.doc_id for row in rows[1:]]),
+        ])
+        end_lines = [line for line in logged.output if "action=caselaw_end " in line]
+        reporter_counts = ",".join(f"{reporter}={count}" for reporter, count in sorted(expected_counts.items()))
+        for line, writes in zip(end_lines, (len(rows), 0), strict=True):
+            self.assertIn(
+                f"en_banc_by_rule=- date_contradiction_rows_written={writes} "
+                f"date_contradicted_by_reporter={reporter_counts} ", line,
+            )
+
+    def test_leaves_the_supreme_courts_dates_unread(self) -> None:
+        self._stage_volume_dates()
+        counts = self.run_ingest(courts={self.court: {"level": "scotus", "circuit": None, "state": None}})
+
+        self.assertEqual(counts.seen, volumedates.VOLUME_FLOOR)
+        self.assertEqual(self.record.volume_date_reads, [])
+        self.assertEqual(self.record.date_contradiction_writes, [])
+        self.assertTrue(all(row.decided_date_contradicted is None for row in self.record.rows.values()))
+        self.assertEqual((counts.date_contradiction_rows_written, counts.date_contradicted_by_reporter), (0, {}))
+
+    def test_bounded_ingest_uses_the_record_as_its_volume_grows(self) -> None:
+        self._stage_volume_dates()
+        floor = volumedates.VOLUME_FLOOR
+        partial = self.run_ingest(limit=floor - 1)
+        late = self.record.rows[1]
+        self.assertEqual(partial.seen, floor - 1)
+        self.assertEqual(partial.date_contradiction_rows_written, floor - 1)
+        self.assertEqual(partial.date_contradicted_by_reporter, {})
+        self.assertIs(late.decided_date_contradicted, False)
+
+        self.record.date_contradiction_writes.clear()
+        at_floor = self.run_ingest(limit=floor)
+        last = self.record.rows[floor]
+        self.assertIs(late.decided_date_contradicted, True)
+        self.assertIs(last.decided_date_contradicted, False)
+        self.assertEqual(at_floor.date_contradiction_rows_written, 2)
+        self.assertEqual(self.record.date_contradiction_writes, [([late.document.doc_id], [last.document.doc_id])])
+
+        narrower = self.run_ingest(limit=1)
+        self.assertEqual(narrower.seen, 1)
+        self.assertEqual(narrower.date_contradiction_rows_written, 0)
+        self.assertEqual(narrower.date_contradicted_by_reporter, at_floor.date_contradicted_by_reporter)
+        self.assertIs(late.decided_date_contradicted, True)
 
     def test_unauthored_ready_row_is_authored_without_store_reads_or_an_attempt(self) -> None:
         for value, expected in (("  Fictícia  ", "Fictícia"), (" \t ", "")):
@@ -1073,6 +1213,118 @@ class WorkerCaselaw(unittest.TestCase):
                 self.assertEqual((row.status, row.attempts, row.en_banc), (status, 1, None))
                 self.assertEqual(self.record.events, [])
                 self.assertEqual(self._objects(), set())
+
+    def test_citation_counts_are_begun_per_cluster_in_circuit_and_scotus_ingest(self) -> None:
+        """Each sibling opinion is begun holding its staged cluster's count."""
+
+        clusters = [
+            _cluster(),
+            _cluster(id="101", citation_count="0"),
+            _cluster(id="102", citation_count=""),
+            _cluster(id="103", citation_count=" \t"),
+        ]
+        opinions = [
+            _opinion("1", "100", plain_text="Fictitious majority."),
+            _opinion("2", "100", type="040", plain_text="Fictitious dissent."),
+            _opinion("3", "101", plain_text="Fictitious uncited opinion."),
+            _opinion("4", "102", plain_text="Fictitious opinion with a blank count."),
+            _opinion("5", "103", plain_text="Fictitious opinion with a whitespace count."),
+        ]
+        for court, level, circuit in ((self.court, "circuit", "ca6"), ("scotus", "scotus", None)):
+            with self.subTest(court=court):
+                self.court = court
+                self.court_dir = self.whole / court
+                self.record = _Record()
+                self.stage(clusters=clusters, opinions=opinions)
+                counts = self.run_ingest(courts={court: {"level": level, "circuit": circuit, "state": None}})
+                self.assertEqual(counts.ready, len(opinions))
+                self.assertEqual((counts.citation_count_backfilled, counts.citation_count_positive,
+                                  counts.citation_count_zero, counts.citation_count_blank), (0, 1, 1, 2))
+                for opinion_id, expected in enumerate((FICTITIOUS_CITATION_COUNT, FICTITIOUS_CITATION_COUNT,
+                                                       0, None, None), start=1):
+                    with self.subTest(opinion_id=opinion_id):
+                        row = self.record.rows[opinion_id]
+                        assert row.opinion is not None
+                        self.assertEqual(row.opinion.citation_count, expected)
+                        self.assertEqual(row.citation_count, expected)
+                        self.assertIs(type(row.citation_count), type(expected))
+
+    def test_citation_count_fills_ready_and_failed_rows_once_without_reading_text(self) -> None:
+        """A recorded row lacking its count is filled in place, its text unread and no attempt spent."""
+
+        self.stage(
+            clusters=[_cluster(), _cluster(id="101", citation_count="0"), _cluster(id="102", citation_count="")],
+            opinions=[_opinion(str(index), str(cluster_id), plain_text="Fictitious opinion.")
+                      for index, cluster_id in enumerate((100, 101, 102), start=1)],
+        )
+        rows = [
+            self.record.seed(index, status, 1, court=self.court, source=self.source,
+                             snapshot=self.snapshot_date, now=self.now)
+            for index, status in enumerate(("ready", "failed", "ready"), start=1)
+        ]
+        for row in rows:
+            row.citation_count = None
+        original = [replace(row) for row in rows]
+        with (
+            patch.object(cas, "get", side_effect=AssertionError("no store read")),
+            patch.object(opiniontext, "choose", side_effect=AssertionError("no staged text read")),
+        ):
+            first = self.run_ingest()
+            self.assertEqual((first.present, first.ready, first.failed, first.retried), (3, 0, 0, 0))
+            self.assertEqual((first.citation_count_backfilled, first.citation_count_positive,
+                              first.citation_count_zero, first.citation_count_blank), (2, 1, 1, 1))
+            self.assertEqual(self.record.events, [("citation_count", row.document.doc_id) for row in rows[:2]])
+            self.record.events.clear()
+            replay = self.run_ingest()
+        self.assertEqual(replay, replace(first, citation_count_backfilled=0))
+        self.assertEqual(self.record.events, [])
+        self.assertEqual(rows, [replace(original[0], citation_count=FICTITIOUS_CITATION_COUNT),
+                                replace(original[1], citation_count=0), original[2]])
+        self.assertEqual(self._objects(), set())
+
+    def test_citation_count_is_filled_before_a_retry_or_interruption(self) -> None:
+        """An unfinished row takes its count before its retry or its interruption."""
+
+        self.stage(opinions=[
+            _opinion("1", "100", plain_text="Fictitious recovered opinion."),
+            _opinion("2", "100", plain_text="Fictitious interrupted opinion."),
+        ])
+        bound = caselaw.MAX_ATTEMPTS
+        retry, interrupted = [
+            self.record.seed(index, "processing", attempts, court=self.court, source=self.source,
+                             snapshot=self.snapshot_date, now=self.now)
+            for index, attempts in enumerate((bound - 1, bound), start=1)
+        ]
+        retry.citation_count = None
+        interrupted.citation_count = None
+        counts = self.run_ingest()
+        self.assertEqual((counts.citation_count_backfilled, counts.retried, counts.ready,
+                          counts.failed, counts.interrupted), (2, 1, 1, 1, 1))
+        self.assertEqual((retry.status, retry.attempts, retry.citation_count),
+                         ("ready", bound, FICTITIOUS_CITATION_COUNT))
+        self.assertEqual((interrupted.status, interrupted.attempts, interrupted.failure_reason,
+                          interrupted.citation_count), ("failed", bound, "interrupted", FICTITIOUS_CITATION_COUNT))
+        self.assertEqual(self.record.events, [
+            ("citation_count", retry.document.doc_id), ("retry", retry.document.doc_id),
+            ("ready", retry.document.doc_id), ("citation_count", interrupted.document.doc_id),
+            ("failed", interrupted.document.doc_id),
+        ])
+
+    def test_unread_citation_count_requires_its_staged_cluster_before_finishing(self) -> None:
+        self.stage(clusters=[])
+        row = self.record.seed(
+            1, "processing", caselaw.MAX_ATTEMPTS, court=self.court, source=self.source,
+            snapshot=self.snapshot_date, now=self.now,
+        )
+        row.citation_count = None
+        original = replace(row)
+        with self.assertRaises(caselaw.CaselawFailure) as raised:
+            self.run_ingest()
+        self.assertEqual((raised.exception.reason, raised.exception.table), ("stage-mismatch", "opinions"))
+        self.assert_failure(raised.exception)
+        self.assertEqual(row, original)
+        self.assertEqual(self.record.events, [])
+        self.assertEqual(self._objects(), set())
 
     def test_new_document_citations_finish_with_the_mark_and_failed_has_none(self) -> None:
         text = "We overruled 1 Example 2."
@@ -1428,6 +1680,9 @@ class WorkerCaselaw(unittest.TestCase):
             5, 0, 1, 4, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=5, date_contradicted_by_reporter={},
         ))
         self.assertEqual(self.record.present_calls, [(self.source, self.snapshot_date, self.court, self.pipeline)])
         self.assertEqual(self.record.closed, 1)
@@ -1538,6 +1793,9 @@ class WorkerCaselaw(unittest.TestCase):
             6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual(self.record.events, events)
 
@@ -1550,6 +1808,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=1, date_contradicted_by_reporter={},
         ))
         row = self.record.rows[1]
         self.assertEqual((row.status, row.failure_reason, row.canonical_text_sha256),
@@ -1777,6 +2038,9 @@ class WorkerCaselaw(unittest.TestCase):
                 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
                 en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
                 section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+                citation_count_backfilled=0, citation_count_positive=1,
+                citation_count_zero=0, citation_count_blank=0,
+                date_contradiction_rows_written=0, date_contradicted_by_reporter={},
             ))
             self.assertEqual(row.case_name, "Fictitious Case")
             self.assertEqual(self.record.events, [("named", row.document.doc_id)])
@@ -1785,6 +2049,9 @@ class WorkerCaselaw(unittest.TestCase):
                 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                 en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
                 section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+                citation_count_backfilled=0, citation_count_positive=1,
+                citation_count_zero=0, citation_count_blank=0,
+                date_contradiction_rows_written=0, date_contradicted_by_reporter={},
             ))
         self.assertEqual(self.record.events, [])
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
@@ -1854,6 +2121,9 @@ class WorkerCaselaw(unittest.TestCase):
             3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual(self.record.events, [])
         self.assertEqual(self._objects(), set())
@@ -1913,6 +2183,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual(
             (row.status, row.attempts, row.sha256, row.canonical_text_sha256),
@@ -1926,6 +2199,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual(self.record.events, events)
 
@@ -1941,6 +2217,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         for token in ("anchored=1", "pgmap_checked=1", "pgmap_disagreeing=1"):
             self.assertIn(token, logged.output[-1])
@@ -1955,6 +2234,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual(self.record.events, [("anchored", row.document.doc_id),
                                               ("chunked", row.document.doc_id)])
@@ -1973,6 +2255,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
                          original_state)
@@ -1998,6 +2283,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual(self.record.events, [("walked", row.document.doc_id)])
 
@@ -2014,6 +2302,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=1, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual((row.status, row.attempts, row.sha256, row.canonical_text_sha256),
                          original_state)
@@ -2030,6 +2321,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual(self.record.events, events)
 
@@ -2227,6 +2521,9 @@ class WorkerCaselaw(unittest.TestCase):
             3, 0, 2, 1, 2, 1, 0, 2, 0, 0, 2, 2, 0, 2, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual([(self.record.rows[index].status, self.record.rows[index].attempts)
                           for index in (1, 2)], [("ready", 1), ("ready", 2)])
@@ -2256,6 +2553,9 @@ class WorkerCaselaw(unittest.TestCase):
             1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=1, date_contradicted_by_reporter={},
         ))
         self.assertEqual((first.status, first.attempts), ("ready", 1))
         self.assertEqual([event for event, _ in self.record.events],
@@ -2269,6 +2569,9 @@ class WorkerCaselaw(unittest.TestCase):
             2, 0, 2, 0, 0, 0, 0, 2, 0, 0, 2, 2, 0, 2, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=2, date_contradicted_by_reporter={},
         ))
         names = self._objects()
         events = list(self.record.events)
@@ -2276,6 +2579,9 @@ class WorkerCaselaw(unittest.TestCase):
             2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             en_banc_backfilled=0, en_banc_true=0, en_banc_by_rule={},
             section_authored=0, section_author_mismatched=0, precedential_rewritten=0,
+            citation_count_backfilled=0, citation_count_positive=1,
+            citation_count_zero=0, citation_count_blank=0,
+            date_contradiction_rows_written=0, date_contradicted_by_reporter={},
         ))
         self.assertEqual(self._objects(), names)
         self.assertEqual(self.record.events, events)
@@ -2401,8 +2707,21 @@ class WorkerCaselaw(unittest.TestCase):
         self.assert_failure(raised.exception)
         self.assertEqual(self.record.events, [])
 
-    def test_clusters_without_an_en_banc_field_are_refused(self) -> None:
-        for missing in ("judges", "other_dates", "headmatter"):
+    def test_malformed_cluster_citation_counts_refuse_before_writing(self) -> None:
+        for cell in ("seven", "+7", "-7", "7.0", " 7", "7 ", str(1 << 31)):
+            with self.subTest(cell=cell):
+                self.stage(clusters=[_cluster(citation_count=cell)])
+                with self.assertRaises(caselaw.CaselawFailure) as raised:
+                    self.run_ingest()
+                self.assertEqual((raised.exception.reason, raised.exception.table, raised.exception.error),
+                                 ("malformed", "opinion-clusters", "ValueError"))
+                self.assert_failure(raised.exception)
+                self.assertEqual(self.record.events, [])
+                self.assertEqual(self.record.rows, {})
+                self.assertEqual(self._objects(), set())
+
+    def test_clusters_without_required_metadata_columns_are_refused(self) -> None:
+        for missing in ("judges", "other_dates", "headmatter", "citation_count"):
             with self.subTest(missing=missing):
                 self.stage()
                 columns = tuple(column for column in CLUSTER_COLUMNS if column != missing)
@@ -2462,6 +2781,28 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(target.read_text(), "fictitious lock target")
         self.assertEqual(self.record.rows, {})
 
+    def test_failed_log_reports_citation_counts_after_a_partial_fill(self) -> None:
+        self.stage(
+            clusters=[_cluster(), _cluster(id="101", citation_count=""), _cluster(id="102", citation_count=" ")],
+            opinions=[
+                _opinion("1", "100", plain_text="Fictitious recorded opinion."),
+                _opinion("2", "100", per_curiam="maybe", plain_text="Fictitious malformed opinion."),
+            ],
+        )
+        row = self.record.seed(
+            1, "ready", 1, court=self.court, source=self.source, snapshot=self.snapshot_date, now=self.now,
+        )
+        row.citation_count = None
+        with (
+            self.assertLogs(caselaw.logger, level="INFO") as logged,
+            self.assertRaises(caselaw.CaselawFailure) as raised,
+        ):
+            self.run_ingest()
+        self.assertEqual((raised.exception.reason, raised.exception.table), ("malformed", "opinions"))
+        self.assertIn("action=caselaw_failed", logged.output[-1])
+        self.assertIn("citation_count_backfilled=1 citation_count_positive=1 "
+                      "citation_count_zero=0 citation_count_blank=2", logged.output[-1])
+
     def test_logs_exclude_opinion_docket_citation_author_and_en_banc_field_text(self) -> None:
         sentinel = "PRIVATE_CASELAW_SENTINEL"
         author_sentinel = "PRIVATE_CASELAW_AUTHOR_SENTINEL"
@@ -2503,6 +2844,12 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertIn("action=caselaw_end", lines[-1])
         self.assertIn("en_banc_backfilled=0 section_authored=1 section_author_mismatched=0 "
                       "precedential_rewritten=0 en_banc_true=1 en_banc_by_rule=headmatter_phrase=1", lines[-1])
+        self.assertIn("citation_count_backfilled=0 citation_count_positive=1 "
+                      "citation_count_zero=0 citation_count_blank=0", lines[-1])
+        self.assertIn("date_contradiction_rows_written=1 date_contradicted_by_reporter=- ", lines[-1])
+        for line in lines[:-1]:
+            self.assertNotIn("date_contradiction_rows_written=", line)
+            self.assertNotIn("date_contradicted_by_reporter=", line)
         self.assertTrue(any("en_banc_true=0 en_banc_by_rule=-" in line for line in lines))
         for line in lines:
             self.assertNotIn(sentinel, line)
@@ -2520,6 +2867,8 @@ class WorkerCaselaw(unittest.TestCase):
             self.assertRegex(line, r"\bflagged=\d+ authored=\d+\b")
             self.assertRegex(line, r"\ben_banc_backfilled=\d+ section_authored=\d+ section_author_mismatched=\d+ "
                              r"precedential_rewritten=\d+ en_banc_true=\d+ en_banc_by_rule=\S+")
+            self.assertRegex(line, r"\bcitation_count_backfilled=[0-9]+ citation_count_positive=[0-9]+ "
+                             r"citation_count_zero=[0-9]+ citation_count_blank=[0-9]+\b")
             self.assertIn(f"en_banc_rule={enbanc.EN_BANC_RULE} ", line)
             self.assertIn("ambiguous=", line)
         self.assertEqual(self.record.rows[1].citations[self.pipeline][0].raw_cite, sentinel)
@@ -2612,11 +2961,11 @@ class PsycopgDocumentRecord(unittest.TestCase):
             91, document.doc_id, "court1", 100, "23-A", snapshot, False,
             "published", "Published", ("1 Example 2", "3 Example 4"), "020",
             "PRIVATE_CASELAW_SENTINEL", False,
-            author="Fictitious Author", en_banc=True,
+            author="Fictitious Author", en_banc=True, citation_count=FICTITIOUS_CITATION_COUNT,
         )
         self.connection.rows = [(
             91, document.doc_id, "processing", 0, "plain_text", None, None, False, False,
-            False, None, None, False, True, True, False, False, False, opinion.precedential,
+            False, None, None, False, True, True, False, False, False, False, opinion.precedential,
         )]
         section = caselaw.NewSection(
             "d" * 64, document.doc_id, 0, "footnote", "markup", 4, 9,
@@ -2657,7 +3006,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                                         version), {
             91: caselaw.PresentRow(
                 document.doc_id, "processing", 0, "plain_text", None, None, False, False,
-                False, None, None, False, True, True, False, False, False, opinion.precedential,
+                False, None, None, False, True, True, False, False, False, False, opinion.precedential,
             ),
         })
         record.begin(document, opinion)
@@ -2709,7 +3058,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 opinion.docket, opinion.decided_date, opinion.decided_date_is_approximate,
                 opinion.precedential, opinion.precedential_raw,
                 ["1 Example 2", "3 Example 4"], opinion.opinion_type, opinion.case_name,
-                opinion.per_curiam, opinion.author, opinion.en_banc,
+                opinion.per_curiam, opinion.author, opinion.en_banc, opinion.citation_count,
             )),
             (caselaw.NAME_SQL, (opinion.case_name, document.doc_id)),
             (caselaw.FLAG_SQL, (opinion.per_curiam, document.doc_id)),
@@ -2829,9 +3178,12 @@ class PsycopgDocumentRecord(unittest.TestCase):
         self.assertEqual(caselaw.FLAG_SQL, "UPDATE opinions SET per_curiam = %s WHERE doc_id = %s")
         self.assertIn("o.per_curiam IS NOT NULL AS flagged", caselaw.PRESENT_SQL)
         self.assertEqual(caselaw.EN_BANC_SQL, "UPDATE opinions SET en_banc = %s WHERE doc_id = %s")
-        self.assertIn("o.en_banc IS NOT NULL AS en_banc_read, EXISTS", caselaw.PRESENT_SQL)
-        self.assertIn("per_curiam, author, en_banc) VALUES (", caselaw.BEGIN_OPINION_SQL)
-        self.assertEqual(caselaw.BEGIN_OPINION_SQL.count("%s"), 15)
+        self.assertIn(
+            "o.en_banc IS NOT NULL AS en_banc_read, o.citation_count IS NOT NULL AS citation_count_read, EXISTS",
+            caselaw.PRESENT_SQL,
+        )
+        self.assertIn("per_curiam, author, en_banc, citation_count) VALUES (", caselaw.BEGIN_OPINION_SQL)
+        self.assertEqual(caselaw.BEGIN_OPINION_SQL.count("%s"), 16)
         self.assertEqual(caselaw.PRESENT_SQL.count("AND pipeline = %s"), 2)
         self.assertIn(
             "EXISTS (SELECT 1 FROM sections AS s WHERE s.doc_id = d.doc_id AND s.pipeline = %s "
@@ -2903,20 +3255,93 @@ class PsycopgDocumentRecord(unittest.TestCase):
         self.assertNotIn("private database detail", str(raised.exception))
         self.assertEqual((self.connection.commits, self.connection.rollbacks), (1, 1))
 
+    def test_citation_count_update_binds_the_count_and_document_and_only_fills_null(self) -> None:
+        record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
+        self.addCleanup(record.close)
+        doc_id = "a" * 64
+        record.write_citation_count(doc_id, FICTITIOUS_CITATION_COUNT)
+        self.assertEqual(self.connection.statements, [(
+            "UPDATE opinions SET citation_count = %s WHERE doc_id = %s AND citation_count IS NULL",
+            (FICTITIOUS_CITATION_COUNT, doc_id),
+        )])
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (1, 0))
+
+    def test_volume_date_read_scopes_the_opinions_and_preserves_all_three_verdicts(self) -> None:
+        record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
+        self.addCleanup(record.close)
+        source, snapshot, court = "fictional-dump", date(2099, 1, 2), "court1"
+        cite = "98765 F.2d 1"
+        rows = [(doc * 64, i, snapshot, [cite], stored)
+                for i, (doc, stored) in enumerate(zip("abc", (None, False, True), strict=True), 1)]
+        self.connection.rows = list(rows)
+
+        self.assertEqual(record.read_volume_dates(source, snapshot, court), tuple(
+            (volumedates.VolumeDateRow(doc_id, cluster_id, decided_date, tuple(cites)), stored)
+            for doc_id, cluster_id, decided_date, cites, stored in rows
+        ))
+        self.assertEqual(self.connection.statements, [(
+            "SELECT o.doc_id, o.cluster_id, o.decided_date, o.reporter_cites, o.decided_date_contradicted "
+            "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
+            "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s",
+            (source, snapshot, court),
+        )])
+
+    def test_volume_date_read_refuses_malformed_rows_as_database_failures(self) -> None:
+        record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
+        self.addCleanup(record.close)
+        at = datetime(2099, 1, 2, 12, 34, tzinfo=UTC)
+        doc_id, cite = "a" * 64, "98765 F.2d 1"
+        for row in (
+            (doc_id, 1, at.date(), [cite]),
+            (None, 1, at.date(), [cite], None),
+            (doc_id, True, at.date(), [cite], None),
+            (doc_id, 1, at, [cite], None),
+            (doc_id, 1, at.date(), [None], None),
+            (doc_id, 1, at.date(), [cite], 0),
+        ):
+            with self.subTest(row=row):
+                self.connection.rows = [row]
+                with self.assertRaises(caselaw.CaselawFailure) as raised:
+                    record.read_volume_dates("fictional-dump", at.date(), "court1")
+                self.assertEqual((raised.exception.reason, raised.exception.error), ("database", "ValueError"))
+
+    def test_date_contradiction_updates_commit_together_and_roll_back_on_the_second_failure(self) -> None:
+        record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
+        self.addCleanup(record.close)
+        contradicted, uncontradicted = ["a" * 64, "b" * 64], ["c" * 64]
+        record.write_date_contradictions([], [])
+        self.assertEqual((self.connection.statements, self.connection.commits), ([], 0))
+
+        record.write_date_contradictions(contradicted, uncontradicted)
+        update = "UPDATE opinions SET decided_date_contradicted = %s WHERE doc_id = ANY(%s)"
+        self.assertEqual(self.connection.statements, [(update, (True, contradicted)), (update, (False, uncontradicted))])
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (1, 0))
+
+        with (
+            patch.object(self.connection, "execute", side_effect=[None, psycopg.OperationalError("fictitious detail")]),
+            self.assertRaises(caselaw.CaselawFailure) as raised,
+        ):
+            record.write_date_contradictions(contradicted, uncontradicted)
+        self.assertEqual((raised.exception.reason, raised.exception.error), ("database", "OperationalError"))
+        self.assertNotIn("fictitious detail", str(raised.exception))
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (1, 1))
+
     def test_presence_decodes_the_treatment_pipeline_and_metadata_bits(self) -> None:
         """The stored set, pipeline, status, and metadata presence survive reads."""
 
         version = pipeline.PIPELINE_VERSION
         record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
         self.addCleanup(record.close)
-        for flagged, en_banc_read, section_authors_missing in (
-            (False, False, True), (False, True, False), (True, False, False), (True, True, True),
+        for flagged, en_banc_read, citation_count_read, section_authors_missing in (
+            (False, False, False, True), (False, True, True, False), (True, False, True, False),
+            (True, True, False, True), (True, True, True, True),
         ):
-            with self.subTest(flagged=flagged, en_banc_read=en_banc_read, section_authors_missing=section_authors_missing):
+            with self.subTest(flagged=flagged, en_banc_read=en_banc_read, citation_count_read=citation_count_read,
+                              section_authors_missing=section_authors_missing):
                 self.connection.rows = [(
                     91, "a" * 64, "ready", 1, "plain_text", "b" * 64, "c" * 64,
                     True, True, True, treatment.PATTERN_SET_ID, version, True, True, flagged, not flagged, en_banc_read,
-                    section_authors_missing, "unpublished",
+                    citation_count_read, section_authors_missing, "unpublished",
                 )]
                 present = record.present("fictional-dump", date(2099, 1, 2), "court1", version)[91]
                 self.assertEqual(present.treated_pipeline, version)
@@ -2925,6 +3350,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 self.assertIs(present.flagged, flagged)
                 self.assertIs(present.authored, not flagged)
                 self.assertIs(present.en_banc_read, en_banc_read)
+                self.assertIs(present.citation_count_read, citation_count_read)
                 self.assertIs(present.section_authors_missing, section_authors_missing)
                 self.assertEqual(present.precedential, "unpublished")
                 self.assertFalse(replace(present, treated_under="fictional-older-set").treated_at(version))

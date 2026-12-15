@@ -1547,37 +1547,50 @@ remain unsigned until an attorney supplies an answer in this file.
 
 ### The drafts file
 
-`python3 -m tools.signoffs.draft` writes harvest drafts, and
-`python3 -m tools.signoffs.references` writes synthetic synthesis reference
-drafts. Both use UTF-8 JSONL **outside the checkout**, one object per line,
-with these closed keys in order.
+The packet builder reads UTF-8 JSONL **outside the checkout**, one case per
+line, with these closed keys in order.
+
+- `id` — an unsigned `research-qa-NNN` or `research-qa-synthesis-NNN` id in
+  the loaded set, appearing once per file. The question comes from the set and
+  is never written here.
+- `points` — one to three items with the keys `t`, `s`, and `b`. `t` is the
+  point, one line of text. `s` is the position of the source it rests on,
+  counted from 0 in `sources`, or `null`. `b` is the stated basis, or an empty
+  string. Every point has a source or a basis.
+- `sources` — a list whose items have the keys `cite`, `text`, `key`, and
+  `where`, each one line. `key` holds the supporting words and occurs in
+  `text`, the excerpt shown. `where` is the source location described under
+  [the manifest](#the-manifest-and-the-digest). Every source is rested on by at
+  least one point, since the page shows only those. The list can be empty.
+- `note` — optional text for the person who reads the review copy. It never
+  reaches a signer's page or the manifest.
+
+The whole file is checked before the drafts stage refuses it. Findings name
+the line, the case id when it is valid, and the rule, and never the drafted
+text. A key repeated within a line is a finding, and so is a case whose
+question in the set spans lines.
+
+The builder skips drafts for signed, disputed, or superseded cases and reports
+their ids. Any other id that is not an unsigned case is a finding. The
+builder lists each undrafted unsigned case by id and counts undrafted
+references on the `drafts: ok` row.
+
+#### The earlier drafts form
+
+`python3 -m tools.signoffs.draft` and `python3 -m tools.signoffs.references`
+still write an earlier form, which the packet builder refuses with findings.
+Only the drafter's own `--prior` reads it. Its closed keys, in order:
 
 - `case_id` — a harvest `research-qa-NNN` or synthetic
-  `research-qa-synthesis-NNN` id in the loaded set, appearing once per file.
+  `research-qa-synthesis-NNN` id in the loaded set.
 - `answer` — a non-empty drafted answer.
 - `must_cite` — a non-empty list whose item keys are `source_id` and `caption`,
   in that order. Each source id is valid, appears only once, and each caption
   is non-empty and one line.
 - `passage` — `source_id`, `sha256`, `start`, `end`, `caption`, and `text`, in
-  that order, with an optional `provenance` after them. The builder checks that
-  provenance is an object and never reads it into a packet.
-
-The passage source id must be among the `must_cite` source ids. Its coordinates
-follow the judgments coordinate rule, and `end - start` must equal the passage
-text's length in code points. The whole file is checked before the drafts stage
-refuses it; findings are located by line and, when valid, case id.
-
-Before rendering a page, the builder checks a reference draft against its case.
-The answer must equal `expected.answer`, the authority source ids must equal
-`expected.must_cite` in order, and the passage's four coordinates and text must
-match the single gold entry and its `quote`. The caption comes from the record.
-A difference is reported by line and case id as `draft differs from the committed reference`
-with `Correct the drafts JSONL file, then retry.`
-
-The builder skips drafts for signed, disputed, or superseded cases and reports
-their ids. An unknown case id is a finding. The builder lists each undrafted
-unsigned harvest case by id and counts undrafted references on the `drafts: ok`
-row.
+  that order, with an optional `provenance` after them. The coordinates follow
+  the judgments coordinate rule, and `end - start` equals the passage text's
+  length in code points.
 
 ### The packet and the marks file
 
@@ -1602,17 +1615,25 @@ the marks can appear in any order.
 
 ```text
 <case id> point <n> right|wrong|unsure[: <text>]
-<case id> answers yes|no|question[: <text>]
+<case id> answers yes|incomplete|no|question[: <text>]
 ```
 
 A `wrong` point with replacement text counts as `corrected`. A `wrong` point
 without replacement text counts as `wrong`, and an `unsure` point counts as
 `unsure` even when the attorney adds text. The closing mark is `yes` when the
-points answer the question, `no` when they fall short, or `question` when the
-question itself needs review. The optional colon and text are available after
-`wrong`, `unsure`, `no`, or `question`. When a colon appears, it must be followed
-by text. The intake keeps the typed replacement for a corrected point and
-discards text attached to an unsure point or a closing mark.
+points answer the question, `incomplete` when they are right as far as they go
+and something is missing, `no` when they do not answer it, or `question` when
+the question itself needs review. Pages of the approved round, built to the
+standard `research-answer-review@1`, have no `incomplete` choice, and intake
+refuses that mark in their files as malformed. The optional colon and text are
+available after `wrong`, `unsure`, `incomplete`, `no`, or `question`. When a
+colon appears, it must be followed by text. The intake keeps the typed
+replacement for a corrected point and discards text attached to an unsure point
+or a closing mark.
+
+The page saves the marks in the browser as the attorney goes. When the browser
+refuses to save them, the page says so in place of that promise and again
+beside the download button, and the attorney finishes in one sitting.
 
 The marks qualify a case for signing when every point is right or corrected
 and the closing mark is `yes`. The case also has to pass the set and source
@@ -1620,28 +1641,41 @@ checks below. The intake joins the point texts in page order with a single
 space, substituting each correction in place. It copies the role id and date
 from the header into `signed`.
 
-The pages that `signoffs packets` builds are withdrawn, and intake refuses
-their marks files until the builder is rebuilt.
-
 ### The manifest and the digest
 
-The intake checks the SHA-256 of the entire manifest against the approved
-round's file hashes before reading its contents. The manifest uses the
-`signoff-points-draft` format. Its `packets` list gives each packet's `signer`,
-`digest`, `plants`, and `cases` in that order. Each case supplies the question,
-the points and their source references, and the source excerpts with the
-highlighted words. Keep the manifest with the return files because its
-`plants` lists identify which cases were planted on each page.
+Intake reads two manifest formats. Keep the manifest with the return files,
+because its `plants` lists identify which cases were planted on each page.
 
-The intake recomputes every packet digest. The digest covers the page standard
-`research-answer-review@1`, the signer, and the cases in page order. For each
-case it covers the id, question, all point fields, and each source's citation,
-shown text, and highlighted words. The digest is the SHA-256 of these values
-as a UTF-8 JSON list with sorted object keys, Python's default JSON separators, and
-non-ASCII characters preserved. The whole-file hash also covers the plant
-lists, source locations, and `inlib` flags. Once the stored packet digest
-matches the recomputed value, intake checks that the marks header carries its
-prefix.
+`signoff-points` is the format `signoffs packets` writes. Its keys are
+`format`, `standard`, and `packets`, in that order, and its standard is
+`research-answer-review@2`. Each packet gives its `signer`, `digest`,
+`plants`, and `cases`. A case has the keys `id`, `q`, `points`, and `sources`,
+with the points and sources in the drafts file's shape, and `plants` lists the
+planted cases' full ids. Intake trusts this file by its digests alone, since
+every field is bound by them. A packet's digest is the SHA-256 of one UTF-8
+JSON object with sorted keys, Python's default JSON separators, and non-ASCII
+characters preserved. The object's keys are:
+
+- `format` and `standard`, as the manifest has them.
+- `signer`, the packet's role id.
+- `planted`, true when any packet of the manifest plants an answer.
+- `plants`, the packet's planted case ids in id order.
+- `cases`, the packet's cases in page order, with every key the manifest holds.
+
+A signed return can arrive weeks after a round is sent, so a change to this
+recipe takes a new format word.
+
+`signoff-points-draft` is the approved round's format, built by hand to the
+standard `research-answer-review@1`. Intake checks the SHA-256 of the whole
+file against that round's recorded file hashes, because its packet digests
+leave the plant lists, source locations, and `inlib` flags unbound. Its packet
+digest is the SHA-256 of a JSON list of the standard, the signer, and the cases
+in page order, encoded the same way. For each case it covers the id, question,
+all point fields, and each source's citation, shown text, and highlighted
+words.
+
+For both formats intake recomputes every packet digest, then checks that the
+marks header carries the stored digest's prefix.
 
 The source location, `where`, tells intake how to verify the authority in the
 live caselaw generation, the index of court opinions currently serving
@@ -1667,12 +1701,13 @@ points has a verified library source.
 Marking a point right takes one click, and correcting it takes a typed
 replacement. Each build plants up to two drafts that are known to be wrong to
 check whether readers catch them. The intake reports the result. A plant is
-another harvest case's whole draft, its answer, authorities, and passage,
-shown under a planted case's id and question in a different attorney's packet.
-The two cases share no `must_cite` source, which makes it unlikely that the
-answer shown is also right for the question it sits under. The planted case's
-own draft stays
-in its own signer's packet and is signed from there as usual.
+another harvest case's points and sources, shown under a planted case's id and
+question in a different attorney's packet. The two cases share no source, which
+makes it unlikely that the answer shown is also right for the question it sits
+under. A source is the library id its location names, or its citation when the
+location names none. The planted
+case's own draft stays in its own signer's packet and is signed from there as
+usual.
 
 The plants are chosen by code from the dealt drafts, with no model call and no
 randomness, so a rebuild from the same inputs places the same plants. Only a
@@ -1682,7 +1717,7 @@ The planted case is the first case not yet used by a plant. The receiving
 attorney is the first one after the planted case's own attorney in the sorted
 roster, wrapping, who holds no plant yet. The donor is the first unused case
 that is not the planted case, is not in the receiving attorney's packet, and
-shares no `must_cite` source with the planted case. When a receiving attorney
+shares no source with the planted case. When a receiving attorney
 has no donor the next one is tried, and when a planted case has neither, the
 next case is tried. The two plants sit in two attorneys' packets and involve
 four distinct cases. A build places as many as fit: the first plant is chosen
@@ -1693,8 +1728,9 @@ attorneys holding one case each, and a build with no harvest case hold none.
 A plant renders exactly as a case does, at its case id's place in the page's
 id order, and its point and closing marks appear in the marks file alongside
 the other cases.
-Every page, with or without a plant, says that a few drafts in the round are
-known to be wrong and that none is marked. The intake reports `caught` when
+When a round plants at least one answer, every page of the round says that a
+few answers are known to be wrong, included as a check. When it plants none, no
+page says so. The intake reports `caught` when
 the marks would hold a case and `accepted` when they would sign it. A plant
 with every point corrected and a `yes` closing mark therefore counts as
 `accepted`. A plant contributes its result to the catch count and is omitted
@@ -1767,8 +1803,9 @@ using a different seed.
     sudo python3 -B -m tools.signoffs.draft --out /home/example-csa/drafts-2 --prior /home/example-csa/drafts-1 --seed 1
 
 Keep the same `--generation` and `--case` selections if supplied. The retry
-carries matching drafts forward. Build packets when the summary has zero
-pending cases.
+carries matching drafts forward. The drafts are in
+[the earlier form](#the-earlier-drafts-form), which the packet builder does not
+read.
 
 Refusals go to stderr and exit 1 in the form
 `<stage>: refused — <problem>. Fix: <fix>`.
@@ -1860,13 +1897,22 @@ Build an invented packet set with, for example:
 
     python3 -m tools.signoffs.packets /tmp/example-drafts.jsonl --out /tmp/example-packets --signer CHU-attorney-1 --signer TRAD-attorney-1
 
-The builder sorts the roster, then deals drafted unsigned harvest cases and
-references together by the SHA-256 of their ids. The round-robin split is even
-to within one and independent of flag order. The successful stage rows include
-these counts.
+The output directory holds one page per attorney, named
+`<role id>-<digest prefix>.html`, then `review.html` and `manifest.json`. Every
+file has mode `0600`. Send each attorney their own page and nothing else.
+
+`review.html` is the copy to read before a send. It shows every packet as a
+tab, with each case's `note`, and names each plant with the case whose answer
+it shows. Its notes can be hidden. It saves nothing and its download button
+stays disabled, so it cannot produce a marks file. Never send it to an
+attorney, since it names the plants.
+
+The builder sorts the roster, then deals the drafted cases together by the
+SHA-256 of their ids. The round-robin split is even to within one and
+independent of flag order. The successful stage rows include these counts.
 
     set: ok → unsigned N; unsigned references N; signed N; digest <set digest>
-    drafts: ok → drafted unsigned N; drafted references N; skipped signed N; skipped disputed N; skipped superseded N; undrafted unsigned N; undrafted references N
+    drafts: ok → drafted unsigned N; drafted references N; skipped signed N; skipped disputed N; skipped superseded N; undrafted unsigned N; undrafted references N; sha256 <SHA-256 of the drafts file>
     assign: ok → signers N; drafted cases N
 
 The drafts stage also prints `drafts: skipped disputed <id>` for each skipped
@@ -1874,9 +1920,14 @@ dispute, alongside the signed and superseded skips.
 
 After the deal, the `plant` stage prints `plant: ok → planted K of 2`, zero
 included, and names no case or attorney, since the planted ids live in the
-manifest alone. The `write` row and the summary's total row count the cases
-and the plants separately, and each attorney's summary row counts that
-attorney's own drafts, the ones a sign-off can come from.
+manifest and the review copy alone. Before writing any file, the `write` stage
+reads the manifest back the way intake will. The `write` row and the summary's
+total row count the cases and the plants separately, and each attorney's
+summary row counts that attorney's own drafts, the ones a sign-off can come
+from. Keep the rows: the set's digest and the drafts file's hash are on them
+and not in the manifest.
+
+    write: ok → pages N; review copy 1; manifest.json; cases N; plants N
 
 The pre-run refusals go to stderr, before any row, as
 `signoffs packets: <problem>. Fix: <fix>`:
@@ -1899,14 +1950,17 @@ The stage refusals are rows on stdout, as `<stage>: refused — <problem>. Fix:
 | Row | Problem | Fix |
 |---|---|---|
 | `set` | `the evaluation set has findings`, the findings printed above it | Restore the evaluation set, then retry. |
-| `drafts` | `the drafts file has findings`, the findings printed above it | Correct the drafts JSONL file, then retry. |
+| `drafts` | `the drafts file has findings`, the findings printed above it | Correct the drafts JSONL file, then retry. A `question is not one line` finding prints its own fix: leave the case out of the drafts file or supersede it with a one-line question. |
 | `drafts` | `no drafted cases` | Provide at least one draft for an unsigned case or reference, then retry. |
 | `assign` | `more signers than drafted cases (N signers, M cases)` | Use no more than M signers for M drafted cases, then retry. |
+| `write` | `the review page template cannot be read` | Restore the template, then retry. |
+| `write` | `the manifest is not a signoff points manifest` | Check the kit and drafts file, then retry. |
+| `write` | `the packet files could not be written` | Choose a writable empty output directory outside the checkout, then retry. |
 
 ### Taking sign-offs back, for a CSA
 
 Run intake from the checkout on the server with access to the live record and
-the store of canonical opinion texts. Give one approved manifest and one
+the store of canonical opinion texts. Give one manifest and one
 marks file for each packet being returned. If the returns belong to different
 manifests, run intake once per manifest. Use `--dry-run` to validate the
 result before appending sign-offs, then omit the flag to write. The filenames
@@ -1933,7 +1987,8 @@ its packet can sign. The row lists every applicable reason in this order.
 |---|---|
 | `point-wrong` | A point is marked `wrong` without replacement text. |
 | `point-unsure` | A point is marked `unsure`, with or without typed text. |
-| `answers-no` | The closing mark says the points fall short of answering the question. |
+| `answers-incomplete` | The closing mark says the points are right and something is missing. |
+| `answers-no` | The closing mark says the points do not answer the question. |
 | `answers-question` | The closing mark says the question itself needs review. |
 | `no-active-case` | The page id and its successors yield no active case eligible for signing. |
 | `question-differs` | The active case's question differs from the page's question. |
@@ -2014,10 +2069,10 @@ and use the form `signoffs intake: <problem>. Fix: <fix>`.
 | Problem | Fix |
 |---|---|
 | `root privileges are required` | `Run sudo python3 -B -m tools.signoffs.intake with the same arguments, then retry.` |
-| `the manifest cannot be read` when the file cannot be opened | `Provide a readable approved points manifest, then retry.` |
-| `the manifest is not an approved round's` | `Use a manifest of the approved round, then retry.` |
-| `the manifest cannot be read` when the bytes cannot be read as JSON | `Use an approved points manifest, then retry.` |
-| `the manifest is not a signoff points manifest` when its structure or a stored digest fails validation | `Use an approved points manifest, then retry.` |
+| `the manifest cannot be read` when the file cannot be opened | `Provide a readable points manifest, then retry.` |
+| `the manifest is not an approved round's` when it has the approved round's format and neither recorded file hash | `Use a manifest of the approved round, then retry.` |
+| `the manifest cannot be read` when the bytes cannot be read as JSON | `Use an approved or kit-built points manifest, then retry.` |
+| `the manifest is not a signoff points manifest` when its format, its structure, or a stored digest fails validation | `Use an approved or kit-built points manifest, then retry.` |
 
 A refused marks file is reported as `input N: refused — <problems>. Fix:
 <fix>`, with `N` giving its argument position. A second file for a packet

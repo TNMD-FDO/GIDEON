@@ -8,6 +8,7 @@ import re
 import ssl
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Final, overload
 from urllib.parse import quote, urlsplit
 
@@ -30,6 +31,8 @@ _RECEIVERS_PATH: Final[str] = (
     f"namespaces/{_RECEIVERS_NAMESPACE}/receivers"
 )
 _ALERTS_PATH: Final[str] = "/api/alertmanager/grafana/api/v2/alerts"
+_SILENCES_PATH: Final[str] = "/api/alertmanager/grafana/api/v2/silences"
+_SILENCE_PREFIX: Final[str] = "/api/alertmanager/grafana/api/v2/silence/"
 _SMTP_CODE = re.compile(r"(?<!\d)(?:[245]\d{2})(?!\d)")
 
 
@@ -61,10 +64,11 @@ def administrator_rotation_route() -> str:
 class GrafanaError(Exception):
     """A safe, fix-bearing Grafana failure."""
 
-    def __init__(self, problem: str, fix: str = _RETRY_FIX) -> None:
+    def __init__(self, problem: str, fix: str = _RETRY_FIX, *, status: int | None = None) -> None:
         super().__init__(problem)
         self.problem = problem
         self.fix = fix
+        self.status = status
 
 
 class SignInRefused(GrafanaError):
@@ -72,6 +76,10 @@ class SignInRefused(GrafanaError):
 
     def __init__(self) -> None:
         super().__init__(_SIGN_IN_REFUSED_PROBLEM, administrator_rotation_route())
+
+
+class SilenceCreationUnconfirmed(GrafanaError):
+    """Grafana may have created the silence without returning a usable confirmation."""
 
 
 def failure_fix(error: GrafanaError, fallback: str) -> str:
@@ -106,6 +114,18 @@ class Alert:
     starts_at: str
     state: str
     silenced: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Silence:
+    """One silence reported by Grafana's Alertmanager API."""
+
+    id: str
+    state: str
+    comment: str
+    alertname: str
+    starts_at: str
+    ends_at: str
 
 
 def _string_pairs(mapping: Mapping[object, object]) -> dict[str, str]:
@@ -236,25 +256,28 @@ class Client:
             request_headers.setdefault("Content-Type", "application/json")
         target = self._target_path(path)
         connection = self._connection()
+        response: http.client.HTTPResponse | None = None
         try:
             connection.request(method, target, body=payload, headers=request_headers)
             response = connection.getresponse()
+            if self._credential is not None and response.status in _SIGN_IN_REFUSED_STATUSES:
+                response.close()
+                raise SignInRefused()
             raw = response.read()
-            status = response.status
         except (OSError, http.client.HTTPException) as exc:
-            raise GrafanaError(f"Grafana request failed for {path}.") from exc
+            status = response.status if response is not None else None
+            raise GrafanaError(f"Grafana request failed for {path}.", status=status) from exc
         finally:
             connection.close()
 
-        if self._credential is not None and status in _SIGN_IN_REFUSED_STATUSES:
-            raise SignInRefused()
+        status = response.status
         if not raw:
             return Response(status)
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             if 200 <= status < 300:
-                raise GrafanaError(f"Grafana returned invalid JSON for {path}.") from exc
+                raise GrafanaError(f"Grafana returned invalid JSON for {path}.", status=status) from exc
             return Response(status)
         return Response(status, parsed)
 
@@ -335,6 +358,107 @@ class Client:
                 )
             )
         return tuple(alerts)
+
+    def _silence_response(self, method: str, path: str) -> Response:
+        """Preserve the HTTP status when the silence response body is unreadable."""
+
+        try:
+            return self.request(method, path)
+        except SignInRefused:
+            raise
+        except GrafanaError as error:
+            if error.status is None:
+                raise
+            return Response(error.status)
+
+    def get_silences(self) -> tuple[Silence, ...]:
+        """Read the silences Grafana holds, including those that have expired."""
+
+        response = self._silence_response("GET", _SILENCES_PATH)
+        status = response.status
+        if not 200 <= status < 300:
+            raise GrafanaError(f"Grafana silence lookup returned HTTP {status}.", _apply_fix(), status=status)
+        if not isinstance(response.body, list):
+            raise GrafanaError("Grafana returned an invalid silence list.", _apply_fix(), status=status)
+
+        silences: list[Silence] = []
+        for item in response.body:
+            if not isinstance(item, Mapping):
+                continue
+            silence_id = item.get("id")
+            comment = item.get("comment")
+            starts_at = item.get("startsAt")
+            ends_at = item.get("endsAt")
+            matchers = item.get("matchers")
+            silence_status = item.get("status")
+            state = silence_status.get("state") if isinstance(silence_status, Mapping) else None
+            if (
+                not isinstance(silence_id, str) or not silence_id.strip()
+                or not isinstance(state, str) or not isinstance(comment, str)
+                or not isinstance(starts_at, str) or not isinstance(ends_at, str)
+                or not isinstance(matchers, list)
+            ):
+                continue
+            alertname = next((
+                value for matcher in matchers
+                if isinstance(matcher, Mapping)
+                and matcher.get("name") == "alertname"
+                and matcher.get("isRegex") is False
+                and matcher.get("isEqual", True) is True
+                and isinstance(value := matcher.get("value"), str)
+            ), "")
+            silences.append(Silence(silence_id, state, comment, alertname, starts_at, ends_at))
+        return tuple(silences)
+
+    def create_silence(
+        self,
+        alertname: str,
+        starts_at: datetime,
+        ends_at: datetime,
+        comment: str,
+        created_by: str,
+    ) -> str:
+        """Create an equality silence for one alert name and return the confirmed id."""
+
+        if starts_at.utcoffset() is None or ends_at.utcoffset() is None:
+            raise GrafanaError(
+                "Grafana silence times need a timezone.",
+                "Supply a timezone for both silence times.",
+            )
+        body = {
+            "matchers": [{"name": "alertname", "value": alertname, "isRegex": False, "isEqual": True}],
+            "startsAt": starts_at.astimezone(UTC).isoformat(),
+            "endsAt": ends_at.astimezone(UTC).isoformat(),
+            "comment": comment,
+            "createdBy": created_by,
+        }
+        try:
+            response = self.request("POST", _SILENCES_PATH, body)
+        except SignInRefused:
+            raise
+        except GrafanaError as exc:
+            if exc.status is None:
+                raise SilenceCreationUnconfirmed("Grafana silence creation received no HTTP response.") from None
+            response = Response(exc.status)
+
+        status = response.status
+        if 200 <= status < 300 and isinstance(response.body, Mapping):
+            silence_id = response.body.get("silenceID")
+            if isinstance(silence_id, str) and silence_id.strip():
+                return silence_id
+        if 200 <= status < 300 or 500 <= status < 600:
+            raise SilenceCreationUnconfirmed(
+                f"Grafana silence creation could not be confirmed (HTTP {status}).", status=status,
+            )
+        raise GrafanaError(f"Grafana silence creation returned HTTP {status}.", status=status)
+
+    def expire_silence(self, silence_id: str) -> None:
+        """Expire the identified silence in Grafana."""
+
+        path = f"{_SILENCE_PREFIX}{quote(silence_id, safe='')}"
+        status = self._silence_response("DELETE", path).status
+        if not 200 <= status < 300:
+            raise GrafanaError(f"Grafana silence expiry returned HTTP {status}.", status=status)
 
     @staticmethod
     def _redact_recipients(text: str, recipients: Sequence[str]) -> str:

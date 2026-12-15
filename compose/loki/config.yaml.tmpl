@@ -1,0 +1,30 @@
+# The pinned image checks this file before an apply because Loki rejects unknown keys.
+auth_enabled: false
+server:
+  http_listen_port: $http_port
+  log_level: $log_level
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: $data_mount
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+storage_config:
+  filesystem:
+    directory: ${data_mount}/chunks
+schema_config:
+  configs:
+    - from: 2020-10-24
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+compactor:
+  retention_enabled: true
+  delete_request_store: filesystem
+limits_config:
+  retention_period: $retention_period
+  max_query_length: $max_query_length

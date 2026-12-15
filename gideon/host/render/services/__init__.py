@@ -142,6 +142,7 @@ def _registered_services() -> tuple[ServiceDefinition, ...]:
     from gideon.host.render.services.embed import EmbedService
     from gideon.host.render.services.generator import GeneratorService
     from gideon.host.render.services.grafana import GrafanaService
+    from gideon.host.render.services.loki import LokiService
     from gideon.host.render.services.node_exporter import NodeExporterService
     from gideon.host.render.services.open_webui import OpenWebuiService
     from gideon.host.render.services.opensearch import OpensearchService
@@ -173,6 +174,7 @@ def _registered_services() -> tuple[ServiceDefinition, ...]:
         PostgresExporterService(),
         CadvisorService(),
         BlackboxExporterService(),
+        LokiService(),
     )
 
 

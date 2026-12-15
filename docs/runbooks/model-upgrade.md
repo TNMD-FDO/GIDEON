@@ -31,12 +31,12 @@ Read the proposed revision, regenerated `files` block, hosted checks, and each r
 ## 4. The window
 
 Who: The CSAs.\
-Command: Record the weekend maintenance span with `gideon window set --start "<start>" --end "<end>"` and create the planned Grafana silences.\
+Command: Record the weekend maintenance span with `gideon window set --start "<start>" --end "<end>" --silence "Nightly run overdue"`.\
 Failure: If the announcement is late, move the swap to the next weekend.
 
 From go-live, announce the span at least one working day ahead and inform the supervisor. It begins with the branch swap and ends with the closing apply, whether that is the tagged upgrade or the return. Say explicitly that the box will serve a model under test during that span. The frontend shows the model-under-test announcement at the first banner sync after the swap's apply. The announcement includes the window's end time while the recorded window is under way. The first sync after the closing apply or the return removes the announcement automatically. Tell any other project sharing the GPU host. Choose a weekend because the decision run is allowed only in its weekend window. Before the first user is on the box, no announcement is owed, but the same order applies.
 
-Use `docs/runbooks/observability.md` §5 for the two planned silences: `Engine down` if the cold recreate may outlast its page period, and `Nightly run overdue` for the nightly runs deliberately skipped during the decision span. Let each silence expire at its planned end.
+The command silences `Nightly run overdue` for the skipped nights and keeps it silenced through the first nightly run after the window ends. Add `--silence "Engine down"` only if you expect the cold recreate to exceed the rule's five-minute period, because it mutes an engine outage for the whole weekend. The silence lengths and recovery steps are in `docs/runbooks/observability.md` §5.
 
 ## 5. The comparand
 

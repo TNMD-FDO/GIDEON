@@ -35,6 +35,7 @@ from . import (
     settings,
     staging,
     treatment,
+    volumedates,
 )
 from .pipeline import PIPELINES, VERSION_PATTERN, Pipeline, TokenizerPin
 from .tokens import Counter, TokenizerProblem, load_counter
@@ -62,13 +63,15 @@ _COURT_COPY: Final = "C"
 MAX_ATTEMPTS: Final = 2
 # exempt: the bound limits a queue argument and exceeds any one court's rows.
 LIMIT_MAX: Final = 10_000_000
+# exempt: the largest value the PostgreSQL integer column can hold.
+_CITATION_COUNT_MAX: Final = 2_147_483_647
 MODELS_ROOT: Final = Path("/data/models")
 
 _DOCKET_COLUMNS: Final = ("id", "docket_number", "court_id")
 _NAME_COLUMNS: Final = ("case_name", "case_name_full", "case_name_short")
 _CLUSTER_COLUMNS: Final = (
     "id", "date_filed", "date_filed_is_approximate", "precedential_status", "source", "docket_id",
-    *_NAME_COLUMNS, "judges", "other_dates", "headmatter",
+    *_NAME_COLUMNS, "judges", "other_dates", "headmatter", "citation_count",
 )
 _CITATION_COLUMNS: Final = ("cluster_id", "volume", "reporter", "page")
 _OPINION_COLUMNS: Final = ("id", "cluster_id", "type", "per_curiam", "author_str", *opiniontext.TEXT_SOURCES)
@@ -85,6 +88,7 @@ PRESENT_SQL: Final = (
     "EXISTS (SELECT 1 FROM chunks WHERE doc_id = d.doc_id AND pipeline = %s) AS chunked, "
     "o.case_name IS NOT NULL AS named, o.per_curiam IS NOT NULL AS flagged, "
     "o.author IS NOT NULL AS authored, o.en_banc IS NOT NULL AS en_banc_read, "
+    "o.citation_count IS NOT NULL AS citation_count_read, "
     "EXISTS (SELECT 1 FROM sections AS s WHERE s.doc_id = d.doc_id AND s.pipeline = %s "
     "AND s.typed_by = 'line' AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
     "AND NOT EXISTS (SELECT 1 FROM section_authors AS sa "
@@ -100,15 +104,24 @@ BEGIN_DOCUMENT_SQL: Final = (
 BEGIN_OPINION_SQL: Final = (
     "INSERT INTO opinions (opinion_id, doc_id, court, cluster_id, docket, decided_date, "
     "decided_date_is_approximate, precedential, precedential_raw, reporter_cites, "
-    "opinion_type, case_name, per_curiam, author, en_banc) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "opinion_type, case_name, per_curiam, author, en_banc, citation_count) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 NAME_SQL: Final = "UPDATE opinions SET case_name = %s WHERE doc_id = %s"
 FLAG_SQL: Final = "UPDATE opinions SET per_curiam = %s WHERE doc_id = %s"
 AUTHOR_SQL: Final = "UPDATE opinions SET author = %s WHERE doc_id = %s"
 EN_BANC_SQL: Final = "UPDATE opinions SET en_banc = %s WHERE doc_id = %s"
+CITATION_COUNT_SQL: Final = "UPDATE opinions SET citation_count = %s WHERE doc_id = %s AND citation_count IS NULL"
 PRECEDENTIAL_SQL: Final = "UPDATE opinions SET precedential = %s WHERE doc_id = %s"
 READ_COURT_AUTHORS_SQL: Final = "SELECT DISTINCT author FROM opinions WHERE court = %s AND author <> ''"
+READ_VOLUME_DATES_SQL: Final = (
+    "SELECT o.doc_id, o.cluster_id, o.decided_date, o.reporter_cites, o.decided_date_contradicted "
+    "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
+    "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s"
+)
+WRITE_DATE_CONTRADICTIONS_SQL: Final = (
+    "UPDATE opinions SET decided_date_contradicted = %s WHERE doc_id = ANY(%s)"
+)
 RETRY_SQL: Final = "UPDATE documents SET attempts = attempts + 1 WHERE doc_id = %s"
 GIVE_BACK_SQL: Final = (
     "UPDATE documents SET attempts = GREATEST(attempts - 1, 0) WHERE doc_id = %s"
@@ -212,6 +225,7 @@ class PresentRow:
     flagged: bool
     authored: bool
     en_banc_read: bool
+    citation_count_read: bool
     section_authors_missing: bool
     precedential: str
 
@@ -253,6 +267,7 @@ class NewOpinion:
     per_curiam: bool | None
     author: str | None = field(repr=False)
     en_banc: bool | None = field(repr=False)
+    citation_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,7 +301,7 @@ class NewAnchor:
 
 @dataclass(frozen=True, slots=True)
 class IngestCounts:
-    """Counts from one bounded or whole court stream."""
+    """Counts from one court ingest and its closing passes."""
 
     seen: int
     present: int
@@ -311,6 +326,12 @@ class IngestCounts:
     section_authored: int
     section_author_mismatched: int
     precedential_rewritten: int
+    citation_count_backfilled: int
+    citation_count_positive: int
+    citation_count_zero: int
+    citation_count_blank: int
+    date_contradiction_rows_written: int
+    date_contradicted_by_reporter: Mapping[volumedates.Reporter, int]
 
 
 class DocumentRecord(Protocol):
@@ -324,11 +345,16 @@ class DocumentRecord(Protocol):
     def write_flag(self, doc_id: str, per_curiam: bool) -> None: ...
     def write_author(self, doc_id: str, author: str) -> None: ...
     def write_en_banc(self, doc_id: str, en_banc: bool) -> None: ...
+    def write_citation_count(self, doc_id: str, citation_count: int) -> None: ...
     def write_precedential(self, doc_id: str, precedential: str) -> None: ...
     def read_court_authors(self, court: str) -> tuple[str, ...]: ...
     def write_section_authors(
         self, doc_id: str, pipeline: str, rows: tuple[sectionauthors.SectionAuthorRow, ...],
     ) -> None: ...
+    def read_volume_dates(
+        self, source: str, snapshot_date: date, court: str,
+    ) -> tuple[tuple[volumedates.VolumeDateRow, bool | None], ...]: ...
+    def write_date_contradictions(self, contradicted: list[str], uncontradicted: list[str]) -> None: ...
     def retry(self, doc_id: str) -> None: ...
     def give_back(self, doc_id: str) -> None: ...
     def finish_ready(
@@ -489,12 +515,12 @@ class PsycopgRecord:
                 str(treated_under) if treated_under is not None else None,
                 str(treated_pipeline) if treated_pipeline is not None else None,
                 bool(chunked), bool(named), bool(flagged), bool(authored), bool(en_banc_read),
-                bool(section_authors_missing), str(precedential),
+                bool(citation_count_read), bool(section_authors_missing), str(precedential),
             )
             for opinion_id, doc_id, status, attempts, text_source, sha256,
             canonical_sha256, sectioned, anchored, cited, treated_under,
             treated_pipeline, chunked, named, flagged, authored, en_banc_read,
-            section_authors_missing, precedential in rows
+            citation_count_read, section_authors_missing, precedential in rows
         }
 
     def begin(self, document: NewDocument, opinion: NewOpinion) -> None:
@@ -510,7 +536,7 @@ class PsycopgRecord:
                 opinion.docket, opinion.decided_date, opinion.decided_date_is_approximate,
                 opinion.precedential, opinion.precedential_raw,
                 list(opinion.reporter_cites), opinion.opinion_type, opinion.case_name,
-                opinion.per_curiam, opinion.author, opinion.en_banc,
+                opinion.per_curiam, opinion.author, opinion.en_banc, opinion.citation_count,
             )),
         ))
 
@@ -534,6 +560,11 @@ class PsycopgRecord:
 
         self._run(((EN_BANC_SQL, (en_banc, doc_id)),))
 
+    def write_citation_count(self, doc_id: str, citation_count: int) -> None:
+        """Fill the cluster's citation count for an existing opinion."""
+
+        self._run(((CITATION_COUNT_SQL, (citation_count, doc_id)),))
+
     def write_precedential(self, doc_id: str, precedential: str) -> None:
         """Commit the opinion's computed precedential status."""
 
@@ -554,6 +585,40 @@ class PsycopgRecord:
             (SECTION_AUTHOR_SQL, (row.section_id, doc_id, pipeline, row.author, row.basis))
             for row in rows
         ))
+
+    def read_volume_dates(
+        self, source: str, snapshot_date: date, court: str,
+    ) -> tuple[tuple[volumedates.VolumeDateRow, bool | None], ...]:
+        """Read the dates, cites, and stored verdicts for one source, snapshot, and court."""
+
+        rows = self._run(((READ_VOLUME_DATES_SQL, (source, snapshot_date, court)),), read=True)
+        recorded: list[tuple[volumedates.VolumeDateRow, bool | None]] = []
+        for row in rows:
+            if not isinstance(row, tuple) or len(row) != 5:
+                raise CaselawFailure("database", error="ValueError")
+            doc_id, cluster_id, decided_date, reporter_cites, contradicted = row
+            if not (
+                isinstance(doc_id, str) and doc_id
+                and type(cluster_id) is int and cluster_id > 0
+                and type(decided_date) is date
+                and isinstance(reporter_cites, list) and all(isinstance(cite, str) for cite in reporter_cites)
+                and (contradicted is None or isinstance(contradicted, bool))
+            ):
+                raise CaselawFailure("database", error="ValueError")
+            opinion_date = volumedates.VolumeDateRow(doc_id, cluster_id, decided_date, tuple(reporter_cites))
+            recorded.append((opinion_date, contradicted))
+        return tuple(recorded)
+
+    def write_date_contradictions(self, contradicted: list[str], uncontradicted: list[str]) -> None:
+        """Commit both groups of changed date verdicts in one transaction."""
+
+        statements = tuple(
+            (WRITE_DATE_CONTRADICTIONS_SQL, (value, doc_ids))
+            for value, doc_ids in ((True, contradicted), (False, uncontradicted))
+            if doc_ids
+        )
+        if statements:
+            self._run(statements)
 
     def retry(self, doc_id: str) -> None:
         """Count one more parse attempt for a processing document."""
@@ -682,6 +747,7 @@ class _Cluster:
     case_name: str
     en_banc: bool
     en_banc_rule: enbanc.RuleName | None
+    citation_count: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -727,6 +793,12 @@ class _Progress:
     section_authored: int = 0
     section_author_mismatched: int = 0
     precedential_rewritten: int = 0
+    citation_count_backfilled: int = 0
+    citation_count_positive: int = 0
+    citation_count_zero: int = 0
+    citation_count_blank: int = 0
+    date_contradiction_rows_written: int = 0
+    date_contradicted_by_reporter: Mapping[volumedates.Reporter, int] = field(default_factory=dict)
 
     def count_en_banc(self, rule: enbanc.RuleName | None) -> None:
         if rule is not None:
@@ -741,17 +813,30 @@ class _Progress:
             self.treated, self.signalled, self.chunked, self.named, self.flagged, self.authored,
             self.en_banc_backfilled, self.en_banc_true, dict(self.en_banc_by_rule),
             self.section_authored, self.section_author_mismatched, self.precedential_rewritten,
+            self.citation_count_backfilled, self.citation_count_positive,
+            self.citation_count_zero, self.citation_count_blank,
+            self.date_contradiction_rows_written, dict(self.date_contradicted_by_reporter),
         )
 
 
 def _log(progress: _Progress, action: str) -> None:
+    volume_dates = ""
+    if action == "end":
+        by_reporter = ",".join(
+            f"{reporter}={count}" for reporter, count in sorted(progress.date_contradicted_by_reporter.items())
+        ) or "-"
+        volume_dates = (
+            f" date_contradiction_rows_written={progress.date_contradiction_rows_written}"
+            f" date_contradicted_by_reporter={by_reporter}"
+        )
     logger.info(
         "action=caselaw_%s job_id=%d label=%s court=%s seen=%d present=%d "
         "ready=%d failed=%d retried=%d interrupted=%d sectioned=%d anchored=%d "
         "pgmap_checked=%d pgmap_disagreeing=%d cited=%d treated=%d "
         "signalled=%d chunked=%d named=%d flagged=%d authored=%d "
         "en_banc_backfilled=%d section_authored=%d section_author_mismatched=%d "
-        "precedential_rewritten=%d en_banc_true=%d en_banc_by_rule=%s en_banc_rule=%d "
+        "precedential_rewritten=%d en_banc_true=%d en_banc_by_rule=%s%s en_banc_rule=%d "
+        "citation_count_backfilled=%d citation_count_positive=%d citation_count_zero=%d citation_count_blank=%d "
         "ambiguous=%d seconds=%.3f error=%s",
         action, progress.job, progress.label, progress.court, progress.seen,
         progress.present, progress.ready, progress.failed, progress.retried,
@@ -762,7 +847,9 @@ def _log(progress: _Progress, action: str) -> None:
         progress.section_authored, progress.section_author_mismatched,
         progress.precedential_rewritten, progress.en_banc_true,
         ",".join(f"{rule}={count}" for rule, count in sorted(progress.en_banc_by_rule.items())) or "-",
-        enbanc.EN_BANC_RULE, progress.ambiguous,
+        volume_dates, enbanc.EN_BANC_RULE,
+        progress.citation_count_backfilled, progress.citation_count_positive,
+        progress.citation_count_zero, progress.citation_count_blank, progress.ambiguous,
         max(0.0, progress.monotonic() - progress.started),
         progress.error,
     )
@@ -813,6 +900,20 @@ def _positive_integer(value: str, table: str) -> int:
     except ValueError as exc:
         raise CaselawFailure("malformed", table=table, error=type(exc).__name__) from exc
     if number < 1:
+        raise CaselawFailure("malformed", table=table, error="ValueError")
+    return number
+
+
+def _citation_count(value: str, table: str) -> int | None:
+    if not value.strip():
+        return None
+    if _POSITIVE_INTEGER.fullmatch(value) is None:
+        raise CaselawFailure("malformed", table=table, error="ValueError")
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise CaselawFailure("malformed", table=table, error=type(exc).__name__) from exc
+    if number > _CITATION_COUNT_MAX:
         raise CaselawFailure("malformed", table=table, error="ValueError")
     return number
 
@@ -882,12 +983,19 @@ def _load_clusters(court_dir: Path, court: str, level: str, progress: _Progress)
                     fields[columns["headmatter"]],
                 )
                 rule = enbanc.admitting_rule(court, reading)
+            citation_count = _citation_count(fields[columns["citation_count"]], table)
             clusters[cluster_id] = _Cluster(
                 _positive_integer(fields[columns["docket_id"]], table),
                 _date(fields[columns["date_filed"]], table),
                 approximate == "t", fields[columns["precedential_status"]],
-                fields[columns["source"]], case_name, rule is not None, rule,
+                fields[columns["source"]], case_name, rule is not None, rule, citation_count,
             )
+            if citation_count is None:
+                progress.citation_count_blank += 1
+            elif citation_count == 0:
+                progress.citation_count_zero += 1
+            else:
+                progress.citation_count_positive += 1
     return clusters
 
 
@@ -1315,6 +1423,23 @@ def _rewrite_precedential(
         progress.precedential_rewritten += 1
 
 
+def _mark_date_contradictions(
+    record: DocumentRecord, source: str, snapshot_date: date, progress: _Progress,
+) -> None:
+    recorded = record.read_volume_dates(source, snapshot_date, progress.court)
+    result = volumedates.check_dates(row for row, _ in recorded)
+    contradicted: list[str] = []
+    uncontradicted: list[str] = []
+    for row, stored in recorded:
+        verdict = result.by_doc[row.doc_id]
+        if stored is not verdict:
+            (contradicted if verdict else uncontradicted).append(row.doc_id)
+    if contradicted or uncontradicted:
+        record.write_date_contradictions(contradicted, uncontradicted)
+    progress.date_contradiction_rows_written = len(contradicted) + len(uncontradicted)
+    progress.date_contradicted_by_reporter = result.by_reporter
+
+
 def ingest(
     snapshots_root: Path, work_root: Path, store_root: Path,
     label: str, snapshot: str, court: str, limit: int | None, job: int,
@@ -1389,6 +1514,12 @@ def ingest(
                         opinion_type = fields[columns["type"]]
                         previous = present.get(opinion_id)
                         cluster = clusters.get(cluster_id)
+                        if previous is not None and not previous.citation_count_read:
+                            if cluster is None:
+                                raise CaselawFailure("stage-mismatch", table="opinions")
+                            if cluster.citation_count is not None:
+                                record.write_citation_count(previous.doc_id, cluster.citation_count)
+                                progress.citation_count_backfilled += 1
                         appendix_only = cluster_id in appendix_only_clusters
                         if previous is not None and previous.status == "ready" and not previous.named:
                             if cluster is None:
@@ -1474,7 +1605,7 @@ def ingest(
                                         cluster.precedential_raw,
                                         tuple(reporter_cites.get(cluster_id, ())),
                                         opinion_type, cluster.case_name, per_curiam, author=author,
-                                        en_banc=cluster.en_banc,
+                                        en_banc=cluster.en_banc, citation_count=cluster.citation_count,
                                     ),
                                 )
                                 active_doc = doc_id
@@ -1509,6 +1640,8 @@ def ingest(
                             author_rows.append(sectionauthors.SectionAuthorRow(section.section_id, author, basis))
                         record.write_section_authors(doc_id, pipeline, tuple(author_rows))
                         progress.section_authored += 1
+                if level == "circuit":
+                    _mark_date_contradictions(record, source, snapshot_date, progress)
             except BaseException:
                 # A close failure must not replace the refusal that ended the run.
                 with suppress(CaselawFailure, psycopg.Error, OSError):

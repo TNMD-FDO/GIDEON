@@ -23,7 +23,8 @@ TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
 SECTION_READ_TYPES: Final = frozenset({"footnote", *NAMED_SECTIONS})
 _OPINIONS_SQL: Final = (
     "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
-    "reporter_cites, cluster_id, author, en_banc FROM public.opinions WHERE doc_id = ANY(%s)"
+    "reporter_cites, cluster_id, author, en_banc, decided_date_contradicted "
+    "FROM public.opinions WHERE doc_id = ANY(%s)"
 )
 _SECTIONS_SQL: Final = (
     "SELECT s.section_id, s.label, s.typed_by, sa.author FROM public.sections AS s "
@@ -73,11 +74,11 @@ class EvidenceRecord:
 def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, OpinionHeader]:
     headers: dict[str, OpinionHeader] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 11:
+        if not isinstance(row, tuple) or len(row) != 12:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
         (
             doc_id, case_name, court_id, decided_date, approximate, docket,
-            precedential, reporter_cites, cluster_id, author, en_banc,
+            precedential, reporter_cites, cluster_id, author, en_banc, contradicted,
         ) = row
         if not (
             isinstance(doc_id, str) and doc_id in requested and doc_id not in headers
@@ -92,12 +93,14 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
             and type(cluster_id) is int
             and (author is None or isinstance(author, str))
             and (en_banc is None or isinstance(en_banc, bool))
+            and (contradicted is None or isinstance(contradicted, bool))
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
+        omit_date = approximate or contradicted
         headers[doc_id] = OpinionHeader(
-            case_name=case_name or None, court_id=court_id, year=None if approximate else decided_date.year,
+            case_name=case_name or None, court_id=court_id, year=None if omit_date else decided_date.year,
             docket=docket, precedential=precedential, reporter_cites=tuple(reporter_cites),
-            decided_date=None if approximate else decided_date, cluster_id=cluster_id,
+            decided_date=None if omit_date else decided_date, cluster_id=cluster_id,
             author=author if author and author.strip() else None,
             en_banc=en_banc,
         )

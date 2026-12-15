@@ -1,4 +1,4 @@
-"""Contracts for install prerequisites and matching steps in both documents.
+"""Contracts for install prerequisites, matching steps, and release verification.
 
 Prerequisite labels accept both ``**Hardware** — text`` and ``**Hardware.** text``.
 """
@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import re
 import unittest
+from base64 import b64decode, b64encode
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from test_start_here_card import _cli_args
@@ -18,12 +20,24 @@ from gideon.host.models import load_models_lock
 ROOT = Path(__file__).resolve().parent.parent
 README = Path("README.md")
 RUNBOOK = Path("docs/runbooks/install-upgrade.md")
+SIGNERS = Path("config/release-signers")
+_ROTATION = "docs/runbooks/release-files.md §12"
 _HEADING = re.compile(r"^## (?!#)")
 _STEP = re.compile(r"^(\d+)\. ")
 _LABEL = re.compile(r"^- \*\*(?P<label>[^*]+)\*\* (?P<text>.*)$")
 _VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+)?\b")
 _GB = re.compile(r"\b(\d+) GB\b")
 _NOUN = re.compile(r"^\s+(VRAM|RAM|data volume)\b", re.IGNORECASE)
+_SSH_KEY_TYPE = re.compile(
+    r"ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+|sk-ssh-ed25519@openssh\.com"
+    r"|sk-ecdsa-sha2-nistp256@openssh\.com"
+)
+_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}(?![A-Za-z0-9+/])")
+_VERIFY_TAG = re.compile(
+    rf"git -c gpg\.ssh\.allowedSignersFile={re.escape(SIGNERS.as_posix())} verify-tag (?P<tag>\S+)"
+)
+_SIGNED_NAME = "git for-each-ref --format='%(tag)' refs/tags/<tag>"
+_HEAD_CHECK = "git log -1 --format=%D"
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +357,134 @@ def rule_sequence(readme_source: str, runbook_source: str) -> list[Finding]:
     return findings
 
 
+def _signer_fingerprints(source: str) -> tuple[set[str], list[Finding]]:
+    """Read the SSH public key blobs in an allowed-signers file."""
+
+    fingerprints: set[str] = set()
+    findings: list[Finding] = []
+    for number, line in enumerate(source.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = line.split()
+        key_type = next(
+            (
+                index
+                for index, token in enumerate(tokens)
+                if _SSH_KEY_TYPE.fullmatch(token)
+            ),
+            len(tokens),
+        )
+        if key_type + 1 < len(tokens):
+            try:
+                blob = b64decode(tokens[key_type + 1], validate=True)
+            except ValueError:
+                pass
+            else:
+                digest = b64encode(sha256(blob).digest()).decode("ascii").rstrip("=")
+                fingerprints.add(f"SHA256:{digest}")
+                continue
+        findings.append(
+            Finding(
+                SIGNERS,
+                number,
+                "line has no readable SSH public key",
+                f"Repair the key type and base64 blob in {SIGNERS} at line {number}.",
+            )
+        )
+    if not fingerprints:
+        findings.append(
+            Finding(
+                SIGNERS,
+                1,
+                "signers file has no key",
+                f"Restore a release signing key in {SIGNERS} at line 1. See {_ROTATION}.",
+            )
+        )
+    return fingerprints, findings
+
+
+def rule_fingerprint(path: Path, source: str, signers_text: str) -> list[Finding]:
+    """Check the documented fingerprints and the first checkout's verification."""
+
+    signers, findings = _signer_fingerprints(signers_text)
+    scope = _scope(path, source)
+    steps = _steps(scope)
+    printed = [
+        (number, fingerprint)
+        for number, text in enumerate(source.splitlines(), 1)
+        for fingerprint in _FINGERPRINT.findall(text)
+    ]
+
+    def add(line: int, problem: str, fix: str) -> None:
+        findings.append(Finding(path, line, problem, f"In {path} at line {line}, {fix}"))
+
+    for line, fingerprint in printed:
+        if fingerprint not in signers:
+            add(
+                line,
+                f"fingerprint {fingerprint} matches no key in {SIGNERS}",
+                f"use the fingerprint of a key in {SIGNERS}. See {_ROTATION}.",
+            )
+
+    first = next((step for step in steps if step.number == 1), None)
+    if first is None:
+        add(scope[0].number if scope else 1, "install step 1 is missing", "restore step 1.")
+        return findings
+    end = next(
+        (step.line for step in steps if step.number == 2 and step.line > first.line),
+        scope[-1].number + 1,
+    )
+    if not any(first.line <= line < end for line, _ in printed):
+        add(
+            first.line,
+            "step 1 prints no fingerprint",
+            "print the release key's fingerprint.",
+        )
+
+    verification = [
+        (index, match["tag"])
+        for index, command in enumerate(first.commands)
+        if (match := _VERIFY_TAG.fullmatch(command.strip()))
+    ]
+    if not verification:
+        add(
+            first.line,
+            f"step 1 has no fenced verify-tag command against {SIGNERS}",
+            f"verify `refs/tags/<tag>` against `{SIGNERS}` in the fenced block.",
+        )
+    for _, tag in verification:
+        if not tag.startswith("refs/tags/") or tag == "refs/tags/":
+            add(
+                first.line,
+                f"step 1 verifies {tag!r} without a full tag ref",
+                "pass `refs/tags/<tag>` to `git verify-tag`.",
+            )
+
+    for check, noun in ((_SIGNED_NAME, "signed tag name"), (_HEAD_CHECK, "HEAD check")):
+        position = next(
+            (
+                index
+                for index, command in enumerate(first.commands)
+                if command.strip() == check
+            ),
+            None,
+        )
+        if position is None:
+            add(
+                first.line,
+                f"step 1 has no fenced {noun}",
+                f"add `{check}` after verification.",
+            )
+        elif verification and position < verification[0][0]:
+            add(
+                first.line,
+                f"step 1 places the {noun} before verification",
+                f"move `{check}` after verification.",
+            )
+    return findings
+
+
 def _comparable_lines(commands: tuple[str, ...]) -> tuple[str | tuple[str, ...], ...]:
     """Compare product commands by parsed words and other lines verbatim."""
 
@@ -398,6 +540,22 @@ class CommittedTree(unittest.TestCase):
         if findings:
             self.fail(render_findings(findings))
 
+    def test_release_fingerprints(self) -> None:
+        signers = (ROOT / SIGNERS).read_text(encoding="utf-8")
+        findings = []
+        for path in (README, RUNBOOK):
+            findings.extend(
+                rule_fingerprint(path, (ROOT / path).read_text(encoding="utf-8"), signers)
+            )
+        if findings:
+            self.fail(render_findings(findings))
+
+
+def _fictitious_signer(blob: bytes) -> tuple[str, str]:
+    key = b64encode(blob).decode("ascii")
+    digest = b64encode(sha256(blob).digest()).decode("ascii").rstrip("=")
+    return f'example namespaces="git" ssh-ed25519 {key}\n', f"SHA256:{digest}"
+
 
 class SeededText(unittest.TestCase):
     expected = Expected(
@@ -411,6 +569,28 @@ class SeededText(unittest.TestCase):
         "  111 GB VRAM per GPU, 777 GB RAM, 9999 GB data volume.\n\n"
         "1. First step:\n\n   ```bash\n   example command\n   ```\n\n## Later\n"
     )
+    signer, fingerprint = _fictitious_signer(b"fictitious release key")
+    other_signer, other_fingerprint = _fictitious_signer(b"another fictitious release key")
+    verify = (
+        "git -c gpg.ssh.allowedSignersFile=config/release-signers verify-tag refs/tags/<tag>"
+    )
+    signed_name = _SIGNED_NAME
+    head_check = _HEAD_CHECK
+    release_source = (
+        "## Install\n\n1. Clone and verify.\n\n"
+        f"   ```bash\n   {verify}\n   {signed_name}\n   {head_check}\n   ```\n\n"
+        f"   Expect `{fingerprint}`.\n\n2. Provision.\n\n## Later\n"
+    )
+
+    def check_fingerprint(self, source: str, problem: str) -> Finding:
+        findings = rule_fingerprint(README, source, self.signer)
+        self.assertEqual(len(findings), 1, render_findings(findings))
+        finding = findings[0]
+        self.assertIn(problem, finding.problem)
+        self.assertEqual(finding.path, README)
+        self.assertGreater(finding.line, 0)
+        self.assertIn(f"{README} at line {finding.line}", finding.fix)
+        return finding
 
     def check(self, source: str, problem: str) -> None:
         findings = rule_prerequisites(README, source, self.expected)
@@ -559,6 +739,91 @@ class SeededText(unittest.TestCase):
             "   ```bash\n   example command\n   ```", "   No command yet."
         )
         self.check_sequence(self.source, runbook, "no step has a fenced command")
+
+    def test_fingerprint_matches(self) -> None:
+        self.assertEqual(rule_fingerprint(README, self.release_source, self.signer), [])
+
+    def test_wrong_fingerprint(self) -> None:
+        source = self.release_source.replace(self.fingerprint, self.other_fingerprint)
+        finding = self.check_fingerprint(source, "matches no key")
+        self.assertIn("docs/runbooks/release-files.md §12", finding.fix)
+
+    def test_fingerprint_missing_from_step_one(self) -> None:
+        source = self.release_source.replace(f"   Expect `{self.fingerprint}`.\n\n", "")
+        source = source.replace("2. Provision.", f"2. Provision. `{self.fingerprint}`")
+        self.check_fingerprint(source, "step 1 prints no fingerprint")
+
+    def test_wrong_fingerprint_outside_step_one(self) -> None:
+        later = f"2. Provision. `{self.other_fingerprint}`"
+        source = self.release_source.replace("2. Provision.", later)
+        finding = self.check_fingerprint(source, "matches no key")
+        self.assertEqual(finding.line, source.splitlines().index(later) + 1)
+        self.assertIn("docs/runbooks/release-files.md §12", finding.fix)
+
+    def test_signers_with_comments_only(self) -> None:
+        findings = rule_fingerprint(README, self.release_source, "# Example signers\n\n")
+        signers_findings = [finding for finding in findings if finding.path == SIGNERS]
+        self.assertEqual(len(signers_findings), 1, render_findings(findings))
+        self.assertIn("has no key", signers_findings[0].problem)
+        self.assertIn("config/release-signers at line 1", signers_findings[0].fix)
+
+    def test_signers_line_without_readable_key(self) -> None:
+        for line in ("example ssh-ed25519\n", "example ssh-ed25519 not*base64\n"):
+            with self.subTest(line=line):
+                findings = rule_fingerprint(
+                    README, self.release_source, self.signer + line
+                )
+                self.assertEqual(len(findings), 1, render_findings(findings))
+                self.assertEqual(findings[0].path, SIGNERS)
+                self.assertIn("no readable SSH public key", findings[0].problem)
+                self.assertIn(f"{SIGNERS} at line 2", findings[0].fix)
+
+    def test_fingerprint_matches_either_signer(self) -> None:
+        signers = self.signer + self.other_signer
+        for fingerprint in (self.fingerprint, self.other_fingerprint):
+            with self.subTest(fingerprint=fingerprint):
+                source = self.release_source.replace(self.fingerprint, fingerprint)
+                self.assertEqual(rule_fingerprint(README, source, signers), [])
+
+    def test_wrong_fingerprint_outside_install_section(self) -> None:
+        later = f"Rotated key: `{self.other_fingerprint}`."
+        source = self.release_source + f"\n{later}\n"
+        finding = self.check_fingerprint(source, "matches no key")
+        self.assertEqual(finding.line, source.splitlines().index(later) + 1)
+
+    def test_missing_signed_name(self) -> None:
+        source = self.release_source.replace(f"   {self.signed_name}\n", "")
+        finding = self.check_fingerprint(source, "no fenced signed tag name")
+        self.assertIn(self.signed_name, finding.fix)
+
+    def test_signed_name_precedes_verification(self) -> None:
+        source = self.release_source.replace(
+            f"   {self.verify}\n   {self.signed_name}\n",
+            f"   {self.signed_name}\n   {self.verify}\n",
+        )
+        self.check_fingerprint(source, "places the signed tag name before verification")
+
+    def test_bare_tag_verification(self) -> None:
+        source = self.release_source.replace(
+            self.verify, self.verify.replace("refs/tags/<tag>", "<tag>")
+        )
+        finding = self.check_fingerprint(source, "without a full tag ref")
+        self.assertIn("refs/tags/<tag>", finding.fix)
+
+    def test_missing_tag_verification(self) -> None:
+        source = self.release_source.replace(f"   {self.verify}\n", "")
+        self.check_fingerprint(source, "no fenced verify-tag command")
+
+    def test_missing_head_check(self) -> None:
+        source = self.release_source.replace(f"   {self.head_check}\n", "")
+        self.check_fingerprint(source, "no fenced HEAD check")
+
+    def test_head_check_precedes_verification(self) -> None:
+        source = self.release_source.replace(
+            f"   {self.verify}\n   {self.signed_name}\n   {self.head_check}\n",
+            f"   {self.head_check}\n   {self.verify}\n   {self.signed_name}\n",
+        )
+        self.check_fingerprint(source, "places the HEAD check before verification")
 
 
 if __name__ == "__main__":

@@ -83,6 +83,7 @@ services:
       GF_SMTP_STARTTLS_POLICY: "OpportunisticStartTLS"
       GF_INSTANCE_NAME: "TNMD-FDO"
       GF_METRICS_ENABLED: "true"
+      GF_LOG_FILTERS: "tsdb.loki:error"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
@@ -589,6 +590,30 @@ services:
     volumes:
       - "/etc/gideon/rendered/blackbox/blackbox.yml:/etc/blackbox_exporter/config.yml:ro"
       - "/etc/gideon/ca.pem:/etc/gideon/ca.pem:ro"
+    networks:
+      - "gideon"
+    mem_limit: 1000000000
+  loki:
+    image: "ghcr.io/tnmd-fdo/loki@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e"
+    restart: "unless-stopped"
+    environment:
+      TZ: "America/Chicago"
+      GOMEMLIMIT: "850000000"
+    command:
+      - "-config.file=/etc/loki/local-config.yaml"
+      - "-reporting.enabled=false"
+    volumes:
+      - "/etc/gideon/rendered/loki/config.yaml:/etc/loki/local-config.yaml:ro"
+      - "/data/observability/loki:/loki"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/usr/bin/loki"
+        - "-health"
+      interval: "10s"
+      timeout: "6s"
+      retries: 3
+      start_period: "30s"
     networks:
       - "gideon"
     mem_limit: 1000000000

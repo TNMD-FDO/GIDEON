@@ -16,6 +16,12 @@ from gideon.host import cas
 from gideon.host.checks import format_gb
 from gideon.host.models import GIGABYTE, select_profile
 from gideon.host.render import worker
+from gideon.host.render.loki import (
+    LOKI_DATA_ROOT,
+    LOKI_GID,
+    LOKI_SERVICE_NAME,
+    LOKI_UID,
+)
 from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_ROOT,
     OPENSEARCH_GID,
@@ -54,8 +60,8 @@ _LV = "data"
 _OWN_SOURCES: Final = (f"/dev/mapper/{_VG}-{_LV}", f"/dev/{_VG}/{_LV}")
 _SUPPORTED_FILESYSTEMS: Final = frozenset({"xfs", "ext4"})
 _DATA_MOUNT_SETTING: Final = BoxWideSetting("/data mount")
-# These are the fixed users in the pinned Prometheus and Grafana images.  The
-# data step owns the directories before Compose creates either container.
+# The pinned images' fixed IDs let this step set ownership before Compose
+# creates the containers. Loki's IDs live with its service identity.
 PROMETHEUS_UID: Final = 65534
 PROMETHEUS_GID: Final = 65534
 GRAFANA_UID: Final = 472
@@ -108,6 +114,9 @@ _DATA_DIRS: Final[tuple[_DataDirectory, ...]] = (
     _DataDirectory("observability", "gideon", 0o755),
     _DataDirectory("observability/prometheus", "prometheus", 0o750),
     _DataDirectory("observability/grafana", "grafana", 0o750),
+    _DataDirectory(
+        str(Path(LOKI_DATA_ROOT).relative_to(DATA_MOUNT)), LOKI_SERVICE_NAME, 0o700
+    ),
 )
 
 
@@ -123,6 +132,7 @@ _FIXED_OWNER_IDS: Final[Mapping[str, tuple[int, int]]] = {
     "root": (0, 0),
     "prometheus": (PROMETHEUS_UID, PROMETHEUS_GID),
     "grafana": (GRAFANA_UID, GRAFANA_GID),
+    LOKI_SERVICE_NAME: (LOKI_UID, LOKI_GID),
     "opensearch": (OPENSEARCH_UID, OPENSEARCH_GID),
 }
 

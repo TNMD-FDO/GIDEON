@@ -30,12 +30,14 @@ from gideon.host.cotenants import (
     DOCKER_PS_ARGV,
     DOCKER_VERSION_ARGV,
 )
+from gideon.host.journal import JOURNAL_RETENTION_DAYS
 from gideon.host.lock import load_host_lock
 from gideon.host.models import GIGABYTE, ModelsLock, load_models_lock, select_profile
 from gideon.host.provision import run_provision
 from gideon.host.render import worker
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.drill import DRILL_ROOT
+from gideon.host.render.loki import LOKI_DATA_ROOT
 from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_ROOT,
     OPENSEARCH_GID,
@@ -898,6 +900,7 @@ _DIRECTORY_OWNERS = {
     "opensearch": (OPENSEARCH_UID, OPENSEARCH_GID),
     "prometheus": (PROMETHEUS_UID, PROMETHEUS_GID),
     "grafana": (GRAFANA_UID, GRAFANA_GID),
+    "loki": (10001, 10001),
 }
 
 
@@ -953,6 +956,12 @@ class DiskLayoutStepTests(unittest.TestCase):
                    if DATA_MOUNT / directory.relative_path == Path(OPENSEARCH_DATA_ROOT))
         uid, gid = _owner_ids(_GIDEON_UID, _GIDEON_GID)[row.owner]
         self.assertEqual(opensearch_data_root_permissions(), (uid, gid, row.mode))
+
+    def test_loki_layout_matches_the_image_user(self) -> None:
+        row = next(directory for directory in _DATA_DIRS
+                   if directory.relative_path == "observability/loki")
+        self.assertEqual((row.owner, row.mode), ("loki", 0o700))
+        self.assertEqual(_owner_ids(_GIDEON_UID, _GIDEON_GID)[row.owner], (10001, 10001))
 
     def test_sibling_project_directories_are_root_owned(self) -> None:
         layout = {
@@ -1631,6 +1640,7 @@ class DiskLayoutStepTests(unittest.TestCase):
         stats["/data/observability/grafana"] = os.stat_result(
             (0o40750, 0, 0, 0, 472, 472, 0, 0, 0, 0)
         )
+        stats[LOKI_DATA_ROOT] = directory_stat(0o700, 10001, 10001)
         host = disk_host(
             disk_devices(data_children=children),
             commands=commands,
@@ -1680,6 +1690,9 @@ class DiskLayoutStepTests(unittest.TestCase):
             ("chown", (OPENSEARCH_SNAPSHOTS_ROOT, OPENSEARCH_UID, OPENSEARCH_GID)),
             host.calls,
         )
+        self.assertIn(("mkdir", (LOKI_DATA_ROOT, 0o700, False, True)), host.calls)
+        self.assertIn(("chmod", (LOKI_DATA_ROOT, 0o700)), host.calls)
+        self.assertIn(("chown", (LOKI_DATA_ROOT, 10001, 10001)), host.calls)
         correct_qdrant = host.stats.pop(QDRANT_DATA_ROOT)
         missing_qdrant = step.check(context(host))
         self.assertEqual(missing_qdrant.disposition, Disposition.DRIFT)
@@ -3634,7 +3647,12 @@ class DockerStepTests(unittest.TestCase):
         self.assertIn(f"{JOURNALD_DROP_IN} is missing", checked.detail)
         host.calls.clear()
         DockerEngineStep().apply(context(host))
-        self.assertEqual(host.files[os.fspath(JOURNALD_DROP_IN)], _JOURNALD_TEXT)
+        drop_in = host.files[os.fspath(JOURNALD_DROP_IN)]
+        self.assertIn(f"MaxRetentionSec={JOURNAL_RETENTION_DAYS}day", drop_in.splitlines())
+        self.assertEqual(
+            drop_in.encode(),
+            b"[Journal]\nStorage=persistent\nSystemMaxUse=50G\nMaxRetentionSec=90day\n",
+        )
         self.assertEqual(
             [call for call in host.calls if call[0] == "write_text"],
             [("write_text", (os.fspath(JOURNALD_DROP_IN), _JOURNALD_TEXT))],

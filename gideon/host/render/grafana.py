@@ -20,6 +20,11 @@ from gideon.host.render import (
 )
 from gideon.host.render.api import API_JOB_NAME, API_METRICS_JOB_NAME, api_enabled
 from gideon.host.render.engine import ENGINE_JOB_NAME
+from gideon.host.render.loki import (
+    LOKI_DATASOURCE_NAME,
+    LOKI_DATASOURCE_UID,
+    loki_http_url,
+)
 from gideon.host.render.opensearch import OPENSEARCH_JOB_NAME
 from gideon.host.render.prometheus import DCGM_JOB_NAME
 from gideon.host.render.searxng import SEARXNG_JOB_NAME, search_enabled
@@ -78,6 +83,10 @@ CONFLICTS_WALL_RULE_TEMPLATE: Final = "grafana/provisioning/alerting/conflicts-w
 # The local break-glass administrator; the password is the generated
 # print-once secret `grafana_admin_password`.
 GRAFANA_ADMIN_USER: Final = "grafana-admin"
+# Successful query responses and 4xx metadata warnings can include the search
+# text, so this logger starts at error. Failed resource calls still log their
+# URLs at error because Grafana's filter has no higher level.
+GRAFANA_LOKI_LOG_FILTER: Final = "tsdb.loki:error"
 # Where the container sees the rendered boards; the provisioning provider
 # names the same path.
 DASHBOARDS_MOUNT: Final = "/etc/grafana/dashboards"
@@ -281,7 +290,7 @@ class GrafanaLdapArtifact(Artifact):
 
 
 class GrafanaDatasourcesArtifact(Artifact):
-    """The fixed Prometheus and read-only PostgreSQL datasources."""
+    """The fixed Prometheus, read-only PostgreSQL, and Loki data sources."""
 
     name = "grafana-datasources"
     relative_path = "grafana/provisioning/datasources/datasources.yaml"
@@ -289,7 +298,15 @@ class GrafanaDatasourcesArtifact(Artifact):
     template_paths = (DATASOURCES_TEMPLATE,)
 
     def emit(self, inputs: RenderInputs) -> str:
-        return substitute_template(inputs, DATASOURCES_TEMPLATE, {})
+        return substitute_template(
+            inputs,
+            DATASOURCES_TEMPLATE,
+            {
+                "loki_name": LOKI_DATASOURCE_NAME,
+                "loki_uid": LOKI_DATASOURCE_UID,
+                "loki_url": loki_http_url(),
+            },
+        )
 
 
 class GrafanaDashboardsProviderArtifact(Artifact):

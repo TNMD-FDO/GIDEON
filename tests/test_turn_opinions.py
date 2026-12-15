@@ -23,12 +23,13 @@ _CASE_NAME = "Moonbell v. Cobalt Harbor"
 _AUTHOR = "Fictitiousauthor"
 _ROW = (
     _DOCUMENT, _CASE_NAME, "fxcourt", date(2099, 3, 4), False, "99-900", "published", ["999 F.4th 900", "999 F.3d 800"], 99001,
-    _AUTHOR, True,
+    _AUTHOR, True, None,
 )
 _SECTION = "fixture-footnote-section"
 _OPINIONS_QUERY = (
     "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
-    "reporter_cites, cluster_id, author, en_banc FROM public.opinions WHERE doc_id = ANY(%s)"
+    "reporter_cites, cluster_id, author, en_banc, decided_date_contradicted "
+    "FROM public.opinions WHERE doc_id = ANY(%s)"
 )
 _SECTIONS_QUERY = (
     "SELECT s.section_id, s.label, s.typed_by, sa.author FROM public.sections AS s "
@@ -46,13 +47,13 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.connect = AsyncMock(return_value=self.connection)
 
     async def test_one_bound_read_returns_headers_for_distinct_documents(self) -> None:
-        doc_id, name, court, decided, approximate, docket, precedential, cites, cluster_id, author, en_banc = _ROW
+        doc_id, name, court, decided, approximate, docket, precedential, cites, cluster_id, author, en_banc, _ = _ROW
         unnamed, blank = "fixture-unnamed-opinion", "fixture-blank-opinion"
         other_cluster = cluster_id + 1
         self.cursor.fetchall.return_value = [
-            (blank, "", court, decided, True, None, "unpublished", [], other_cluster, "", None),
+            (blank, "", court, decided, True, None, "unpublished", [], other_cluster, "", None, False),
             _ROW,
-            (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id, None, False),
+            (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id, None, False, False),
         ]
 
         record = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), (), connect=self.connect)
@@ -80,6 +81,16 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.cursor.execute.assert_awaited_once_with(_OPINIONS_QUERY, ([doc_id, unnamed, blank],))
         self.cursor.fetchall.assert_awaited_once()
         self.connection.close.assert_awaited_once()
+
+    async def test_header_year_and_date_follow_the_contradiction_mark(self) -> None:
+        decided = _ROW[3]
+        for mark, expected_year, expected_date in ((True, None, None), (False, decided.year, decided),
+                                                   (None, decided.year, decided)):
+            with self.subTest(mark=mark):
+                self.cursor.fetchall.return_value = [(*_ROW[:-1], mark)]
+                record = await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
+                header = record.headers[_DOCUMENT]
+                self.assertEqual((header.year, header.decided_date), (expected_year, expected_date))
 
     async def test_distinct_footnotes_use_a_second_statement_on_the_same_connection(self) -> None:
         unnumbered = "fixture-unnumbered-section"
@@ -147,7 +158,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             (5, 123), (6, None), (6, "fictitious status"),
             (7, None), (7, tuple(_ROW[7])), (7, [123]), (7, [""]), (7, ["\t "]),
             (8, None), (8, str(_ROW[8])), (8, True),
-            (9, 123), (10, 1), (10, 0), (10, "true"),
+            (9, 123), (10, 1), (10, 0), (10, "true"), (11, 1), (11, 0), (11, "true"),
         )
         bad_rows = [(*_ROW[:index], value, *_ROW[index + 1:]) for index, value in malformed_fields]
         row_sets = (

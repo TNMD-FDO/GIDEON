@@ -43,6 +43,7 @@ EXCLUDED_PREFIXES = (
     "tools/tracker.py",  # the tracker board
     "tools/cycles.py",  # the cycles record
     "tools/proofs.py",  # the proofs queue
+    "tools/briefing.py",  # the morning brief's composer
     "tools/archi.py",  # the architecture index check
     "tools/settings.py",  # the settings board
     "tools/settings_registry.py",  # the settings board's registry
@@ -54,6 +55,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_settings.py",  # the settings board's tests
     "tests/test_upstream.py",  # the upstream registry tool's tests
     "tests/fixtures/upstream",  # the upstream registry tool's test fixtures
+    "tests/fixtures/brief",  # the morning brief's test fixtures
     "tests/test_skills_tree.py",  # the skills tree and its upstream license notice
     "tests/test_evidence_hygiene.py",  # the tracker assets' secret check
     "tests/test_release_git.py",  # bin/release-git's tests
@@ -66,6 +68,8 @@ EXCLUDED_PREFIXES = (
     "tests/test_worktree_remove.py",  # bin/worktree-remove's tests
     "tests/test_trip.py",  # bin/trip's tests
     "tests/test_dispatch.py",  # bin/dispatch's tests
+    "tests/test_brief.py",  # bin/brief's tests
+    "tests/test_briefing.py",  # the morning brief composer's tests
     "tests/test_release_export.py",  # bin/release-export's tests
     "tests/test_codex_rounds.py",  # the Codex rounds record's tests
     "tests/test_codex_detached.py",  # bin/codex-detached's tests

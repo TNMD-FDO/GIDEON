@@ -248,6 +248,7 @@ class Help(unittest.TestCase):
             "chats idle past the office's retention",
             "the files their messages name",
             "feedback rows past that interval or left on a swept chat",
+            "The next sweep also deletes feedback rows from a chat its user deleted.",
             "one audit row per swept chat",
             "Bindings, index points, reference counts",
             "the uploads-root walk",
@@ -711,6 +712,26 @@ class WindowCommands(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 2)
                 other = "--end" if flag == "--start" else "--start"
                 self.assertIn(f"required: {other}", error.getvalue())
+
+    def test_set_parses_repeatable_silence_titles(self) -> None:
+        parser = build_parser()
+        argv = ["window", "set", "--start", "2099-01-01 12:00", "--end", "2099-01-01 13:00"]
+        first = "Fictitious alert rule"
+        second = "Another fictitious alert rule"
+        self.assertEqual(parser.parse_args([*argv, "--silence", first]).silence, [first])
+        self.assertEqual(
+            parser.parse_args([*argv, "--silence", first, "--silence", second]).silence,
+            [first, second],
+        )
+        self.assertEqual(parser.parse_args(argv).silence, [])
+
+    def test_set_help_describes_the_silence_flag(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+            main(["window", "set", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn("--silence <rule title>", output.getvalue())
+        self.assertIn("silence the named alert rule for the window (repeatable)", collapsed(output.getvalue()))
 
     def test_each_subcommand_dispatches_to_its_guarded_handler(self) -> None:
         cases: tuple[tuple[str, list[str], dict[str, object]], ...] = (

@@ -73,7 +73,7 @@ _FINDINGS_SQL: Final = (
     "AND s.no_state_reason = ANY(%s) ORDER BY c.to_cluster, s.citation_id"
 )
 _SOURCES_SQL: Final = (
-    "SELECT o.doc_id, o.case_name, o.court, o.decided_date, o.decided_date_is_approximate "
+    "SELECT o.doc_id, o.case_name, o.court, o.decided_date, o.decided_date_is_approximate, o.decided_date_contradicted "
     "FROM public.opinions AS o JOIN public.documents AS d ON d.doc_id = o.doc_id "
     "WHERE o.doc_id = ANY(%s) AND EXISTS (SELECT 1 FROM public.citations AS c "
     f"WHERE c.doc_id = o.doc_id AND {_CITATION_SCOPE}) AND {OPINION_SCOPE}"
@@ -264,18 +264,20 @@ def _source_opinions(
 ) -> dict[str, CitingOpinion]:
     sources: dict[str, CitingOpinion] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 5:
+        if not isinstance(row, tuple) or len(row) != 6:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-        doc_id, name, court, decided, approximate = row
+        doc_id, name, court, decided, approximate, contradicted = row
         if not (
             isinstance(doc_id, str) and doc_id in requested and doc_id not in sources
             and (name is None or isinstance(name, str))
             and isinstance(court, str) and court.strip()
             and type(decided) is date
             and isinstance(approximate, bool)
+            and (contradicted is None or isinstance(contradicted, bool))
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
-        sources[doc_id] = CitingOpinion(doc_id, name or None, court, None if approximate else decided.year)
+        year = None if approximate or contradicted else decided.year
+        sources[doc_id] = CitingOpinion(doc_id, name or None, court, year)
     if sources.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "treatment")
     return sources

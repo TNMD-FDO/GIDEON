@@ -125,7 +125,7 @@ _PROJECT_SERVICES = {
     PRODUCTION_PROJECT: DATA_SERVICES | SECRET_ENV_SERVICES | frozenset({
         *_CI_SERVICES, "caddy", "gideon-generator", "gideon-embed", "gideon-rerank-2",
         "prometheus", "grafana", "cadvisor", "postgres-exporter", "dcgm-exporter",
-        "node-exporter", "blackbox-exporter",
+        "node-exporter", "blackbox-exporter", "loki",
     }),
     DRILL_PROJECT: DATA_SERVICES | frozenset({
         "qdrant", "opensearch", "gideon-api",

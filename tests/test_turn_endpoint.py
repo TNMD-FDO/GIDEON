@@ -174,7 +174,9 @@ UNSUPPORTED_CHARGE = "The fictitious harbor charge was $619."
 REPAIR_ONE_LINE = "Rewriting 1 sentence Legal could not confirm"
 REPAIR_TWO_LINE = "Rewriting 2 sentences Legal could not confirm"
 
-type OpinionRow = tuple[str, str | None, str, date, bool, str | None, str, list[str], int, str | None, bool | None]
+type OpinionRow = tuple[
+    str, str | None, str, date, bool, str | None, str, list[str], int, str | None, bool | None, bool | None,
+]
 type RecordFake = tuple[MagicMock, AsyncMock]
 
 
@@ -408,6 +410,7 @@ class TurnEndpointFixture(unittest.TestCase):
         self.opinion_cites: tuple[str, ...] = ()
         self.opinion_authors: dict[str, str | None] = {}
         self.opinion_en_banc: bool | None = None
+        self.opinion_date_contradicted: bool | None = None
         self.opinion_cursor: AsyncMock
         self.canonical_cursor: AsyncMock
         self.section_rows: Sequence[tuple[str, str | None, str, str | None]] = [
@@ -419,7 +422,7 @@ class TurnEndpointFixture(unittest.TestCase):
         self.treatment_counts: dict[int, int] = dict(treatment["citing_counts"])
         self.treatment_rows: Sequence[tuple[object, ...]] | Exception = ()
         self.treatment_findings: Sequence[tuple[object, ...]] = ()
-        self.treatment_opinions: dict[str, tuple[str, str | None, str, date, bool]] = {}
+        self.treatment_opinions: dict[str, tuple[str, str | None, str, date, bool, bool | None]] = {}
         self.snapshot_volume_rows: Sequence[tuple[str, Decimal]] | Exception = ()
         self.snapshot_volume_release: asyncio.Event | None = None
         self.generator_listing = turn_fixture("generator-listing.json")
@@ -570,7 +573,8 @@ class TurnEndpointFixture(unittest.TestCase):
         return [
             (doc_id, self.opinion_name, self.opinion_court, self.opinion_date, False,
              self.opinion_docket, self.opinion_precedential, list(self.opinion_cites),
-             self.opinion_cluster_ids.get(doc_id, self.opinion_cluster_id), self.opinion_authors.get(doc_id), self.opinion_en_banc)
+             self.opinion_cluster_ids.get(doc_id, self.opinion_cluster_id), self.opinion_authors.get(doc_id),
+             self.opinion_en_banc, self.opinion_date_contradicted)
             for doc_id in doc_ids
         ]
 
@@ -2918,7 +2922,10 @@ class TurnEndpoint(TurnEndpointFixture):
         async def malformed(column: int, value: object, doc_ids: Sequence[str]) -> Sequence[tuple[object, ...]]:
             return [(*row[:column], value, *row[column + 1:]) for row in await read_rows(doc_ids)]
 
-        for name, column, value in (("docket", 5, 42), ("precedential", 6, "fictitious status"), ("reporter_cites", 7, [""])):
+        for name, column, value in (
+            ("docket", 5, 42), ("precedential", 6, "fictitious status"), ("reporter_cites", 7, [""]),
+            ("decided_date_contradicted", 11, 1),
+        ):
             with self.subTest(field=name), patch.object(self, "opinion_rows", new=partial(malformed, column, value)):
                 response = self.request(payload=FULL_TURN, private_values=(self.opinion_name,))
                 self.assert_refused(response, 502, "record_reply_invalid", "opinions", pinned=True)
@@ -4660,7 +4667,8 @@ class TurnEndpoint(TurnEndpointFixture):
         decided = date.fromisoformat(opinion["decided_date"])
         self.treatment_opinions = {
             source["doc_id"]: (source["doc_id"], source["case_name"], source["court"],
-                               date.fromisoformat(source["decided_date"]), source["decided_date_is_approximate"])
+                               date.fromisoformat(source["decided_date"]), source["decided_date_is_approximate"],
+                               source["decided_date_contradicted"])
             for source in fixture["opinions"]
         }
         self.treatment_findings = tuple(
@@ -4669,7 +4677,7 @@ class TurnEndpoint(TurnEndpointFixture):
         )
         finding_doc, = (row["doc_id"] for row in fixture["findings"]
                         if row["cluster_id"] == unchecked_cluster and row["reason"] == "non_holding")
-        _, finding_name, finding_court, finding_date, _ = self.treatment_opinions[finding_doc]
+        _, finding_name, finding_court, finding_date, _, _ = self.treatment_opinions[finding_doc]
         assert finding_name is not None
         finding_short_name = citation.short_name(finding_name)
         court_file = read_court_file(self.settings.courts_file)
@@ -4803,7 +4811,7 @@ class TurnEndpoint(TurnEndpointFixture):
         opinion = next(row for row in fixture["opinions"] if row["doc_id"] == source_id)
         self.treatment_opinions[source_id] = (
             source_id, opinion["case_name"], opinion["court"], date.fromisoformat(opinion["decided_date"]),
-            opinion["decided_date_is_approximate"],
+            opinion["decided_date_is_approximate"], opinion["decided_date_contradicted"],
         )
         self.lexical_candidates((self.passage_doc["_id"],))
         self.completions = [completion(FixtureStream(sse(payload({"content": f"{REPAIR_SUPPORTED} [SRC:1]."}, finish_reason="stop"))))]
@@ -5433,7 +5441,7 @@ class TurnEndpoint(TurnEndpointFixture):
             return [
                 (doc_id, source["case_name"], source["court_id"], date.fromisoformat(source["decided_date"]),
                  False, source["docket"], source["precedential"], source["reporter_cites"], self.opinion_cluster_id,
-                 None, None)
+                 None, None, None)
                 for doc_id in doc_ids for source in (by_doc[doc_id],)
             ]
 
@@ -5807,6 +5815,38 @@ class TurnEndpoint(TurnEndpointFixture):
                 for value in (self.opinion_docket, *labels):
                     self.assertNotIn(value, self.legal_request_messages()[-1]["content"])
 
+    def test_contradicted_date_omits_the_year_in_full_form_and_the_entire_date_in_docket_form(self) -> None:
+        reporter_cite = "999 F.4th 901"
+        self.opinion_docket = "99-900"
+        self.opinion_date_contradicted = True
+        self.lexical_candidates((self.passage_doc["_id"],))
+        court_form = read_court_file(self.settings.courts_file).find_citation_form(self.opinion_court)
+        stream = sse(payload({"content": "[SRC:1]"}, finish_reason="stop"))
+
+        for cites, reference, docket_form in (((reporter_cite,), reporter_cite, 0), ((), f"No. {self.opinion_docket}", 1)):
+            with self.subTest(reference=reference):
+                self.opinion_cites = cites
+                self.completions = [completion(FixtureStream(stream))]
+
+                emitted = self.read_events(self.request(payload=FULL_TURN))
+
+                bare = f"{self.opinion_name}, {reference} ({court_form})"
+                rendered = f"{bare} [1]"
+                (passage,) = (data for kind, data in emitted if kind == "passage")
+                self.assertEqual((passage["bare_citation"], passage["citation"]), (bare, rendered))
+                line = notice.UNPINCITEABLE_LINE if cites else None
+                released = " ".join(part for part in (bare, line, "[1]") if part)
+                span = sentence_payload("", "source_claim", citations=(placed_citation(
+                    bare, 0, before="", text=released, unpinciteable_line=line,
+                ),))
+                self.assertEqual(emitted[-2], ("text", {"text": "", "sentences": [span]}))
+                self.assert_answer_close(emitted[-1][1], released, support_level="thin")
+                row = self.assert_answer_row(emitted, "complete")
+                self.assert_first_hit_report(
+                    row, docket_form=docket_form, pincite_cause="no_anchor" if cites else "no_reporter",
+                    unpinciteable_lines=int(bool(cites)),
+                )
+
     def test_live_answer_uses_the_record_tier_and_keeps_the_retrieval_tier(self) -> None:
         self.lexical_candidates((self.passage_doc["_id"],))
         lexical_reply = self.upstream_replies[self.lexical_path]
@@ -5965,7 +6005,7 @@ class TurnEndpoint(TurnEndpointFixture):
         ) -> Sequence[OpinionRow]:
             return [
                 (doc_id, case_name, court, self.opinion_date, approximate, None, "published", [], self.opinion_cluster_id,
-                 None, None)
+                 None, None, None)
                 for doc_id in doc_ids
             ]
 
@@ -6021,18 +6061,18 @@ class TurnEndpoint(TurnEndpointFixture):
         citing_name = "Fictitious Quay, Plaintiff-Appellant v. Lantern Works"
         citing_doc = signal["doc_id"]
         self.treatment_opinions[citing_doc] = (
-            citing_doc, citing_name, signal["court"], date(signal["year"], 3, 4), False,
+            citing_doc, citing_name, signal["court"], date(signal["year"], 3, 4), False, None,
         )
 
         in_re_chunk, docket_chunk, flagged_chunk = ("fixture-in-re-chunk", "fixture-docket-chunk", "fixture-flagged-chunk")
         decided = self.opinion_date
         records: dict[str, OpinionRow] = {
             in_re_chunk: ("fixture-in-re-opinion", "In Re Mary Lantern, Movant", "ca11", decided, False,
-                          None, "published", ["999 F.3d 42"], 99111, None, None),
+                          None, "published", ["999 F.3d 42"], 99111, None, None, None),
             docket_chunk: ("fixture-docket-opinion", "Fictitious Beacon v. Lantern Revisions: 3/4/99", "scotus", decided,
-                           False, "99-100", "published", [], 99112, None, None),
+                           False, "99-100", "published", [], 99112, None, None, None),
             flagged_chunk: ("fixture-flagged-opinion", "Fictitious Violet Harbor v. Lantern Revisions: 3/4/99", "ca11",
-                            decided, False, None, "published", ["999 F.3d 43"], flagged_cluster, None, None),
+                            decided, False, None, "published", ["999 F.3d 43"], flagged_cluster, None, None, None),
         }
         by_doc = {record[0]: record for record in records.values()}
 

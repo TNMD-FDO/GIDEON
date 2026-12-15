@@ -105,6 +105,7 @@ from gideon.host.render.services.caddy import CaddyService
 from gideon.host.render.services.dcgm_exporter import DcgmExporterService
 from gideon.host.render.services.embed import EmbedService
 from gideon.host.render.services.generator import GeneratorService
+from gideon.host.render.services.loki import LokiService
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService
 from gideon.host.render.services.postgres import PostgresService
@@ -669,6 +670,13 @@ class Registry(unittest.TestCase):
         for definition in (PostgresService, QdrantService, OpensearchService):
             with self.subTest(service=definition.name):
                 self.assertTrue(definition.store)
+
+    def test_loki_uses_the_default_service_flags(self) -> None:
+        self.assertFalse(LokiService.store)
+        self.assertFalse(LokiService.turn_path)
+        self.assertFalse(LokiService.internal)
+        self.assertTrue(LokiService.swap)
+        self.assertIsNone(LokiService.slow_start_seconds)
 
     def test_turn_path_services_are_projected_in_registry_order(self) -> None:
         for definition in (

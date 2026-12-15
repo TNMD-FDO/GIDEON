@@ -33,6 +33,7 @@ from test_worker_lexical import (
     configuration,
     inputs_for,
     opinion_for,
+    opinion_row,
     sample_scope,
 )
 
@@ -258,7 +259,7 @@ class RecordAdapter(unittest.TestCase):
         self.assertEqual(self.record.read(NAME), generation)
         self.stream.rows = [astuple(chunk_for())]
         self.assertEqual(self.record.chunks(chunk_for().doc_id, chunk_for().pipeline), (chunk_for(),))
-        self.stream.rows = [astuple(opinion_for())]
+        self.stream.rows = [opinion_row(opinion_for())]
         self.assertEqual(self.record.opinion(opinion_for().doc_id), opinion_for())
         self.record.resume(NAME)
         self.record.fail(NAME, "embed")
@@ -409,13 +410,13 @@ class RecordAdapter(unittest.TestCase):
         chunk = chunk_for()
         citation = citation_for(10, 20, "7 Fiction 11", None)
         opinion = opinion_for()
-        for value, operation, expected in (
-            (chunk, lambda: self.record.chunks(chunk.doc_id, chunk.pipeline), (chunk,)),
-            (citation, lambda: self.record.citations(citation.doc_id, chunk.pipeline), (citation,)),
-            (opinion, lambda: self.record.opinion(opinion.doc_id), opinion),
+        for value, row, operation, expected in (
+            (chunk, astuple(chunk), lambda: self.record.chunks(chunk.doc_id, chunk.pipeline), (chunk,)),
+            (citation, astuple(citation), lambda: self.record.citations(citation.doc_id, chunk.pipeline), (citation,)),
+            (opinion, opinion_row(opinion), lambda: self.record.opinion(opinion.doc_id), opinion),
         ):
             with self.subTest(row=type(value).__name__):
-                self.stream.rows = [astuple(value)]
+                self.stream.rows = [row]
                 self.assertEqual(operation(), expected)
                 self.assertEqual(self.stream.commits, 0)
                 self.assertEqual(self.writer.statements, [])

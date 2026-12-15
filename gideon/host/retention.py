@@ -3,6 +3,8 @@
 The site's kept-turn policy controls capture and exits. Exits run after
 selection and before frontend deletion. Each owner's chats go before their
 uploads, with surviving chats and knowledge bases protecting shared files.
+Feedback goes by age, with a swept chat, as a confirmed Legal orphan, or
+when its chat is in no account's listing and a read by id finds it gone.
 Audit writes carry identifiers, counts, and outcome words.
 """
 
@@ -74,6 +76,7 @@ class SweepReport:
     feedback_by_age: int = 0
     feedback_with_chat: int = 0
     feedback_orphaned: int = 0
+    feedback_chat_deleted: int = 0
     feedback_held: int = 0
     feedback_gone: int = 0
     feedback_failed: int = 0
@@ -240,6 +243,7 @@ class _Sweep:
         self.actor_user_id: str | None = None
         self.chats: dict[str, tuple[_ListedChat, ...]] = {}
         self.feedback: tuple[_Feedback, ...] = ()
+        self.gone_chat_ids: set[str] = set()
         self.knowledge_files: set[str] = set()
         self.chats_complete = False
         self.knowledge_complete = False
@@ -379,18 +383,36 @@ class _Sweep:
         }),))
         return result
 
+    def read_deleted_feedback_chats(self) -> None:
+        """Fill the set of unlisted chats that young, unorphaned ratings name and that read gone."""
+
+        listed_chat_ids = {chat.chat_id for chats in self.chats.values() for chat in chats}
+        unlisted_chat_ids = {
+            item.chat_id for item in self.feedback
+            if not item.expired and not self._feedback_orphaned(item)
+            and item.chat_id is not None and item.chat_id not in listed_chat_ids
+            and _CHAT_ID_SHAPE.fullmatch(item.chat_id) is not None
+        }
+        self.gone_chat_ids, problem = keptexits.gone_chats(
+            self.client, unlisted_chat_ids, self.rendered_dir,
+        )
+        if problem is not None:
+            self.fail("feedback", "Open WebUI deleted chat read failed.")
+
     def apply(self, interval: str) -> None:
         if self.actor_user_id is None:
             self.fail("audit", "Retention audit writer has no administrator id.")
             return
         if not self.chats_complete:
             return
+        self.read_deleted_feedback_chats()
         candidate_owners = {
             chat.chat_id: owner_id
             for owner_id, chats in self.chats.items() for chat in chats if chat.expired
         }
         feedback_candidates = sum(
             item.expired or item.chat_id in candidate_owners or self._feedback_orphaned(item)
+            or item.chat_id in self.gone_chat_ids
             for item in self.feedback
         )
         # The insert, rather than the reachability probe, must succeed before
@@ -583,7 +605,7 @@ class _Sweep:
         for item in feedback:
             linked = item.chat_id in swept_ids
             orphaned = self._feedback_orphaned(item)
-            if not (linked or item.expired or orphaned):
+            if not (linked or item.expired or orphaned or item.chat_id in self.gone_chat_ids):
                 continue
             path = self._feedback_delete_target(item)
             if path is None:
@@ -608,8 +630,12 @@ class _Sweep:
                 ))
                 if orphaned:
                     self.summary = replace(self.summary, feedback_orphaned=self.summary.feedback_orphaned + 1)
-                else:
+                elif item.expired:
                     self.summary = replace(self.summary, feedback_by_age=self.summary.feedback_by_age + 1)
+                else:
+                    self.summary = replace(
+                        self.summary, feedback_chat_deleted=self.summary.feedback_chat_deleted + 1,
+                    )
         return with_chat, tuple(rows)
 
 
@@ -671,7 +697,7 @@ def _print_report(summary: SweepReport) -> int:
         ("feedback", summary.feedback_problem, (
             f"read={summary.feedback_read}, swept-by-age={summary.feedback_by_age}, "
             f"swept-with-chat={summary.feedback_with_chat}, swept-orphaned={summary.feedback_orphaned}, "
-            f"held={summary.feedback_held}, "
+            f"swept-chat-deleted={summary.feedback_chat_deleted}, held={summary.feedback_held}, "
             f"gone={summary.feedback_gone}, failed={summary.feedback_failed}"
         )),
         ("audit", summary.audit_problem, f"written={summary.audit_written}"),
@@ -691,7 +717,11 @@ def run_retention_sweep(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
 ) -> int:
-    """Apply kept-turn retention and sweep expired chats, uploads, and feedback."""
+    """Apply kept-turn retention and sweep expired chats, uploads, and feedback.
+
+    Feedback also goes with a swept chat, as a confirmed Legal orphan, or when
+    its user deleted its chat: no listing names it and a read by id finds it gone.
+    """
 
     io = host or RealHost()
     if io.geteuid() != 0:

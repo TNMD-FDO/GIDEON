@@ -491,6 +491,7 @@ class Registry(unittest.TestCase):
                 "grafana/dashboards/generation.json",
                 "grafana/dashboards/evaluation.json",
                 "grafana/dashboards/corpus.json",
+                "loki/config.yaml",
                 "postgres/pgbackrest.conf",
                 "caddy/Caddyfile",
                 "open-webui/env",
@@ -556,38 +557,39 @@ class Registry(unittest.TestCase):
         self.assertEqual(ARTIFACTS[15].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[16].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[17].owners, ("grafana",))
-        self.assertEqual(ARTIFACTS[18].owners, ("postgres",))
-        self.assertEqual(ARTIFACTS[19].owners, ("caddy",))
-        self.assertEqual(ARTIFACTS[20].owners, ("open-webui",))
-        self.assertTrue(ARTIFACTS[20].secret)
-        self.assertEqual(ARTIFACTS[20].mode, 0o600)
-        self.assertEqual(ARTIFACTS[21].owners, ())
-        self.assertEqual(ARTIFACTS[22].owners, (API_SERVICE_NAME,))
-        self.assertEqual(ARTIFACTS[22].mode, 0o644)
-        self.assertFalse(ARTIFACTS[22].secret)
+        self.assertEqual(ARTIFACTS[18].owners, ("loki",))
+        self.assertEqual(ARTIFACTS[19].owners, ("postgres",))
+        self.assertEqual(ARTIFACTS[20].owners, ("caddy",))
+        self.assertEqual(ARTIFACTS[21].owners, ("open-webui",))
+        self.assertTrue(ARTIFACTS[21].secret)
+        self.assertEqual(ARTIFACTS[21].mode, 0o600)
+        self.assertEqual(ARTIFACTS[22].owners, ())
         self.assertEqual(ARTIFACTS[23].owners, (API_SERVICE_NAME,))
         self.assertEqual(ARTIFACTS[23].mode, 0o644)
         self.assertFalse(ARTIFACTS[23].secret)
+        self.assertEqual(ARTIFACTS[24].owners, (API_SERVICE_NAME,))
+        self.assertEqual(ARTIFACTS[24].mode, 0o644)
+        self.assertFalse(ARTIFACTS[24].secret)
         self.assertEqual(
-            ARTIFACTS[24].owners,
+            ARTIFACTS[25].owners,
             tuple(member.service_name for member in MODEL_SERVERS),
         )
-        self.assertEqual(ARTIFACTS[24].mode, 0o644)
-        self.assertEqual(ARTIFACTS[25].owners, (RERANK.service_name,))
         self.assertEqual(ARTIFACTS[25].mode, 0o644)
-        self.assertEqual(ARTIFACTS[26].owners, ("searxng",))
+        self.assertEqual(ARTIFACTS[26].owners, (RERANK.service_name,))
         self.assertEqual(ARTIFACTS[26].mode, 0o644)
         self.assertEqual(ARTIFACTS[27].owners, ("searxng",))
-        self.assertTrue(ARTIFACTS[27].secret)
-        self.assertEqual(ARTIFACTS[27].mode, 0o600)
-        self.assertEqual(ARTIFACTS[28].relative_path, "gideon-egress/env")
-        self.assertEqual(ARTIFACTS[28].owners, ("gideon-egress",))
+        self.assertEqual(ARTIFACTS[27].mode, 0o644)
+        self.assertEqual(ARTIFACTS[28].owners, ("searxng",))
         self.assertTrue(ARTIFACTS[28].secret)
         self.assertEqual(ARTIFACTS[28].mode, 0o600)
-        self.assertEqual(ARTIFACTS[29].relative_path, "searxng/logging.json")
-        self.assertEqual(ARTIFACTS[29].owners, ("searxng",))
-        self.assertFalse(ARTIFACTS[29].secret)
-        self.assertEqual(ARTIFACTS[29].mode, 0o644)
+        self.assertEqual(ARTIFACTS[29].relative_path, "gideon-egress/env")
+        self.assertEqual(ARTIFACTS[29].owners, ("gideon-egress",))
+        self.assertTrue(ARTIFACTS[29].secret)
+        self.assertEqual(ARTIFACTS[29].mode, 0o600)
+        self.assertEqual(ARTIFACTS[30].relative_path, "searxng/logging.json")
+        self.assertEqual(ARTIFACTS[30].owners, ("searxng",))
+        self.assertFalse(ARTIFACTS[30].secret)
+        self.assertEqual(ARTIFACTS[30].mode, 0o644)
         self.assertEqual(ARTIFACTS[-1].owners, ("dcgm-exporter",))
         self.assertEqual(ARTIFACTS[-1].mode, 0o644)
         self.assertTrue(
@@ -1555,8 +1557,8 @@ class PrometheusConfig(unittest.TestCase):
         job_names = [job["job_name"] for job in yaml.safe_load(text)["scrape_configs"]]
         probe_index = job_names.index(API_JOB_NAME)
         self.assertEqual(
-            job_names[probe_index:probe_index + 3],
-            [API_JOB_NAME, API_METRICS_JOB_NAME, WORKER_JOB_NAME],
+            job_names[probe_index:probe_index + 4],
+            [API_JOB_NAME, API_METRICS_JOB_NAME, WORKER_JOB_NAME, "loki"],
         )
 
     def test_missing_template_is_named(self) -> None:
@@ -2099,6 +2101,7 @@ class Core(unittest.TestCase):
                 "grafana/dashboards/generation.json",
                 "grafana/dashboards/evaluation.json",
                 "grafana/dashboards/corpus.json",
+                "loki/config.yaml",
                 "postgres/pgbackrest.conf",
                 "caddy/Caddyfile",
                 "open-webui/env",

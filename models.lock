@@ -84,7 +84,8 @@ profiles:
     # reranker's 9 GB follows the same rule: the smallest whole gigabyte
     # above its roughly 8.06 GB of file pages. The egress service's 1 GB is
     # the reserve rule's floor, held until its working set is first read after
-    # a transfer through it. A row's
+    # a transfer through it. Loki's 1 GB is the reserve rule's floor until
+    # its working set is first measured with log forwarding enabled. A row's
     # `role` names the model the service loads, which is the subject of the
     # size-change rule. Every scalar is a value-only patch for the pin watch.
     memory:
@@ -128,6 +129,8 @@ profiles:
       gideon-worker:
         gb: 12
       gideon-egress:
+        gb: 1
+      loki:
         gb: 1
     # The co-tenant reserve is memory GIDEON leaves unclaimed on each card
     # for whatever other application an office installs. It belongs to the
@@ -768,6 +771,8 @@ profiles:
       gideon-worker:
         gb: 12
       gideon-egress:
+        gb: 1
+      loki:
         gb: 1
     # The trial designates no co-tenant memory on its shared card. E6
     # corrects the two server budgets from measured card holdings.

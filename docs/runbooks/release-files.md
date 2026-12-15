@@ -123,6 +123,7 @@ The maintaining office reviews the open pin-watch and Dependabot pull requests o
 | Dependabot: the `toolchain` group (`ruff`, `mypy`, `pytest`, `pytest-xdist`), a GitHub Action | Merge when green. An Action needing a newer runner waits for `host.gh_runner`. A `requirements-dev.txt` bump makes every branch in progress rebase onto `main` before its gate can pass. |
 | Dependabot: `playwright`, `PyYAML` | Leave open until a planned change takes it up. Each needs a companion change before its checks pass. |
 | `images.prometheus`, `grafana`, `node-exporter`, `dcgm-exporter`, `postgres-exporter`, `cadvisor`, `blackbox-exporter` | Merge when green. The observability services move at the next release's upgrade. |
+| `images.loki` | Leave open until the bumped image has been tried on the box, because Loki refuses to start on a setting its version does not know and the hosted checks start no container. Run the bumped image over the branch's rendered `loki/config.yaml` with `-verify-config`, then apply the branch and see the service healthy and the `Loki` data source's health check pass in Grafana. Merge after both. A move to the 4.x line also needs its release notes read for removed settings and renamed figures. |
 | `images.caddy`, `images.searxng`, `images.qdrant`, `images.vllm-openai`, `images.open-webui`, `models.*` | Leave open until a release plans for it. These recreate a service a user's turn uses. A hand merge changes the recreate set of every branch in progress. Plan a change for the bump to move one sooner. A frontend bump goes to the developer. A model bump follows `model-upgrade.md` §2. A generator bump that moves `generation_config.json`'s digest turns the gate red until `gideon/turn/generator.py`'s sampling entry, every named set in it, is read again from the new snapshot and its model card. An engine bump proves both model servers by `docs/runbooks/model-upgrade.md` §§5–8 before merging. |
 | `images.postgres`, `images.gideon`, and their build arguments | Leave open until a planned change takes it up. Checks stay red until the image is rebuilt on the box (`built-images.md` §2). Postgres is user-facing. |
 | `images.opensearch` | A new base digest under the same tag merges after the box rebuild (`docs/runbooks/built-images.md §2`). A version move waits for the matching plugin release; the hosted checks stay red until both plugin arguments are typed from that release's page and the image is rebuilt on the box. |
@@ -350,6 +351,108 @@ After a total-loss recovery by `docs/runbooks/backup-restore.md §5`, the corpus
 
 This allowed-signers file contains the public keys trusted to sign release tags. It ships with the release and its public export; it is not an office setting. `upgrade` runs `git verify-tag` as the checkout's owner against the installed tree's copy, never the fetched tag's copy, before checking anything out. A lightweight, unsigned, foreign-key, or unverifiable tag refuses. Every tag on the public repository, `v0.2.0` and `v0.3.0` included, is an annotated tag signed with a release key and verified against this file when it was signed. After a key rotation removes that key's line, a tag it signed no longer verifies against a later copy of this file. The public history begins at `v0.2.0`.
 
-The release maintainer changes this file at a key rotation. Add the new key's line in a release signed by the old key; sign the next release with the new key; remove the old line one release later. The release note names the rotation. This overlap lets a box one release behind verify the next tag. An office whose installed release does not yet trust the new key upgrades first to the release that adds it.
+The release maintainer changes this file at a key rotation. Add the new key's line in a release signed by the old key. Sign the next release with the new key and remove the old line one release later. The release note names the rotation. This overlap lets a server one release behind verify the next tag. An office whose installed release does not yet trust the new key upgrades first to the release that adds it. In the release that starts signing with the new key, update the fingerprint printed in `README.md` step 1 and `docs/runbooks/install-upgrade.md §1`. The check in `tests/test_install_sequence.py` fails if a printed fingerprint matches none of the keys in `config/release-signers`.
 
-If `upgrade` names a missing or damaged file, restore `config/release-signers` from the **installed** release tag as the checkout's owner, then run `gideon upgrade <tag>` again. Do not copy the file from the tag that failed verification or add a key by hand to bypass the refusal. Follow `docs/runbooks/install-upgrade.md §2` when the tag itself does not verify.
+At the image handover, TNMD's CSA reads the fingerprint from the key's entry in the password manager or runs `ssh-keygen -lf <public-key-file>` over the public part of the key on TNMD's primary server. The CSA reads the fingerprint aloud or sends it in a message outside the repository so the receiving office can verify its clone independently.
+
+### A compromised release key
+
+When a release key is lost or stolen, TNMD replaces it without the overlap used for a planned rotation. A stolen key could sign the overlap release, so each office confirms the new key's fingerprint directly with TNMD before it changes which releases it trusts.
+
+#### What TNMD does
+
+1. **Send the hold notice immediately.** As soon as TNMD learns the key is lost or stolen, use the contacts kept outside the repository to tell every office that received an image handover to hold all upgrades until a second notice. The notice gives the earliest time the key may have been misused. The installed signers files still trust the old key, so send this notice before generating a replacement or preparing a release.
+2. Replace the key on TNMD's primary server and replace its copy in the password manager.
+3. In one commit, replace the old key's line in `config/release-signers` and update both printed fingerprints. Sign the next release with the new key. The release note explains the change and says that earlier tags no longer verify against the new signers file.
+4. Before upgrading TNMD's own `/opt/gideon`, make the trust commit described below. That checkout still trusts the old key and refuses the new release's tag until its signers file changes.
+5. **Send the second notice after publishing the release.** Give each office the new tag and tell them to call TNMD to have its CSA read the fingerprint.
+
+#### What each office does
+
+Start from the clean installed checkout. Run the commands below from `/opt/gideon` as the checkout's owner.
+
+1. From the hold notice, suspend all upgrades. A tag signed with the stolen key still passes the signature check while the installed signers file trusts that key.
+2. After the second notice, call TNMD using a contact your office already has on record. Use that contact even if the notice supplies a different one. Tell TNMD's CSA which release the server runs and when it was installed or last upgraded, then ask them to read the new fingerprint. If either happened at or after the earliest time the hold notice gave, or the date is unknown, stop here: the installed release may be one the stolen key signed, and this procedure would run its code as root. TNMD then arranges the reinstall of a release it confirms.
+3. Before changing any files, check that HEAD is detached. At this point HEAD is still at the installed commit.
+
+   ```bash
+   git symbolic-ref -q HEAD
+   ```
+
+   A detached HEAD prints nothing. If the command prints a branch, such as `refs/heads/<branch>`, stop with the checkout still clean and tell TNMD. The trust commit would advance that branch.
+
+4. Fetch the tags.
+
+   ```bash
+   git fetch --tags --force origin
+   ```
+
+   Once the fetch succeeds, take the new release's signers file. Use the tag from the second notice for `<tag>` throughout.
+
+   ```bash
+   git restore --source=refs/tags/<tag> -- config/release-signers
+   ```
+
+   Once the file is in place, verify the new tag against it and read the name signed inside it.
+
+   ```bash
+   git -c gpg.ssh.allowedSignersFile=config/release-signers verify-tag refs/tags/<tag>
+   git for-each-ref --format='%(tag)' refs/tags/<tag>
+   ```
+
+   Take the fingerprint only if the command succeeds and prints `Good "git" signature for gideon-release with ED25519 key SHA256:<fingerprint>`. Compare that fingerprint with the one TNMD's CSA read on the call. The `for-each-ref` command prints the name signed inside the tag, which must be the tag the second notice gave. A key absent from the signers file can also produce `Good "git" signature with ED25519 key SHA256:<other>`, followed by `No principal matched.` and a failing exit status.
+
+   If verification fails, the line naming `gideon-release` is missing, or the fingerprints or the signed tag name differ, restore the original file. This returns the checkout to its prior clean state. Stop and tell TNMD.
+
+   ```bash
+   git restore config/release-signers
+   ```
+
+   After successful verification and a matching fingerprint, check the tracked changes before committing.
+
+   ```bash
+   git status --porcelain --untracked-files=no
+   ```
+
+   The check prints ` M config/release-signers`. With that tracked change still present, `upgrade` refuses at `preconditions`.
+
+5. Commit the signers file as the trust commit. Replace `<name>` and `<address>` with your name and email address. The flags supply the identity for this commit even when the account has no Git identity configured.
+
+   ```bash
+   git -c user.name="<name>" -c user.email="<address>" commit -m "Trust the new release key" -- config/release-signers
+   ```
+
+6. Put a local branch named with today's date on the trust commit so the commit stays reachable for rollback. Creating the branch leaves HEAD detached. If you repeat the HEAD check from step 3, it still prints nothing. Fetching tags leaves this branch in place.
+
+   ```bash
+   git branch trust-<YYYY-MM-DD>
+   ```
+
+7. Run the upgrade. If it stops before the `checkout` row, follow the failing row's fix and re-run the upgrade. Do not answer such a stop with a rollback.
+
+   ```bash
+   gideon upgrade <tag>
+   ```
+
+#### What `upgrade` refuses meanwhile
+
+| State | Upgrade check |
+|---|---|
+| The installed signers file still carries the old key. | The new tag refuses at `signature` because the checkout does not trust the new key. |
+| The signers file has been replaced and the change is still uncommitted. | `preconditions` refuses the dirty checkout. |
+| The office has made the trust commit. | The new tag passes `signature`, and tags signed with the old key refuse there. |
+| A tag signed with the stolen key arrives before the trust commit. | The tag can still pass `signature` against the old signers file, which is why the hold notice suspends upgrades. |
+
+#### Rollback
+
+The trust commit becomes a rollback target when the forward upgrade's `backup` row creates `pre-<tag>`. The set's manifest records the commit the checkout is leaving. Without a tag argument, rollback selects the newest complete pre-upgrade set. After a run that stopped at `signature` or `preflight`, that set can belong to an earlier release and restore a checkout that still trusts the stolen key.
+
+Use the failing row's fix and `docs/runbooks/install-upgrade.md §2` to decide whether to roll back. A held engine lock at `apply` or `engine-verify` calls for waiting and retrying. When the model declines on every attempt at `engine-verify`, the fix calls for running engine verification by hand. If the fix calls for rollback, give the new release's tag. This selects that release's pre-upgrade set alone and refuses if the set is absent.
+
+```bash
+gideon upgrade --rollback <tag>
+```
+
+### Restoring the signers file
+
+If `upgrade` names a missing or damaged signers file, restore `config/release-signers` as the checkout's owner from the current checkout's commit with `git restore --source=HEAD --staged --worktree -- config/release-signers` in `/opt/gideon`, then retry the upgrade. That commit may be the installed release or the trust commit before an upgrade or after a rollback. Follow `docs/runbooks/install-upgrade.md §2` when the tag itself does not verify. Take the signers file from a tag that failed verification only during the compromised-key procedure above, after TNMD's CSA reads the new fingerprint on your call. Add a signing key only through a release or through the trust commit after confirming its fingerprint.

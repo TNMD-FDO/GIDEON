@@ -96,6 +96,12 @@ MIGRATIONS = {
         ROOT / "migrations/0052_kept_turns_metrics_columns.sql"
     ).read_text(),
     f"{ROOT}/migrations/0053_panel_claims.sql": (ROOT / "migrations/0053_panel_claims.sql").read_text(),
+    f"{ROOT}/migrations/0054_opinions_citation_count.sql": (
+        ROOT / "migrations/0054_opinions_citation_count.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0055_opinions_date_contradicted.sql": (
+        ROOT / "migrations/0055_opinions_date_contradicted.sql"
+    ).read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -270,6 +276,8 @@ class Converge(unittest.TestCase):
                 "0051_eval_runs_self_agreement_kind",
                 "0052_kept_turns_metrics_columns",
                 "0053_panel_claims",
+                "0054_opinions_citation_count",
+                "0055_opinions_date_contradicted",
             ),
         )
 
@@ -544,6 +552,8 @@ class Converge(unittest.TestCase):
                 "0051_eval_runs_self_agreement_kind",
                 "0052_kept_turns_metrics_columns",
                 "0053_panel_claims",
+                "0054_opinions_citation_count",
+                "0055_opinions_date_contradicted",
             ),
         )
 
@@ -1442,3 +1452,20 @@ class Migration0053(unittest.TestCase):
             "GRANT SELECT ON TABLE panel_claims TO gideon_ro_session;",
         ])
         self.assertNotRegex(self.sql, r"\b(?:UPDATE|DELETE|INSERT INTO|panel_grades|eval_runs|schema_migrations)\b")
+
+
+class Migration0054(unittest.TestCase):
+    def test_citation_count_is_nullable_integer_metadata_with_existing_grants(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0054_opinions_citation_count.sql"]
+        sql = " ".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+        self.assertEqual(" ".join(sql.split()), "ALTER TABLE opinions ADD COLUMN IF NOT EXISTS citation_count integer;")
+        for forbidden in ("DEFAULT", "NOT NULL", "GRANT", "schema_migrations"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, sql)
+
+
+class Migration0055(unittest.TestCase):
+    def test_re_runnable_add_of_nullable_boolean(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0055_opinions_date_contradicted.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql, "ALTER TABLE opinions ADD COLUMN IF NOT EXISTS decided_date_contradicted boolean;")

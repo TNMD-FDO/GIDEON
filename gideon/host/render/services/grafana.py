@@ -7,6 +7,7 @@ from gideon.host.render import RenderInputs
 from gideon.host.render.grafana import (
     DASHBOARDS_MOUNT,
     GRAFANA_ADMIN_USER,
+    GRAFANA_LOKI_LOG_FILTER,
     GRAFANA_SUB_PATH,
     HOME_DASHBOARD_PATH,
     NOTIFICATION_LOG_RETENTION,
@@ -43,6 +44,8 @@ def grafana_environment(inputs: RenderInputs) -> Mapping[str, str]:
         ),
         "GF_INSTANCE_NAME": inputs.site.office.short_name,
         "GF_METRICS_ENABLED": "true",
+        # Query and metadata request text appears in the Loki plugin's lower levels.
+        "GF_LOG_FILTERS": GRAFANA_LOKI_LOG_FILTER,
         "GF_ANALYTICS_REPORTING_ENABLED": "false",
         "GF_ANALYTICS_CHECK_FOR_UPDATES": "false",
         "GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES": "false",

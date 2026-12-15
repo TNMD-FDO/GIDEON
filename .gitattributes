@@ -24,6 +24,7 @@ docs/box-ledger.md export-ignore
 tools/tracker.py export-ignore
 tools/cycles.py export-ignore
 tools/proofs.py export-ignore
+tools/briefing.py export-ignore
 tools/archi.py export-ignore
 tools/settings.py export-ignore
 tools/settings_registry.py export-ignore
@@ -35,6 +36,7 @@ tests/test_archi.py export-ignore
 tests/test_settings.py export-ignore
 tests/test_upstream.py export-ignore
 tests/fixtures/upstream/ export-ignore
+tests/fixtures/brief/ export-ignore
 tests/test_skills_tree.py export-ignore
 tests/test_evidence_hygiene.py export-ignore
 tests/test_release_git.py export-ignore
@@ -47,6 +49,8 @@ tests/test_worktree_claim.py export-ignore
 tests/test_worktree_remove.py export-ignore
 tests/test_trip.py export-ignore
 tests/test_dispatch.py export-ignore
+tests/test_brief.py export-ignore
+tests/test_briefing.py export-ignore
 tests/test_release_export.py export-ignore
 tests/test_codex_rounds.py export-ignore
 tests/test_codex_detached.py export-ignore

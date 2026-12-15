@@ -191,9 +191,11 @@ def _remove_or_mark(
     return count
 
 
-def _gone_chats(
+def gone_chats(
     client: owui.Client, chat_ids: Set[str], rendered_dir: PathLike,
 ) -> tuple[set[str], Problem | None]:
+    """Return only chats whose read answered not-found and whose later control read succeeded."""
+
     if not chat_ids:
         return set(), None
     fix = f"Run {stack.logs_fix(rendered_dir, 'open-webui')}, then retry."
@@ -297,7 +299,7 @@ def run(
             else:
                 marked += count
 
-    gone, chat_problem = _gone_chats(client, unlisted_chat_ids - swept.chats.keys(), rendered_dir)
+    gone, chat_problem = gone_chats(client, unlisted_chat_ids - swept.chats.keys(), rendered_dir)
     problem = problem or chat_problem
     withdrawals = missing_ratings - swept.ratings.keys()
     withdrawals.update(rating_id for rating_id, chat_id in unlisted_chats.items() if chat_id in gone)

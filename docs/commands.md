@@ -47,15 +47,21 @@ Install runs preflight, apply, user reconciliation, engine verification, backup,
 
 Record a maintenance window with a start and an end in the office time zone. Use the command again with new times to move the current window. The frontend banner follows the recorded times within a minute. The command warns when the notice is shorter than one working day.
 
-**Command.** `gideon window set --start "<YYYY-MM-DD HH:MM>" --end "<YYYY-MM-DD HH:MM>"`.\
-**Steps.** [docs/runbooks/install-upgrade.md §2](runbooks/install-upgrade.md).
+Repeat `--silence` for each alert rule the work would trigger. The command checks the titles against the rules provisioned on this server before it records the window. It refuses unknown titles, the channel heartbeat, or a missing, unreadable, or invalid rules file so the window is recorded only after the requested rules have been checked.
+
+The `window` and `record` rows report the checks and the recorded event. On a move, `expire` rows report what happened to the previous window's active and pending silences. A `silence` row then reports each requested creation, giving the rule, end time in office time, and silence ID on success. If an expiry or creation fails, its row gives the cause and a fix, and the command exits 1 with the window record still in place.
+
+**Command.** `gideon window set --start "<YYYY-MM-DD HH:MM>" --end "<YYYY-MM-DD HH:MM>" [--silence "<rule title>"]…`.\
+**Steps.** [docs/runbooks/install-upgrade.md §2](runbooks/install-upgrade.md) for recording the window and [docs/runbooks/observability.md §5](runbooks/observability.md) for silence lengths and recovery.
 
 ### gideon window withdraw
 
 Withdraw the recorded maintenance window when the work is canceled or finishes early. The frontend clears its banner within a minute. The command refuses when there is no current window to withdraw.
 
+The command expires the window's active and pending silences so their rules can send email again. If expiry fails, the withdrawal still stands and the failed `expire` row gives the old window key for manual recovery.
+
 **Command.** `gideon window withdraw`.\
-**Steps.** [docs/runbooks/install-upgrade.md §2](runbooks/install-upgrade.md).
+**Steps.** [docs/runbooks/install-upgrade.md §2](runbooks/install-upgrade.md) for the window and [docs/runbooks/observability.md §5](runbooks/observability.md) for silence recovery.
 
 ### gideon window show
 
@@ -129,7 +135,7 @@ Users reconcile reports directory membership changes to frontend roles, applying
 
 ### gideon retention sweep
 
-Retention sweep deletes chats idle past `retention.chats`, their named uploads, and feedback rows expired or left on swept chats through the frontend. When the site file's `retention.kept_turns` names an interval (`60d`, `90d`, `180d`, or `1y`), it first copies each rated Legal turn, meaning the question, the answer, the thumb, and the down reason but not the person who rated it, into a table in GIDEON's own database that no read-only role can open. Before it deletes anything, it drops a copy whose user removed the rating or deleted the chat, and a copy older than that interval; a rating or chat the sweep itself deleted keeps its copy. It deletes no Legal rating whose copy that same run did not confirm, so a rating the copy missed waits for the next night instead of being lost. At `off`, the default, it copies nothing and drops every copy. A timer runs it nightly at 02:00 office time, and one run holds a lock so a second run started beside it refuses. Running it by hand needs root and a converged stack.
+Retention sweep deletes chats idle past `retention.chats`, their named uploads, and feedback rows expired or left on swept chats through the frontend. If a user deletes a chat, its feedback rows go at the next sweep. When the site file's `retention.kept_turns` names an interval (`60d`, `90d`, `180d`, or `1y`), it first copies each rated Legal turn, meaning the question, the answer, the thumb, and the down reason but not the person who rated it, into a table in GIDEON's own database that no read-only role can open. Before it deletes anything, it drops a copy whose user removed the rating or deleted the chat, and a copy older than that interval; a rating or chat the sweep itself deleted keeps its copy. It deletes no Legal rating whose copy that same run did not confirm, so a rating the copy missed waits for the next night instead of being lost. At `off`, the default, it copies nothing and drops every copy. A timer runs it nightly at 02:00 office time, and one run holds a lock so a second run started beside it refuses. Running it by hand needs root and a converged stack.
 
 **Command.** `gideon retention sweep`.\
 **Steps.** None in a runbook; the command prints its rows and each refusal's fix.

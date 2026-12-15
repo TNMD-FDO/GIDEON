@@ -84,6 +84,14 @@ def opinion_for() -> caselaw.NewOpinion:
     )
 
 
+# The lexical job reads every opinion column but the cluster's citation count, which it has no use for.
+LEXICAL_OPINION_FIELDS = tuple(item.name for item in fields(caselaw.NewOpinion) if item.name != "citation_count")
+
+
+def opinion_row(opinion: caselaw.NewOpinion) -> tuple[object, ...]:
+    return tuple(getattr(opinion, name) for name in LEXICAL_OPINION_FIELDS)
+
+
 def citation_for(start: int, end: int, reporter: str | None, key: str | None, ordinal: int = 0) -> citations.NewCitation:
     return citations.NewCitation(
         "c" * 64, "a" * 64, ordinal, start, end, "b" * 64, "majority", "case_cite", "full",
@@ -700,12 +708,12 @@ class RecordAdapter(unittest.TestCase):
             self.stream.rows = [astuple(value)]
             self.assertEqual(operation(), (value,))
         projection, source = lexical.OPINION_SQL.split(" FROM ", 1)
-        self.assertEqual(projection, "SELECT " + ", ".join(item.name for item in fields(opinion)))
+        self.assertEqual(projection, "SELECT " + ", ".join(LEXICAL_OPINION_FIELDS))
         self.assertEqual(source, "opinions WHERE doc_id = %s")
         for author, en_banc in ((opinion.author, True), ("", False), (None, None)):
             with self.subTest(author=author, en_banc=en_banc):
                 expected = replace(opinion, author=author, en_banc=en_banc)
-                self.stream.rows = [astuple(expected)]
+                self.stream.rows = [opinion_row(expected)]
                 self.assertEqual(self.record.opinion(opinion.doc_id), expected)
         self.assertEqual(self.stream.statements[0], (lexical.CHUNKS_SQL, (chunk.doc_id, chunk.pipeline)))
         self.assertEqual(self.stream.statements[1], (caselaw.READ_CITATIONS_SQL, (citation.doc_id, chunk.pipeline)))
@@ -728,13 +736,13 @@ class RecordAdapter(unittest.TestCase):
         chunk = chunk_for()
         citation = citation_for(10, 20, "7 Fiction 11", None)
         opinion = opinion_for()
-        for value, operation, expected in (
-            (chunk, lambda: self.record.chunks(chunk.doc_id, chunk.pipeline), (chunk,)),
-            (citation, lambda: self.record.citations(citation.doc_id, chunk.pipeline), (citation,)),
-            (opinion, lambda: self.record.opinion(opinion.doc_id), opinion),
+        for value, row, operation, expected in (
+            (chunk, astuple(chunk), lambda: self.record.chunks(chunk.doc_id, chunk.pipeline), (chunk,)),
+            (citation, astuple(citation), lambda: self.record.citations(citation.doc_id, chunk.pipeline), (citation,)),
+            (opinion, opinion_row(opinion), lambda: self.record.opinion(opinion.doc_id), opinion),
         ):
             with self.subTest(row=type(value).__name__):
-                self.stream.rows = [astuple(value)]
+                self.stream.rows = [row]
                 self.assertEqual(operation(), expected)
                 self.assertEqual(self.stream.commits, 0)
                 self.assertEqual(self.writer.statements, [])

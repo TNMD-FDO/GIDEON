@@ -61,6 +61,7 @@ from gideon.host.render.grafana import (
     FILESYSTEM_LOW_PERCENT,
     FILESYSTEMS_FREE_TITLE,
     FRONT_DOOR_BOARDS,
+    GRAFANA_ADMIN_USER,
     GRAFANA_SILENCES_ROUTE,
     GRAFANA_SUB_PATH,
     HOST_DETAIL_TITLE,
@@ -255,7 +256,7 @@ class Provisioning(unittest.TestCase):
     def test_datasources_have_fixed_uids_and_file_password(self) -> None:
         document = yaml.safe_load(GrafanaDatasourcesArtifact().emit(inputs()))
         datasources = document["datasources"]
-        self.assertEqual([item["uid"] for item in datasources], ["prometheus", "gideon-rows"])
+        self.assertEqual([item["uid"] for item in datasources], ["prometheus", "gideon-rows", "loki"])
         self.assertTrue(all(item["editable"] is False for item in datasources))
         self.assertEqual(datasources[0]["url"], "http://prometheus:9090")
         self.assertEqual(datasources[1]["user"], "gideon_ro_metrics")
@@ -268,6 +269,61 @@ class Provisioning(unittest.TestCase):
             datasources[1]["secureJsonData"]["password"],
             "$__file{/run/secrets/postgres_gideon_ro_metrics_password}",
         )
+        self.assertEqual(datasources[2], {
+            "name": "Loki",
+            "type": "loki",
+            "uid": "loki",
+            "access": "proxy",
+            "url": "http://loki:3100",
+            "editable": False,
+        })
+
+    def test_grafana_keeps_admin_access_and_filters_loki_logs_on_every_host(self) -> None:
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                site_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                ldap = tomllib.loads(GrafanaLdapArtifact().emit(site_inputs))
+                self.assertEqual(ldap["servers"][0]["group_mappings"], [{
+                    "group_dn": site_inputs.site.auth.ldap.admins_group_dn,
+                    "org_role": "Admin",
+                    "grafana_admin": True,
+                }])
+                grafana = service_blocks(site_inputs)["grafana"]
+                assert isinstance(grafana, dict)
+                environment = grafana["environment"]
+                self.assertEqual(environment["GF_SECURITY_ADMIN_USER"], GRAFANA_ADMIN_USER)
+                self.assertEqual(
+                    environment["GF_SECURITY_ADMIN_PASSWORD__FILE"],
+                    "/run/secrets/grafana_admin_password",
+                )
+                self.assertEqual(environment["GF_LOG_FILTERS"], "tsdb.loki:error")
+
+    def test_no_grafana_file_provisions_teams_or_data_source_permissions(self) -> None:
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            site_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+            for artifact in ARTIFACTS:
+                path = artifact.relative_path
+                if not path.startswith("grafana/") or not artifact.applies(site_inputs):
+                    continue
+                with self.subTest(site=site_path.name, no_gpu=no_gpu, path=path):
+                    self.assertNotRegex(path, r"(?i)(?:[/_.-])(?:teams?|permissions?)(?:[/_.-]|$)")
+                    text = artifact.emit(site_inputs)
+                    document = tomllib.loads(text) if path.endswith(".toml") else yaml.safe_load(text)
+                    self.assertNotRegex(
+                        json.dumps(document, default=str),
+                        r'(?i)"(?:teams?|team[_-]?(?:ids?|uids?)|(?:data[_-]?source[_-]?)?permissions?)"\s*:',
+                    )
+
+    def test_no_alert_rule_uses_the_loki_data_source_on_any_host(self) -> None:
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                site_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                document = yaml.safe_load(GrafanaRulesArtifact().emit(site_inputs))
+                self.assertNotIn("loki", _datasource_uids(document))
+                for group in document["groups"]:
+                    for rule in group["rules"]:
+                        for query in rule["data"]:
+                            self.assertNotEqual(query["datasourceUid"], "loki", rule["uid"])
 
     def test_dashboard_provider_is_a_non_editable_file_provider(self) -> None:
         text = GrafanaDashboardsProviderArtifact().emit(inputs())

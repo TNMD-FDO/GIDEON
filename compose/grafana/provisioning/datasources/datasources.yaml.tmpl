@@ -19,3 +19,9 @@ datasources:
       sslmode: disable
     secureJsonData:
       password: "$$__file{/run/secrets/postgres_gideon_ro_metrics_password}"
+  - name: $loki_name
+    type: loki
+    uid: $loki_uid
+    access: proxy
+    url: $loki_url
+    editable: false

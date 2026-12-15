@@ -91,6 +91,9 @@ scrape_configs:
   - job_name: worker
     static_configs:
       - targets: [gideon-worker:8000]
+  - job_name: loki
+    static_configs:
+      - targets: [loki:3100]
   - job_name: ingress
     metrics_path: /probe
     params:

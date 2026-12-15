@@ -1409,27 +1409,29 @@ class RealGitSignatureTests(unittest.TestCase):
         self.target_commit = git(self.checkout, "rev-parse", "HEAD")
         git(self.checkout, "checkout", "-q", "--detach", self.installed_commit)
 
-    def sign_tag(self, key: Path) -> None:
+    def sign_tag(self, key: Path, tag: str = HIGHER) -> None:
         git(
             self.checkout, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
-            "tag", "-s", "-m", HIGHER, HIGHER, self.target_commit,
+            "tag", "-s", "-m", tag, tag, self.target_commit,
         )
 
-    def verify(self) -> report.StageResult:
+    def verify(self, tag: str = HIGHER, *, expected_head: str | None = None) -> report.StageResult:
+        if expected_head is None:
+            expected_head = self.installed_commit
         row = upgrade._signature_stage(
             sysio.RealHost(), checkout=self.checkout,
-            owner=upgrade._CheckoutOwner("root", 0), tag=HIGHER,
+            owner=upgrade._CheckoutOwner("root", 0), tag=tag,
         )
-        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), self.installed_commit)
-        self.assertNotEqual(self.installed_commit, self.target_commit)
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), expected_head)
+        self.assertNotEqual(expected_head, self.target_commit)
         return row
 
-    def assert_refused(self) -> None:
-        row = self.verify()
+    def assert_refused(self, tag: str = HIGHER, *, expected_head: str | None = None) -> None:
+        row = self.verify(tag, expected_head=expected_head)
         self.assertFalse(row.ok, row.detail)
         self.assertEqual(row.name, "signature")
-        self.assertIn(f"tag {HIGHER} is not signed by the release key: ", row.detail)
-        self.assertIn("upgrade " + HIGHER, row.fix)
+        self.assertIn(f"tag {tag} is not signed by the release key: ", row.detail)
+        self.assertIn("upgrade " + tag, row.fix)
         self.assertIn("docs/runbooks/install-upgrade.md §2", row.fix)
 
     def test_release_key_tag_passes_using_the_running_tree_signers(self) -> None:
@@ -1460,6 +1462,46 @@ class RealGitSignatureTests(unittest.TestCase):
         self.sign_tag(self.foreign_key)
 
         self.assert_refused()
+
+    def assert_detached(self) -> None:
+        result = subprocess.run(
+            ["git", "symbolic-ref", "-q", "HEAD"],
+            cwd=self.checkout, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+
+    def test_trust_commit_accepts_new_key_and_refuses_old_key(self) -> None:
+        self.sign_tag(self.foreign_key)
+        self.assert_refused()
+
+        self.assert_detached()
+
+        signers = self.signers.relative_to(self.checkout).as_posix()
+        target = f"refs/tags/{HIGHER}"
+        git(self.checkout, "restore", f"--source={target}", "--", signers)
+        git(self.checkout, "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-tag", target)
+        self.assertEqual(git(self.checkout, "for-each-ref", "--format=%(tag)", target), HIGHER)
+        status = git(self.checkout, "status", "--porcelain", "--untracked-files=no")
+        self.assertEqual(status, f"M {signers}")
+
+        with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull}):
+            git(
+                self.checkout, "-c", "user.name=Fictitious Checkout Owner",
+                "-c", "user.email=owner@example.invalid", "commit", "-m",
+                "Trust the new release key", "--", signers,
+            )
+        trust_commit = git(self.checkout, "rev-parse", "HEAD")
+        branch = f"trust-{NOW.date()}"
+        git(self.checkout, "branch", branch)
+        self.assert_detached()
+        self.assertEqual(git(self.checkout, "rev-parse", branch), trust_commit)
+
+        row = self.verify(expected_head=trust_commit)
+        self.assertTrue(row.ok, row.detail)
+        self.assertIn('Good "git" signature for fictitious-foreign', row.detail)
+
+        self.sign_tag(self.release_key, NEXT_MAJOR)
+        self.assert_refused(NEXT_MAJOR, expected_head=trust_commit)
 
 
 def rollback_host(**kwargs: Any) -> FakeHost:

@@ -22,6 +22,7 @@ from pathlib import Path
 from gideon.host import aptsources, dockerdaemon
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG, guard
 from gideon.host.images import is_loopback_registry, is_plain_registry, parse_registry
+from gideon.host.journal import JOURNAL_RETENTION_DAYS
 from gideon.host.steps import (
     BOX_WIDE_SHORTFALL_FIX,
     PREREQUISITE_FLOOR_FIX,
@@ -88,7 +89,10 @@ _NO_SOURCE_FIX = (
     f"Add the recipe's {_KEYRING} and {_SOURCE} or install the packages yourself, "
     "then re-run provision."
 )
-_JOURNALD_TEXT = "[Journal]\nStorage=persistent\nSystemMaxUse=50G\nMaxRetentionSec=90day\n"
+_JOURNALD_TEXT = (
+    "[Journal]\nStorage=persistent\nSystemMaxUse=50G\n"
+    f"MaxRetentionSec={JOURNAL_RETENTION_DAYS}day\n"
+)
 # Read from the installed containerd's `containerd config default` and `config
 # dump` on 2026-09-10. The metadata database is created on every
 # start, so store presence is judged by snapshot and content entries instead.

@@ -68,10 +68,9 @@ images:
     watch: {}
     inputs_digest: sha256:036ddbb265fe11677582466cf570b9e0b98ad356bb617ebaf84301644cceb62f
     digest: sha256:a227e338a5f2920119167cf70b39dcf0a920e407df67e1c1f6f7f64bc27b0e8c
-  # The observability tier: seven mirrored
-  # pins resolved on the box with `skopeo inspect --raw` on 2026-09-03. Docker
-  # Hub wherever the upstream publishes there; the DCGM exporter is nvcr.io
-  # only and cAdvisor moved to GHCR at v0.53.0.
+  # The observability tier: mirrored pins, each first resolved on the box with
+  # `skopeo inspect --raw`. Docker Hub wherever the upstream publishes there;
+  # the DCGM exporter is nvcr.io only and cAdvisor moved to GHCR at v0.53.0.
   prometheus:
     source: docker.io/prom/prometheus:v3.16.0
     digest: sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
@@ -93,6 +92,13 @@ images:
   blackbox-exporter:
     source: docker.io/prom/blackbox-exporter:v0.30.0
     digest: sha256:a4b19cef2800d1ab47dd77f7feb9cd9295d45419b0354339f45c912358b5286e
+  # Loki uses a shell-free distroless image and publishes tags without a v.
+  # A maintainer completes a bump after the new image verifies the rendered
+  # config and the service starts healthy on the box. Review 4.x removals
+  # before accepting a bump to that line because endpoints and metrics change.
+  loki:
+    source: docker.io/grafana/loki:3.7.11
+    digest: sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
   postgres:
     build: images/postgres
     base: docker.io/library/postgres:18

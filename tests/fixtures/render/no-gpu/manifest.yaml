@@ -3,7 +3,7 @@ release: "fixture"
 inputs:
   site_sha256: "aeef87d847e58ccc7b1baf98afa714601d5d9bcb5c0b7f482f2d263068806e03"
   host_lock_sha256: "41515bb221a7a5bb8afd27e55eaa124c827010dffe83c5baeed5b0570ac7f449"
-  models_lock_sha256: "9579dcddec1e1d0755c7e921a7ee1aea8aa0f4713b996df25fbfb0e68c4f73d8"
+  models_lock_sha256: "fb73000f557e96f5ded85029e5c11a95c7e2b16dc7e4c920fb9531882c231622"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
@@ -15,11 +15,11 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "477bb27579a81018aa07217da5f622b4a666f4b7f8fcac5a37afcf6b6f8abe71"
+    sha256: "a048b75eb3187f7c4631e5dda99fce32d05bc701be3c6a649aa334124512066d"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
-    sha256: "2578b34fa2e0e85a4d39236ae091eb93af7e8e15bfb6ba5ca3185cd1bc750f64"
+    sha256: "ac584a7362cb4c61d5d00e3abd6757e3608006366f257a8cc0fa5e70e8a66e2f"
     mode: "0644"
     owners:
       - "prometheus"
@@ -34,7 +34,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/datasources/datasources.yaml":
-    sha256: "ad19505c716c1ea8a30c2db5dbb72721767c82a83d11f2d3aec9a2c9e8a9210b"
+    sha256: "f7726b6251bcc2fa3600ed274703d6a3bd4fda70205b4593344bdf0cf3bf2ce9"
     mode: "0644"
     owners:
       - "grafana"
@@ -83,6 +83,11 @@ files:
     mode: "0644"
     owners:
       - "grafana"
+  "loki/config.yaml":
+    sha256: "47d867955bfc1252472440028d8ccf17c960b760863776ab61c178983415759c"
+    mode: "0644"
+    owners:
+      - "loki"
   "postgres/pgbackrest.conf":
     sha256: "fe53d12eab23d1ffd196e87eef3a4ee1c23911bb0fe1bf63e1ab49704bcbbfcd"
     mode: "0644"
@@ -220,7 +225,7 @@ services:
   caddy: "6606f766a269b0415f3f007f0fc39de61f21334193854ce6cfdc9c843032c1b6"
   prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
   node-exporter: "450596a086b8768e5e975d6588d003e4c72e6f73ea84bb0943dd9f09a5eff5f1"
-  grafana: "d960c1ceaa6a77defd2669c758bfc3e67f1be3b94a959adf04daaa72985c0cb2"
+  grafana: "0c0c9ffc9aa84f748853f7da9e2072e2585aae8ce4b51b087eeb55a799512160"
   postgres: "5f3a4f1b0c8e3cb7f2f76aa0db41a9c5f2ed31ecfb6f3b71a9c0ab3e940f70a9"
   qdrant: "30030653744c6091cd90a6481d358924b2c1eb8e76f86d54f1f6c1d633b61b83"
   opensearch: "ec0827622f9565fe852377e113528dd05aec1d23412703070fca3a55c321d4f0"
@@ -231,6 +236,7 @@ services:
   postgres-exporter: "28b410b278457ec962a182be298653e26744944a4e94f624591fea40515f0e6e"
   cadvisor: "f90b9df1046a37e58323f6d01b31cebaadf146d1e4811925c098b469f61db707"
   blackbox-exporter: "acd167b25ec7a47b10f83a3c1c4e5445d8b24fe30134c7eaa6aed4b1a0299568"
+  loki: "df39b6dcf21e89f79e83e5d65edc8554d2c0cc664d8484696d2601fa76060840"
 top_level: "5c7a7474ab321e3bf7ed878e000c85f65e4dffbeba2fa74b67061b47f9704dea"
 top_level_parts:
   static: "9d8f1896c9ac3c179131b112cf67afcceeee7672c19635149ea32c986c4dcb6a"

@@ -6,6 +6,7 @@ import http.server
 import json
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from typing import Any, ClassVar, cast
 from unittest.mock import Mock, patch
 
@@ -153,6 +154,8 @@ class AdministratorAccess(unittest.TestCase):
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
+    silence_collection_path: ClassVar[str] = "/grafana/api/alertmanager/grafana/api/v2/silences"
+    silence_prefix: ClassVar[str] = "/grafana/api/alertmanager/grafana/api/v2/silence/"
     failure: ClassVar[tuple[int, bytes] | None] = None
     alert_status: ClassVar[int] = 200
     alert_body: ClassVar[object] = []
@@ -161,7 +164,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     post_body: ClassVar[dict[str, Any] | None] = None
     post_headers: ClassVar[dict[str, str]] = {}
     post_path: ClassVar[str] = ""
+    post_method: ClassVar[str] = ""
     post_response: ClassVar[dict[str, Any]] = {"status": "success", "duration": "1ms"}
+    silence_response: ClassVar[tuple[int, bytes] | None] = (202, b'{"silenceID":"fictitious-silence-id"}')
+    listed_silences: ClassVar[list[object]] = []
+    list_silences_request: ClassVar[tuple[str, str] | None] = None
+    expire_silence_request: ClassVar[tuple[str, str] | None] = None
 
     def _reply(self, status: int, payload: bytes) -> None:
         if self.failure is not None:
@@ -177,6 +185,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.__class__.alert_headers = dict(self.headers.items())
             self.__class__.alert_path = self.path
             self._reply(self.alert_status, json.dumps(self.alert_body).encode())
+        elif self.path == self.silence_collection_path:
+            self.__class__.list_silences_request = self.command, self.path
+            self._reply(200, json.dumps(self.listed_silences).encode())
         elif self.path == "/grafana/api/health":
             self._reply(200, b'{"database": "ok"}')
         elif self.path == "/grafana/apis/notifications.alerting.grafana.app/v1beta1/namespaces/default/receivers":
@@ -238,7 +249,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._reply(503, b'{"message": "not ready"}')
 
     def do_POST(self) -> None:
-        if self.path != "/grafana/apis/notifications.alerting.grafana.app/v1beta1/namespaces/default/receivers/page-email/test":
+        receiver_path = "/grafana/apis/notifications.alerting.grafana.app/v1beta1/namespaces/default/receivers/page-email/test"
+        if self.path not in (self.silence_collection_path, receiver_path):
             self._reply(404, b'{"message":"not found"}')
             return
         length = int(self.headers.get("Content-Length", "0"))
@@ -246,7 +258,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.__class__.post_body = json.loads(raw.decode())
         self.__class__.post_headers = dict(self.headers.items())
         self.__class__.post_path = self.path
-        self._reply(200, json.dumps(self.post_response).encode())
+        self.__class__.post_method = self.command
+        if self.path == self.silence_collection_path:
+            if self.silence_response is not None:
+                self._reply(*self.silence_response)
+        else:
+            self._reply(200, json.dumps(self.post_response).encode())
+
+    def do_DELETE(self) -> None:
+        if self.path.startswith(self.silence_prefix):
+            self.__class__.expire_silence_request = self.command, self.path
+            self._reply(200, b"")
+        else:
+            self._reply(404, b'{"message":"not found"}')
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -372,6 +396,137 @@ class ClientOverLoopback(unittest.TestCase):
             _Handler.alert_body = []
             _Handler.alert_status = 200
 
+    def create_fictitious_silence(self, client: Client) -> str:
+        zone = timezone(timedelta(hours=-6))
+        return client.create_silence(
+            "Fictitious alert rule",
+            datetime(2099, 1, 2, 17, 45, tzinfo=zone),
+            datetime(2099, 1, 2, 18, 15, tzinfo=zone),
+            "Fictitious window comment",
+            "Fictitious silence creator",
+        )
+
+    def test_create_silence_posts_exact_body_and_returns_accepted_id(self) -> None:
+        self.assertEqual(self.create_fictitious_silence(self.client()), "fictitious-silence-id")
+        self.assertEqual(_Handler.post_path, "/grafana/api/alertmanager/grafana/api/v2/silences")
+        self.assertEqual(_Handler.post_method, "POST")
+        self.assertEqual(_Handler.post_headers["Content-Type"], "application/json")
+        self.assertEqual(_Handler.post_body, {
+            "matchers": [{"name": "alertname", "value": "Fictitious alert rule", "isRegex": False, "isEqual": True}],
+            "startsAt": "2099-01-02T23:45:00+00:00",
+            "endsAt": "2099-01-03T00:15:00+00:00",
+            "comment": "Fictitious window comment",
+            "createdBy": "Fictitious silence creator",
+        })
+
+    def test_create_silence_reports_only_status_for_a_rejection(self) -> None:
+        payload = b'{"message":"fictitious response detail"}'
+        for status in (400, 401, 403, 429):
+            with self.subTest(status=status), patch.object(_Handler, "silence_response", (status, payload)):
+                with self.assertRaises(GrafanaError) as caught:
+                    self.create_fictitious_silence(self.client())
+                self.assertIs(type(caught.exception), GrafanaError)
+                self.assertEqual(str(caught.exception), f"Grafana silence creation returned HTTP {status}.")
+                self.assertNotIn("fictitious response detail", caught.exception.fix)
+
+    def test_create_silence_is_unconfirmed_without_an_answer(self) -> None:
+        with (
+            patch.object(_Handler, "silence_response", None),
+            self.assertRaises(grafana.SilenceCreationUnconfirmed) as caught,
+        ):
+            self.create_fictitious_silence(self.client())
+        self.assertEqual(str(caught.exception), "Grafana silence creation received no HTTP response.")
+
+    def test_create_silence_is_unconfirmed_for_unreadable_ids_and_server_errors(self) -> None:
+        cases = (
+            (202, b'{"message":"fictitious response detail"}'),
+            (202, b'{"silenceID":42,"message":"fictitious response detail"}'),
+            (202, b'{"silenceID":"","message":"fictitious response detail"}'),
+            (202, b'["fictitious response detail"]'),
+            (202, b'fictitious response detail'),
+            (202, b'\xff fictitious response detail'),
+            (204, b''),
+            (500, b'{"message":"fictitious response detail"}'),
+            (502, b'fictitious response detail'),
+            (503, b'{"silenceID":"fictitious response detail"}'),
+            (599, b''),
+        )
+        for status, payload in cases:
+            with self.subTest(status=status, payload=payload), patch.object(_Handler, "silence_response", (status, payload)):
+                with self.assertRaises(grafana.SilenceCreationUnconfirmed) as caught:
+                    self.create_fictitious_silence(self.client())
+                error = caught.exception
+                self.assertIsInstance(error, GrafanaError)
+                self.assertEqual(str(error), f"Grafana silence creation could not be confirmed (HTTP {status}).")
+                self.assertNotIn("fictitious response detail", error.fix)
+
+    def test_get_silences_reads_the_fields_and_skips_malformed_items(self) -> None:
+        starts_at, ends_at = "2099-01-02T03:04:05Z", "2099-01-02T04:04:05Z"
+        active_id, hand_made_id = "fictitious-active-silence", "fictitious-hand-made-silence"
+        active_comment, hand_made_comment = "Fictitious planned work", "Fictitious hand-made silence"
+        alertname = "Fictitious rule"
+        first = {
+            "id": active_id,
+            "status": {"state": "active"},
+            "comment": active_comment,
+            "matchers": [
+                {"name": "alertname", "value": "Fictitious pattern.*", "isRegex": True, "isEqual": True},
+                {"name": "alertname", "value": alertname, "isRegex": False, "isEqual": True},
+            ],
+            "startsAt": starts_at,
+            "endsAt": ends_at,
+        }
+        second = {
+            **first,
+            "id": hand_made_id,
+            "status": {"state": "pending"},
+            "comment": hand_made_comment,
+            "matchers": [
+                {"name": "job", "value": "fictitious-job", "isRegex": False},
+                {"name": "alertname", "value": "Another fictitious rule", "isRegex": False, "isEqual": False},
+            ],
+        }
+        malformed = {**first, "id": "fictitious-malformed-silence", "status": "active"}
+        with patch.object(_Handler, "listed_silences", [first, malformed, second]):
+            silences = self.client().get_silences()
+        self.assertEqual(_Handler.list_silences_request, ("GET", _Handler.silence_collection_path))
+        self.assertEqual(silences, (
+            grafana.Silence(active_id, "active", active_comment, alertname, starts_at, ends_at),
+            grafana.Silence(hand_made_id, "pending", hand_made_comment, "", starts_at, ends_at),
+        ))
+
+    def test_get_silences_refuses_non_list_bodies_without_body_text(self) -> None:
+        for payload in (b'{"message":"fictitious response detail"}', b'fictitious response detail'):
+            with self.subTest(payload=payload), patch.object(_Handler, "failure", (200, payload)):
+                with self.assertRaises(GrafanaError) as caught:
+                    self.client().get_silences()
+                self.assertEqual(str(caught.exception), "Grafana returned an invalid silence list.")
+                self.assertNotIn("fictitious response detail", caught.exception.fix)
+
+    def test_expire_silence_deletes_the_percent_quoted_id(self) -> None:
+        self.client().expire_silence("fictitious id/?#%")
+        self.assertEqual(_Handler.expire_silence_request, (
+            "DELETE", f"{_Handler.silence_prefix}fictitious%20id%2F%3F%23%25",
+        ))
+
+    def test_silence_lookup_and_expiry_refuse_failed_statuses_with_only_the_status(self) -> None:
+        client = self.client()
+        operations = (
+            ("lookup", client.get_silences),
+            ("expiry", lambda: client.expire_silence("fictitious-silence")),
+        )
+        private = "fictitious response detail"
+        payload = json.dumps({"message": private}).encode()
+        for status in (302, 400, 401, 403, 404, 502):
+            with patch.object(_Handler, "failure", (status, payload)):
+                for operation, call in operations:
+                    with self.subTest(status=status, operation=operation):
+                        with self.assertRaises(GrafanaError) as caught:
+                            call()
+                        self.assertIs(type(caught.exception), GrafanaError)
+                        self.assertEqual(str(caught.exception), f"Grafana silence {operation} returned HTTP {status}.")
+                        self.assertNotIn(private, caught.exception.fix)
+
     def test_credentialed_refusals_share_the_rotation_fix(self) -> None:
         self.addCleanup(report.set_installed_form, False)
         private = "fictitious response detail"
@@ -383,6 +538,9 @@ class ClientOverLoopback(unittest.TestCase):
             ("alerts", client.get_alerts),
             ("receiver lookup", lambda: client.get_receiver("page")),
             ("receiver test", lambda: client.test_receiver(receiver, {"version": "1"})),
+            ("list silences", client.get_silences),
+            ("create silence", lambda: self.create_fictitious_silence(client)),
+            ("expire silence", lambda: client.expire_silence("fictitious-silence")),
             ("request", lambda: client.request("GET", "/echo")),
         )
         for installed in (False, True):

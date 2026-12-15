@@ -192,6 +192,7 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         GrafanaRulesArtifact,
         GrafanaTimeIntervalsArtifact,
     )
+    from gideon.host.render.loki import LokiConfigArtifact
     from gideon.host.render.opensearch import (
         OpensearchActionGroupsArtifact,
         OpensearchConfigArtifact,
@@ -263,6 +264,7 @@ def _registered_artifacts() -> tuple[Artifact, ...]:
         GrafanaGenerationArtifact,
         GrafanaEvalArtifact,
         GrafanaCorpusArtifact,
+        LokiConfigArtifact(),
         PgBackRestConfArtifact(),
         CaddyfileArtifact(),
         OwuiEnvArtifact(),

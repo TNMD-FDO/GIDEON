@@ -18,7 +18,7 @@ GIDEON is a public-domain work of the United States government, so any office ma
 
 ## Status
 
-GIDEON is pre-release: it installs, runs the general-purpose assistant, backs up, upgrades, and holds an indexed case-law corpus of the Supreme Court and the Sixth Circuit on its first server, but no staff use it yet. The legal research that will search that corpus is partly built and answers only the project's own evaluation until the office's staff begin to use it at `v0.5.0`, case documents can be added in a later release, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.4.46`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
+GIDEON is pre-release: it installs, runs the general-purpose assistant, backs up, upgrades, and holds an indexed case-law corpus of the Supreme Court and the Sixth Circuit on its first server, but no staff use it yet. The legal research that will search that corpus is partly built and answers only the project's own evaluation until the office's staff begin to use it at `v0.5.0`, case documents can be added in a later release, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.4.47`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
 
 ## Install
 
@@ -41,10 +41,12 @@ Step 1 creates your checkout, `/opt/gideon`, and the later steps run from it.
    sudo install -d -o <account> -g <account> /opt/gideon
    git clone --branch <tag> https://github.com/TNMD-FDO/GIDEON /opt/gideon
    cd /opt/gideon
-   git -c gpg.ssh.allowedSignersFile=config/release-signers verify-tag <tag>
+   git -c gpg.ssh.allowedSignersFile=config/release-signers verify-tag refs/tags/<tag>
+   git for-each-ref --format='%(tag)' refs/tags/<tag>
+   git log -1 --format=%D
    ```
 
-   The first clone trusts the key it carries, so this proves only that the tag was signed by the key in that tree.
+   If verification succeeds, take the signing key's fingerprint from the line that begins `Good "git" signature for gideon-release with ED25519 key`. The expected fingerprint is `SHA256:1YFQeEq2Jz/7kdmW4zkjXR3QBxvYQlqPUvnsYYD7rHw`. This copy comes from the same repository as the key, so confirm the fingerprint with TNMD outside the repository before trusting the clone, usually when arranging to receive the release images. The next command prints the name signed inside the tag, which must be the release you asked for, because a tag name can be moved to an older signed release. The last command must print a line that starts with `HEAD, ` and lists `tag: <tag>` on that same line. An arrow after `HEAD` means the clone landed on a branch. If verification fails, the fingerprint or the signed tag name differs, or the HEAD line fails the check, stop, install nothing from this clone, and tell TNMD. The [install runbook's first section](docs/runbooks/install-upgrade.md) describes the handover.
 
    `<account>` is your Linux login, the one `id -un` prints, rather than root or a GitHub account. `<tag>` is a release tag. For example, the login might be `csa` and the tag `v0.3.0`. Tags are listed newest first in [`CHANGELOG.md`](CHANGELOG.md) and on the [repository's tags page](https://github.com/TNMD-FDO/GIDEON/tags).
 

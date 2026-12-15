@@ -16,6 +16,7 @@ from gideon.host.render.api import (
     api_metrics_target,
 )
 from gideon.host.render.engine import metrics_target
+from gideon.host.render.loki import LOKI_JOB_NAME, loki_metrics_target
 from gideon.host.render.opensearch import (
     OPENSEARCH_JOB_NAME,
     OPENSEARCH_METRICS_JOB_NAME,
@@ -124,6 +125,11 @@ _WORKER_JOBS: Final = (
     "    static_configs:\n"
     f"      - targets: [{worker_metrics_target()}]"
 )
+_LOKI_JOBS: Final = (
+    f"  - job_name: {LOKI_JOB_NAME}\n"
+    "    static_configs:\n"
+    f"      - targets: [{loki_metrics_target()}]"
+)
 
 
 class PrometheusConfigArtifact(Artifact):
@@ -144,6 +150,7 @@ class PrometheusConfigArtifact(Artifact):
                 "search_jobs": _SEARCH_JOBS if search_enabled(inputs) else "",
                 "api_jobs": _API_JOBS if api_enabled(inputs.no_gpu) else "",
                 "worker_jobs": _WORKER_JOBS,
+                "loki_jobs": _LOKI_JOBS,
             },
         )
 

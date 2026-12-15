@@ -822,6 +822,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Delete chats idle past the office's retention, the files their messages name, "
             "and feedback rows past that interval or left on a swept chat. "
+            "The next sweep also deletes feedback rows from a chat its user deleted. "
             "Write one audit row per swept chat. "
             "Bindings, index points, reference counts, the uploads-root walk, "
             "the files of a chat its user deleted, and the partition drop remain for slice 6."
@@ -837,6 +838,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     window_set.add_argument(
         "--end", required=True, metavar="<YYYY-MM-DD HH:MM>", help="end in the office timezone",
+    )
+    window_set.add_argument(
+        "--silence", action="append", default=[], metavar="<rule title>",
+        help="silence the named alert rule for the window (repeatable)",
     )
     window_set.set_defaults(handler=host_cli.run_window_set, command_path="window set")
     window_withdraw = window_sub.add_parser("withdraw", help="withdraw the standing maintenance window")

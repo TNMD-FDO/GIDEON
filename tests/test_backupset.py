@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from gideon.host import backupset, cas, servedpins
 from gideon.host.render.ci import CI_ROOT
+from gideon.host.render.loki import LOKI_DATA_ROOT
 from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_ROOT,
     OPENSEARCH_SNAPSHOTS_ROOT,
@@ -269,6 +270,15 @@ class LayoutAndLabels(unittest.TestCase):
 
     def test_opensearch_data_root_is_outside_every_inventory_root(self) -> None:
         store = Path(OPENSEARCH_DATA_ROOT)
+        for root in backupset.inventory_roots("/work/GIDEON"):
+            with self.subTest(root=root.name):
+                source = Path(root.source)
+                self.assertNotEqual(source, store)
+                self.assertNotIn(source, store.parents)
+                self.assertNotIn(store, source.parents)
+
+    def test_loki_data_root_is_outside_every_inventory_root(self) -> None:
+        store = Path(LOKI_DATA_ROOT)
         for root in backupset.inventory_roots("/work/GIDEON"):
             with self.subTest(root=root.name):
                 source = Path(root.source)
