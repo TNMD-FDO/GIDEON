@@ -339,7 +339,13 @@ def _run_registered(
             )
         result = spec.runner(loaded, slice_name, context)
         if slice_name in research_slices:
-            assert result.verdict, result.report
+            # A slice counting no case reads no-cases whatever the judge says,
+            # a true red while every case it lists waits for a sign-off; any
+            # other passes.
+            if select_cases(loaded, slice_name).counted:
+                assert result.verdict, result.report
+            else:
+                assert not result.verdict and "no-cases:" in result.report, result.report
             assert all("answer_gates" in row.metrics for row in result.results), result.report
         if CallSurface.TURNS in spec.surfaces and spec.judge_prompt is not None:
             assert all(
@@ -768,6 +774,12 @@ class Invariance(unittest.TestCase):
         self.assertTrue(judging, "no judging slice is registered")
         for slice_name in judging:
             with self.subTest(slice_name=slice_name):
+                if not select_cases(first_loaded, slice_name).counted:
+                    # A slice counting no case grades nothing; the synthesis
+                    # judge's variation is held over a temporary set by the
+                    # support-verdicts test above.
+                    self.assertEqual((first[slice_name].results, second[slice_name].results), ((), ()))
+                    continue
                 first_judge = next(
                     (result.judge for result in first[slice_name].results if result.judge is not None),
                     None,

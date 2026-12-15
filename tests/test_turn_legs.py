@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from typing import Any, Literal
 
@@ -46,7 +47,7 @@ class Legs(unittest.TestCase):
 
     def search(
         self, leg: Leg, transport: httpx.MockTransport, *, collapse: bool = True, courts: tuple[str, ...] | None = None,
-        ticks: tuple[float, float] = (0, 1), timeout: float = 2,
+        rescore: bool = False, oversampling: float = 1.0, ticks: tuple[float, float] = (0, 1), timeout: float = 2,
     ) -> tuple[tuple[LegHit, ...], RequestSpan]:
         async def run() -> tuple[tuple[LegHit, ...], RequestSpan]:
             clock = iter(ticks).__next__
@@ -58,7 +59,8 @@ class Legs(unittest.TestCase):
                     )
                 court_set = frozenset(courts) if courts is not None else None
                 return await dense.search(
-                    client, self.secret, INDEX, VECTOR, LIMIT, collapse=collapse, leg=leg, clock=clock, timeout=timeout,
+                    client, self.secret, INDEX, VECTOR, LIMIT, collapse=collapse, rescore=rescore,
+                    oversampling=oversampling, leg=leg, clock=clock, timeout=timeout,
                     courts=self.controlling_courts if leg == "controlling" else court_set,
                 )
         return asyncio.run(run())
@@ -66,7 +68,7 @@ class Legs(unittest.TestCase):
     def reply_transport(self, reply: object, status: int = 200) -> httpx.MockTransport:
         return httpx.MockTransport(lambda _: httpx.Response(status, json=reply))
 
-    def test_vector_request_and_reply_with_and_without_collapse(self) -> None:
+    def test_vector_request_and_reply_with_and_without_collapse_and_rescoring(self) -> None:
         grouped = self.vector_reply
         points = [group["hits"][0] for group in grouped["result"]["groups"]]
         plain = {**grouped, "result": {"points": points}}
@@ -75,16 +77,19 @@ class Legs(unittest.TestCase):
         cases: tuple[tuple[Leg, tuple[str, ...] | None], ...] = (
             ("dense", None), ("dense", scoped), ("controlling", None),
         )
-        for leg, courts in cases:
+        for (leg, courts), (rescore, oversampling) in product(cases, ((False, 1.0), (True, 1.0), (True, 2.5))):
             for collapse, reply, route in ((True, grouped, "/groups"), (False, plain, "")):
-                with self.subTest(leg=leg, courts=courts, collapse=collapse):
+                with self.subTest(leg=leg, courts=courts, collapse=collapse, rescore=rescore, oversampling=oversampling):
                     requests.clear()
 
                     def respond(request: httpx.Request, reply: object = reply) -> httpx.Response:
                         requests.append(request)
                         return httpx.Response(200, json=reply)
 
-                    hits, _ = self.search(leg, httpx.MockTransport(respond), collapse=collapse, courts=courts)
+                    hits, _ = self.search(
+                        leg, httpx.MockTransport(respond), collapse=collapse, courts=courts,
+                        rescore=rescore, oversampling=oversampling,
+                    )
                     request, = requests
                     self.assertEqual((request.method, request.url.path), ("POST", f"/collections/{INDEX}/points/query{route}"))
                     self.assertEqual(request.headers["api-key"], self.secret.read_text(encoding="utf-8"))
@@ -92,6 +97,8 @@ class Legs(unittest.TestCase):
                         "query": VECTOR, "limit": LIMIT, "with_payload": list(points[0]["payload"]),
                         "with_vector": False, **({"group_by": "dupe_cluster", "group_size": 1} if collapse else {}),
                     }
+                    if rescore:
+                        expected["params"] = {"quantization": {"rescore": True, "oversampling": oversampling}}
                     filtered = self.controlling_courts if leg == "controlling" else courts
                     if filtered is not None:
                         expected["filter"] = {"must": [{"key": "court", "match": {"any": sorted(filtered)}}]}

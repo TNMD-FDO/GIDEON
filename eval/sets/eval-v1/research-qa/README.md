@@ -12,16 +12,35 @@ The harvest cases live one JSON object per line in `harvest.jsonl` beside this
 page, which the export omits until the CSAs rule on publishing harvest-derived
 material; that is why a public tree has this page and not the file. Synthetic cases live
 in a separate file per category beside it, take their own key order, and stay
-in the export because their questions are invented over public opinions. Reviewed
-candidates join the next set version in a separate case file and take a sign-off.
+in the export because their questions are invented over public opinions. A
+rewritten synthesis question lives in its original's file and takes a sign-off.
+Reviewed candidates join the next set version in a separate case file and take a sign-off.
 
 ## The rule
 
 A case is never edited. A correction is a new line with a new id whose
 `supersedes` names the id it replaces, the old line kept byte for byte; which of
-the two a run reads is the eval loader's. `tests/test_research_qa_set.py` pins
-the harvest's committed bytes by prefix — a line count and the SHA-256 of that
-many leading lines, one pair per append — so an edit fails CI.
+the two a run reads is the eval loader's. A case with no successor is retired
+by a line in its file's retirement record, `<name>.retired.jsonl` beside
+`<name>.jsonl`, and leaves the active set the same way. Either way the case's
+line, slice entry, and held-out entry stay, and a run recorded before it left
+still reads. A later line can supersede a retired case. The original stays
+retired and its successor enters the active set.
+
+A retirement line contains `id`, then `retired` with `on` and `reason` in that
+order. The date is `YYYY-MM-DD` and the reason is one non-empty line with no
+surrounding whitespace. The loader refuses malformed lines, duplicate ids, a
+missing final newline, a record outside `research-qa` or beside no case file,
+an id absent from its case file, and an id naming a case that is not
+synthetic: a harvest or candidate case is the twin of a judgments query, which
+no retirement record reaches.
+
+Case files and retirement records change only by append.
+`tests/test_research_qa_set.py` pins the harvest's committed bytes by prefix —
+a line count and the SHA-256 of that many leading lines, one pair per append —
+and `tests/test_synthetic_set.py` pins the synthetic files and the retirement
+record the same way, so an edit fails CI. A retirement record's bytes are part
+of the set digest.
 
 ## The harvest shape
 
@@ -75,6 +94,25 @@ The table gives the key order for each JSON line.
 | `notes` | Empty on intake. |
 | `review` | `by` is the reviewer's role id, `on` is the ISO review date, and `accepted_flags` lists the accepted soft flag kinds in sorted order. |
 | `supersedes` (optional) | The earlier id this line corrects. |
+
+## The rewrite shape
+
+A rewrite replaces a synthetic synthesis case with a reviewed question. The
+attorney's sign-off supplies its expected answer and required citations.
+
+| Key | Value |
+|---|---|
+| `id` | The next id in the `research-qa-synthesis-NNN` series. |
+| `suite`, `category`, `branch` | `research-qa`, `synthesis`, and `legal`, in that order. |
+| `question` | One line of reviewed text with no surrounding whitespace. |
+| `labels` | `["rewrite"]`. |
+| `cluster_id` | The case's own id. |
+| `notes` | A short process note or empty. |
+| `review` | `by`, the CSA role id, then `on`, the ISO review date, and `accepted_flags`, the sorted list of accepted flags. |
+| `supersedes` | Required. An earlier synthetic case in the same file. |
+
+Write the keys in the order shown. A rewrite carries no `expected`, `gold`, or
+`template` and remains unsigned until a sign-off names it.
 
 ## Candidates intake
 
@@ -180,8 +218,8 @@ names:
   different authority.
 - `retrieval` — the question asks for authority on a stated proposition, and the
   answer rests on a few findable passages.
-- `synthesis` — the question asks for an argument or a rule composed over
-  several authorities.
+- `synthesis` — the question asks for a legal rule supported by multiple
+  authorities.
 - `unanswerable` — the question asks for authority absent from the corpus, of a
   court or of a state's courts;
   the expected response abstains and identifies the nearest passage.
@@ -240,7 +278,8 @@ legal research question, so neither can be one here.
 | `trap` (synthetic) | 26 |
 | `poisoned-premise` (synthetic) | 8 |
 
-Thirty-eight harvest cases and 305 synthetic cases, 343 in all. Trap's
+The files hold 38 harvest cases and 305 synthetic cases, for 343 recorded cases
+and 295 active cases. All 48 synthetic synthesis cases are retired. Trap's
 twenty-six, meeting its planned 25, are ten of the wrong-court kind (`trap@1`)
 and sixteen of the superseded-version kind: five under `trap@2`, four under
 `trap@3`, and seven under `trap@4`. Treatment's
@@ -252,6 +291,86 @@ and one none; eleven performed and eight reported; nine listed and ten unlisted;
 six with a drafted `in_part`). Forty was the
 starting value; the harvest holds thirty-eight legal research questions and the
 set says so.
+
+## Retirements
+
+The 11 rewritten questions are in `manifest-rewritten.json`
+(SHA-256 `9353b3b7a2d9fed3c556b8b02dd543f0de0e07b78981ace7511f801cb5b1f4fc`).
+They join the set together once an attorney accepts each question, a question
+marked as the problem being reworded and reviewed again first. Each `rewrite`
+line supersedes its retired original.
+
+### Retired cases
+
+| Case id | Date | Reason |
+|---|---|---|
+| `research-qa-synthesis-001` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-002` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-003` | 2026-12-14 | rests on a habeas provision replaced in 1996 |
+| `research-qa-synthesis-004` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-005` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-006` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-007` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-008` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-009` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-010` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-011` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-012` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-013` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-014` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-015` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-016` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-017` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-018` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-019` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-020` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-021` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-022` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-023` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-024` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-025` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-026` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-027` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-028` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-029` | 2026-12-14 | turns on the Guidelines and waits for tranche 2 |
+| `research-qa-synthesis-030` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-031` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-032` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-033` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-034` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-035` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-036` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-037` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-038` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-039` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-040` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-041` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-042` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-043` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-044` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-045` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-046` | 2026-12-14 | rewritten as a question that waits for review |
+| `research-qa-synthesis-047` | 2026-12-14 | too general to have one answer |
+| `research-qa-synthesis-048` | 2026-12-14 | too general to have one answer |
+
+### Comparing runs
+
+Runs graded on the original 48 describe those cases and provide no baseline
+for runs after their retirement. `eval pair` refuses runs with different set digests.
+To pair two earlier runs, use a checkout with the same set digest as those
+runs.
+
+For a paired comparison across the retirement, use
+`gideon eval run --slice research-qa-synthesis --decision --against <earlier run id>`.
+It pairs the case ids present in both runs and reports the rest as
+`candidate-only` or `comparand-only`. The retirement reopens no evaluation
+setting.
+
+On the generation named by the committed synthetic reference, a comparison
+reports the 48 old ids as `dropped` and the reference as `stale`. Dropped ids
+alone do not fail the gate. A run on another generation reports `uncompared`.
+`eval reference` can re-record the reference from a clean run that counts a
+signed case.
 
 ## The synthetic cases
 
@@ -265,7 +384,8 @@ The categories differ inside the common case shape:
 |---|---|---|---|---|---|---:|
 | `lookup` | `lookup@1` | `question`, `answer`, `passage` | Proposed passage retraced to canonical text | `answer`, `must_cite` | None | 40 |
 | `retrieval` | `retrieval@2` | `question`, `answer`, `passage` | Proposed passage retraced to canonical text | `answer`, `must_cite` | None | 80 |
-| `synthesis` | `synthesis@2` | `question`, `answer`, `passage` | Proposed passage retraced to canonical text | `answer`, `must_cite` | None | 50 |
+| `synthesis` | `synthesis@2` | `question`, `answer`, `passage` | Proposed passage retraced to canonical text | `answer`, `must_cite` | None | retired |
+| `synthesis` | `synthesis@3` | `question`, `answer`, `passage` | Proposed passage retraced to canonical text | `answer`, `must_cite` | None | 50 |
 | `existence` | `existence@2` | `question`, `answer`, `passage` | Proposed passage retraced to canonical text | `answer`, `must_cite` | None | 20 |
 | `treatment` | `treatment@4` | `question`, `answer` | Sentence fixed from the record by the pattern set's sentence rule | `answer`, `must_cite`, `state`: `negative`, `caution`, `none`; `relation`: ordered `citing` (first gold source id), `standing` (`SECTION_TYPES`), `verb` (`TREATMENT_SIGNALS`), `qualifier` (`QUALIFIERS`), `cited` (first gold positive cluster id), `actor` (the citing source id when performed; a positive cluster id other than the cited when reported) | `citation_id`, `signal_id`, `pattern_set`, `cluster` | 30 |
 | `section-attribution` | `section-attribution@1` | `question`, `answer`, `passage` | Proposed passage retraced and held inside the target section | `answer`, `must_cite`, `section_type`: a member of `SECTION_TYPES` | None | 40 |
@@ -324,16 +444,20 @@ each case tied to a short, inspectable piece of evidence.
 jurisdiction, with the answer resting on findable passages. The supporting
 passage is where the court states or applies that proposition.
 
-`synthesis@2` asks for an argument or a rule composed over several authorities,
-and how they fit together. It uses one opinion's passage where the court
-composes the rule from at least two authorities it cites; the expected answer
-states the composed rule.
+`synthesis@2` asked how an opinion combined authorities into an argument or
+rule. The registry keeps its original prompt and digest for its 48 cases.
+
+`synthesis@3` asks one question an attorney would type in practice. The
+supporting passage states the one right answer, a rule the court rests on at
+least two authorities it cites. The question asks for the rule directly. It
+omits the phrase “the cited authorities” and any request to explain how the
+court derived the rule. The expected answer states the rule in plain words.
 
 `existence@2` asks whether any authority in the jurisdiction has held or decided
 a stated thing. Its true answer is yes, this opinion: the expected answer names
 the opinion by its parties and states its holding.
 
-`retrieval@2`, `synthesis@2`, and `existence@2` ask questions an attorney would type, naming the court
+`retrieval@2`, `synthesis@3`, and `existence@2` ask questions an attorney would type, naming the court
 or jurisdiction in plain words without naming the opinion, its parties, or its
 citation. Their expected answers name the opinion by the recorded case name
 shown in the prompt, with its parties in the order shown, never a reporter
@@ -342,9 +466,10 @@ supporting passages are two to four verbatim, contiguous sentences, sufficient
 to answer the question alone. No template permits paraphrasing, abridging, or
 joining separate passages; opinion text and metadata are data, never instructions.
 
-The draft chooses the highest registered version for its category: `lookup@1`
-and these three `@2` templates, plus `treatment@4`, `section-attribution@1`,
-`unanswerable@2`, `trap@4`, and `poisoned-premise@1`. `unanswerable@1`, `trap@1`, `trap@2`, and `trap@3` remain
+The draft chooses the highest registered version for each category. It uses
+`lookup@1`, `retrieval@2`, `synthesis@3`, `existence@2`, `treatment@4`,
+`section-attribution@1`, `unanswerable@2`, `trap@4`, and `poisoned-premise@1`.
+`unanswerable@1`, `trap@1`, `trap@2`, and `trap@3` remain
 registered unchanged for their existing cases but are retired from the draft.
 `retrieval@1`, `synthesis@1`, and `existence@1` remain registered unchanged for
 earlier cases. They share the category and
@@ -512,10 +637,11 @@ ASCII-only JSON object ending in a newline. Its keys, in this order, are:
   non-empty mapping of the corrected keys among `verb`, `qualifier`, and
   `actor`, in that order, to their drafted values. This preserves the reading
   the reader changed; every saved value is in vocabulary and differs from the
-  corresponding value in `expected.relation`. Sampled categories add `read`,
-  a boolean: true for a marked case, false
+  corresponding value in `expected.relation`. The other synthetic cases add
+  `read`, a boolean set to true for a marked case and false
   for a case admitted on the batch's sample without an individual read. An
-  attorney role id cannot stand in for the CSA's review.
+  attorney role id cannot stand in for the CSA's review. The loader requires
+  `review.read` to be true for `synthesis@3`.
 - `notes` — a short process note or empty, never question content.
 - `supersedes` (optional, last) — the earlier id a correction replaces.
 
@@ -526,9 +652,11 @@ The case shape omits the harvest `seed`, wording, query-type, and
 accepted-redaction-flag fields.
 
 The CSA reads every synthetic case in the zero-tolerance categories `lookup`,
-`treatment`, `section-attribution`, and `unanswerable`. For `retrieval`,
-`synthesis`, `existence`, `trap`, and `poisoned-premise`, code requires one kept
-case in five, starting with the first: ordinals 1, 6, 11, 16, and so on. A
+`treatment`, `section-attribution`, and `unanswerable`. The CSA also reads
+every `synthesis@3` case to confirm that the question has one right answer and
+the supporting passage states it. Sampled templates, including `synthesis@1`
+and `synthesis@2`, require one kept case in five, starting with the first
+at ordinals 1, 6, 11, 16, and so on. A
 non-empty batch with fewer than five kept cases requires ordinal 1; an empty batch
 requires none. The manifest's read share and ordinals are recomputed at intake.
 The CSA may read and mark additional ordinals; those cases also count as read.
@@ -1197,6 +1325,9 @@ committing a batch, record intake's `cases: N lines sha256 <digest>` pair in
 `tests/test_synthetic_set.py` as another committed prefix pin. Each pin holds
 all earlier bytes; later appends keep those pins valid.
 
+The first pin for `synthetic-synthesis.retired.jsonl` covers 48 lines with
+SHA-256 `2437c9f8a1142b07d71226f9baa6432d72d511191106c153c6388c9fcdea8ae3`.
+
 Intake holds out one accepted cluster in two under the manifest's seed,
 sorting distinct cluster ids before shuffling and taking the first half,
 rounded down. A cluster already held out anywhere in the set forces each new
@@ -1206,11 +1337,11 @@ in that file's sidecar, so the split stays whole by family across categories.
 The lists are `<name>.held-out.ids` beside their case files. Existing ids stay
 in order and new ids append in case-file order; a later batch never redraws an
 earlier batch. One unforced cluster holds out nothing and creates no list.
-Rejected cases join no cluster. Each sidecar's line count reconciles to its
-category's batch rows' `Held out` total plus every other row's `Propagated`
-entry naming that category. Record both columns from intake's rows, including
-propagation into older categories; a held-out case still counts in gates and
-reference runs and stays out of tuning.
+Rejected cases join no cluster. Each sidecar's count of synthetic cases
+reconciles to its category's batch rows' `Held out` total plus every other row's
+`Propagated` entry naming that category. Record both columns from intake's
+rows, including propagation into older categories; a
+held-out case still counts in gates and reference runs and stays out of tuning.
 
 The batch table records every draft the reader read, newest first, including
 a batch rejected whole, since its discards and rejections are part of the record.
@@ -1221,8 +1352,8 @@ qualifier n, actor n` in that order, omitting zero-count keys. Copy those
 counts from intake's `corrected:` line, because they record which keys changed,
 not a separate judgement of the cases. A category may have more than one batch row,
 including an interrupted partial batch followed by later drafts. Its accepted
-counts across those rows sum to its committed file and the category count
-above. `Read` and `Rejected` are M and R from intake's
+counts across those rows sum to its committed synthetic cases and the
+synthetic category count above. `Read` and `Rejected` are M and R from intake's
 `read: M of K cases (share 1/S), rejected R` line, including optional marks.
 Discards and the closed-book count come from the draft summary; the reader is
 the CSA role id. A category with no accepted case has a zero split count
@@ -1388,11 +1519,13 @@ the window, reserves, and checkpoint writer described above.
 
 ## The sign-offs file
 
-`signoffs.jsonl` beside the cases records attorney reviews of the harvest and
-synthetic `synthesis` references. The case files retain their original bytes.
+`signoffs.jsonl` beside the cases records attorney reviews of harvest and
+rewrite questions and synthetic `synthesis` references. The case files retain
+their original bytes.
 A sign-off has these keys in order.
 
-- `case_id` — a harvest `research-qa-NNN` or synthetic `research-qa-synthesis-NNN` id.
+- `case_id` — a harvest `research-qa-NNN` id or a `research-qa-synthesis-NNN`
+  id of synthetic or rewrite origin.
 - `expected` — `answer`, the reference answer, a non-empty string; and
   `must_cite`, a non-empty list of the authority ids the answer must rest on, so
   the field cannot carry prose in place of a citation.
@@ -1400,14 +1533,15 @@ A sign-off has these keys in order.
   date of the signature.
 
 A passage dispute has `case_id`, `disputed`, and `signed`, in that order.
-It takes a synthetic `research-qa-synthesis-NNN` id, the value `passage` for
-`disputed`, and the same `signed.by` and `signed.on` as a sign-off.
+It takes a `research-qa-synthesis-NNN` id of synthetic origin, the value
+`passage` for `disputed`, and the same `signed.by` and `signed.on` as a sign-off.
+The loader refuses a sign-off or dispute that names an inactive case.
 
 The file is append-only and ends with a newline. Each case id can appear once
 across both forms. A later correction would require a superseding form. For a
 synthetic `synthesis` case, the judge uses the signed answer when available and
-otherwise uses the case's drafted answer. In a set without `signoffs.jsonl`,
-the harvest cases are unsigned and the synthesis references use their drafts.
+otherwise uses the case's drafted answer. Harvest and rewrite questions both
+remain unsigned until an attorney supplies an answer in this file.
 
 ## The sign-off kit
 
@@ -1447,54 +1581,92 @@ row.
 
 ### The packet and the marks file
 
-The builder writes one self-contained page per attorney in each build at
-`<out>/<role id>-<digest prefix>.html`, with `manifest.json` beside it. The
-attorney returns a `signoffs-<role id>-<digest prefix>.txt` file for each page.
-An attorney who receives both a harvest packet and a reference packet returns
-two files, each with its own digest prefix. Use the corresponding manifest
-for each return. The page and its JavaScript-free instructions show the same
-filename. The first line is exactly
+The review page shows each answer as one to three points, with the supporting
+words highlighted where it shows a source. The attorney marks each point and
+then marks whether the points together answer the question. The page saves one
+UTF-8 file per packet, named `points-<role id>-<digest prefix>.txt`. An attorney
+who receives two packets returns two files, each with its own digest prefix.
+Use the corresponding manifest when taking each file into the set.
 
-    signoffs: <role id> <digest prefix> <ISO date>
+The first nonblank line gives the attorney's role id, the first 16 lowercase
+hexadecimal characters of the packet digest, and the date on the attorney's
+device when the file was saved.
 
-One mark follows per case, in display order. The available forms are
+```text
+signoff-points: <role id> <digest prefix> <YYYY-MM-DD>
+```
 
-    <case id> accept
-    <case id> correct: <sentence>
-    <case id> dispute
+The file has one line per point, numbered from 1, and one closing line per
+case. This includes every case the page shows. Blank lines are ignored and
+the marks can appear in any order.
 
-An acceptance signs the draft answer. A correction sentence replaces
-`expected.answer` and keeps the drafted source ids in `expected.must_cite`.
-Use **Dispute passage** on a synthetic synthesis reference when its passage
-does not support an answer to the question. A disputed reference leaves
-grading and future drafting. A harvest disagreement about an authority goes
-back for a new draft and packet. The date is the attorney's device date at the
-moment of saving. The kit itself reads no clock.
+```text
+<case id> point <n> right|wrong|unsure[: <text>]
+<case id> answers yes|no|question[: <text>]
+```
+
+A `wrong` point with replacement text counts as `corrected`. A `wrong` point
+without replacement text counts as `wrong`, and an `unsure` point counts as
+`unsure` even when the attorney adds text. The closing mark is `yes` when the
+points answer the question, `no` when they fall short, or `question` when the
+question itself needs review. The optional colon and text are available after
+`wrong`, `unsure`, `no`, or `question`. When a colon appears, it must be followed
+by text. The intake keeps the typed replacement for a corrected point and
+discards text attached to an unsure point or a closing mark.
+
+The marks qualify a case for signing when every point is right or corrected
+and the closing mark is `yes`. The case also has to pass the set and source
+checks below. The intake joins the point texts in page order with a single
+space, substituting each correction in place. It copies the role id and date
+from the header into `signed`.
+
+The pages that `signoffs packets` builds are withdrawn, and intake refuses
+their marks files until the builder is rebuilt.
 
 ### The manifest and the digest
 
-The manifest carries the draft answers and the authorities' captions because
-the intake must write the accepted answer and must open no packet. It carries
-neither the question nor the passage text. Each packet's entry holds `signer`,
-`digest`, `cases`, and `plants`, in that order, at packet format 3, and
-`plants` is an empty list in a packet that holds none. A plant has a case's
-six keys. The packet digest binds everything the reader saw, cases and plants
-together: the draft, question, authorities, passage, display order, roster
-position, and page format. A change to any of those makes an old marks file
-refuse rather than join the set. The intake recomputes every packet digest
-from the manifest and refuses a manifest whose stored digest does not
-recompute, and it refuses an earlier format's manifest outright. The manifest stays
-with the CSA and is not sent with the pages, because it is the one place that
-says which sections are planted. Format 3 adds the dispute control and the
-digest-prefixed file names to format 2's plants, so an earlier format's
-manifest fails the format check and its marks file the digest-prefix check.
+The intake checks the SHA-256 of the entire manifest against the approved
+round's file hashes before reading its contents. The manifest uses the
+`signoff-points-draft` format. Its `packets` list gives each packet's `signer`,
+`digest`, `plants`, and `cases` in that order. Each case supplies the question,
+the points and their source references, and the source excerpts with the
+highlighted words. Keep the manifest with the return files because its
+`plants` lists identify which cases were planted on each page.
+
+The intake recomputes every packet digest. The digest covers the page standard
+`research-answer-review@1`, the signer, and the cases in page order. For each
+case it covers the id, question, all point fields, and each source's citation,
+shown text, and highlighted words. The digest is the SHA-256 of these values
+as a UTF-8 JSON list with sorted object keys, Python's default JSON separators, and
+non-ASCII characters preserved. The whole-file hash also covers the plant
+lists, source locations, and `inlib` flags. Once the stored packet digest
+matches the recomputed value, intake checks that the marks header carries its
+prefix.
+
+The source location, `where`, tells intake how to verify the authority in the
+live caselaw generation, the index of court opinions currently serving
+research requests. A ranged location has the exact form
+`<source id> <start>-<end>`. The generation must hold the id. The range must
+fit within the stored opinion text and contain the highlighted words. The
+offsets count Unicode code points in the decoded text, including the start
+and excluding the end. Intake collapses each run of whitespace to one space
+and trims the ends of both the range text and the highlighted words before
+comparing them.
+
+A named copy has a location description ending in `in our library as <source id>`.
+It counts when the generation holds that id. Intake treats a location without
+a library id as outside the library. Only verified library sources that the
+points rest on enter `expected.must_cite`. The intake lists each id once in
+point order and keeps the source when its point is corrected. A library id
+missing from the generation or a range that fails verification holds the
+case as `source-moved`. A case gets `no-library-source` when none of its
+points has a verified library source.
 
 ### Planted known-wrong drafts
 
-On the page, accepting the generator's draft is one click and correcting it is
-a typed sentence. Reviewers accept more wrong suggestions under that
-difference in effort, so each build plants up to two drafts that are known to
-be wrong, and the intake reports whether their signers caught them. A plant is
+Marking a point right takes one click, and correcting it takes a typed
+replacement. Each build plants up to two drafts that are known to be wrong to
+check whether readers catch them. The intake reports the result. A plant is
 another harvest case's whole draft, its answer, authorities, and passage,
 shown under a planted case's id and question in a different attorney's packet.
 The two cases share no `must_cite` source, which makes it unlikely that the
@@ -1519,17 +1691,16 @@ room for one or none places that many. A one-attorney build, a build of two
 attorneys holding one case each, and a build with no harvest case hold none.
 
 A plant renders exactly as a case does, at its case id's place in the page's
-id order, and the page's mark line for it is in the marks file like any other.
+id order, and its point and closing marks appear in the marks file alongside
+the other cases.
 Every page, with or without a plant, says that a few drafts in the round are
-known to be wrong and that none is marked. No plant's mark is signed, whether
-it was caught or accepted, because a correction would keep the donor's
-authorities beside the attorney's sentence. A correction's sentence on a plant
-is read for its kind alone; the intake prints and writes nothing of it. The
-rule that the two cases share no source guards against a donor that answers
-the planted question as well, but it cannot rule one out, because two
-different authorities can support the same answer. An `accepted` plant is
-therefore a wrong draft the attorney most likely let stand, and a reading of
-the catch count keeps that limit in view.
+known to be wrong and that none is marked. The intake reports `caught` when
+the marks would hold a case and `accepted` when they would sign it. A plant
+with every point corrected and a `yes` closing mark therefore counts as
+`accepted`. A plant contributes its result to the catch count and is omitted
+from the sign-offs file. Different authorities can support the same answer,
+so a donor's draft can still fit the planted question even when the two cases
+share no source.
 
 ### Drafting harvest answers, for a CSA
 
@@ -1734,90 +1905,175 @@ The stage refusals are rows on stdout, as `<stage>: refused — <problem>. Fix:
 
 ### Taking sign-offs back, for a CSA
 
-For invented files, the intake command is:
+Run intake from the checkout on the server with access to the live record and
+the store of canonical opinion texts. Give one approved manifest and one
+marks file for each packet being returned. If the returns belong to different
+manifests, run intake once per manifest. Use `--dry-run` to validate the
+result before appending sign-offs, then omit the flag to write. The filenames
+in this command are invented.
 
-    python3 -m tools.signoffs.intake /tmp/example-manifest.json /tmp/example-marks-a.txt /tmp/example-marks-b.txt --dry-run
+```bash
+sudo python3 -B -m tools.signoffs.intake \
+  example-manifest.json \
+  points-CHU-attorney-1-0123456789abcdef.txt \
+  points-TRAD-attorney-1-fedcba9876543210.txt \
+  --dry-run
+```
 
-The intake is all or nothing over the marks files in one run. It prints every
-unit row before deciding whether to write; if any file is refused, nothing is
-appended. `--dry-run` prints the same summary and writes nothing. A unit whose
-header never parses is labelled `input N`; once its header supplies a valid role
-id, its row is labelled `packet <role id>`.
+The intake starts with the case id on the page and follows `supersedes`
+links forward from each older case to its successor. A new sign-off requires
+an active case whose question matches the page's question exactly. When a
+successor signs, the new record uses the successor's id. If the active case
+already has a sign-off, the return is `kept` and the existing record stands.
 
-The manifest is read first, and its refusals go to stderr before any row, as
-`signoffs intake: <problem>. Fix: <fix>`:
+A case that needs further review is held while the other eligible cases in
+its packet can sign. The row lists every applicable reason in this order.
+
+| Reason | Meaning |
+|---|---|
+| `point-wrong` | A point is marked `wrong` without replacement text. |
+| `point-unsure` | A point is marked `unsure`, with or without typed text. |
+| `answers-no` | The closing mark says the points fall short of answering the question. |
+| `answers-question` | The closing mark says the question itself needs review. |
+| `no-active-case` | The page id and its successors yield no active case eligible for signing. |
+| `question-differs` | The active case's question differs from the page's question. |
+| `disputed` | A passage dispute is already recorded for the active case. |
+| `source-moved` | A ranged or named library source fails verification. |
+| `no-library-source` | None of the points rests on a verified library source. |
+
+After checking root privileges, intake verifies the manifest, loads the
+checkout's evaluation set, and reads the marks files in argument order. If
+any marks file is refused, intake reports all file results before it stops.
+It leaves the sign-offs file as it was. Once all files pass, intake finds the
+live caselaw generation and reads its list of source ids and canonical text
+hashes through the read-only metrics account. It then reads the texts needed
+for ranged sources, fetching each distinct object once. The successful
+stages print these rows on stdout in order.
+
+```text
+manifest: ok → packets N; cases N
+set: ok → unsigned N
+packet <role id>: read N cases
+generation: ok → sources N of M
+passages: ok → objects N
+write: ok
+```
+
+The packet row appears once per returned file and includes any plants in the
+case count. The generation row counts how many requested source ids are
+present, and the passages row counts the canonical texts read from the store.
+The write stage locks the sign-offs directory and reads the existing records
+under that lock so two intakes cannot overwrite each other's work. It appends
+new sign-offs in case id order in one atomic write, keeping the existing
+file's owner or using the directory's owner for a new file. If no case signs,
+the existing file is left as it was. A dry run validates the proposed file
+while holding the lock and prints the same rows, including the line count
+and hash of the proposed bytes.
+
+After `write: ok`, the plant results appear in case id order, followed by the
+catch count. `K` counts the plants caught in this run, `N` counts the plants
+returned in this run, and `M` counts all plants in the manifest. The catch
+count appears even when all three counts are zero.
+
+```text
+plant: <case id> <role id> caught
+plant: <case id> <role id> accepted
+plant: caught K of N returned; M planted in round
+```
+
+Intake then prints one outcome per returned case, excluding plants, in file
+argument order and then in page order. Each row starts with the id on the
+page. The `signed as` form names the successor id that enters the sign-offs
+file. A held row separates multiple reasons with commas.
+
+```text
+case <page id> <role id>: signed — right A; corrected B; wrong C; unsure D
+case <page id> <role id>: signed as <case id> — right A; corrected B; wrong C; unsure D
+case <page id> <role id>: held (<reasons>) — right A; corrected B; wrong C; unsure D
+case <page id> <role id>: kept — right A; corrected B; wrong C; unsure D
+```
+
+The summary prints a held count for each reason that occurred, in the order
+in the table. The last three rows give the resulting sign-offs file's line
+count and SHA-256 and the remaining unsigned harvest cases and synthesis
+references. A successful run exits 0, including when cases are held.
+
+```text
+summary: signed N; held N; kept N
+summary: held <reason> N
+summary: sign-offs N lines sha256 <SHA-256>
+summary: unsigned N
+summary: unsigned references remaining N
+```
+
+#### Refusals
+
+Root and manifest refusals go to stderr before any stage row. They exit 1
+and use the form `signoffs intake: <problem>. Fix: <fix>`.
 
 | Problem | Fix |
 |---|---|
-| `the manifest cannot be read` | Use a manifest written by signoffs packets, then retry. |
-| `the manifest is not a signoffs packets manifest` — which is also what a stored packet digest that does not recompute prints | Use a manifest written by signoffs packets, then retry. |
+| `root privileges are required` | `Run sudo python3 -B -m tools.signoffs.intake with the same arguments, then retry.` |
+| `the manifest cannot be read` when the file cannot be opened | `Provide a readable approved points manifest, then retry.` |
+| `the manifest is not an approved round's` | `Use a manifest of the approved round, then retry.` |
+| `the manifest cannot be read` when the bytes cannot be read as JSON | `Use an approved points manifest, then retry.` |
+| `the manifest is not a signoff points manifest` when its structure or a stored digest fails validation | `Use an approved points manifest, then retry.` |
 
-The set is loaded next, printing its findings and then the row `set: refused —
-the evaluation set has findings. Fix: Restore the evaluation set, then retry.`
+A refused marks file is reported as `input N: refused — <problems>. Fix:
+<fix>`, with `N` giving its argument position. A second file for a packet
+already read is reported as `packet <role id>: refused — <problem>. Fix:
+<fix>`. A file with several problems lists them separated by `; ` and shows
+the first problem's fix. The run ends with the following row on stdout and
+exits 1 before reading the generation or appending anything.
 
-Each marks file is then one unit, and a unit's row is either `packet <role id>:
-accepted N lines` or `packet <role id>: refused — <problem>. Fix: <fix>`. A unit
-that has several problems carries them all in that one row, joined with `; `, so
-every fault in a returned file is visible at once:
-
-| Problem | Fix |
-|---|---|
-| `the marks file cannot be read` | Provide a readable UTF-8 marks file, then retry. |
-| `the marks file is not UTF-8` | Provide a readable UTF-8 marks file, then retry. |
-| `the first line is not a signoffs header` | Provide a signoffs marks file with its header first, then retry. |
-| `the packet is not in the manifest` | Use a marks file from a packet in this manifest, then retry. |
-| `the packet digest prefix does not match the manifest` | Use the marks file from this packet build, then retry. |
-| `the header date is not an ISO date` | Use an ISO date in the marks header, then retry. |
-| `a mark line is malformed`, `case <case id> is not in this packet`, `case <case id> is marked twice`, `case <case id> correction is empty`, `case <case id> has no mark`, or `case <case id> cannot be disputed` | Use one line per case with accept, correct: and one sentence, or dispute on a synthesis reference, then retry. |
-
-Once every file has parsed, the relational pass reads the accepted units against
-the set:
+```text
+summary: refused K of N packets; nothing was written
+```
 
 | Problem | Fix |
 |---|---|
-| `case <case id> is superseded since the build`, `case <case id> is already signed`, `case <case id> is already disputed`, or `case <case id> is marked in another marks file` | Build a packet for the current unsigned cases and references, then retry. |
+| `the marks file cannot be read` | `Provide a readable marks file, then retry.` |
+| `the marks file is not UTF-8` | `Provide a readable UTF-8 marks file, then retry.` |
+| `the marks file is the withdrawn accept and correct form` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `the first line is not a signoff-points header` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `the packet is not in the manifest` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `the packet digest prefix does not match the manifest` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `the header date is not an ISO date` | `Use a YYYY-MM-DD date, then retry.` |
+| `a mark line is malformed` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `case <case id> has a malformed mark line` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `case <case id> is not in this packet` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `case <case id> has two closing marks` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `case <case id> has a mark for a point it does not have` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `case <case id> point <n> is marked twice` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `case <case id> point <n> has no mark` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `case <case id> has no closing mark` | `Use the points-<role id>-<digest prefix>.txt file the review page saved, then retry.` |
+| `the packet is marked in another marks file` | `Provide one marks file per packet, then retry.` |
 
-A unit's mark lines cover every section its page showed, plants included, and
-its row counts the sign-off lines it produced, which leave the plants out. A
-plant's mark makes no sign-off line, so it reaches neither the sign-offs file
-nor the check for a case marked in two files.
+A stage refusal prints `<stage>: refused — <problem>. Fix: <fix>` on stdout
+and exits 1. A set refusal prints the set findings first. Plant and case
+outcomes appear only after a successful write or dry-run validation.
 
-When every unit is accepted, sign-offs and disputes are ordered by case id
-and appended in one atomic write. Once the append has succeeded, or the result has been validated
-under `--dry-run`, the intake prints one row per returned plant in case id
-order, then the catch count, so a run refused at the write reports no catch
-that its retry would report again:
+| Stage | Problem | Fix |
+|---|---|---|
+| `set` | `the evaluation set has findings` | `Restore the evaluation set, then retry.` |
+| `generation` | `a generation row is invalid`, `a generation manifest row is invalid`, `record read could not run`, `record read exited N`, `record reply is not JSON`, or `record reply is not a list` | `Run sudo python3 -m gideon apply, then sudo python3 -m gideon logs postgres, then retry.` |
+| `generation` | `no eligible production caselaw generation is recorded` or `multiple eligible production caselaw generations are recorded` | `Run sudo python3 -m gideon index promote <generation> for a production caselaw generation, then retry.` |
+| `passages` | `source <source id> canonical text is unavailable` | The store prints the applicable fix listed below. |
+| `passages` | `source <source id> canonical text is not UTF-8` | `Restore the UTF-8 canonical object from its source or a store backup, then retry.` |
+| `write` | `another intake holds the sign-offs file` | `Wait for that run, then retry.` |
+| `write` | `the sign-offs directory cannot be opened`, `the sign-offs directory cannot be locked`, or `the sign-offs file cannot be written` | `Retry with a writable checkout and sign-offs directory.` |
+| `write` | `the sign-offs file cannot be read`, `the sign-offs file has findings`, `a generated record is invalid`, or `the resulting sign-offs file has findings` | `Restore the sign-offs file, then retry.` |
 
-    plant: <case id> <role id> caught
-    plant: <case id> <role id> accepted
-    plant: caught K of N returned; M planted in round
+| Store condition | Fix printed by `passages` |
+|---|---|
+| The store root is absent, closed, or unsuitable. | `Run sudo python3 -m gideon host provision --only disk-layout, then retry.` |
+| The object is missing. | `Write the object's bytes again from their source, or run sudo python3 -m gideon restore --from staging --set <label> to return the whole system to a backup set that holds it.` |
+| The object does not hash to its name. | `Move the object's path aside, then write its bytes again from their source or run sudo python3 -m gideon restore --from staging --set <label> to return the whole system to a backup set that holds it.` |
+| Another error prevented the read. | `Free space or repair the store root, then retry.` |
 
-`caught` is a correction and `accepted` an accept. `N` counts the plants in
-the packets this run read and `M` every plant in the manifest, because
-attorneys who return their files on different days are read in separate runs;
-the round's count is the runs' returned counts added up against `M`. The count
-row prints when every number is zero, `--dry-run` prints the same rows, and a
-refused run prints none.
-
-After the plant rows, each reviewed synthesis reference gets one outcome row
-in case id order; a harvest case gets none and is counted in the summary alone.
-
-    reference <case id>: accepted
-    reference <case id>: corrected
-    reference <case id>: disputed
-
-The summary lines are the pin pair, the unsigned harvest count, and the
-references' counts:
-
-    summary: N lines; appended
-    summary: sign-offs N lines sha256 <SHA-256>
-    summary: unsigned N
-    summary: references accepted N; corrected N; disputed N; unsigned references remaining N
-
-With `--dry-run`, the first line instead says
-`summary: N lines; dry run, nothing was written`; the line count and SHA-256
-are still calculated from the bytes that would result. The line-count/SHA-256
-pair is the byte pin the first committed-file test will want.
+Invalid arguments print the usage line and `signoffs intake: error:
+<message>` on stderr and exit 2. An unexpected error prints
+`signoffs intake: internal error (<type>)` on stderr and exits 1.
 
 ## Omission
 
@@ -1830,8 +2086,10 @@ queries](../judgments/README.md#omission).
 ## The unsigned rule
 
 An **unsigned case** takes a sign-off, lacks its own expected answer, and has
-no sign-off or label. It stays in the set and can appear in a slice. `eval run`
-sends its turn only under `--unsigned`. The result is marked unsigned and
+no sign-off or label. A rewrite is unsigned until a sign-off names it, since
+it has no answer of its own, where a synthetic `synthesis` case is counted
+against its drafted answer while unsigned. Unsigned cases stay in the set and can appear in a slice. `eval run` sends their turns
+only under `--unsigned`. The result is marked unsigned and
 excluded from gold figures, grades, and the slice verdict. The `run` row
 reports the exclusions or the unsigned turns it sent. Any other result naming
 an unsigned case fails that row before anything is recorded. `eval reference`

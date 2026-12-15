@@ -12,13 +12,16 @@ from pathlib import Path
 from typing import Final, cast
 from unittest import TestCase
 
-from gideon.evaluation import synthetic
+from gideon.evaluation import retirements, synthetic
 from gideon.evaluation.evalset import (
     HELD_OUT_SUFFIX,
     SET_ROOT,
     SHAPE_REGISTRY,
+    case_files,
+    case_origin,
     held_out_path,
     load_set,
+    select_cases,
 )
 from gideon.extraction import grammar
 from gideon.host.corpus.lockfile import load_lockfile
@@ -75,20 +78,29 @@ PINNED_PREFIXES: Final[dict[str, tuple[tuple[int, str], ...]]] = {
         (8, "07d9a8813503eb84daca569c763f4bdd490cec503b4570a6edf2ee3ed81f0bb7"),
     ),
 }
+PINNED_SYNTHESIS_RETIREMENTS: Final = (
+    48, "2437c9f8a1142b07d71226f9baa6432d72d511191106c153c6388c9fcdea8ae3",
+)
 
 
 class SyntheticSetContract(TestCase):
     """The reviewed cases, prefix pins, and published counts agree."""
 
     def setUp(self) -> None:
+        research = ROOT / SET_ROOT / "research-qa"
         self.paths = {
             path.stem.removeprefix("synthetic-"): path.relative_to(ROOT)
-            for path in sorted((ROOT / SET_ROOT / "research-qa").glob("synthetic-*.jsonl"))
+            for path in case_files(ROOT / SET_ROOT)
+            if path.parent == research and path.name.startswith("synthetic-")
         }
         self.case_data = {category: (ROOT / path).read_bytes() for category, path in self.paths.items()}
         self.cases = {
             category: tuple(cast(dict[str, object], json.loads(line)) for line in raw.splitlines())
             for category, raw in self.case_data.items()
+        }
+        self.synthetic_cases = {
+            category: tuple(case for case in cases if case_origin(case) == synthetic.SYNTHETIC_ORIGIN)
+            for category, cases in self.cases.items()
         }
 
     def _batch_rows(self) -> tuple[dict[str, str], ...]:
@@ -137,9 +149,43 @@ class SyntheticSetContract(TestCase):
                     tuple(case["id"] for case in cases),
                     tuple(f"research-qa-{category}-{index:03d}" for index in range(1, len(cases) + 1)),
                 )
+                self.assertEqual({case_origin(case) for case in cases}, {synthetic.SYNTHETIC_ORIGIN})
+
+    def test_synthesis_retirement_record_is_pinned_and_covers_every_case(self) -> None:
+        path = retirements.path_for(self.paths["synthesis"])
+        data = (ROOT / path).read_bytes()
+        count, digest = PINNED_SYNTHESIS_RETIREMENTS
+        self.assertEqual(len(data.splitlines()), count)
+        self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+        parsed = retirements.parse_bytes(data, path.as_posix())
+        self.assertEqual(parsed.findings, ())
+        records = {located.record.case_id: located.record for located in parsed.records}
+        self.assertEqual(set(records), {case["id"] for case in self.cases["synthesis"]})
+        exceptional_reasons = {
+            "research-qa-synthesis-003": "rests on a habeas provision replaced in 1996",
+            "research-qa-synthesis-029": "turns on the Guidelines and waits for tranche 2",
+            **{
+                f"research-qa-synthesis-{number:03d}": "rewritten as a question that waits for review"
+                for number in (4, 5, 12, 20, 22, 28, 38, 39, 43, 45, 46)
+            },
+        }
+        for case_id, record in records.items():
+            with self.subTest(case_id=case_id):
+                self.assertEqual(record.on, "2026-12-14")
+                self.assertEqual(record.reason, exceptional_reasons.get(case_id, "too general to have one answer"))
+
+        result = load_set(ROOT / SET_ROOT, self._court_ids())
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        self.assertEqual(result.loaded.retired_ids, set(records))
+        self.assertEqual({
+            case_id for case_id in result.loaded.active_ids
+            for case in (result.loaded.cases_by_id[case_id],)
+            if case["category"] == "synthesis" and case_origin(case) == synthetic.SYNTHETIC_ORIGIN
+        }, set())
 
     def test_template_and_labels_use_the_synthetic_vocabulary(self) -> None:
-        for category, cases in self.cases.items():
+        for category, cases in self.synthetic_cases.items():
             spec = SHAPE_REGISTRY[("research-qa", category)]
             for case in cases:
                 with self.subTest(category=category, case_id=case["id"]):
@@ -195,7 +241,7 @@ class SyntheticSetContract(TestCase):
                             self.assertEqual(premise.splitlines(), [premise])
 
     def test_gold_lengths_cites_and_clusters_agree(self) -> None:
-        for category, cases in self.cases.items():
+        for category, cases in self.synthetic_cases.items():
             spec = SHAPE_REGISTRY[("research-qa", category)]
             for case in cases:
                 with self.subTest(category=category, case_id=case["id"]):
@@ -215,7 +261,7 @@ class SyntheticSetContract(TestCase):
 
     def test_jurisdiction_names_one_court_from_the_map(self) -> None:
         court_ids = self._court_ids()
-        for category, cases in self.cases.items():
+        for category, cases in self.synthetic_cases.items():
             for case in cases:
                 with self.subTest(category=category, case_id=case["id"]):
                     jurisdiction = cast(list[str], case["jurisdiction"])
@@ -223,7 +269,7 @@ class SyntheticSetContract(TestCase):
                     self.assertIn(jurisdiction[0], court_ids)
 
     def test_every_review_names_a_csa_role(self) -> None:
-        for category, cases in self.cases.items():
+        for category, cases in self.synthetic_cases.items():
             spec = SHAPE_REGISTRY[("research-qa", category)]
             for case in cases:
                 with self.subTest(category=category, case_id=case["id"]):
@@ -247,11 +293,11 @@ class SyntheticSetContract(TestCase):
         self.assertTrue(corpus_courts)
         document_courts = {
             entry["source_id"]: cast(list[str], case["jurisdiction"])[0]
-            for category, cases in self.cases.items() if category not in court_categories
+            for category, cases in self.synthetic_cases.items() if category not in court_categories
             for case in cases for entry in cast(list[dict[str, object]], case["gold"])
         }
         for category in sorted(court_categories):
-            for case in self.cases.get(category, ()):
+            for case in self.synthetic_cases.get(category, ()):
                 if "asked_court" not in synthetic.TEMPLATES[cast(str, case["template"])].slots:
                     continue
                 with self.subTest(category=category, case_id=case["id"]):
@@ -313,11 +359,12 @@ class SyntheticSetContract(TestCase):
                         name, count = entry.rsplit(" ", 1)
                         if name == category:
                             expected += int(count)
-                self.assertEqual(len(ids), expected)
+                synthetic_ids = {case["id"] for case in cases if case_origin(case) == synthetic.SYNTHETIC_ORIGIN}
+                self.assertEqual(len(synthetic_ids.intersection(ids)), expected)
 
     def test_sampled_review_counts_match_the_batch_reads_minus_rejections(self) -> None:
         rows = self._batch_rows()
-        for category, cases in self.cases.items():
+        for category, cases in self.synthetic_cases.items():
             if SHAPE_REGISTRY[("research-qa", category)].zero_tolerance:
                 continue
             with self.subTest(category=category):
@@ -359,12 +406,13 @@ class SyntheticSetContract(TestCase):
         counts = re.findall(r"(?m)^\| `([a-z-]+)` \(synthetic\) \| ([0-9]+) \|$", split)
         self.assertEqual(len(counts), len(synthetic.PLANNED_COUNTS))
         self.assertEqual({category: int(count) for category, count in counts}, {
-            category: len(self.cases.get(category, ())) for category in synthetic.PLANNED_COUNTS
+            category: len(self.synthetic_cases.get(category, ())) for category in synthetic.PLANNED_COUNTS
         })
+        self.assertNotRegex(split, r"(?m)^\| `[a-z-]+` \(rewrite\) \|")
         rows = self._batch_rows()
         self.assertEqual({row["Category"] for row in rows}, set(synthetic.PLANNED_COUNTS))
         for category in synthetic.PLANNED_COUNTS:
-            cases = self.cases.get(category, ())
+            cases = self.synthetic_cases.get(category, ())
             with self.subTest(category=category):
                 batches = [row for row in rows if row["Category"] == category]
                 for batch in batches:
@@ -380,6 +428,23 @@ class SyntheticSetContract(TestCase):
                 self.assertLessEqual(labelled, sum(int(row["Closed-book-answerable"]) for row in batches))
                 if not cases:
                     self.assertFalse((ROOT / SET_ROOT / synthetic.case_path(category)).exists())
+
+    def test_readme_retired_cases_match_the_retirement_record(self) -> None:
+        readme = (ROOT / README_PATH).read_text(encoding="utf-8")
+        section = readme.split("## Retirements\n", 1)[1].split("\n## ", 1)[0]
+        table = section.split("### Retired cases\n", 1)[1].split("\n### ", 1)[0]
+        rows = tuple(
+            tuple(cell.strip().strip("`") for cell in line.strip("|").split("|"))
+            for line in table.splitlines() if line.startswith("|")
+        )
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertEqual(rows[0], ("Case id", "Date", "Reason"))
+        path = retirements.path_for(self.paths["synthesis"])
+        parsed = retirements.parse_bytes((ROOT / path).read_bytes(), path.as_posix())
+        self.assertEqual(parsed.findings, ())
+        self.assertEqual(rows[2:], tuple(
+            (located.record.case_id, located.record.on, located.record.reason) for located in parsed.records
+        ))
 
     def test_cases_are_present_and_load_in_an_exported_set(self) -> None:
         for category, path in self.paths.items():
@@ -399,8 +464,15 @@ class SyntheticSetContract(TestCase):
             assert result.loaded is not None
             lookup_harvest = SET_ROOT / "slices" / "research-qa-lookup" / "harvest.ids"
             self.assertTrue(absent_from_export(lookup_harvest, export_root))
+            self.assertEqual(
+                {case_id for case_id in result.loaded.unsigned_ids if case_id.startswith("research-qa-")},
+                set(),
+            )
+            synthesis = select_cases(result.loaded, "research-qa-synthesis")
+            self.assertEqual(synthesis.unsigned, ())
+            self.assertEqual(synthesis.counted, ())
             for category in (
-                "lookup", "unanswerable", "existence", "trap", "poisoned-premise", "section-attribution", "treatment",
+                "lookup", "synthesis", "unanswerable", "existence", "trap", "poisoned-premise", "section-attribution", "treatment",
             ):
                 with self.subTest(category=category):
                     self.assertEqual(result.loaded.slice_lists[f"research-qa-{category}"], {

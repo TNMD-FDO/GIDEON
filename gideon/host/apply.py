@@ -1321,7 +1321,7 @@ def _timers_stage(
     for unit in stale_timers + stale_services:
         problem = disable_unit(io, unit)
         if problem is not None:
-            return StageResult("timers", False, problem, f"journalctl -u {unit}")
+            return StageResult("timers", False, problem, stack.production_logs_fix(unit))
     rendered_root = Path(rendered_dir)
     for relative_path in service_paths:
         unit = Path(relative_path).name

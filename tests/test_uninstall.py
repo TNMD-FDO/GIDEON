@@ -6,6 +6,7 @@ import fnmatch
 import io
 import json
 import os
+import shlex
 import subprocess
 import unittest
 from collections.abc import Mapping, Sequence
@@ -366,10 +367,11 @@ class UninstallContracts(unittest.TestCase):
     def test_known_and_unknown_unit_log_reads_in_both_forms(self) -> None:
         known_unit = Path(BackupServiceArtifact.relative_path).name
         unknown_unit = "gideon-fictitious-old-unit.service"
+        escaped_unit = r"gideon-fictitious\x2dold.timer"
         source = Path(known_unit).stem.removeprefix("gideon-")
         for installed in (False, True):
-            with self.subTest(installed=installed), command_form(installed):
-                for unit in (known_unit, unknown_unit):
+            for unit, name in ((known_unit, source), (unknown_unit, unknown_unit), (escaped_unit, escaped_unit)):
+                with self.subTest(installed=installed, unit=unit), command_form(installed):
                     host = FakeHost()
                     host.unit_files = [unit]
                     disable = ("systemctl", "disable", "--now", unit)
@@ -381,15 +383,13 @@ class UninstallContracts(unittest.TestCase):
                     row = next(line for line in out.splitlines() if line.startswith("units: refuse"))
                     detail, _, fix = row.partition(" Fix: ")
                     self.assertEqual(detail, f"units: refuse — cannot disable {unit}: fictitious disable denied")
-                    if unit == known_unit:
-                        self.assertTrue(fix.startswith("Inspect "), row)
-                        read, separator, retry = fix.removeprefix("Inspect ").partition(f" from {CHECKOUT}. ")
-                        self.assertEqual(separator + retry, f" from {CHECKOUT}. Run {LONG_FORM}.")
-                        # The read is made from the checkout under either invocation form.
-                        with command_form(False):
-                            assert_logs_fix(self, read, (source,), PRODUCTION_STACK)
-                    else:
-                        self.assertEqual(fix, f"Inspect journalctl -u {unit}. Run {LONG_FORM}.")
+                    self.assertTrue(fix.startswith("Inspect "), row)
+                    read, separator, retry = fix.removeprefix("Inspect ").partition(f" from {CHECKOUT}. ")
+                    self.assertEqual(separator + retry, f" from {CHECKOUT}. Run {LONG_FORM}.")
+                    # The read is made from the checkout under either invocation form.
+                    with command_form(False):
+                        assert_logs_fix(self, read, (name,), PRODUCTION_STACK)
+                    self.assertEqual(shlex.split(read)[-1], name)
 
     def test_failed_compose_down_stops_before_firewall_with_manual_fix(self) -> None:
         host = FakeHost(docker="active")

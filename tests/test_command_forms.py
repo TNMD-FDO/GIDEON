@@ -43,9 +43,7 @@ ROOT_REFUSAL_EXEMPTIONS = {
 }
 OLD_LOG_COMMAND_ENTRIES = (
     ("gideon/host/apply.py", "journalctl -xe", "systemd's daemon reload has no GIDEON unit"),
-    ("gideon/host/apply.py", "journalctl -u ", "the stale unit is absent from the current render"),
-    ("gideon/host/upgrade.py", "Read sudo journalctl -u ", "the stale unit is absent from the rollback render"),
-    ("gideon/host/uninstall.py", "journalctl -u ", "the checkout's registry does not know this unit"),
+    ("gideon/host/upgrade.py", "Read sudo journalctl -u ", "the restored tree may predate reading units by full name"),
     ("gideon/host/logs.py", "journalctl --version", "the journal reader asks for its tool's diagnostic"),
 )
 LOG_INSTRUCTION_ENTRIES = (

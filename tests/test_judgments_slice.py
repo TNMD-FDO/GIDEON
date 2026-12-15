@@ -1041,7 +1041,7 @@ class ResearchRunner(unittest.TestCase):
         coordinates_by_chunk = dict(zip((entry["chunk_id"] for entry in self.pool), self.ranked, strict=True))
         self.assertGreater(len(coordinates_by_chunk), HOLE_DEPTH)
         plan_off_words = tuple(name for name, overrides in baselines.BASELINES.items() if not baselines.query_plan_on(overrides))
-        self.assertEqual(set(plan_off_words), {"off", "plan-off", "rerank-off", "floor-0"})
+        self.assertEqual(set(plan_off_words), {"off", "plan-off", "rerank-off", "floor-0", "rescore-off"})
         for stack_name, baseline in product((PRODUCTION_STACK, CI_STACK), (None, *plan_off_words)):
             with self.subTest(stack=stack_name, baseline=baseline):
                 self.host.calls.clear()
@@ -1186,7 +1186,7 @@ class ResearchRunner(unittest.TestCase):
         ])
         empty = {**self.reply, "pool": [], "final_set": [], "support_level": "none"}
         baseline_words = (None, *baselines.BASELINES)
-        self.assertEqual(len(baseline_words), 6)
+        self.assertEqual(len(baseline_words), 7)
         for baseline in baseline_words:
             with self.subTest(baseline=baseline):
                 self.events.clear()

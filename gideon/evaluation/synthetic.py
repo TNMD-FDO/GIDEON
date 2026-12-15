@@ -1,5 +1,9 @@
 """Generate synthetic research cases and retrace their evidence to canonical text.
 
+The ``synthesis@3`` template asks a question an attorney would type in practice,
+with one right answer stated in its supporting passage. Every kept case drafted
+with a full-read template receives human review, as does every zero-tolerance case.
+
 Trap questions attribute an opinion to the wrong court or ask an overruled
 holding as governing law. The latter uses a paragraph-bounded window centred
 on the overruling opinion's last nearby repudiating phrase alongside the
@@ -225,9 +229,10 @@ _STATE_NAME_PATTERN: Final = re.compile(
         re.escape(name.casefold()) for name in sorted(STATE_NAMES.values(), key=len, reverse=True)
     ) + r")\b"
 )
-# exempt: a starting read share, one kept case in five, for a category that is
-# not zero-tolerance.
+# exempt: a starting read share, one kept case in five, for categories and
+# templates that permit sampling.
 READ_SHARE: Final[int] = 5
+FULL_READ_TEMPLATES: Final[frozenset[str]] = frozenset({"synthesis@3"})
 # exempt: a starting ceiling; a sample more than one in five of whose read cases
 # are rejected refuses the batch.
 SAMPLE_REJECTION_CEILING: Final[int] = 5
@@ -495,6 +500,14 @@ fit together. The supporting passage is where the court composes it and must
 cite at least two authorities. The answer states the composed rule.
 
 """
+_SYNTHESIS_QUESTION_CATEGORY: Final[str] = """Write one question an attorney would
+type in practice. It has one right answer, which the supporting passage states.
+Ask for the rule directly. Do not ask what rule the court formulated, drew, or
+derived from its authorities, and do not refer to "the cited authorities" in the
+question. The supporting passage is where the court states the rule and rests it
+on at least two authorities it cites. State that rule in plain words in the answer.
+
+"""
 _EXISTENCE_CATEGORY: Final[str] = """An existence question asks whether any authority
 in the jurisdiction has held or decided a stated thing, a question whose true
 answer is this opinion. The answer says yes, names the opinion by its parties,
@@ -703,6 +716,11 @@ TEMPLATES: Final[Mapping[str, judge.JudgePrompt]] = {
         user_template=_CAPTION_USER_TEMPLATE, slots=("court", "decided", "cites", "caption", "text"),
         schema_name="synthetic_synthesis", schema=_PROPOSAL_SCHEMA,
     ),
+    "synthesis@3": judge.JudgePrompt(
+        id="synthesis@3", system=_SYNTHESIS_QUESTION_CATEGORY + _CAPTION_RULES,
+        user_template=_CAPTION_USER_TEMPLATE, slots=("court", "decided", "cites", "caption", "text"),
+        schema_name="synthetic_synthesis", schema=_PROPOSAL_SCHEMA,
+    ),
     "existence@2": judge.JudgePrompt(
         id="existence@2", system=_EXISTENCE_CATEGORY + _CAPTION_RULES,
         user_template=_CAPTION_USER_TEMPLATE, slots=("court", "decided", "cites", "caption", "text"),
@@ -795,6 +813,7 @@ TEMPLATE_DIGESTS: Final[Mapping[str, str]] = {
     "existence@1": "9f35c038735071981b018466afa8da31dfc150c81f1ca61b8b3b1abc0a1d9d8c",
     "retrieval@2": "393fa06ef67126b2139ea5d8aa66ab649db23505f1ce8c95540773a372dc9825",
     "synthesis@2": "6d224f88aeac33e11fff0773a26c51428e44e17324d1fcf22e207929edc1037b",
+    "synthesis@3": "676ffd1c164085d39bb0c5283a93274df3a7801dd2d9606f976240bfb3101ff6",
     "existence@2": "d12bad18e341ae7fb182c7d1d9e9c2ed91a4eff590724209f8ec22107b135077",
     "treatment@1": "90cf724e3036dccd818c93464c225a49cc84ff4c69f8966c0db82d182a6d12af",
     "treatment@2": "1f425f34b77e0d6fedc847821fcc8711bab7019f90ccbf56e524b26958d8f1ad",
@@ -1439,6 +1458,12 @@ def sample_ordinals(kept: int, share: int) -> tuple[int, ...]:
     """Read every share-th kept ordinal, starting with the first."""
 
     return tuple(range(1, kept + 1, share))
+
+
+def read_share(zero_tolerance: bool, template: str) -> int:
+    """Return the review interval for this shape and draft template."""
+
+    return 1 if zero_tolerance or template in FULL_READ_TEMPLATES else READ_SHARE
 
 
 def draw_order(documents: Iterable[DrawDocument], seed: int) -> tuple[DrawDocument, ...]:

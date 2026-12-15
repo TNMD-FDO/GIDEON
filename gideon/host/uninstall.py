@@ -82,11 +82,12 @@ def _form(purge: bool, checkout: PathLike) -> str:
 
 
 def _unit_read(unit: str, checkout: PathLike) -> str:
-    """A unit's log read: a unit the checkout renders by name, any other by journalctl."""
+    """The checkout's logs read for a unit: a registry unit by its short name, which
+    reads its service and timer together, any other by its shell-quoted file name."""
 
     source = logs.unit_source_name(unit)
     if source is None:
-        return f"journalctl -u {unit}"
+        source = shlex.quote(unit)
     return f"sudo python3 -m gideon logs {source} from {checkout}"
 
 

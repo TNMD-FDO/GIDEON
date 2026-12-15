@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -101,7 +102,7 @@ def stack_for_root(root: PathLike) -> str:
 def _logs_fix(stack: str, *names: str) -> str:
     if not names:
         raise ValueError("At least one log source name is required.")
-    path = " ".join(("logs", *names))
+    path = "logs " + " ".join(shlex.quote(name) for name in names)
     if stack != PRODUCTION_STACK:
         path += f" --stack {stack}"
     return report.command(path)

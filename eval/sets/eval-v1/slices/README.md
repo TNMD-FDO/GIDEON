@@ -18,6 +18,8 @@ The split is whole by family. Every active case that shares a `cluster_id`
 with a held-out case, or that supersedes one, is listed in its own file's list,
 else the loader refuses the set. A list holds at least one id; a file with
 nothing to hold is not written, and a list beside no case file is refused.
+A retired case stays listed, and a successor of a listed case is listed
+beside it.
 
 A list is append-only but for one removal: a held-out case inspected and tuned
 on after a failure leaves the list in the commit that tunes on it. The family
@@ -94,9 +96,12 @@ The held-out split comes from each case file's `<name>.held-out.ids` sidecar.
 The `research-qa-synthesis` slice has two lists. `harvest.ids` selects the
 synthesis questions in `../research-qa/harvest.jsonl` and leaves at the
 export boundary with that file. `synthetic.ids` selects the cases in
-`../research-qa/synthetic-synthesis.jsonl` and stays in the export. Each list
-changes only by append, with a superseding case appended after its predecessor.
-The held-out split comes from each case file's `<name>.held-out.ids` sidecar.
+`../research-qa/synthetic-synthesis.jsonl` and stays in the export. It keeps
+every id of that file, retired ones included, and the loader decides which
+cases are active. Each list changes only by append, a successor appended after
+its predecessor when it joins the set. The held-out split comes from each case
+file's `<name>.held-out.ids` sidecar. Until a synthesis case is signed the slice
+counts none, and a run of it reads `no-cases`.
 
 The `research-qa-lookup` slice has two lists. `harvest.ids` selects the lookup
 questions in `../research-qa/harvest.jsonl` and leaves at the export boundary

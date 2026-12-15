@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import shlex
+import string
 import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -11,7 +13,7 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import PurePosixPath
 from typing import Final, Literal
 
-from gideon.host import nogpu, report
+from gideon.host import cotenants, nogpu, report
 from gideon.host.render import ARTIFACTS
 from gideon.host.render.ci import (
     CI_PROJECT,
@@ -29,6 +31,10 @@ from gideon.host.steps.services import REGISTRY_UNIT
 from gideon.host.sysio import RealHost, StreamingHost
 
 _COMMAND: Final = "logs"
+_UNIT_SUFFIXES: Final = (".service", ".timer")
+_UNIT_NAME_CHARS: Final = frozenset(string.ascii_letters + string.digits + ":-_.\\@")
+_UNIT_NAME_LIMIT: Final = 255
+_FULL_NAME_CHOICE: Final = ", or a GIDEON unit's full file name ending .service or .timer"
 # SD_MESSAGE_COREDUMP_STR in systemd's sd-messages.h.
 _COREDUMP_MESSAGE_ID: Final = "fc2e22bc6ee647b6b90729ab34a250b1"
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
@@ -82,6 +88,17 @@ def unit_source_name(unit_file: str) -> str | None:
     return None
 
 
+def marked_unit_name(name: str) -> bool:
+    """Whether a full service or timer file name carries GIDEON's ownership mark."""
+
+    return (
+        len(name) <= _UNIT_NAME_LIMIT
+        and name.endswith(_UNIT_SUFFIXES)
+        and cotenants.marked_name(name)
+        and _UNIT_NAME_CHARS.issuperset(name)
+    )
+
+
 def _unit_match_groups(unit: str) -> tuple[_MatchGroup, ...]:
     return (
         (("_SYSTEMD_UNIT", unit),),
@@ -107,10 +124,12 @@ def _resolve_sources(names: Sequence[str], stack: str) -> list[_Source] | Proble
         elif name in units:
             groups = tuple(group for unit in units[name] for group in _unit_match_groups(unit))
             sources.append(_Source(name, "unit", groups))
-        elif stack != PRODUCTION_STACK and name in _unit_files():
+        elif stack == PRODUCTION_STACK and marked_unit_name(name):
+            sources.append(_Source(name, "unit", _unit_match_groups(name)))
+        elif stack != PRODUCTION_STACK and (name in _unit_files() or marked_unit_name(name)):
             return Problem(
                 f"{name} is one of the box's units, which --stack does not read.",
-                f"Read it with {report.command(_COMMAND)} {name}, without --stack, "
+                f"Read it with {report.command(_COMMAND)} {shlex.quote(name)}, without --stack, "
                 f"and the {stack} stack's services in a read of their own.",
             )
         else:
@@ -118,9 +137,10 @@ def _resolve_sources(names: Sequence[str], stack: str) -> list[_Source] | Proble
             retry = report.command(_COMMAND)
             if stack != PRODUCTION_STACK:
                 retry += f" --stack {stack}"
+            full_name = _FULL_NAME_CHOICE if stack == PRODUCTION_STACK else ""
             return Problem(
                 f"the source name is unknown for the {stack} stack.",
-                f"Run {retry} with one of these names: {choices}.",
+                f"Run {retry} with one of these names: {choices}{full_name}.",
             )
     return sources
 

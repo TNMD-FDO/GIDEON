@@ -7,6 +7,8 @@ from typing import Final, get_args
 from gideon.turn.config import (
     _BUDGET_CEILING,
     _HARD_CAP,
+    _OVERSAMPLING_CEILING,
+    _OVERSAMPLING_FLOOR,
     RETRIEVAL_CONFIG,
     OverrideRefusal,
     config_hash,
@@ -20,13 +22,16 @@ class Config(unittest.TestCase):
     def test_release_config_has_exactly_the_retrieval_keys(self) -> None:
         self.assertEqual(set(RETRIEVAL_CONFIG), {
             "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "exact_object_cap",
-            "rrf.k", "collapse",
+            "rrf.k", "collapse", "dense.rescore", "dense.oversampling",
             "boilerplate_weight", "query_plan", "rerank.stage1", "rerank.stage2", "stage2_depth",
             "rerank.semaphore", "rerank.timeout_s", "final_k",
             "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_exact_object",
             "per_document_cap", "per_hit_chunks",
             "context_budget_tokens", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
         })
+        self.assertEqual(RETRIEVAL_CONFIG["dense.rescore"], "on")
+        self.assertEqual(RETRIEVAL_CONFIG["dense.oversampling"], 3.0)
+        self.assertIs(type(RETRIEVAL_CONFIG["dense.oversampling"]), float)
         self.assertEqual(RETRIEVAL_CONFIG["abstention.floor"], 0.5)
         self.assertIs(type(RETRIEVAL_CONFIG["abstention.floor"]), float)
         self.assertEqual(RETRIEVAL_CONFIG["abstention.thin_below"], 3)
@@ -79,11 +84,28 @@ class Config(unittest.TestCase):
                     OverrideRefusal(key, "override_invalid"),
                 )
 
+    def test_dense_rescore_off_accepts_only_the_neutral_factor(self) -> None:
+        switch = {"dense.rescore": "off"}
+        key = "dense.oversampling"
+        expected = {**RETRIEVAL_CONFIG, **switch, key: _OVERSAMPLING_FLOOR}
+        digest = config_hash(expected)
+        self.assertNotEqual(digest, config_hash(RETRIEVAL_CONFIG))
+        for overrides in (switch, {**switch, key: _OVERSAMPLING_FLOOR}, {key: int(_OVERSAMPLING_FLOOR), **switch}):
+            with self.subTest(overrides=overrides):
+                effective = effective_config(overrides, reranker=True)
+                assert not isinstance(effective, OverrideRefusal)
+                self.assertEqual(effective, expected)
+                self.assertEqual(config_hash(effective), digest)
+        factor = RETRIEVAL_CONFIG[key]
+        for overrides in ({**switch, key: factor}, {key: factor, **switch}):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(effective_config(overrides, reranker=True), OverrideRefusal(key, "override_invalid"))
+
     def test_hash_is_stable_across_calls_and_key_order_and_changes_with_an_override(self) -> None:
         first, second = effective_config(reranker=True), effective_config({}, reranker=True)
         assert not isinstance(first, OverrideRefusal) and not isinstance(second, OverrideRefusal)
         digest = config_hash(first)
-        self.assertEqual(digest, "09bfd704c05d75b1cb80d6c285eef973ba6e45b8172d63c7b30a9b73ee0bd046")
+        self.assertEqual(digest, "2706096d25e3964d3433e25048fe9eb964e5e0b19f6203eb9611c58cb2d3367a")
         self.assertEqual(digest, config_hash(second))
         self.assertEqual(digest, config_hash(dict(reversed(list(first.items())))))
         before_controlling = {key: value for key, value in first.items() if key != "reservations.controlling"}
@@ -95,6 +117,7 @@ class Config(unittest.TestCase):
         final_k = _HARD_CAP if first["final_k"] < _HARD_CAP else first["final_reserved_controlling"]
         for key, value in (
             ("collapse", collapse), ("reservations.exact_object", exact_object), ("reservations.controlling", controlling),
+            ("dense.oversampling", _OVERSAMPLING_FLOOR),
             ("exact_object_cap", 1 if first["exact_object_cap"] != 1 else _HARD_CAP),
             ("final_k", final_k), ("hierarchy.mode", "off" if first["hierarchy.mode"] != "off" else "weighted"),
             ("final_reserved_controlling", 0 if first["final_reserved_controlling"] else 1),
@@ -127,6 +150,15 @@ class Config(unittest.TestCase):
                         assert not isinstance(config, OverrideRefusal)
                         self.assertEqual(config_hash(config), digest)
 
+    def test_dense_oversampling_int_and_float_hash_like_the_release(self) -> None:
+        factor = RETRIEVAL_CONFIG["dense.oversampling"]
+        assert type(factor) is float
+        for value in (int(factor), factor):
+            with self.subTest(value=value):
+                config = effective_config({"dense.oversampling": value}, reranker=True)
+                assert not isinstance(config, OverrideRefusal)
+                self.assertEqual(config_hash(config), config_hash(RETRIEVAL_CONFIG))
+
     def test_override_boundaries_accept_only_the_supported_values(self) -> None:
         reservation_cases = ((1, _HARD_CAP), (0, -1, _HARD_CAP + 1, True, 1.0, "1"))
         cap_cases = ((0, _HARD_CAP), (-1, _HARD_CAP + 1, True, 1.0, "1"))
@@ -143,6 +175,13 @@ class Config(unittest.TestCase):
             ("exact_object_cap", *reservation_cases),
             ("rrf.k", (1, 1001), (0, -1, True, 1.0)),
             ("collapse", ("on", "off"), (True, "ON", "fixture-mode")),
+            ("dense.rescore", ("on",), (True, "ON", "fixture-mode", None)),
+            (
+                "dense.oversampling",
+                (_OVERSAMPLING_FLOOR, _OVERSAMPLING_CEILING, 2.5),
+                (_OVERSAMPLING_FLOOR - 0.01, _OVERSAMPLING_CEILING + 0.01, True, False,
+                 "2.5", None, float("nan"), float("inf"), float("-inf")),
+            ),
             ("abstention.out_of_corpus_scope", ("on", "off"), (True, "ON", "fixture-mode", None)),
             ("boilerplate_weight", *unit_interval_cases),
             ("query_plan", ("on", "off"), ("fallback", "ON", False, None)),

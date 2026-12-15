@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import shlex
 import unittest
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -44,6 +45,7 @@ SINCE = "-fixture-time"
 PATTERN = "-fixture-pattern"
 ENTRY = "Fictitious journal message"
 NO_MATCH = "No log lines matched.\n"
+FULL_NAME_CHOICE = ", or a GIDEON unit's full file name ending .service or .timer"
 
 
 def container(name: str, project: str = PROJECT_NAME) -> str:
@@ -140,6 +142,41 @@ class JournalRead(unittest.TestCase):
                 self.assertEqual(invoke(host, arguments(*names)), (0, NO_MATCH, ""))
                 self.assertEqual(host.streamed, [argv])
                 self.assertEqual(host.closed, [argv])
+
+    def test_full_names_select_one_unit_file_and_label_each_match_as_typed(self) -> None:
+        fictitious = r"gideon-fictitious-old\x2djob.service"
+        units = logs.source_names()[1]
+        self.assertNotIn(fictitious, {unit for files in units.values() for unit in files})
+        for unit in (fictitious, *(unit for files in units.values() for unit in files)):
+            with self.subTest(unit=unit):
+                rows = (
+                    journal_line("unit output", _SYSTEMD_UNIT=unit),
+                    journal_line("manager output", UNIT=unit, _SYSTEMD_CGROUP="/init.scope"),
+                    journal_line("daemon output", OBJECT_SYSTEMD_UNIT=unit, _UID="0"),
+                    journal_line("core dump output", COREDUMP_UNIT=unit, MESSAGE_ID=logs._COREDUMP_MESSAGE_ID),
+                )
+                argv = (*JOURNAL, *unit_matches(unit))
+                host = FakeStreamingHost({argv: Reply(rows)})
+                self.assertTrue(logs.marked_unit_name(unit))
+                self.assertEqual(
+                    invoke(host, arguments(unit)),
+                    (0, displayed(unit, "unit output", "manager output", "daemon output", "core dump output"), ""),
+                )
+                self.assertEqual(host.streamed, [argv])
+                self.assertEqual(host.calls, [])
+
+    def test_full_and_short_names_label_a_shared_match_with_the_first_name(self) -> None:
+        timer_matches = unit_matches(UNIT_TIMER)
+        line = journal_line(ENTRY, _SYSTEMD_UNIT=UNIT_TIMER)
+        for names, matches in (
+            ((UNIT_TIMER, UNIT), (*timer_matches, "+", *UNIT_MATCHES)),
+            ((UNIT, UNIT_TIMER), (*UNIT_MATCHES, "+", *timer_matches)),
+        ):
+            with self.subTest(names=names):
+                argv = (*JOURNAL, *matches)
+                host = FakeStreamingHost({argv: Reply((line,))})
+                self.assertEqual(invoke(host, arguments(*names)), (0, displayed(names[0], ENTRY), ""))
+                self.assertEqual(host.streamed, [argv])
 
     def test_individual_flags_and_all_flags_preserve_values_and_match_order(self) -> None:
         for options, expected in (
@@ -293,11 +330,25 @@ class Refusals(unittest.TestCase):
                 options = () if stack == PRODUCTION_STACK else ("--stack", stack)
                 names = (*services, *logs.source_names()[1]) if not options else services
                 stack_flag = f" --stack {stack}" if options else ""
+                full_name = "" if options else FULL_NAME_CHOICE
+                fix = "Run {command}" + stack_flag + f" with one of these names: {', '.join(names)}{full_name}."
                 self.assert_refusal(
                     arguments(services[0], missing, *options),
                     f"the source name is unknown for the {stack} stack.",
-                    "Run {command}" + stack_flag + f" with one of these names: {', '.join(names)}.",
+                    fix,
                     hidden=(missing,),
+                )
+
+    def test_unmarked_full_name_and_glob_refuse_without_echoing_the_name(self) -> None:
+        services, units = logs.source_names()
+        names = ", ".join((*services, *units))
+        for name in ("fictitious-other.service", "gideon-fictitious-*.timer"):
+            with self.subTest(name=name):
+                self.assert_refusal(
+                    arguments(name),
+                    f"the source name is unknown for the {PRODUCTION_STACK} stack.",
+                    "Run {command}" + f" with one of these names: {names}{FULL_NAME_CHOICE}.",
+                    hidden=(name,),
                 )
 
     def test_unit_under_either_stack_and_ci_off_build_box_have_distinct_fixes(self) -> None:
@@ -316,6 +367,26 @@ class Refusals(unittest.TestCase):
             "Run the same {command}" + f" --stack {CI_STACK} read on the build box.",
             calls=(("exists", str(nogpu.BUILD_BOX_PATH)),),
         )
+
+    def test_full_unit_name_under_either_stack_has_a_shell_safe_box_unit_fix(self) -> None:
+        name = r"gideon-fictitious\x2djob.service"
+        for stack in (CI_STACK, DRILL_STACK):
+            for installed, prefix in COMMAND_PREFIXES.items():
+                with self.subTest(stack=stack, installed=installed):
+                    host = FakeStreamingHost()
+                    with patch.object(report, "_installed_form", installed):
+                        status, out, err = invoke(host, arguments(name, "--stack", stack))
+                    self.assertEqual((status, out), (1, ""))
+                    detail, separator, fix = err.removesuffix("\n").partition(" Fix: Read it with ")
+                    self.assertEqual(
+                        detail, f"gideon logs: {name} is one of the box's units, which --stack does not read.",
+                    )
+                    self.assertTrue(separator)
+                    command, _, rest = fix.partition(", ")
+                    self.assertEqual(shlex.split(command), [*shlex.split(prefix), "logs", name])
+                    self.assertEqual(rest, f"without --stack, and the {stack} stack's services in a read of their own.")
+                    self.assertEqual(host.streamed, [])
+                    self.assertEqual(host.calls, [])
 
     def test_child_failure_fixes_keep_diagnostics_and_user_values_private(self) -> None:
         for options, outcome, problem, fix, hidden in (
@@ -357,6 +428,27 @@ class Refusals(unittest.TestCase):
 
 
 class SourceNames(unittest.TestCase):
+    def test_marked_unit_name_checks_prefix_suffix_alphabet_and_length(self) -> None:
+        def name_of_length(length: int) -> str:
+            stem, suffix = "gideon-fictitious-", ".service"
+            return stem + "x" * (length - len(stem) - len(suffix)) + suffix
+
+        cases = (
+            ("gideon-fictitious.service", True),
+            ("gideonFictitious.timer", True),
+            ("fictitious-gideon.service", False),
+            ("gideon-fictitious", False),
+            ("gideon-fictitious.socket", False),
+            ("gideon-fictitious.SERVICE", False),
+            (name_of_length(255), True),
+            (name_of_length(256), False),
+            *((f"gideon-fictitious{char}.service", True) for char in "Az09:-_.\\@"),
+            *((f"gideon-fictitious{char}.timer", False) for char in "é*?[] /\n"),
+        )
+        for name, expected in cases:
+            with self.subTest(name=name):
+                self.assertIs(logs.marked_unit_name(name), expected)
+
     def test_units_come_from_artifacts_and_provision_and_do_not_overlap_services(self) -> None:
         expected: dict[str, list[str]] = {}
         paths = [PurePosixPath(artifact.relative_path) for artifact in ARTIFACTS]

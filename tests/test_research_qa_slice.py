@@ -2798,10 +2798,11 @@ class CaseSelection(unittest.TestCase):
         loaded = load_set(Path(__file__).resolve().parents[1] / SET_ROOT)
         self.assertTrue(loaded.ok, loaded.findings)
         assert loaded.loaded is not None
+        # The committed synthesis slice counts no case while its synthetic cases
+        # are retired and its harvest cases unsigned, so it has no tuning half.
         for kind, eval_set, slice_name in (
             *planted,
             ("committed", loaded.loaded, RETRIEVAL),
-            ("committed", loaded.loaded, SYNTHESIS),
             ("committed", loaded.loaded, UNANSWERABLE),
             ("committed", loaded.loaded, EXISTENCE),
             *(("committed", loaded.loaded, slice_name) for slice_name in REPORTED_SLICES),

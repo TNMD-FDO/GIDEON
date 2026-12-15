@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
-from gideon.evaluation import evalset
+from gideon.evaluation import evalset, retirements
 from tools.exportboundary import (
     EXCLUDED_PREFIXES,
     KEPT_NOTE_PATTERNS,
@@ -283,11 +283,21 @@ def rule_archive(root: Path) -> list[Finding]:
 def rule_held_out(root: Path) -> list[Finding]:
     """Find kept held-out sidecars whose case files are excluded."""
 
+    return _rule_case_sidecars(root, evalset.HELD_OUT_SUFFIX, "held-out list", "list")
+
+
+def rule_retirements(root: Path) -> list[Finding]:
+    """Find kept retirement sidecars whose case files are excluded."""
+
+    return _rule_case_sidecars(root, retirements.RETIREMENT_SUFFIX, "retirement record", "record")
+
+
+def _rule_case_sidecars(root: Path, suffix: str, label: str, kind: str) -> list[Finding]:
     findings: list[Finding] = []
-    for path in sorted((root / evalset.SET_ROOT).rglob(f"*{evalset.HELD_OUT_SUFFIX}")):
+    for path in sorted((root / evalset.SET_ROOT).rglob(f"*{suffix}")):
         if not path.is_file():
             continue
-        case_path = path.with_name(path.name.removesuffix(evalset.HELD_OUT_SUFFIX) + ".jsonl")
+        case_path = path.with_name(path.name.removesuffix(suffix) + ".jsonl")
         case_relative = case_path.relative_to(root).as_posix()
         relative = path.relative_to(root).as_posix()
         if is_excluded(case_relative) and not is_excluded(relative):
@@ -296,8 +306,9 @@ def rule_held_out(root: Path) -> list[Finding]:
                     root,
                     path,
                     0,
-                    f"held-out list beside excluded case file {case_relative!r} is kept",
-                    f"Add {relative} to EXCLUDED_PREFIXES and its export-ignore line to .gitattributes in the commit that writes the list.",
+                    f"{label} beside excluded case file {case_relative!r} is kept",
+                    f"Add {relative} to EXCLUDED_PREFIXES and its export-ignore line to .gitattributes "
+                    f"in the commit that writes the {kind}.",
                 )
             )
     return findings
@@ -583,6 +594,7 @@ def findings(root: Path) -> list[Finding]:
     all_findings.extend(rule_attributes(root))
     all_findings.extend(rule_archive(root))
     all_findings.extend(rule_held_out(root))
+    all_findings.extend(rule_retirements(root))
     all_findings.extend(rule_intake_files(root))
     all_findings.extend(rule_text(root))
     all_findings.extend(rule_links(root))
@@ -666,6 +678,11 @@ class CommittedTree(unittest.TestCase):
         if items:
             self.fail(render_findings(items))
 
+    def test_committed_retirement_sidecars(self) -> None:
+        items = rule_retirements(ROOT)
+        if items:
+            self.fail(render_findings(items))
+
     def test_committed_intake_files(self) -> None:
         items = rule_intake_files(ROOT)
         if items:
@@ -708,6 +725,32 @@ class SeededTrees(unittest.TestCase):
         self.assertIn(excluded_case.as_posix(), items[0].problem)
         self.assertIn("EXCLUDED_PREFIXES", items[0].fix)
         self.assertIn(".gitattributes", items[0].fix)
+
+    def test_retirement_sidecar_beside_excluded_case_file_is_reported(self) -> None:
+        suite = evalset.SET_ROOT / "research-qa"
+        excluded_case = suite / "fictional-excluded.jsonl"
+        kept_case = suite / "fictional-kept.jsonl"
+        sidecar = retirements.path_for(excluded_case)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / suite).mkdir(parents=True)
+            for case_path, case_id in ((excluded_case, "research-qa-901"), (kept_case, "research-qa-902")):
+                (root / case_path).write_text(f'{{"id":"{case_id}"}}\n', encoding="utf-8")
+                record = retirements.Retirement(case_id, "2089-01-02", "Fictitious retirement reason.")
+                (root / retirements.path_for(case_path)).write_text(retirements.serialize(record), encoding="utf-8")
+            exclusions = (*EXCLUDED_PREFIXES, excluded_case.as_posix())
+            with patch("tools.exportboundary.EXCLUDED_PREFIXES", exclusions):
+                items = rule_retirements(root)
+            with patch("tools.exportboundary.EXCLUDED_PREFIXES", (*exclusions, sidecar.as_posix())):
+                self.assertEqual(rule_retirements(root), [])
+
+        self.assertEqual(items, [Finding(
+            sidecar,
+            0,
+            f"retirement record beside excluded case file {excluded_case.as_posix()!r} is kept",
+            f"Add {sidecar.as_posix()} to EXCLUDED_PREFIXES and its export-ignore line to .gitattributes "
+            "in the commit that writes the record.",
+        )])
 
     def test_candidates_and_queries_files_are_reported_until_listed(self) -> None:
         intake_files = {

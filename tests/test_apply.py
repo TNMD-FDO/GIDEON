@@ -104,6 +104,7 @@ from gideon.host.render.owui import (
 )
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.stackroots import PRODUCTION_STACK
+from gideon.host.render.systemd import NightlyTimerArtifact
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.stack import compose_argv, exec_argv
 from gideon.host.sysio import Command, Host, PathLike
@@ -2822,7 +2823,8 @@ class NewStages(unittest.TestCase):
                 code, out, err = apply(stale)
                 self.assertEqual((code, err), (1, ""))
                 row = next(line for line in out.splitlines() if line.startswith("timers: refuse"))
-                self.assertEqual(row.partition(" Fix: ")[2], "journalctl -u gideon-eval-nightly.timer")
+                unit = Path(NightlyTimerArtifact.relative_path).name
+                assert_logs_fix(self, row.partition(" Fix: ")[2], (unit,), PRODUCTION_STACK)
 
     def test_person_stopped_timer_stays_stopped_and_is_reported(self) -> None:
         commands = healthy_commands()

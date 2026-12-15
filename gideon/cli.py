@@ -33,7 +33,7 @@ from gideon.host.secrets import RotationClass, rotatable_names_by_class
 
 # The eval run's named baselines, held equal to the evaluation registry by the CLI
 # surface test, so the parser stays free of evaluation imports.
-BASELINE_CHOICES: Final = ("off", "plan-off", "plan-on", "rerank-off", "floor-0")
+BASELINE_CHOICES: Final = ("off", "plan-off", "plan-on", "rerank-off", "floor-0", "rescore-off")
 
 _LANDING: Final = {
     "host gpu": "the escape hatch, pulled only on eval evidence of reranker latency during bulk embedding",
@@ -532,7 +532,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "off runs with every model-driven stage off. plan-off runs with only the query plan off. "
             "plan-on runs with the query plan on. With rerank-off, both rerank stages are off and the floor is zero. "
-            "With floor-0, only the abstention floor is set to zero."
+            "With floor-0, only the abstention floor is set to zero. "
+            "With rescore-off, only the dense search rescore is off."
         ),
     )
     eval_run.add_argument(

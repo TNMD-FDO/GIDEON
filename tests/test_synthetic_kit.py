@@ -994,10 +994,8 @@ class Draft(unittest.TestCase):
                 self.assertEqual((code, errors), (0, ""), output)
                 value = json.loads((root / "draft/manifest.json").read_bytes())
                 self.assertEqual(value["asked"], count)
-                version = 4 if category in ("treatment", "trap") else (
-                    2 if category in ("retrieval", "synthesis", "existence", "unanswerable") else 1
-                )
-                self.assertEqual(value["template"], f"{category}@{version}")
+                versions = [int(key.rsplit("@", 1)[1]) for key in synthetic.TEMPLATES if key.startswith(f"{category}@")]
+                self.assertEqual(value["template"], f"{category}@{max(versions)}")
                 self.assertIn(f"order: exhausted, kept 1 of {count}", output)
 
     def test_caption_slot_reaches_proposal_and_sheet_only(self) -> None:
@@ -1145,7 +1143,11 @@ class Draft(unittest.TestCase):
                     self.assertEqual(value["discards"], [])
 
     def test_sample_and_full_read_headers_ordinals_and_template_lines(self) -> None:
-        for category in ("lookup", "retrieval"):
+        for category, template, share in (
+            ("lookup", "lookup@1", 1),
+            ("retrieval", "retrieval@2", synthetic.READ_SHARE),
+            ("synthesis", "synthesis@3", 1),
+        ):
             with self.subTest(category=category), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 out = root / "draft"
@@ -1154,7 +1156,8 @@ class Draft(unittest.TestCase):
                 self.assertEqual((code, errors), (0, ""), output)
                 self.assert_checkpoint(out, len(host.documents))
                 value = json.loads((out / "manifest.json").read_bytes())
-                share = 1 if category == "lookup" else synthetic.READ_SHARE
+                self.assertEqual(value["template"], template)
+                self.assertEqual(value["template_digest"], synthetic.TEMPLATE_DIGESTS[template])
                 self.assertEqual(value["read_share"], share)
                 ordinals = synthetic.sample_ordinals(len(host.documents), share)
                 self.assertEqual(value["read_ordinals"], list(ordinals))
@@ -4203,10 +4206,13 @@ class Intake(unittest.TestCase):
             self.assert_refusal(result, "manifest format is unsupported", "Draft this category again with python3 -m tools.synthetic.draft")
 
     def test_sample_marks_extras_unread_reviews_and_dry_run_rows(self) -> None:
+        sampled_templates = {key: template for key, template in synthetic.TEMPLATES.items()
+                             if key not in synthetic.FULL_READ_TEMPLATES}
         for category in ("retrieval", "synthesis", "existence"):
             with self.subTest(category=category), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                set_root, manifest_path, marks_path, known_courts = _review_fixture(root, 7, category=category)
+                with patch.object(synthetic, "TEMPLATES", sampled_templates):
+                    set_root, manifest_path, marks_path, known_courts = _review_fixture(root, 7, category=category)
                 header = marks_path.read_text().splitlines()[0]
                 marks_path.write_text(header + "\n01 accept\n06 accept\n02 reject\n03 accept\n")
                 before = {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
@@ -4248,6 +4254,23 @@ class Intake(unittest.TestCase):
                 manifest_path.write_text(json.dumps({**original, **changes}))
                 self.assert_refusal(_run_intake(manifest_path, marks_path, known_courts), "manifest: refused")
             self.assertFalse((set_root / synthetic.case_path("retrieval")).exists())
+
+    def test_synthesis_intake_requires_full_read_share_and_every_mark(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            set_root, manifest_path, marks_path, known_courts = _review_fixture(Path(directory), category="synthesis")
+            original = manifest_path.read_bytes()
+            provenance = json.loads(original)
+            self.assertEqual((provenance["template"], provenance["read_share"]), ("synthesis@3", 1))
+            provenance["read_share"] = synthetic.READ_SHARE
+            provenance["read_ordinals"] = list(synthetic.sample_ordinals(len(provenance["entries"]), synthetic.READ_SHARE))
+            manifest_path.write_text(json.dumps(provenance), encoding="utf-8")
+            self.assert_refusal(_run_intake(manifest_path, marks_path, known_courts), "manifest: refused")
+
+            manifest_path.write_bytes(original)
+            header = marks_path.read_text(encoding="utf-8").splitlines()[0]
+            marks_path.write_text(f"{header}\n01 accept\n", encoding="utf-8")
+            self.assert_refusal(_run_intake(manifest_path, marks_path, known_courts), "ordinal 02 is unmarked")
+            self.assertFalse((set_root / synthetic.case_path("synthesis")).exists())
 
     def test_ceiling_uses_sample_rejections_and_full_read_is_the_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -4662,6 +4685,44 @@ class Intake(unittest.TestCase):
             records = [json.loads(line) for line in path.read_bytes().splitlines()]
             self.assertEqual([row["id"] for row in records], [f"research-qa-lookup-{i:03d}" for i in range(1, 4)])
             self.assertEqual(records[-1]["review"], {"by": "CSA-2", "on": "2099-01-05"})
+
+    def test_synthesis_intake_continues_ids_after_a_rewrite(self) -> None:
+        category = "synthesis"
+        target_id = "research-qa-synthesis-901"
+        rewrite_id = "research-qa-synthesis-907"
+        target = _synthetic_case(target_id, category=category)
+        target["jurisdiction"] = ["exampleca"]
+        rewrite = {
+            "id": rewrite_id,
+            "suite": "research-qa",
+            "category": category,
+            "branch": "legal",
+            "question": QUESTION,
+            "labels": [evalset.REWRITE_ORIGIN],
+            "cluster_id": rewrite_id,
+            "notes": "",
+            "review": {"by": "CSA-1", "on": "2099-01-04", "accepted_flags": []},
+            "supersedes": target_id,
+        }
+        prefix = (synthetic.case_line(target) + evalset.rewrite_case_line(rewrite)).encode("ascii")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "eval-v9" / synthetic.case_path(category)
+            path.parent.mkdir(parents=True)
+            path.write_bytes(prefix)
+            set_root, manifest_path, marks_path, known_courts = _review_fixture(root, category=category)
+            before = evalset.load_set(set_root, known_courts)
+            self.assertTrue(before.ok, before.findings)
+            result = _run_intake(manifest_path, marks_path, known_courts)
+            self.assertEqual((result[0], result[2]), (0, ""), result[1])
+            self.assertTrue(evalset.load_set(set_root, known_courts).ok)
+            payload = path.read_bytes()
+
+        self.assertTrue(payload.startswith(prefix))
+        records = [json.loads(line) for line in payload[len(prefix):].splitlines()]
+        self.assertEqual([record["id"] for record in records], ["research-qa-synthesis-908", "research-qa-synthesis-909"])
+        self.assertEqual([record["template"] for record in records], ["synthesis@3", "synthesis@3"])
+        self.assertTrue(all(record["review"]["read"] is True for record in records))
 
     def test_pin_edit_refuses_but_set_override_and_unrelated_changes_are_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

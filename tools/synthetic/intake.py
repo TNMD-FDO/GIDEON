@@ -117,7 +117,7 @@ def _load_manifest(path: Path) -> Manifest:
         or type(value["asked"]) is not int or value["asked"] <= 0
         or not isinstance(value["entries"], list) or len(value["entries"]) > value["asked"]
         or type(value["read_share"]) is not int
-        or value["read_share"] != (1 if spec.zero_tolerance else synthetic.READ_SHARE)
+        or value["read_share"] != synthetic.read_share(spec.zero_tolerance, template)
         or not isinstance(value["read_ordinals"], list)
         or any(type(ordinal) is not int for ordinal in value["read_ordinals"])
         or value["read_ordinals"] != list(synthetic.sample_ordinals(len(value["entries"]), value["read_share"]))
@@ -415,7 +415,7 @@ def intake(manifest_path: Path, marks_path: Path, *, set_root: Path | None,
         if (
             not isinstance(case["id"], str) or pattern.fullmatch(case["id"]) is None
             or case["category"] != provenance.category
-            or cast(list[str], case["labels"])[:1] != [synthetic.SYNTHETIC_ORIGIN]
+            or evalset.case_origin(case) not in {synthetic.SYNTHETIC_ORIGIN, evalset.REWRITE_ORIGIN}
         ):
             raise IntakeError("set", "category file holds a different case series", _SET_FIX)
     next_number = int(cast(str, existing_cases[-1]["id"]).rsplit("-", 1)[1]) + 1 if existing_cases else 1

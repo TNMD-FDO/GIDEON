@@ -3924,7 +3924,10 @@ class SliceRegistry(unittest.TestCase):
                 self.assertTrue(spec.categories)
                 selection = select_cases(loaded, slice_name)
                 # These frozen slices remain unsigned until their labels or sign-offs arrive.
-                if slice_name not in {"segmenter-300", "gold-drop"}:
+                if slice_name == SYNTHESIS:
+                    self.assertEqual(selection.unsigned, loaded.slice_lists[slice_name].get("harvest", ()))
+                    self.assertEqual(selection.counted, ())
+                elif slice_name not in {"segmenter-300", "gold-drop"}:
                     self.assertTrue(selection.counted)
                 for case_id in (*selection.counted, *selection.unsigned):
                     case = loaded.cases_by_id[case_id]

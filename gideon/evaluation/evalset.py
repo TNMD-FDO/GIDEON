@@ -3,13 +3,15 @@
 An extraction case is a harvest, an invented, or a variant case; a variant
 names its parent, carries the parent's cluster, and retires with it. A judge
 triple is an invented reference-and-candidate grading case. A research-qa case
-is one reviewed harvest, candidate, or synthetic question. Harvest and candidate
-cases take signed answers in the sign-offs file. A ``CAND-`` seed links a
-candidate case to its judgments query. A synthetic case carries its own
-expected answer and retraced gold evidence. A synthetic synthesis case can use
-a signed answer or have its passage disputed. A treatment case's expected
-relation and actor are held to its gold. The actor is the citing source id or
-a cluster other than the cited.
+is one reviewed harvest, candidate, synthetic, or rewrite question. Harvest,
+candidate, and rewrite cases take signed answers in the sign-offs file. A
+``CAND-`` seed links a candidate case to its judgments query. A rewrite
+supersedes a synthetic synthesis case in the same file and stays unsigned
+until a sign-off supplies its answer. A synthetic case carries its own expected
+answer and retraced gold evidence. An active synthetic synthesis case awaiting
+a sign-off or a dispute is an unsigned reference and counts against its draft
+answer. A treatment case's expected relation and actor are held to its gold.
+The actor is the citing source id or a cluster other than the cited.
 A corrected synthetic treatment review preserves the drafted relation values,
 in vocabulary and differing from the reader's relation.
 A case is unsigned iff its shape takes a sign-off, it carries no
@@ -26,6 +28,9 @@ General smoke cases carry the turn harness's expected class and checks.
 Segmenter cases carry a drawn opinion's strata; checked section spans live in
 their own labels file.
 Count-gates cases carry one rule over a generation's build report.
+Retirement sidecars remove synthetic research-qa cases from active selections
+while keeping their case lines and slice memberships. A later line may supersede
+a retired case while the original remains retired.
 Optional held-out sidecars keep whole case families out of tuning selections;
 both tuning and held-out cases still count in gate and reference runs.
 """
@@ -65,6 +70,7 @@ SET_ROOT: Final[Path] = Path("eval", "sets", EVAL_SET_VERSION)
 """The release's eval set, relative to the checkout root."""
 HELD_OUT_SUFFIX: Final[str] = ".held-out.ids"
 CANDIDATE_ORIGIN: Final[str] = "candidate"
+REWRITE_ORIGIN: Final[str] = "rewrite"
 VERSION_PATTERN: Final[re.Pattern[str]] = re.compile(r"eval-v[0-9]+")
 
 _CASE_FIX: Final[str] = "Correct the named JSONL file, then retry."
@@ -143,6 +149,17 @@ _COURT_ID: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
 _QUERY_TYPES: Final[frozenset[str]] = frozenset(
     {"doctrinal", "statute", "case-specific", "other"}
 )
+_REWRITE_KEYS: Final[tuple[str, ...]] = (*_QUESTION_BASE_KEYS, "supersedes")
+
+
+def rewrite_case_line(record: Mapping[str, object]) -> str:
+    """Serialize a rewrite in its declared key order as a compact ASCII JSONL line."""
+
+    if set(record) != set(_REWRITE_KEYS):
+        raise ValueError("rewrite case keys do not match the case schema")
+    return json.dumps(
+        {key: record[key] for key in _REWRITE_KEYS}, ensure_ascii=True, separators=(",", ":"),
+    ) + "\n"
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +202,8 @@ class ShapeSpec:
 
         if origin == synthetic.SYNTHETIC_ORIGIN and self.synthetic_keys:
             return self.synthetic_keys + (("supersedes",) if "supersedes" in record else ())
+        if origin == REWRITE_ORIGIN and origin in self.question_origins:
+            return _REWRITE_KEYS
         keys = list(self.base_keys)
         if self.category == "extraction":
             if origin == "variant":
@@ -299,7 +318,7 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         RESEARCH_QA_ID_PATTERN,
         _HARVEST_CLUSTER,
         ("by", "on", "accepted_flags"),
-        question_origins=("harvest", "synthetic", CANDIDATE_ORIGIN),
+        question_origins=("harvest", "synthetic", CANDIDATE_ORIGIN, REWRITE_ORIGIN),
         takes_signoff=True,
         synthetic_keys=_SYNTHETIC_KEYS,
     ),
@@ -510,9 +529,12 @@ class Finding:
 class LoadedSet:
     """The deterministic view of one eval-set directory.
 
+    ``retired_ids`` holds the ids recorded in retirement sidecars, including
+    any that a later case supersedes.
     Disputed cases remain active and retain their slice and held-out memberships.
     Unsigned references are active synthetic synthesis cases awaiting either a
     sign-off or a dispute. Their draft answers are eligible for counted runs.
+    Active rewrite cases belong to ``unsigned_ids`` until signed and count from then on.
     """
 
     version: str
@@ -530,6 +552,7 @@ class LoadedSet:
     disputes: tuple["Dispute", ...] = ()
     disputed_ids: frozenset[str] = frozenset()
     unsigned_reference_ids: frozenset[str] = frozenset()
+    retired_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,12 +611,7 @@ def _finding_sort_key(finding: Finding) -> tuple[str, int, str, str]:
 
 
 def _file_paths(root: Path, suffix: str, excluded_relatives: frozenset[str]) -> tuple[Path, ...]:
-    """Every case file below *root*, less the relative paths named.
-
-    The judgments, sign-offs, and segmenter labels files share suite directories
-    and the suffix with case files, so they are skipped by name: a suffix rule
-    would take a later case file with them.
-    """
+    """List files with the given suffix under suite directories, skipping named paths."""
 
     suites = sorted(
         (path for path in root.iterdir() if path.is_dir() and path.name != "slices"),
@@ -609,14 +627,24 @@ def _file_paths(root: Path, suffix: str, excluded_relatives: frozenset[str]) -> 
 
 
 def case_files(root: str | Path) -> tuple[Path, ...]:
-    """List case files in path order, excluding judgments, sign-offs, and segmenter labels."""
+    """List case files in path order, excluding auxiliary files.
 
-    from gideon.evaluation import judgments, segmenter_labels, signoffs
+    The judgments, sign-offs, and segmenter labels files share suite
+    directories and the suffix with case files, so they are skipped by path:
+    a suffix rule would take a later case file with them. A retirement record
+    sits beside every case file it serves, so it is skipped by its suffix, and
+    no case file may be named ``<name>.retired.jsonl``.
+    """
+
+    from gideon.evaluation import judgments, retirements, segmenter_labels, signoffs
 
     excluded = frozenset(
         path.as_posix() for path in (judgments.JUDGMENTS_PATH, signoffs.SIGNOFFS_PATH, segmenter_labels.LABELS_PATH)
     )
-    return _file_paths(Path(root), ".jsonl", excluded)
+    return tuple(
+        path for path in _file_paths(Path(root), ".jsonl", excluded)
+        if not path.name.endswith(retirements.RETIREMENT_SUFFIX)
+    )
 
 
 def _slice_dirs(root: Path) -> tuple[Path, ...]:
@@ -727,7 +755,7 @@ def _validate_review(
     if (
         not isinstance(reviewer, str)
         or ROLE_PATTERN.fullmatch(reviewer) is None
-        or (origin == synthetic.SYNTHETIC_ORIGIN and not reviewer.startswith("CSA-"))
+        or (origin in {synthetic.SYNTHETIC_ORIGIN, REWRITE_ORIGIN} and not reviewer.startswith("CSA-"))
     ):
         findings.append(Finding(file, case_id, line, "review.by role", _CASE_FIX))
     if not valid_iso_date(review.get("on")):
@@ -876,7 +904,8 @@ def _validate_shape(
     origin = case_origin(record)
     id_pattern = (
         synthetic.synthetic_id_pattern(spec.category)
-        if origin == synthetic.SYNTHETIC_ORIGIN and spec.synthetic_keys else spec.id_pattern
+        if origin == REWRITE_ORIGIN or (origin == synthetic.SYNTHETIC_ORIGIN and spec.synthetic_keys)
+        else spec.id_pattern
     )
     if not isinstance(case_id, str) or id_pattern.fullmatch(case_id) is None:
         findings.append(Finding(relative, case_id, line, "id pattern", _CASE_FIX))
@@ -925,6 +954,9 @@ def _validate_shape(
                 findings.append(Finding(relative, case_id, line, "synthetic labels", _CASE_FIX))
             if spec.synthetic_keys:
                 _validate_synthetic_fields(spec, record, relative, case_id, line, findings)
+        elif origin == REWRITE_ORIGIN:
+            if labels != [REWRITE_ORIGIN]:
+                findings.append(Finding(relative, case_id, line, "rewrite labels", _CASE_FIX))
         elif origin == CANDIDATE_ORIGIN:
             if labels != [CANDIDATE_ORIGIN, "rewritten"]:
                 findings.append(Finding(relative, case_id, line, "candidate labels", _CASE_FIX))
@@ -1019,7 +1051,7 @@ def _validate_shape(
         findings.append(Finding(relative, case_id, line, "supersedes string", _CASE_FIX))
     _validate_review(spec, record.get("review"), relative, case_id, line, findings, origin=origin)
 
-    if spec.is_question_case:
+    if spec.is_question_case and origin != REWRITE_ORIGIN:
         if "reference_date" in record and not valid_iso_date(record["reference_date"]):
             findings.append(Finding(relative, case_id, line, "reference_date", _CASE_FIX))
         jurisdiction = record.get("jurisdiction")
@@ -1088,6 +1120,10 @@ def _validate_synthetic_fields(
         or template not in synthetic.TEMPLATES
     ):
         findings.append(Finding(file, case_id, line, "template", _CASE_FIX))
+    elif template in synthetic.FULL_READ_TEMPLATES:
+        review = record.get("review")
+        if not isinstance(review, Mapping) or review.get("read") is not True:
+            findings.append(Finding(file, case_id, line, "review.read must be true for this template", _CASE_FIX))
     expected = record.get("expected")
     expected_keys = spec.expected_keys_for()
     must_cite: list[object] = []
@@ -1575,6 +1611,8 @@ def _supersedes_findings(
 ) -> set[str]:
     """Refuse a bad ``supersedes``; of two naming one target, the lower id keeps it."""
 
+    from gideon.evaluation import synthetic
+
     superseded: set[str] = set()
     occurrences = tuple(occurrences)
     locations = {
@@ -1584,26 +1622,29 @@ def _supersedes_findings(
         if case_id is not None
     }
     claims = (
-        (relative, line, case_id, target)
+        (relative, line, case_id, target, case)
         for relative, line, case in occurrences
         for case_id, target in ((_case_id(case), case.get("supersedes")),)
         if case_id is not None and isinstance(target, str)
     )
-    for relative, line, case_id, target in sorted(claims, key=lambda claim: (_series(claim[2]) or ("", 0), claim[2])):
+    for relative, line, case_id, target, case in sorted(
+        claims, key=lambda claim: (_series(claim[2]) or ("", 0), claim[2])
+    ):
         case_series = _series(case_id)
+        target_case = cases_by_id.get(target)
         target_series = _series(target)
         # A guardrails seed retires a case under another stem (`control-30`
         # supersedes `thinking-01`), so there "earlier" is an earlier line of
         # the same file rather than a lower number of the same series.
         target_location = locations.get(target)
         earlier_guardrail_line = (
-            cases_by_id.get(case_id, {}).get("suite") == "guardrails"
+            case.get("suite") == "guardrails"
             and target_location is not None
             and target_location[0] == relative
             and target_location[1] < line
         )
         rule = None
-        if target not in cases_by_id:
+        if target_case is None:
             rule = "supersedes names no case"
         elif not earlier_guardrail_line and (
             case_series is None
@@ -1612,6 +1653,11 @@ def _supersedes_findings(
             or target_series[1] >= case_series[1]
         ):
             rule = "supersedes names no earlier case of its id series"
+        elif case_origin(case) == REWRITE_ORIGIN and (
+            target_location is None or target_location[0] != relative
+            or case_origin(target_case) != synthetic.SYNTHETIC_ORIGIN
+        ):
+            rule = "supersedes must name a synthetic case of this file"
         elif target in superseded:
             rule = "supersedes names a case another case already supersedes"
         if rule is None:
@@ -1669,7 +1715,13 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
 
     # The auxiliary file readers import Finding from this module; keep their
     # imports here so the loader does not create an import cycle.
-    from gideon.evaluation import judgments, segmenter_labels, signoffs, synthetic
+    from gideon.evaluation import (
+        judgments,
+        retirements,
+        segmenter_labels,
+        signoffs,
+        synthetic,
+    )
 
     set_root = Path(root)
     findings: list[Finding] = []
@@ -1684,6 +1736,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
         case_paths = case_files(set_root)
         slice_directories = _slice_dirs(set_root)
         sidecar_paths = {held_out_path(path) for path in case_paths}
+        retirement_paths = _file_paths(set_root, retirements.RETIREMENT_SUFFIX, frozenset())
         for path in _file_paths(set_root, HELD_OUT_SUFFIX, frozenset()):
             if path not in sidecar_paths:
                 findings.append(
@@ -1697,6 +1750,23 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
         set_root, case_paths, court_id_set, findings, files
     )
     held_out_lists = _read_held_out(set_root, case_paths, findings, files)
+    case_paths_by_sidecar = {retirements.path_for(path): path for path in case_paths}
+    located_retirements: dict[Path, tuple[retirements.LocatedRetirement, ...]] = {}
+    for path in retirement_paths:
+        relative = _relative(set_root, path)
+        case_path = case_paths_by_sidecar.get(path)
+        if case_path is None:
+            findings.append(Finding(
+                relative, None, 0, "retirement record beside no case file", retirements.RETIREMENT_FILE_FIX,
+            ))
+            continue
+        data = _read_bytes(
+            set_root, path, findings, files, retirements.RETIREMENT_FILE_FIX, check_final_newline=False,
+        )
+        if data is not None:
+            parsed_retirements = retirements.parse_bytes(data, relative)
+            findings.extend(parsed_retirements.findings)
+            located_retirements[case_path] = parsed_retirements.records
     located_judgments: tuple[judgments.LocatedJudgment, ...] = ()
     judgments_path = set_root / judgments.JUDGMENTS_PATH
     if judgments_path.is_file():
@@ -1771,15 +1841,36 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
 
     superseded = _supersedes_findings(occurrences, cases_by_id, findings)
     _parent_findings(occurrences, cases_by_id, findings)
+    retired_ids: set[str] = set()
+    for case_path, records in located_retirements.items():
+        case_relative = case_path.relative_to(set_root)
+        sidecar_relative = _relative(set_root, retirements.path_for(case_path))
+        file_ids = {_case_id(case) for case in cases_by_file.get(case_relative.as_posix(), ())}
+        for located_retirement in records:
+            case_id = located_retirement.record.case_id
+            if case_relative.parts[0] != "research-qa":
+                rule = "retirement record is only allowed in the research-qa suite"
+            elif case_id not in file_ids:
+                rule = "retired id resolves to no case of this file"
+            elif case_origin(cases_by_id[case_id]) != synthetic.SYNTHETIC_ORIGIN:
+                # Candidate and harvest cases twin a judgments query by seed,
+                # and the candidates intake pairs them by supersedes alone.
+                rule = "retired id names a case that is not synthetic"
+            else:
+                retired_ids.add(case_id)
+                continue
+            findings.append(Finding(
+                sidecar_relative, case_id, located_retirement.line, rule, retirements.RETIREMENT_LINE_FIX,
+            ))
     for slice_name, ids in slices.items():
         for case_id in ids:
             if case_id not in cases_by_id:
                 source_file, line = slice_locations[slice_name][case_id]
                 findings.append(Finding(source_file, case_id, line, "slice id resolves to no case", _SLICE_FIX))
 
-    # A case whose parent is retired is retired; the loader refuses a variant of
-    # a variant, so the rule is one step deep and equals the scorer's transitive one.
-    retired = superseded | {
+    # Extraction variants retire with their superseded parent. Recorded
+    # retirements apply only to research-qa cases, which have no variants.
+    retired = retired_ids | superseded | {
         case_id
         for case_id, case in cases_by_id.items()
         if isinstance(case.get("parent"), str) and case["parent"] in superseded
@@ -1810,19 +1901,25 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             )
         )
 
-    # Resolve sign-offs and disputes after supersession so each record names
+    # Resolve sign-offs and disputes after retirement so each record names
     # an active case whose shape takes a sign-off.
     reviews: tuple[signoffs.LocatedSignOff | signoffs.LocatedDispute, ...] = (
         *located_signoffs, *located_disputes,
     )
     for review in reviews:
         case_id = review.record.case_id
+        finding_id: str | None = None
         reviewed_case = cases_by_id.get(case_id)
         spec = None if reviewed_case is None else _shape_for(reviewed_case)
         if reviewed_case is None:
             rule = "case_id names no case"
+        elif case_id in retired_ids:
+            rule = "case_id names a retired case"
         elif case_id in retired:
             rule = "case_id names a superseded case"
+        elif isinstance(review, signoffs.LocatedDispute) and case_origin(reviewed_case) != synthetic.SYNTHETIC_ORIGIN:
+            rule = "case_id names a case with no passage to dispute"
+            finding_id = case_id
         elif spec is None or not spec.takes_signoff:
             rule = "case_id names a case whose shape takes no sign-off"
         else:
@@ -1830,7 +1927,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
         findings.append(
             Finding(
                 signoffs_file,
-                None,
+                finding_id,
                 review.line,
                 rule,
                 signoffs.SIGNOFF_LINE_FIX,
@@ -1873,6 +1970,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
         case_id
         for case_id in active_ids
         if signoffs.SYNTHETIC_SYNTHESIS_ID_PATTERN.fullmatch(case_id) is not None
+        and case_origin(cases_by_id[case_id]) == synthetic.SYNTHETIC_ORIGIN
         and case_id not in signed_ids
         and case_id not in disputed_ids
     )
@@ -1893,6 +1991,7 @@ def load_set(root: str | Path, court_ids: Iterable[str] | None = None) -> EvalSe
             disputes=tuple(located.record for located in located_disputes),
             disputed_ids=disputed_ids,
             unsigned_reference_ids=unsigned_reference_ids,
+            retired_ids=frozenset(retired_ids),
         )
     )
 

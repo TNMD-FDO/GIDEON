@@ -400,7 +400,8 @@ class Help(unittest.TestCase):
             f"--baseline {choices} off runs with every model-driven stage off. "
             "plan-off runs with only the query plan off. plan-on runs with the query plan on. "
             "With rerank-off, both rerank stages are off and the floor is zero. "
-            "With floor-0, only the abstention floor is set to zero.",
+            "With floor-0, only the abstention floor is set to zero. "
+            "With rescore-off, only the dense search rescore is off.",
             run_help,
         )
         self.assertIn(

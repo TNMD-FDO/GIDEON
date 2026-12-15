@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import sys
 import tempfile
 import unittest
@@ -150,6 +151,9 @@ PASSAGE_SENTINEL = "Fictitious violet harbor chunk sentinel."
 # Set by logging from the clock, thread, process, and call site, never from a turn's text;
 # a bare private figure such as 87349 can match their digits by chance (v0.4.14's CI).
 LOG_FRAMEWORK_FIELDS = frozenset({"created", "msecs", "relativeCreated", "thread", "process", "lineno", "levelno"})
+# asyncio names an unnamed task from one counter per process, so a worker that has run many turns
+# reaches a page label's digits (run 49414299505); a task named by code is still checked.
+ASYNCIO_TASK_NAME = re.compile(r"Task-[0-9]+")
 FULL_TURN: dict[str, object] = {"message": MESSAGE}
 RETRIEVE: dict[str, object] = {"message": MESSAGE, "stop_after": "retrieve"}
 _NO_HISTORY_BEFORE_STRIP = {"entries": 0, "assistant_entries": 0, "citations_removed": None}
@@ -336,6 +340,34 @@ class WaitingStream(FixtureStream):
     async def aclose(self) -> None:
         await asyncio.sleep(0)
         await super().aclose()
+
+
+def checked_log_fields(record: logging.LogRecord) -> dict[str, object]:
+    """Return the record's fields a turn's text could reach, without logging's own counters."""
+    fields = {key: field for key, field in vars(record).items() if key not in LOG_FRAMEWORK_FIELDS}
+    task_name = fields.get("taskName")
+    if isinstance(task_name, str) and ASYNCIO_TASK_NAME.fullmatch(task_name):
+        del fields["taskName"]
+    return fields
+
+
+class CheckedLogFields(unittest.TestCase):
+    def test_an_unnamed_tasks_counter_is_dropped_and_a_named_task_is_checked(self) -> None:
+        """A page label's digits match no asyncio counter, and text in a task's name still fails the check."""
+        label = "81249"
+
+        async def record_in(name: str | None) -> logging.LogRecord:
+            async def make() -> logging.LogRecord:
+                return logging.getLogger("gideon.turn").makeRecord("gideon.turn", logging.INFO, __file__, 1, "line", (), None)
+
+            return await asyncio.create_task(make(), name=name)
+
+        counted = asyncio.run(record_in(f"Task-{label}"))
+        self.assertEqual(counted.taskName, f"Task-{label}")
+        self.assertNotIn(label, repr(checked_log_fields(counted)))
+        for name in (f"turn {label}", f"Task-{label} {MESSAGE}"):
+            with self.subTest(name=name):
+                self.assertIn(label, repr(checked_log_fields(asyncio.run(record_in(name)))))
 
 
 class TurnEndpointFixture(unittest.TestCase):
@@ -737,8 +769,7 @@ class TurnEndpointFixture(unittest.TestCase):
         for value in (MESSAGE, *private_values, *answer_values):
             for record in captured.records:
                 self.assertFalse(value in record.getMessage(), "Private text appeared in a log message.")
-                fields = {key: field for key, field in vars(record).items() if key not in LOG_FRAMEWORK_FIELDS}
-                self.assertFalse(value in repr(fields), "Private text appeared in a log record.")
+                self.assertFalse(value in repr(checked_log_fields(record)), "Private text appeared in a log record.")
             for dispatched in self.dispatch.call_args_list:
                 self.assertFalse(value in repr(dispatched.args), "Private text appeared in the turn row.")
         return response
@@ -1890,6 +1921,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "query": turn_fixture("embedding.json")["data"][0]["embedding"], "limit": RETRIEVAL_CONFIG["leg_limit"],
             "with_payload": list(self.groups[0]["hits"][0]["payload"]), "with_vector": False,
             "group_by": "dupe_cluster", "group_size": 1,
+            "params": {"quantization": {"rescore": True, "oversampling": RETRIEVAL_CONFIG["dense.oversampling"]}},
         }
         controlling_body = {
             **dense_body, "limit": RETRIEVAL_CONFIG["reservations.controlling"],
@@ -2628,6 +2660,35 @@ class TurnEndpoint(TurnEndpointFixture):
             self.assertEqual(request.url.path, path)
             self.assertTrue({"group_by", "group_size"}.isdisjoint(json.loads(request.content)))
 
+    def test_both_vector_requests_follow_the_effective_rescore_settings(self) -> None:
+        shipped = self.request()
+        self.assertEqual(shipped.status_code, 200, shipped.text)
+        shipped_hash = shipped.json()["retrieval_config_hash"]
+        both_legs = (self.dense_path, "controlling")
+        shipped_bodies = {key: json.loads(self.requests[key].content) for key in both_legs}
+        for body in shipped_bodies.values():
+            self.assertEqual(body["params"], {
+                "quantization": {"rescore": True, "oversampling": RETRIEVAL_CONFIG["dense.oversampling"]},
+            })
+
+        off = self.request(payload={**RETRIEVE, "overrides": {"dense.rescore": "off"}})
+        self.assertEqual(off.status_code, 200, off.text)
+        off_hash = off.json()["retrieval_config_hash"]
+        self.assertNotEqual(off_hash, shipped_hash)
+        self.assertEqual(self.turn_row()["retrieval_config_hash"], off_hash)
+        for key in both_legs:
+            self.assertEqual(json.loads(self.requests[key].content), {
+                field: value for field, value in shipped_bodies[key].items() if field != "params"
+            })
+
+        factor = 1.0
+        rescored = self.request(payload={**RETRIEVE, "overrides": {"dense.oversampling": factor}})
+        self.assertEqual(rescored.status_code, 200, rescored.text)
+        for key in both_legs:
+            self.assertEqual(json.loads(self.requests[key].content), {
+                **shipped_bodies[key], "params": {"quantization": {"rescore": True, "oversampling": factor}},
+            })
+
     def test_space_mismatches_name_the_reason_without_a_dense_request(self) -> None:
         cases: tuple[tuple[str, Settings, dict[str, object]], ...] = (
             ("generation", replace(self.settings, embed_space="fixture-other-space"), {}),
@@ -3294,6 +3355,11 @@ class TurnEndpoint(TurnEndpointFixture):
             ({**FULL_TURN, "overrides": {}}, False, 403, "eval_only_field", "overrides"),
             ({**FULL_TURN, "overrides": {"fixture-unknown": True}}, True, 400, "override_not_allowed", "overrides"),
             ({**FULL_TURN, "overrides": {"pool_cap": 0}}, True, 400, "override_invalid", "pool_cap"),
+            ({**FULL_TURN, "overrides": {"dense.rescore": True}}, True, 400, "override_invalid", "dense.rescore"),
+            (
+                {**FULL_TURN, "overrides": {"dense.rescore": "off", "dense.oversampling": 2.5}},
+                True, 400, "override_invalid", "dense.oversampling",
+            ),
             ({**FULL_TURN, "stop_after": "generate"}, True, 501, "stage_not_built", "stop_after"),
             ({**FULL_TURN, "evidence": []}, True, 400, "invalid_request", "evidence"),
             ({**FULL_TURN, "kb_ids": ["fixture-kb"]}, True, 403, "caller_not_admitted", None),

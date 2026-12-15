@@ -12,12 +12,19 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
-from gideon.evaluation import judgments, segmenter_labels, signoffs, synthetic
+from gideon.evaluation import (
+    judgments,
+    retirements,
+    segmenter_labels,
+    signoffs,
+    synthetic,
+)
 from gideon.evaluation.evalset import (
     CANDIDATE_CATEGORIES,
     CANDIDATE_ORIGIN,
     GOLD_COORDINATE_KEYS,
     GUARDRAIL_ID_PATTERN,
+    REWRITE_ORIGIN,
     SEGMENTER_TEXT_SOURCES,
     SET_ROOT,
     SHAPE_REGISTRY,
@@ -31,6 +38,7 @@ from gideon.evaluation.evalset import (
     held_out_path,
     load_set,
     reference_answer,
+    rewrite_case_line,
     select_cases,
     tuning_cases,
 )
@@ -142,7 +150,7 @@ def _write_research_cases(root: Path, records: tuple[dict[str, object], ...]) ->
 
 
 def _scorer_active_ids(loaded: LoadedSet) -> tuple[str, ...]:
-    """The scorer's active set as sorted ids, the loader's held equal to it."""
+    """The scorer's active set as sorted ids, accounting for supersession and parents."""
 
     files = tuple(loaded.cases_by_file.values())
     return tuple(sorted(str(case["id"]) for case in active_cases(files)))
@@ -726,6 +734,174 @@ class HeldOutCases(unittest.TestCase):
                         self.assertNotEqual(node.func.attr, "select_cases", f"{relative}:{node.lineno}")
 
 
+class RetirementSidecars(unittest.TestCase):
+    case_file = Path("research-qa/cases.jsonl")
+
+    def _write_retirements(self, root: Path, case_file: Path, *ids: str) -> str:
+        sidecar = retirements.path_for(case_file).as_posix()
+        lines = "".join(
+            retirements.serialize(retirements.Retirement(case_id, "2089-01-02", SENTINEL))
+            for case_id in ids
+        )
+        _write(root, sidecar, lines, final_newline=False)
+        return sidecar
+
+    def test_retired_cases_stay_in_the_set_and_leave_selection(self) -> None:
+        predecessor, successor, active, unlisted = (
+            f"research-qa-synthesis-{number}" for number in range(901, 905)
+        )
+        harvest = "research-qa-901"
+        ids = (harvest, predecessor, successor, active, unlisted)
+        cases = {case_id: _synthetic_case(case_id, category="synthesis") for case_id in ids[1:]}
+        cases[successor]["supersedes"] = predecessor
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (_research_qa_case(harvest), *cases.values()))
+            _write(root, "slices/demo/cases.ids", "\n".join(ids))
+            before = load_set(root)
+            self.assertTrue(before.ok, before.findings)
+            assert before.loaded is not None
+            self.assertEqual(before.loaded.retired_ids, frozenset())
+            self.assertEqual(before.loaded.digest, _digest_model(root))
+            self.assertEqual(before.loaded.unsigned_ids, frozenset({harvest}))
+            self.assertEqual(before.loaded.unsigned_reference_ids, frozenset({successor, active, unlisted}))
+
+            sidecar = self._write_retirements(root, self.case_file, successor, unlisted)
+            self.assertEqual(case_files(root), (root / self.case_file,))
+            recorded = load_set(root)
+            self.assertTrue(recorded.ok, recorded.findings)
+            assert recorded.loaded is not None
+            self.assertNotEqual(recorded.loaded.digest, before.loaded.digest)
+            self.assertEqual(recorded.loaded.digest, _digest_model(root))
+
+            data = (root / sidecar).read_text(encoding="ascii")
+            changed_data = data.replace(json.dumps(SENTINEL), json.dumps("Another fictitious reason."))
+            _write(root, sidecar, changed_data, final_newline=False)
+            changed = load_set(root)
+            self.assertTrue(changed.ok, changed.findings)
+            assert changed.loaded is not None
+            self.assertNotEqual(changed.loaded.digest, recorded.loaded.digest)
+
+            held_out_file = held_out_path(self.case_file).as_posix()
+            _write(root, held_out_file, successor)
+            omitted = load_set(root)
+            self.assertEqual([(finding.file, finding.id) for finding in omitted.findings], [(held_out_file, active)])
+            _write(root, held_out_file, f"{successor}\n{active}")
+            result = load_set(root)
+
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        loaded = result.loaded
+        self.assertEqual(loaded.retired_ids, frozenset({successor, unlisted}))
+        self.assertEqual(loaded.active_ids, (harvest, active))
+        self.assertEqual(loaded.cases_by_id, before.loaded.cases_by_id)
+        self.assertEqual(loaded.slices["demo"], ids)
+        self.assertEqual(loaded.held_out_ids, frozenset({successor, active}))
+        self.assertEqual(loaded.unsigned_ids, frozenset({harvest}))
+        self.assertEqual(loaded.unsigned_reference_ids, frozenset({active}))
+        selection = select_cases(loaded, "demo")
+        self.assertEqual(selection.counted, (active,))
+        self.assertEqual(selection.held_out, (active,))
+        self.assertEqual(selection.unsigned, (harvest,))
+        self.assertEqual(tuning_cases(loaded, "demo"), ())
+
+    def test_retiring_a_successor_leaves_its_predecessor_superseded(self) -> None:
+        predecessor, successor, other = (f"research-qa-synthesis-{number}" for number in range(901, 904))
+        successor_case = _synthetic_case(successor, category="synthesis")
+        successor_case["supersedes"] = predecessor
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (
+                _synthetic_case(predecessor, category="synthesis"),
+                successor_case,
+                _synthetic_case(other, category="synthesis"),
+            ))
+            before = load_set(root)
+            self._write_retirements(root, self.case_file, successor)
+            after = load_set(root)
+
+        self.assertTrue(before.ok, before.findings)
+        self.assertTrue(after.ok, after.findings)
+        assert before.loaded is not None and after.loaded is not None
+        self.assertEqual(before.loaded.active_ids, (successor, other))
+        self.assertEqual(after.loaded.active_ids, (other,))
+        self.assertEqual(after.loaded.retired_ids, frozenset({successor}))
+        self.assertEqual(after.loaded.cases_by_id, before.loaded.cases_by_id)
+
+    def test_retirement_suffix_cannot_name_a_case_file_even_with_its_own_sidecar(self) -> None:
+        case_id = "research-qa-901"
+        reserved = retirements.path_for(self.case_file)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, reserved.as_posix(), json.dumps(_research_qa_case(case_id)))
+            sidecar = self._write_retirements(root, reserved, case_id)
+            self.assertEqual(case_files(root), ())
+            result = load_set(root)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.findings, tuple(
+            Finding(relative, None, 0, "retirement record beside no case file", retirements.RETIREMENT_FILE_FIX)
+            for relative in (reserved.as_posix(), sidecar)
+        ))
+
+    def test_relational_findings_resolve_case_file_suite_and_origin(self) -> None:
+        case_id, other = (f"research-qa-{number}" for number in (901, 902))
+        synthetic_id = "research-qa-synthesis-901"
+        extraction_path = Path("build-gates/extraction.jsonl")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (_research_qa_case(case_id),))
+            _write(root, "research-qa/other.jsonl", json.dumps(_research_qa_case(other)))
+            _write(root, extraction_path.as_posix(), _case("extraction-901"))
+            _write_signoffs(root, (_signoff(case_id),))
+            outside = self._write_retirements(root, extraction_path, synthetic_id)
+            within = self._write_retirements(root, self.case_file, other, case_id)
+            orphan = self._write_retirements(root, signoffs.SIGNOFFS_PATH, other)
+            result = load_set(root)
+
+        self.assertFalse(result.ok)
+        line_fix = retirements.RETIREMENT_LINE_FIX
+        self.assertEqual(result.findings, (
+            Finding(outside, synthetic_id, 1, "retirement record is only allowed in the research-qa suite", line_fix),
+            Finding(within, other, 1, "retired id resolves to no case of this file", line_fix),
+            Finding(within, case_id, 2, "retired id names a case that is not synthetic", line_fix),
+            Finding(orphan, None, 0, "retirement record beside no case file", retirements.RETIREMENT_FILE_FIX),
+        ))
+        self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in result.findings))
+
+    def test_sidecar_parser_owns_the_final_newline_finding(self) -> None:
+        case_id = "research-qa-901"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (_research_qa_case(case_id),))
+            relative = self._write_retirements(root, self.case_file, case_id)
+            path = root / relative
+            path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+            result = load_set(root)
+        self.assertEqual(result.findings, (
+            Finding(relative, None, 0, "file has no final newline", retirements.RETIREMENT_FILE_FIX),
+        ))
+
+    def test_signoff_and_dispute_naming_retired_cases_are_refused(self) -> None:
+        signed_id, disputed_id = (f"research-qa-synthesis-{number}" for number in (901, 902))
+        signoff = _signoff(signed_id)
+        dispute = Dispute(disputed_id, signoff.signed_by, signoff.signed_on)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, tuple(
+                _synthetic_case(case_id, category="synthesis") for case_id in (signed_id, disputed_id)
+            ))
+            _write_signoffs(root, (signoff, dispute))
+            self.assertTrue(load_set(root).ok)
+            self._write_retirements(root, self.case_file, signed_id, disputed_id)
+            result = load_set(root)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.findings, tuple(
+            Finding(signoffs.SIGNOFFS_PATH.as_posix(), None, line, "case_id names a retired case", signoffs.SIGNOFF_LINE_FIX)
+            for line in (1, 2)
+        ))
+
+
 class OrderAndProvenance(unittest.TestCase):
     """Filesystem creation order never changes the loaded set or its digest."""
 
@@ -1025,25 +1201,19 @@ class OrderAndProvenance(unittest.TestCase):
             "research-qa/harvest.jsonl" in result.loaded.cases_by_file,
             not research_absent,
         )
+        research_ids = tuple(sorted(
+            cast(str, case["id"]) for case in result.loaded.cases_by_file.get("research-qa/harvest.jsonl", ())
+        ))
         if not research_absent:
-            research_ids = tuple(
-                sorted(
-                    case["id"]
-                    for file, cases in result.loaded.cases_by_file.items()
-                    if file == "research-qa/harvest.jsonl"
-                    for case in cases
-                    if isinstance(case["id"], str)
-                )
-            )
             self.assertEqual(research_ids, tuple(f"research-qa-{i:03d}" for i in range(1, 39)))
-            # An active drawn segmenter case stays unsigned until its checked
-            # label lands; a superseded one is neither counted nor unsigned.
-            segmenter_ids = frozenset(
-                case["id"]
-                for case in result.loaded.cases_by_file["build-gates/segmenter-300.jsonl"]
-                if isinstance(case["id"], str) and case["id"] in result.loaded.active_ids
-            ) - {label.case_id for label in result.loaded.segmenter_labels}
-            self.assertEqual(result.loaded.unsigned_ids, frozenset(research_ids) | segmenter_ids)
+        # An active drawn segmenter case stays unsigned until its checked
+        # label lands; a superseded one is neither counted nor unsigned.
+        segmenter_ids = frozenset(
+            case["id"]
+            for case in result.loaded.cases_by_file["build-gates/segmenter-300.jsonl"]
+            if isinstance(case["id"], str) and case["id"] in result.loaded.active_ids
+        ) - {label.case_id for label in result.loaded.segmenter_labels}
+        self.assertEqual(result.loaded.unsigned_ids, frozenset(research_ids) | segmenter_ids)
 
 
 def _judgment_case(case_id: str = "judgments-001", question: str = SENTINEL) -> dict[str, object]:
@@ -1347,6 +1517,172 @@ class CandidateCases(unittest.TestCase):
             self.assertEqual(case_files(root), (root / self.relative, root / later))
 
 
+class RewriteCases(unittest.TestCase):
+    """A question takes the place of a synthetic case and counts once signed."""
+
+    case_file = "research-qa/cases.jsonl"
+    target = "research-qa-synthesis-901"
+    successor = "research-qa-synthesis-902"
+
+    def _rewrite(self) -> dict[str, object]:
+        return {
+            "id": self.successor,
+            "suite": "research-qa",
+            "category": "synthesis",
+            "branch": "legal",
+            "question": SENTINEL,
+            "labels": [REWRITE_ORIGIN],
+            "cluster_id": self.successor,
+            "notes": "Fictitious café case.",
+            "review": {"by": "CSA-1", "on": "2089-01-02", "accepted_flags": []},
+            "supersedes": self.target,
+        }
+
+    def test_rewrite_origin_is_reserved_for_synthesis(self) -> None:
+        self.assertEqual(
+            {shape for shape, spec in SHAPE_REGISTRY.items() if REWRITE_ORIGIN in spec.question_origins},
+            {("research-qa", "synthesis")},
+        )
+
+    def test_shape_refusals_locate_the_rewrite_without_echoing_text(self) -> None:
+        row = self._rewrite()
+        review = row["review"]
+        assert isinstance(review, dict)
+        lookup_id = "research-qa-lookup-902"
+        private_text = "fictionalprivateword"
+        for rule, malformed in (
+            ("id pattern", {**row, "id": "research-qa-902", "cluster_id": "research-qa-902"}),
+            ("id pattern", {**row, "id": lookup_id, "cluster_id": lookup_id}),
+            ("labels.origin", {**row, "category": "lookup", "id": lookup_id, "cluster_id": lookup_id}),
+            ("case keys or order", {key: val for key, val in row.items() if key != "supersedes"}),
+            ("case keys or order", {"supersedes": self.target, **row}),
+            ("case keys or order", {**row, "expected": {"answer": SENTINEL}}),
+            ("case keys or order", {**row, "gold": [SENTINEL]}),
+            ("case keys or order", {**row, "template": "fictional"}),
+            ("case keys or order", {**row, "jurisdiction": [private_text]}),
+            ("supersedes string", {**row, "supersedes": 901}),
+            ("rewrite labels", {**row, "labels": [REWRITE_ORIGIN, "rewritten"]}),
+            ("cluster_id", {**row, "cluster_id": self.target}),
+            ("seed forbidden", {**row, "seed": "HARV-901"}),
+            ("review keys or order", {**row, "review": {key: val for key, val in review.items() if key != "accepted_flags"}}),
+            ("review keys or order", {**row, "review": dict(reversed(tuple(review.items())))}),
+            ("review.by role", {**row, "review": {**review, "by": "CHU-attorney-1"}}),
+            ("review.on ISO date", {**row, "review": {**review, "on": "20890102"}}),
+            ("review.accepted_flags", {**row, "review": {**review, "accepted_flags": SENTINEL}}),
+        ):
+            with self.subTest(rule=rule, row=malformed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "eval-v9"
+                _write_research_cases(root, (_synthetic_case(self.target, category="synthesis"), malformed))
+                result = load_set(root, ("ca6",))
+                self.assertIsNone(result.loaded)
+                self.assertIn((self.case_file, malformed["id"], 2, rule), {
+                    (finding.file, finding.id, finding.line, finding.rule) for finding in result.findings
+                })
+                diagnostics = "\n".join(finding.text() for finding in result.findings)
+                self.assertNotIn(SENTINEL, diagnostics)
+                self.assertNotIn(private_text, diagnostics)
+
+    def test_rewrite_target_must_be_in_the_same_case_file(self) -> None:
+        target = _synthetic_case(self.target, category="synthesis")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, "research-qa/other-cases.jsonl", synthetic.case_line(target), final_newline=False)
+            _write_research_cases(root, (self._rewrite(),))
+            result = load_set(root)
+        self.assertEqual(
+            [(item.file, item.id, item.line, item.rule) for item in result.findings],
+            [(self.case_file, self.successor, 1, "supersedes must name a synthetic case of this file")],
+        )
+
+    def test_rewrite_cannot_supersede_a_rewrite(self) -> None:
+        latest = "research-qa-synthesis-903"
+        second_rewrite = {**self._rewrite(), "id": latest, "cluster_id": latest, "supersedes": self.successor}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (
+                _synthetic_case(self.target, category="synthesis"), self._rewrite(), second_rewrite,
+            ))
+            result = load_set(root)
+        self.assertEqual(
+            [(item.file, item.id, item.line, item.rule) for item in result.findings],
+            [(self.case_file, latest, 3, "supersedes must name a synthetic case of this file")],
+        )
+
+    def test_canonical_line_round_trips_and_counts_once_signed(self) -> None:
+        row = self._rewrite()
+        line = rewrite_case_line(dict(reversed(tuple(row.items()))))
+        self.assertEqual(line, json.dumps(row, ensure_ascii=True, separators=(",", ":")) + "\n")
+        self.assertTrue(line.isascii())
+        target = _synthetic_case(self.target, category="synthesis")
+        reference_id = "research-qa-synthesis-903"
+        reference = _synthetic_case(reference_id, category="synthesis")
+        signoff = _signoff(self.successor)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, self.case_file, synthetic.case_line(target) + line + synthetic.case_line(reference),
+                   final_newline=False)
+            _write(root, "slices/demo/cases.ids", f"{self.target}\n{self.successor}")
+            before = load_set(root)
+            _write_signoffs(root, (signoff,))
+            after = load_set(root)
+
+        self.assertTrue(before.ok, before.findings)
+        self.assertTrue(after.ok, after.findings)
+        assert before.loaded is not None and after.loaded is not None
+        self.assertEqual(before.loaded.cases_by_id[self.successor], row)
+        self.assertEqual(before.loaded.active_ids, (self.successor, reference_id))
+        self.assertEqual(before.loaded.slices["demo"], (self.target, self.successor))
+        self.assertEqual(before.loaded.unsigned_ids, {self.successor})
+        self.assertEqual(before.loaded.unsigned_reference_ids, {reference_id})
+        self.assertIsNone(reference_answer(before.loaded, self.successor))
+        unsigned = select_cases(before.loaded, "demo")
+        self.assertEqual(unsigned.unsigned, (self.successor,))
+        self.assertEqual(unsigned.counted, ())
+
+        self.assertEqual(after.loaded.unsigned_ids, frozenset())
+        self.assertEqual(after.loaded.unsigned_reference_ids, {reference_id})
+        self.assertEqual(reference_answer(after.loaded, self.successor), signoff.answer)
+        self.assertEqual(select_cases(after.loaded, "demo").counted, (self.successor,))
+
+    def test_rewrite_supersedes_a_retired_synthetic_case(self) -> None:
+        target = _synthetic_case(self.target, category="synthesis")
+        retirement = retirements.Retirement(self.target, "2089-01-02", "Fictitious question awaiting review.")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, self.case_file, synthetic.case_line(target), final_newline=False)
+            sidecar = retirements.path_for(Path(self.case_file))
+            _write(root, sidecar.as_posix(), retirements.serialize(retirement), final_newline=False)
+            with (root / self.case_file).open("a", encoding="ascii") as case_file:
+                case_file.write(rewrite_case_line(self._rewrite()))
+            result = load_set(root)
+
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        self.assertEqual(result.loaded.retired_ids, {self.target})
+        self.assertEqual(result.loaded.active_ids, (self.successor,))
+        self.assertEqual(result.loaded.unsigned_ids, {self.successor})
+        self.assertEqual(result.loaded.unsigned_reference_ids, frozenset())
+
+    def test_serializer_refuses_missing_and_extra_keys(self) -> None:
+        row = self._rewrite()
+        for bad in ({key: val for key, val in row.items() if key != "supersedes"}, {**row, "extra": SENTINEL}):
+            with self.subTest(keys=tuple(bad)), self.assertRaisesRegex(ValueError, "rewrite case keys"):
+                rewrite_case_line(bad)
+
+    def test_dispute_naming_rewrite_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write_research_cases(root, (_synthetic_case(self.target, category="synthesis"), self._rewrite()))
+            _write_signoffs(root, (Dispute(self.successor, "CHU-attorney-1", "2089-01-02"),))
+            result = load_set(root)
+        self.assertIsNone(result.loaded)
+        self.assertEqual(result.findings, (
+            Finding(signoffs.SIGNOFFS_PATH.as_posix(), self.successor, 1,
+                    "case_id names a case with no passage to dispute", signoffs.SIGNOFF_LINE_FIX),
+        ))
+        self.assertNotIn(SENTINEL, result.findings[0].text())
+
+
 class SyntheticCases(unittest.TestCase):
     """Synthetic research cases carry their expected answer and retraced gold."""
 
@@ -1371,11 +1707,12 @@ class SyntheticCases(unittest.TestCase):
                 spec = SHAPE_REGISTRY[("research-qa", category)]
                 self.assertEqual(spec.synthetic_keys, synthetic.CASE_KEYS)
                 self.assertIs(spec.synthetic_keys, SHAPE_REGISTRY[("research-qa", "lookup")].synthetic_keys)
-                self.assertEqual(
-                    spec.question_origins,
-                    (synthetic.SYNTHETIC_ORIGIN,) if category == "existence"
-                    else ("harvest", synthetic.SYNTHETIC_ORIGIN, CANDIDATE_ORIGIN),
-                )
+                origins: tuple[str, ...] = ("harvest", synthetic.SYNTHETIC_ORIGIN, CANDIDATE_ORIGIN)
+                if category == "existence":
+                    origins = (synthetic.SYNTHETIC_ORIGIN,)
+                elif category == "synthesis":
+                    origins = (*origins, REWRITE_ORIGIN)
+                self.assertEqual(spec.question_origins, origins)
                 self.assertEqual(spec.review_keys, ("by", "on", "accepted_flags"))
                 self.assertEqual(spec.review_keys_for("harvest"), spec.review_keys)
                 self.assertEqual(spec.review_keys_for(synthetic.SYNTHETIC_ORIGIN),
@@ -1498,6 +1835,30 @@ class SyntheticCases(unittest.TestCase):
                     selection = select_cases(result.loaded, "demo")
                     self.assertEqual(selection.counted, (record["id"],))
                     self.assertEqual(selection.unsigned, ())
+
+    def test_full_read_template_requires_review_read_true(self) -> None:
+        case_id = "research-qa-synthesis-901"
+        relative = synthetic.case_path("synthesis")
+        record = _synthetic_case(case_id, category="synthesis")
+        record["template"] = "synthesis@3"
+        review = cast(dict[str, object], record["review"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "eval-v9"
+            _write(root, relative, synthetic.case_line(record), final_newline=False)
+            self.assertTrue(load_set(root).ok)
+            for read in (False, 1, None):
+                with self.subTest(read=read):
+                    if read is None:
+                        del review["read"]
+                    else:
+                        review["read"] = read
+                    _write(root, relative, synthetic.case_line(record), final_newline=False)
+                    result = load_set(root)
+                    self.assertFalse(result.ok)
+                    self.assertIn((relative, case_id, 1, "review.read must be true for this template"), {
+                        (finding.file, finding.id, finding.line, finding.rule) for finding in result.findings
+                    })
+                    self.assertNotIn(SENTINEL, "\n".join(finding.text() for finding in result.findings))
 
     def test_sampled_reviews_require_ordered_boolean_read_and_a_csa(self) -> None:
         value: object
@@ -2469,7 +2830,10 @@ class ShapeRefusals(unittest.TestCase):
         result = load_set(ROOT / SET_ROOT, court_map.courts)
         self.assertTrue(result.ok, result.findings)
         assert result.loaded is not None
-        self.assertEqual(result.loaded.active_ids, _scorer_active_ids(result.loaded))
+        loader_ids = set(result.loaded.active_ids)
+        scorer_ids = set(_scorer_active_ids(result.loaded))
+        self.assertLessEqual(loader_ids, scorer_ids)
+        self.assertEqual(scorer_ids - loader_ids, result.loaded.retired_ids)
 
     def test_judgment_shape_rejects_fields_and_review_contract(self) -> None:
         cases = [

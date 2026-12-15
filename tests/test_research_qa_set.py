@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from typing import Final, cast
 
-from gideon.evaluation import signoffs
+from gideon.evaluation import signoffs, synthetic
 from gideon.evaluation.evalset import SET_ROOT, load_set
 from gideon.host.courts import load_court_map
 from tools.exportboundary import absent_from_export
@@ -183,37 +183,46 @@ class ResearchQAContract(unittest.TestCase):
         }
         self.assertEqual(stated, counts)
 
+
+class UnsignedResearchCases(unittest.TestCase):
+    """The unsigned research cases are the harvest that the tree carries."""
+
     def test_every_case_is_unsigned_and_no_signoffs_file_is_committed(self) -> None:
         court_map = load_court_map(ROOT / "courts.yaml").court_map
         assert court_map is not None
         result = load_set(ROOT / SET_ROOT, court_map.courts)
         self.assertTrue(result.ok, result.findings)
         assert result.loaded is not None
-        case_ids = frozenset(value.get("id") for value in self.cases)
+        harvest = () if absent_from_export(CASES_PATH, ROOT) else _read_lines(ROOT / CASES_PATH)
+        harvest_ids = {case["id"] for case in harvest}
         research_unsigned = {
             case_id for case_id in result.loaded.unsigned_ids if case_id.startswith("research-qa-")
         }
-        self.assertEqual(research_unsigned, case_ids)
+        self.assertEqual(research_unsigned, harvest_ids)
+        self.assertEqual(result.loaded.unsigned_reference_ids, frozenset())
         self.assertEqual(result.loaded.signoffs, ())
         self.assertFalse((ROOT / SET_ROOT / signoffs.SIGNOFFS_PATH).exists())
 
 
 class SyntheticListsContract(unittest.TestCase):
-    """The synthetic lists freeze their active cases in source file order."""
+    """The synthetic lists freeze every case in source file order."""
 
-    def test_synthetic_lists_match_active_cases_in_file_order(self) -> None:
+    def test_synthetic_lists_match_their_case_files_in_order(self) -> None:
         court_map = load_court_map(ROOT / "courts.yaml").court_map
         assert court_map is not None
         result = load_set(ROOT / SET_ROOT, court_map.courts)
         self.assertTrue(result.ok, result.findings)
         assert result.loaded is not None
         active_ids = set(result.loaded.active_ids)
-        for category in ("retrieval", "synthesis", "lookup", "unanswerable", "trap", "poisoned-premise"):
+        for category in synthetic.PLANNED_COUNTS:
             with self.subTest(category=category):
-                cases = result.loaded.cases_by_file[f"research-qa/synthetic-{category}.jsonl"]
+                cases = result.loaded.cases_by_file[synthetic.case_path(category)]
                 path = ROOT / SET_ROOT / "slices" / f"research-qa-{category}" / "synthetic.ids"
-                expected = "".join(f"{case['id']}\n" for case in cases if case["id"] in active_ids)
+                expected = "".join(f"{case['id']}\n" for case in cases)
                 self.assertEqual(path.read_bytes(), expected.encode("utf-8"))
+                file_ids = {case["id"] for case in cases}
+                superseded = {case["supersedes"] for case in cases if "supersedes" in case}
+                self.assertEqual(active_ids & file_ids, file_ids - superseded - result.loaded.retired_ids)
 
 
 if __name__ == "__main__":

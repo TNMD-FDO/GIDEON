@@ -1280,7 +1280,7 @@ def _run(io: DraftHost, *, checkout: Path, set_root: Path, out: Path, category: 
         entries: list[dict[str, object]] = []
         lines: list[bytes] = []
         sheets: list[str] = []
-        read_share = 1 if spec.zero_tolerance else synthetic.READ_SHARE
+        read_share = synthetic.read_share(spec.zero_tolerance, template.id)
 
         def checkpoint() -> None:
             sheet = "".join(sheets).encode("utf-8")

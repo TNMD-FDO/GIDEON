@@ -87,7 +87,7 @@ class Registry(unittest.TestCase):
     def test_prompt_ids_slots_and_digest_pins(self) -> None:
         self.assertEqual(tuple(synthetic.TEMPLATES), (
             "lookup@1", "retrieval@1", "synthesis@1", "existence@1",
-            "retrieval@2", "synthesis@2", "existence@2",
+            "retrieval@2", "synthesis@2", "synthesis@3", "existence@2",
             "treatment@1", "treatment@2", "treatment@3", "treatment@4", "section-attribution@1",
             "unanswerable@1", "unanswerable@2", "trap@1", "trap@2", "trap@3", "trap@4", "poisoned-premise@1",
         ))
@@ -217,6 +217,39 @@ class Registry(unittest.TestCase):
                 self.assertEqual(" ".join(caption.system.split()), normalized.replace(original_answer, caption_answer))
                 self.assertNotEqual(synthetic.TEMPLATE_DIGESTS[original.id], synthetic.TEMPLATE_DIGESTS[caption.id])
         self.assertTrue(all(shared == rules[0] for shared in rules))
+
+    def test_synthesis_question_template_and_predecessors_are_pinned(self) -> None:
+        previous = synthetic.TEMPLATES["synthesis@2"]
+        prompt = synthetic.TEMPLATES["synthesis@3"]
+        self.assertEqual(prompt.user_template, previous.user_template)
+        self.assertEqual(prompt.slots, previous.slots)
+        self.assertEqual(prompt.schema_name, previous.schema_name)
+        self.assertIs(prompt.schema, previous.schema)
+        definition, rules = prompt.system.split("\n\n")
+        self.assertEqual(rules, previous.system.split("\n\n")[1])
+        self.assertNotIn("compos", prompt.system.casefold())
+        for phrase in ("one right answer", "at least two authorities it cites", "plain words"):
+            self.assertIn(phrase, " ".join(definition.split()))
+        digest = synthetic.TEMPLATE_DIGESTS[prompt.id]
+        self.assertEqual(judge.prompt_digest(prompt), digest)
+        for template in ("synthesis@1", "synthesis@2"):
+            with self.subTest(template=template):
+                predecessor = synthetic.TEMPLATE_DIGESTS[template]
+                self.assertEqual(judge.prompt_digest(synthetic.TEMPLATES[template]), predecessor)
+                self.assertNotEqual(digest, predecessor)
+
+    def test_read_share_uses_shape_and_template(self) -> None:
+        self.assertEqual(synthetic.FULL_READ_TEMPLATES, frozenset({"synthesis@3"}))
+        for zero_tolerance, template, share in (
+            (False, "synthesis@1", synthetic.READ_SHARE),
+            (False, "synthesis@2", synthetic.READ_SHARE),
+            (False, "synthesis@3", 1),
+            (True, "synthesis@3", 1),
+            (True, "lookup@1", 1),
+            (False, "retrieval@2", synthetic.READ_SHARE),
+        ):
+            with self.subTest(zero_tolerance=zero_tolerance, template=template):
+                self.assertEqual(synthetic.read_share(zero_tolerance, template), share)
 
     def test_unanswerable_state_template_and_predecessor_are_pinned(self) -> None:
         previous = synthetic.TEMPLATES["unanswerable@1"]

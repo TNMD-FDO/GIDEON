@@ -697,6 +697,8 @@ class TurnEndpoint:
         if courts is not None:
             controlling_courts = controlling_courts.intersection(courts)
         collapse = config["collapse"] == "on"
+        rescore = config["dense.rescore"] == "on"
+        oversampling = config["dense.oversampling"]
         planned = plan_outcome if isinstance(plan_outcome, plan.QueryPlan) else None
         queries = (message,) if planned is None else planned.sub_queries
         texts = queries if planned is None else (message, *queries)
@@ -753,7 +755,8 @@ class TurnEndpoint:
                 f"dense{suffix}": asyncio.create_task(measure_leg(
                     "dense", partial(
                         dense.search, clients.dense, settings.qdrant_key_file, generation.stores.dense_collection,
-                        vector, limit, collapse=collapse, courts=dense_courts, leg="dense", clock=self._clock,
+                        vector, limit, collapse=collapse, rescore=rescore, oversampling=oversampling,
+                        courts=dense_courts, leg="dense", clock=self._clock,
                     ),
                 ))
                 for suffix, vector in zip(suffixes, query_vectors, strict=True)
@@ -765,8 +768,8 @@ class TurnEndpoint:
                     return (), None
                 hits, span = await dense.search(
                     clients.dense, settings.qdrant_key_file, generation.stores.dense_collection,
-                    message_vector, controlling_reservation, collapse=collapse, courts=controlling_courts,
-                    leg="controlling", clock=self._clock,
+                    message_vector, controlling_reservation, collapse=collapse, rescore=rescore, oversampling=oversampling,
+                    courts=controlling_courts, leg="controlling", clock=self._clock,
                 )
                 turn_log.timings_ms["controlling"] = span.seconds * 1000
                 return hits, span

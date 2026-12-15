@@ -595,6 +595,44 @@ class Menu(unittest.TestCase):
         self.assertIn(f"  {choice}. {selected}\nChoose service by number", transcript)
         self.assertEqual(host.launches[1:], [((sys.executable, "-u", "-m", "gideon", "logs", selected), ROOT, env)])
 
+    def test_logs_fix_offers_and_launches_a_marked_full_unit_name(self) -> None:
+        plain = "gideon-fictitious-old.timer"
+        escaped = r"gideon-fictitious\x2dold.service"
+        for name, command in ((plain, f"gideon logs {plain}"), (escaped, f"gideon logs '{escaped}'")):
+            with self.subTest(name=name):
+                sentence = f"Run {command} for more detail."
+                transcript, host, env = self.session(
+                    f"{entry_number('status')}\n\n1\n\nq\n", lines=(f"Fix: {sentence}\n",),
+                )
+                self.assertIn(f"  1. {command} — {sentence}\nChoose a next step", transcript)
+                self.assertIn(f"$ {command}\nEnter to run", transcript)
+                argv = (sys.executable, "-u", "-m", "gideon", "logs", name)
+                self.assertEqual(host.launches[1:], [(argv, ROOT, env)])
+
+    def test_logs_fix_with_an_unmarked_full_unit_name_uses_the_picker(self) -> None:
+        service = logs.source_names()[0][0]
+        sentence = "Run gideon logs fictitious-other.service for more detail."
+        transcript, host, env = self.session(
+            f"{entry_number('status')}\n\n1\n1\n\nq\n", lines=(f"Fix: {sentence}\n",),
+        )
+        self.assertIn(f"  1. gideon logs <service> — {sentence}\nChoose a next step", transcript)
+        self.assertIn(f"  1. {service}\n", transcript)
+        self.assertIn("Choose service by number", transcript)
+        argv = (sys.executable, "-u", "-m", "gideon", "logs", service)
+        self.assertEqual(host.launches[1:], [(argv, ROOT, env)])
+
+    def test_logs_fix_with_a_marked_full_unit_name_and_stack_stays_unnumbered(self) -> None:
+        sentence = "Run gideon logs gideon-fictitious-old.timer --stack ci for more detail."
+        transcript, host, env = self.session(
+            f"{entry_number('status')}\n\nq\n", lines=(f"Fix: {sentence}\n",),
+        )
+        self.assertIn(f"\nexit code 0\n{sentence}\nPress Enter for the menu or q to quit:", transcript)
+        steps = transcript.partition("\nexit code 0\n")[2].partition("Where to start:")[0]
+        self.assertNotRegex(steps, r"(?m)^  \d+\.")
+        argv = (sys.executable, "-u", "-m", "gideon", "status")
+        self.assertEqual(host.launches, [(argv, ROOT, env)])
+        self.assertEqual(host.attached_launches, [])
+
     def test_logs_offers_a_step_from_its_refusal_but_not_from_journal_rows(self) -> None:
         service = logs.source_names()[0][0]
         keys = f"{entry_number('logs')}\n1\n\nq\n"

@@ -75,7 +75,7 @@ class Baselines(unittest.TestCase):
     """The named retrieval arms and their labels, each a retrieval configuration a recorded run can name."""
 
     def test_every_named_baseline_is_accepted_and_hashed_by_the_turn(self) -> None:
-        self.assertEqual(tuple(baselines.BASELINES), ("off", "plan-off", "plan-on", "rerank-off", "floor-0"))
+        self.assertEqual(tuple(baselines.BASELINES), ("off", "plan-off", "plan-on", "rerank-off", "floor-0", "rescore-off"))
         self.assertEqual(baselines.BASELINES["off"], {
             "query_plan": "off", "rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0,
             "abstention.out_of_corpus_scope": "off",
@@ -86,6 +86,7 @@ class Baselines(unittest.TestCase):
             "rerank.stage1": "off", "rerank.stage2": "off", "abstention.floor": 0,
         })
         self.assertEqual(baselines.BASELINES["floor-0"], {"abstention.floor": 0})
+        self.assertEqual(baselines.BASELINES["rescore-off"], {"dense.rescore": "off"})
         for name, overrides in baselines.BASELINES.items():
             for reranker in (True, False):
                 with self.subTest(name=name, reranker=reranker):
@@ -94,9 +95,14 @@ class Baselines(unittest.TestCase):
                     effective = effective_config(overrides, reranker=reranker)
                     assert not isinstance(effective, OverrideRefusal)
                     assert not isinstance(shipped, OverrideRefusal)
-                    self.assertEqual(effective, {**shipped, **overrides})
+                    expected = {**shipped, **overrides}
+                    if "abstention.floor" in overrides:
+                        expected["abstention.floor"] = 0.0
+                    if name == "rescore-off":
+                        expected["dense.oversampling"] = 1.0
+                    self.assertEqual(effective, expected)
                     expected_hash = baselines.expected_config_hash(overrides, reranker=reranker)
-                    self.assertEqual(expected_hash, turn_hash(effective))
+                    self.assertEqual(expected_hash, turn_hash(expected))
                     self.assertEqual(expected_hash != turn_hash(shipped), effective != shipped)
 
     def test_rerank_off_floor_matches_the_turns_forced_floor(self) -> None:
@@ -206,6 +212,7 @@ class Baselines(unittest.TestCase):
         plan_off = dict(baselines.BASELINES["plan-off"])
         for baseline, overrides, flags in (
             ("plan-off", plan_off, " --baseline plan-off"),
+            ("rescore-off", dict(baselines.BASELINES["rescore-off"]), " --baseline rescore-off"),
             ("plan-off", {**plan_off, **_LABEL_OVERRIDES},
              " --baseline plan-off --override stage2_depth=2 --override collapse=off"),
             (None, {"query_plan": "on"}, " --override query_plan=on"),

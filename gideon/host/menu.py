@@ -242,7 +242,11 @@ def _is_open_value(word: str) -> bool:
 
 def _logs_names_known(parsed: argparse.Namespace) -> bool:
     services, units = logs.source_names() if parsed.stack is None else logs.source_names(parsed.stack)
-    return all(name in services or name in units or _is_open_value(name) for name in parsed.names)
+    return all(
+        name in services or name in units or _is_open_value(name)
+        or (parsed.stack is None and logs.marked_unit_name(name))
+        for name in parsed.names
+    )
 
 
 def _bound_step(

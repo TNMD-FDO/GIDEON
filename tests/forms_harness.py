@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import re
+import shlex
 import unittest
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -43,10 +44,13 @@ def assert_logs_fix(
 
     prefix = COMMAND_PREFIXES[report.installed_form()]
     flag = () if stack == PRODUCTION_STACK else ("--stack", stack)
-    test.assertEqual(fix, " ".join((prefix, "logs", *names, *flag)))
+    test.assertEqual(fix, " ".join((prefix, "logs", *(shlex.quote(name) for name in names), *flag)))
+    words = shlex.split(fix)
     services, units = logs.source_names(stack)
     sources = {*services, *units}
-    for name in names:
+    for name in words[len(shlex.split(prefix)) + 1:len(words) - len(flag)]:
+        if stack == PRODUCTION_STACK and logs.marked_unit_name(name):
+            continue
         test.assertIn(name, sources, f"unknown log source on the {stack} stack")
 
 

@@ -1,5 +1,6 @@
 """Compose command shapes, rendered service image references, and log fixes."""
 
+import shlex
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -122,6 +123,15 @@ class LogsFix(unittest.TestCase):
         for installed in (False, True):
             with self.subTest(installed=installed), patch.object(report, "_installed_form", installed):
                 assert_logs_fix(self, production_logs_fix(*names), names, PRODUCTION_STACK)
+
+    def test_backslash_in_a_full_unit_name_round_trips_in_both_forms(self) -> None:
+        unit = r"gideon-fictitious\x2djob.timer"
+        names = (PostgresService.name, unit)
+        for installed in (False, True):
+            with self.subTest(installed=installed), patch.object(report, "_installed_form", installed):
+                fix = production_logs_fix(*names)
+                assert_logs_fix(self, fix, names, PRODUCTION_STACK)
+                self.assertEqual(shlex.split(fix)[-3:], ["logs", *names])
 
     def test_fix_requires_a_name(self) -> None:
         with self.assertRaisesRegex(ValueError, "At least one log source name"):

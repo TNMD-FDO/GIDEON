@@ -17,6 +17,8 @@ RetrievalConfig = TypedDict(
         "exact_object_cap": int,
         "rrf.k": int,
         "collapse": Literal["on", "off"],
+        "dense.rescore": Literal["on", "off"],
+        "dense.oversampling": float,
         "boilerplate_weight": float,
         "query_plan": Literal["on", "off"],
         "rerank.stage1": Literal["off"],
@@ -39,6 +41,7 @@ RetrievalConfig = TypedDict(
 )
 
 # The release's retrieval config. Each number is a starting value its experiment corrects:
+# E3: dense.rescore, dense.oversampling.
 # E19: leg_limit, pool_cap, reservations.exact_object, reservations.controlling.
 # E20: rrf.k. E21: boilerplate_weight.
 RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
@@ -49,6 +52,8 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "exact_object_cap": 5,  # E60 caps the distinct exact-object legs searched.
     "rrf.k": 60,
     "collapse": "on",
+    "dense.rescore": "on",  # Rescore on the stored vectors to recover recall, measured by E3 and timed by M1.
+    "dense.oversampling": 3.0,  # Widen the candidate set for rescoring, measured by E3 and timed by M1.
     "boilerplate_weight": 0.5,
     # E14's paired plan-on and plan-off reading lost recall@50 with planning on.
     # The release keeps planning off. An eval override runs the planned legs.
@@ -83,6 +88,10 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
 _HARD_CAP: Final = 500
 # The widest budget an override may ask: E25's widest arm.
 _BUDGET_CEILING: Final = 80_000
+# exempt: the store's minimum factor keeps one candidate per requested hit.
+_OVERSAMPLING_FLOOR: Final = 1.0
+# exempt: the ceiling bounds how many candidates an override can ask the store to rescore.
+_OVERSAMPLING_CEILING: Final = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,12 +111,14 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
             return type(value) is int and 0 < value <= _HARD_CAP
         case "rrf.k":
             return type(value) is int and value > 0
-        case "collapse" | "abstention.out_of_corpus_scope":
+        case "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope":
             return isinstance(value, str) and value in ("on", "off")
         case "rerank.stage2":
             return isinstance(value, str) and (value == "off" or (reranker and value == "on"))
         case "boilerplate_weight" | "abstention.floor":
             return (type(value) is int or type(value) is float) and 0 <= value <= 1
+        case "dense.oversampling":
+            return (type(value) is int or type(value) is float) and _OVERSAMPLING_FLOOR <= value <= _OVERSAMPLING_CEILING
         case "query_plan":
             return isinstance(value, str) and value in ("on", "off")
         case "rerank.stage1":
@@ -146,7 +157,9 @@ def effective_config(
         if not _valid_override(key, value, reranker=reranker):
             return OverrideRefusal(key, "override_invalid")
         # One float spelling, so 1 and 1.0, or 0 and -0.0, hash alike.
-        config[key] = float(cast(float, value)) + 0.0 if key in ("boilerplate_weight", "abstention.floor") else value
+        if key in ("boilerplate_weight", "abstention.floor", "dense.oversampling"):
+            value = float(cast(float, value)) + 0.0
+        config[key] = value
     effective = cast(RetrievalConfig, config)
     if effective["final_reserved_controlling"] > effective["final_k"]:
         return OverrideRefusal("final_reserved_controlling", "override_invalid")
@@ -154,6 +167,13 @@ def effective_config(
         if overrides is not None and "abstention.floor" in overrides and effective["abstention.floor"] != 0.0:
             return OverrideRefusal("abstention.floor", "override_invalid")
         effective["abstention.floor"] = 0.0
+    if effective["dense.rescore"] == "off":
+        if (
+            overrides is not None and "dense.oversampling" in overrides
+            and effective["dense.oversampling"] != _OVERSAMPLING_FLOOR
+        ):
+            return OverrideRefusal("dense.oversampling", "override_invalid")
+        effective["dense.oversampling"] = _OVERSAMPLING_FLOOR
     weights = effective["hierarchy.weights"]
     release_weights = cast(Mapping[str, float], RETRIEVAL_CONFIG["hierarchy.weights"])
     effective["hierarchy.weights"] = MappingProxyType({tier: float(weights[tier]) + 0.0 for tier in release_weights})
