@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from forms_harness import host_without_units
 from test_stores import FakeHost as StoreHost
 from test_stores import ok
 
@@ -107,7 +108,7 @@ def invoke(host: FakeHost, *flags: str, installed: bool = False) -> tuple[int, s
         contextlib.redirect_stdout(out),
         contextlib.redirect_stderr(err),
     ):
-        code = main(["audit", "query", *flags])
+        code = main(["audit", "query", *flags], host=host_without_units())
     return code, out.getvalue(), err.getvalue()
 
 

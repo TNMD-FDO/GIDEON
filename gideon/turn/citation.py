@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
-from itertools import groupby, repeat
+from itertools import groupby, pairwise, repeat
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -15,7 +15,7 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-CITATION_FORMAT: Final = 10
+CITATION_FORMAT: Final = 11
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -740,12 +740,22 @@ def _bounded_footnote_label(label: str | None) -> str | None:
     return label if len(label) <= FOOTNOTE_LABEL_LIMIT else None
 
 
-def single_name(value: str | None) -> str | None:
-    """Return a capitalized author name with letters and internal name punctuation."""
+def _is_cased(name: str) -> bool:
+    """Check for a leading capital, a lowercase letter, and no adjacent capitals."""
+    return (
+        bool(name)
+        and name[0].isupper()
+        and any(character.islower() for character in name)
+        and not any(left.isupper() and right.isupper() for left, right in pairwise(name))
+    )
 
-    if not value or not value[0].isupper() or value.casefold() in _AUTHOR_TITLE_WORDS:
+
+def single_name(value: str | None) -> str | None:
+    """Return a cased author name with letters and internal name punctuation."""
+
+    if value is None or not _is_cased(value) or value.casefold() in _AUTHOR_TITLE_WORDS:
         return None
-    if all(part.isalpha() for part in re.split(r"['’-]", value)) and any(char.islower() for char in value):
+    if all(part.isalpha() for part in re.split(r"['’-]", value)):
         return value
     return None
 

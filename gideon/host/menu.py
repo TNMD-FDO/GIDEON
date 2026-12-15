@@ -6,15 +6,41 @@ import shlex
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from dataclasses import dataclass
-from io import StringIO
 from pathlib import Path
 from typing import Protocol, TextIO
 
-from gideon.host import agentsession, logs, report, startscreen, tree
+from gideon.host import agentsession, logs, models, report, startscreen, tree
+from gideon.host.index.generations import valid_generation_name
 from gideon.host.sysio import MergedStreamingHost, RealHost, TerminalHost
+from gideon.host.upgrade import Version
 
 type _Command = tuple[list[str], argparse.Namespace]
+_QUIET_PARSE = ContextVar("quiet_parse", default=False)
+
+
+class _MessageStream(Protocol):
+    def write(self, text: str, /) -> object: ...
+
+
+class CommandParser(argparse.ArgumentParser):
+    """Share a quiet parse with subparsers within the current context."""
+
+    def _print_message(self, message: str, file: _MessageStream | None = None) -> None:
+        if not _QUIET_PARSE.get():
+            super()._print_message(message, file)
+
+    def parse_silently(self, argv: Sequence[str]) -> argparse.Namespace | None:
+        """Return parsed arguments, or None when argparse exits."""
+
+        token = _QUIET_PARSE.set(True)
+        try:
+            return self.parse_args(argv)
+        except SystemExit:
+            return None
+        finally:
+            _QUIET_PARSE.reset(token)
 
 
 class MenuHost(MergedStreamingHost, TerminalHost, Protocol):
@@ -83,10 +109,11 @@ def _ask_value(value: startscreen.Value, stdin: TextIO, stdout: TextIO) -> str |
 
 
 def _parse(
-    parser: argparse.ArgumentParser, argv: Sequence[str], stdout: TextIO | None = None,
+    parser: CommandParser, argv: Sequence[str], stdout: TextIO | None = None,
 ) -> argparse.Namespace | None:
-    output = StringIO() if stdout is None else stdout
-    with redirect_stdout(output), redirect_stderr(output):
+    if stdout is None:
+        return parser.parse_silently(argv)
+    with redirect_stdout(stdout), redirect_stderr(stdout):
         try:
             return parser.parse_args(argv)
         except SystemExit:
@@ -102,7 +129,7 @@ def _guard(parsed: argparse.Namespace) -> startscreen.Guard | None:
 
 
 def _with_options(
-    parser: argparse.ArgumentParser, path: list[str], argv: list[str], parsed: argparse.Namespace,
+    parser: CommandParser, path: list[str], argv: list[str], parsed: argparse.Namespace,
     stdin: TextIO, stdout: TextIO,
 ) -> _Command:
     _parse(parser, [*path, "--help"], stdout)
@@ -189,7 +216,7 @@ def _run_child(
 
 
 def _entry_command(
-    entry: startscreen.Entry, parser: argparse.ArgumentParser, stdin: TextIO, stdout: TextIO,
+    entry: startscreen.Entry, parser: CommandParser, stdin: TextIO, stdout: TextIO,
 ) -> _Command | None:
     value = entry.value
     while True:
@@ -210,7 +237,7 @@ def _entry_command(
             return None
 
 
-def _confirm(command: _Command, parser: argparse.ArgumentParser, stdin: TextIO, stdout: TextIO) -> _Command | None:
+def _confirm(command: _Command, parser: CommandParser, stdin: TextIO, stdout: TextIO) -> _Command | None:
     argv, parsed = command
     while True:
         guard = _guard(parsed)
@@ -249,17 +276,62 @@ def _logs_names_known(parsed: argparse.Namespace) -> bool:
     )
 
 
-def _bound_step(
-    run: tuple[str, ...], parser: argparse.ArgumentParser, entries: Sequence[startscreen.Entry],
-) -> _Step | None:
+def _optional_value_known(parsed: argparse.Namespace) -> bool:
+    if parsed.command_path == "index report":
+        name = parsed.generation
+        return name is None or _is_open_value(name) or valid_generation_name(name)
+    if parsed.command_path == "upgrade":
+        tag = parsed.tag
+        if tag is None or _is_open_value(tag):
+            return True
+        try:
+            Version.from_tag(tag)
+        except ValueError:
+            return False
+    if parsed.command_path == "models pull":
+        candidate = parsed.candidate
+        if candidate is not None and not _is_open_value(candidate):
+            lock = models.load_models_lock(tree.tree_root() / "models.lock").lock
+            return lock is None or lock.candidate(candidate) is not None
+    return True
+
+
+def command_bound(run: Sequence[str], parser: CommandParser) -> int:
+    """Count the longest leading command accepted by the parser and its value checks."""
+
     for end in range(len(run), 0, -1):
-        argv = run[:end]
-        parsed = _parse(parser, argv)
+        parsed = parser.parse_silently(run[:end])
         if parsed is None or not parsed.command_path:
             continue
         if parsed.command_path == "logs" and not _logs_names_known(parsed):
             continue
-        return _Step(argv)
+        if _optional_value_known(parsed):
+            return end
+    return 0
+
+
+def display_command_bound(run: Sequence[str], parser: CommandParser) -> int:
+    """Count the command, or its registered path when the arguments do not parse."""
+
+    if end := command_bound(run, parser):
+        return end
+    current: argparse.ArgumentParser = parser
+    for index, word in enumerate(run):
+        child = next((
+            action.choices[word] for action in current._actions
+            if isinstance(action, argparse._SubParsersAction) and word in action.choices
+        ), None)
+        if child is None:
+            return index
+        current = child
+    return len(run)
+
+
+def _bound_step(
+    run: tuple[str, ...], parser: CommandParser, entries: Sequence[startscreen.Entry],
+) -> _Step | None:
+    if end := command_bound(run, parser):
+        return _Step(run[:end])
     for entry in entries:
         path = tuple(entry.path.split())
         if entry.value is not None and run[:len(path)] == path:
@@ -268,7 +340,7 @@ def _bound_step(
 
 
 def _sentence_steps(
-    sentence: str, parser: argparse.ArgumentParser, entries: Sequence[startscreen.Entry],
+    sentence: str, parser: CommandParser, entries: Sequence[startscreen.Entry],
 ) -> list[_Step]:
     steps = []
     for run in report.command_runs(sentence):
@@ -281,7 +353,7 @@ def _sentence_steps(
     return steps
 
 
-def _next_step(text: str, parser: argparse.ArgumentParser) -> list[_Step]:
+def _next_step(text: str, parser: CommandParser) -> list[_Step]:
     # A next step's line is one whole command: the parser takes every word, and the line is
     # exactly the command shown, so no trailing prose or menu entry stands in for a missing word.
     runs = report.command_runs(text)
@@ -303,7 +375,7 @@ def _step_display(step: _Step) -> str:
     return report.command(" ".join(words))
 
 
-def _step_command(step: _Step, parser: argparse.ArgumentParser, stdin: TextIO, stdout: TextIO) -> _Command | None:
+def _step_command(step: _Step, parser: CommandParser, stdin: TextIO, stdout: TextIO) -> _Command | None:
     if step.entry is not None:
         return _entry_command(step.entry, parser, stdin, stdout)
     open_values = [(index, word) for index, word in enumerate(step.argv) if _is_open_value(word)]
@@ -322,7 +394,7 @@ def _step_command(step: _Step, parser: argparse.ArgumentParser, stdin: TextIO, s
 
 
 def _choose_step(
-    suggestions: Sequence[_StepText], parser: argparse.ArgumentParser, entries: Sequence[startscreen.Entry],
+    suggestions: Sequence[_StepText], parser: CommandParser, entries: Sequence[startscreen.Entry],
     stdin: TextIO, stdout: TextIO,
 ) -> _Command | None:
     if not suggestions:
@@ -359,7 +431,7 @@ def _choose_step(
 
 
 def _open_entry(
-    entry: startscreen.Entry, entries: Sequence[startscreen.Entry], parser: argparse.ArgumentParser, *,
+    entry: startscreen.Entry, entries: Sequence[startscreen.Entry], parser: CommandParser, *,
     stdin: TextIO, stdout: TextIO, host: MenuHost, root: Path, sudo: bool,
 ) -> None:
     command = _entry_command(entry, parser, stdin, stdout)
@@ -378,7 +450,7 @@ def _open_entry(
 
 
 def run_menu(
-    parser: argparse.ArgumentParser, *, stdin: TextIO | None = None, stdout: TextIO | None = None,
+    parser: CommandParser, *, stdin: TextIO | None = None, stdout: TextIO | None = None,
     host: MenuHost | None = None, tree_root: Path | None = None, uid: int | None = None,
 ) -> int:
     """Offer the start-screen commands and run them after confirmation."""

@@ -139,7 +139,7 @@ class WorkerIdentity(unittest.TestCase):
         self.assertEqual(worker.DUPES_COUNT_KEYS, (
             "cluster_chunks", "cluster_texts", "cluster_documents", "cluster_clusters",
             "cluster_members", "cluster_grouped", "cluster_boilerplate", "cluster_flagged",
-            "cluster_seconds", "cluster_reused",
+            "cluster_later_copies", "cluster_seconds", "cluster_reused",
         ))
         self.assertEqual(worker.CLUSTER_BUDGET_SECONDS, 60 * 60)
 

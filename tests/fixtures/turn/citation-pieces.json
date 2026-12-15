@@ -1,5 +1,5 @@
 {
-  "citation_format": 10,
+  "citation_format": 11,
   "en banc with a pincite": {
     "form": "full",
     "bare": "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc)",
@@ -105,6 +105,18 @@
   "named concurrence": {
     "form": "full",
     "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., concurring)",
+    "line": null,
+    "badge_keys": []
+  },
+  "concurrence with adjacent capitals in the author name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (concurring opinion)",
+    "line": null,
+    "badge_keys": []
+  },
+  "concurrence with a cased author name": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (McQuillwhistle, J., concurring)",
     "line": null,
     "badge_keys": []
   },

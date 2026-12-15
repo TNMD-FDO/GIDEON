@@ -19,8 +19,11 @@ from forms_harness import assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_apply import (
     PSQL_CORPUS_QUERY,
+    SYSTEMCTL_ACTIVE_DRILL_RETRY,
     SYSTEMCTL_ACTIVE_WEEKLY,
+    SYSTEMCTL_ENABLE_DRILL_RETRY,
     SYSTEMCTL_ENABLE_WEEKLY,
+    SYSTEMCTL_LINK_DRILL_RETRY,
     SYSTEMCTL_LINK_WEEKLY,
     lock_stat,
     lock_table,
@@ -714,6 +717,9 @@ def healthy_commands(
         SYSTEMCTL_LINK_DRILL: done(SYSTEMCTL_LINK_DRILL),
         SYSTEMCTL_ENABLE_DRILL: done(SYSTEMCTL_ENABLE_DRILL),
         SYSTEMCTL_ACTIVE_DRILL: done(SYSTEMCTL_ACTIVE_DRILL, stdout="active\n"),
+        SYSTEMCTL_LINK_DRILL_RETRY: done(SYSTEMCTL_LINK_DRILL_RETRY),
+        SYSTEMCTL_ENABLE_DRILL_RETRY: done(SYSTEMCTL_ENABLE_DRILL_RETRY),
+        SYSTEMCTL_ACTIVE_DRILL_RETRY: done(SYSTEMCTL_ACTIVE_DRILL_RETRY, stdout="active\n"),
         SYSTEMCTL_LINK_VERIFY: done(SYSTEMCTL_LINK_VERIFY),
         SYSTEMCTL_ENABLE_VERIFY: done(SYSTEMCTL_ENABLE_VERIFY),
         SYSTEMCTL_ACTIVE_VERIFY: done(SYSTEMCTL_ACTIVE_VERIFY, stdout="active\n"),
@@ -738,8 +744,9 @@ def healthy_commands(
         PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
         **healthy_ingress(),
     }
-    weekly_show = timer_show(SYSTEMCTL_ACTIVE_WEEKLY[-1])
-    commands[weekly_show] = done(weekly_show, stdout="ActiveState=active\nUnitFileState=enabled\nInactiveEnterTimestamp=\n")
+    for active in (SYSTEMCTL_ACTIVE_DRILL_RETRY, SYSTEMCTL_ACTIVE_WEEKLY):
+        show = timer_show(active[-1])
+        commands[show] = done(show, stdout="ActiveState=active\nUnitFileState=enabled\nInactiveEnterTimestamp=\n")
     for service in all_service_names():
         command = tuple(
             compose_argv(RENDERED, "up", "-d", "--no-deps", "--force-recreate", service)
@@ -989,10 +996,14 @@ class EngineRotation(RealStack):
         self.assertIn((path, 0, 4242), host.chown_calls)
         calls = argv_calls(host)[baseline_calls:]
         self.assertLess(calls.index(PULL), calls.index(PS))
-        weekly_show = timer_show(SYSTEMCTL_ACTIVE_WEEKLY[-1])
-        self.assertLess(calls.index(SYSTEMCTL_LINK_WEEKLY), calls.index(weekly_show))
-        self.assertLess(calls.index(weekly_show), calls.index(SYSTEMCTL_ENABLE_WEEKLY))
-        self.assertLess(calls.index(SYSTEMCTL_ENABLE_WEEKLY), calls.index(SYSTEMCTL_ACTIVE_WEEKLY))
+        for link, enable, active in (
+            (SYSTEMCTL_LINK_DRILL_RETRY, SYSTEMCTL_ENABLE_DRILL_RETRY, SYSTEMCTL_ACTIVE_DRILL_RETRY),
+            (SYSTEMCTL_LINK_WEEKLY, SYSTEMCTL_ENABLE_WEEKLY, SYSTEMCTL_ACTIVE_WEEKLY),
+        ):
+            show = timer_show(active[-1])
+            self.assertLess(calls.index(link), calls.index(show))
+            self.assertLess(calls.index(show), calls.index(enable))
+            self.assertLess(calls.index(enable), calls.index(active))
         self.assertIn(SYSTEMCTL_LINK_UPSTREAM_WATCH, calls)
         self.assertIn(SYSTEMCTL_ENABLE_UPSTREAM_WATCH, calls)
         self.assertIn(SYSTEMCTL_ACTIVE_UPSTREAM_WATCH, calls)

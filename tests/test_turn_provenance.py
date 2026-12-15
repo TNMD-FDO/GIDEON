@@ -320,9 +320,14 @@ class TurnProvenance(unittest.TestCase):
             record=0, extraction=0, plan=0, embedding=0, dense=(), controlling=None, lexical=(), objects=None,
             fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=1,
         )
-        for counts, stages, removed, milliseconds, every_instance in (
-            (HistoryCounts(2, 1), timings, None, 0.0, False),
-            (HistoryCounts(2, 1, 3), replace(timings, history=0.25), 3, 250.0, True),
+        capped = {
+            "read": 2,
+            "substituted": 3,
+            "substitutions": [{"leg": "lexical", "rank": 1, "from": "fixture-earlier", "to": "fixture-later"}],
+        }
+        for counts, stages, removed, milliseconds, every_instance, later_copies in (
+            (HistoryCounts(2, 1), timings, None, 0.0, False, None),
+            (HistoryCounts(2, 1, 3), replace(timings, history=0.25), 3, 250.0, True, capped),
         ):
             with self.subTest(removed=removed):
                 reply = reply_body(
@@ -331,12 +336,16 @@ class TurnProvenance(unittest.TestCase):
                     object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=config["exact_object_cap"], past_cap=(), past_cap_legs=0),
                     retrieval_config_hash="fixture-config-hash", timings=stages, plan_outcome=None, route=None,
                     sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=counts,
-                    every_instance=every_instance,
+                    every_instance=every_instance, later_copies=later_copies,
                 )
                 provenance, timing_ms = reply["provenance"], reply["timings_ms"]
                 assert isinstance(provenance, dict) and isinstance(timing_ms, dict)
                 self.assertEqual(provenance["history"], {"entries": 2, "assistant_entries": 1, "citations_removed": removed})
                 self.assertEqual(timing_ms["history"], milliseconds)
+                self.assertEqual(
+                    provenance["later_copies"],
+                    later_copies if later_copies is not None else {"read": 0, "substituted": 0, "substitutions": []},
+                )
                 self.assertEqual(provenance["support"]["question"], {
                     "kind": "law", "decided_by": "default", "every_instance": every_instance,
                 })
@@ -407,7 +416,7 @@ class TurnProvenance(unittest.TestCase):
         )
         expected = {
             "record": 500, "extraction": 250, "history": 125, "plan": 1000, "embedding": 1500,
-            "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "fusion": 250,
+            "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "later_copies": 0, "fusion": 250,
             "rerank_passages": 500, "rerank_queue": 125, "rerank": 750, "passages": 250, "total": 12000,
             "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
         }

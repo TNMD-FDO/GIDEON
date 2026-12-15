@@ -6,6 +6,8 @@ This reference holds an entry for each `gideon` command and each build-box tool,
 
 Provisioning prepares the host and installs the `gideon` command through its `gideon-command` step, and the lines below use that installed form, `gideon <command>`, which runs as root from `/opt/gideon`. Before that step, the same command runs as `sudo python3 -m gideon <command>` from `/opt/gideon`. The installed `gideon` always runs the release in `/opt/gideon`, so another checkout's tree, such as a model upgrade's proposal checkout, runs as `sudo python3 -B -m gideon <command>` from that checkout. The `preflight.sh`, `install.sh`, and `upgrade.sh` scripts are thin entrypoints over the same CLI.
 
+A command's output takes one of two forms, chosen by where it goes. On a terminal, each result has a symbol and a word for its state, long text is wrapped to the window, and the command to run next stands out on its own line. In a pipe, a file, or the system journal, the same results are plain text, one line each, so a script or a search reads the same words every time. `gideon --plain <command>` prints that plain text on a terminal too, which suits a screen reader or a paste into a support ticket; the option goes before the command's name. Setting `NO_COLOR` to any non-empty value removes the colors and keeps the layout. The installed `gideon` passes `NO_COLOR` through `sudo`, while a command typed as `sudo python3 -m gideon` loses it there, because `sudo` drops the variable. If an office's `sudo` rules refuse to pass it, `gideon --plain <command>` still works, because plain text has no color to remove.
+
 Applying brings the running stack into agreement with the site file and the release. The build box is the maintaining office's server, and the CI sibling, `gideon-ci`, is a separate project that uses production's engine through a relay.
 
 ### gideon preflight
@@ -211,7 +213,9 @@ Backup push makes the off-server copy of a backup: it copies staging to the back
 
 Backup drill restores a backup into a throwaway project to prove backups work, checking the restored data and frontend, and on a GPU host putting the search indexes back and answering one fixed Legal question, before tearing the project down. A timer runs it on the configured Saturday interval; a CSA also runs it to check a backup by hand, and install runs it too.
 
-**Command.** `gideon backup drill`.\
+Use `--retry` to queue the scheduled drill if its last run was refused on the engine lock and neither the nightly evaluation nor a drill is running. On GPU hosts a timer checks this at 04:00 office time every day.
+
+**Command.** `gideon backup drill [--retry]`.\
 **Steps.** [docs/runbooks/backup-restore.md §3](runbooks/backup-restore.md).
 
 ### gideon restore --from staging|target

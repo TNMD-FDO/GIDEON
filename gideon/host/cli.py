@@ -12,6 +12,7 @@ from gideon.host import (
     auditquery,
     backup,
     drill,
+    drillretry,
     engine,
     install,
     logs,
@@ -151,7 +152,8 @@ def run_restore(args: argparse.Namespace) -> int:
 
 
 def run_backup_drill(args: argparse.Namespace) -> int:
-    return _guarded("backup drill", drill.run_backup_drill, args)
+    run = drillretry.run_backup_drill_retry if args.retry else drill.run_backup_drill
+    return _guarded("backup drill", run, args)
 
 
 def run_alerts_test(args: argparse.Namespace) -> int:

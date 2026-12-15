@@ -52,6 +52,11 @@ ENGINE_LOCK = Lock(
     "engine",
     "Wait for the running evaluation to finish, then retry.",
 )
+DRILL_LOCK = Lock(
+    f"{LOCK_DIR}/drill.lock",
+    "drill",
+    "Wait for the running backup drill to finish, then retry.",
+)
 CORPUS_LOCK = Lock(
     f"{LOCK_DIR}/corpus.lock",
     "corpus",
@@ -187,6 +192,7 @@ class State(enum.Enum):
     HELD = "held"
     NESTED = "nested"
     REFUSED = "refused"
+    UNREADABLE = "unreadable"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -199,13 +205,22 @@ class Outcome:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class Condition:
+    """Allow a take with no problem, wait on a holder, or stop on an unreadable condition."""
+
+    problem: report.Problem | None = None
+    held: bool = False
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class Claim:
-    """A holder's lock claim and any row that refuses the start."""
+    """A command's claim and any refusal, with held set for a competing holder."""
 
     taken: bool
     detail: str
     holder: Record | None
     refusal: report.StageResult | None
+    held: bool = False
 
 
 def take(
@@ -247,6 +262,22 @@ def take(
     )
 
 
+def _attempt(
+    io: sysio.LockingHost,
+    *,
+    command: str,
+    now: datetime.datetime,
+    lock: Lock,
+    condition: Callable[[], Condition] | None,
+) -> Outcome:
+    if condition is not None:
+        current = condition()
+        if current.problem is not None:
+            state = State.REFUSED if current.held else State.UNREADABLE
+            return Outcome(state, current.problem)
+    return take(io, command=command, now=now, lock=lock)
+
+
 def take_with_wait(
     io: sysio.LockingHost,
     *,
@@ -256,6 +287,7 @@ def take_with_wait(
     wait_seconds: float = MODEL_RECORDS_WAIT_SECONDS,
     poll_seconds: float = MODEL_RECORDS_POLL_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
+    condition: Callable[[], Condition] | None = None,
 ) -> Outcome:
     """Take the lock at once or poll until it is available or the wait is spent."""
 
@@ -264,14 +296,14 @@ def take_with_wait(
     if not math.isfinite(poll_seconds) or poll_seconds <= 0:
         raise ValueError("lock poll must be finite and positive")
 
-    outcome = take(io, command=command, now=now, lock=lock)
     remaining = wait_seconds
-    while outcome.state is State.REFUSED and remaining > 0:
+    while True:
+        outcome = _attempt(io, command=command, now=now, lock=lock, condition=condition)
+        if outcome.state is not State.REFUSED or remaining <= 0:
+            return outcome
         interval = min(poll_seconds, remaining)
         sleep(interval)
         remaining -= interval
-        outcome = take(io, command=command, now=now, lock=lock)
-    return outcome
 
 
 def claim(
@@ -283,16 +315,18 @@ def claim(
     wait_seconds: float | None = None,
     poll_seconds: float = MODEL_RECORDS_POLL_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
+    condition: Callable[[], Condition] | None = None,
 ) -> Claim:
     """Take a command's lock, optionally waiting, and describe the outcome."""
 
     try:
         if wait_seconds is None:
-            outcome = take(io, command=command, now=now, lock=lock)
+            outcome = _attempt(io, command=command, now=now, lock=lock, condition=condition)
         else:
             outcome = take_with_wait(
                 io, command=command, now=now, lock=lock,
                 wait_seconds=wait_seconds, poll_seconds=poll_seconds, sleep=sleep,
+                condition=condition,
             )
     except OSError as exc:
         refusal = report.StageResult(
@@ -311,7 +345,7 @@ def claim(
     problem = outcome.problem
     assert problem is not None
     refusal = report.StageResult("preconditions", False, problem.problem, problem.fix)
-    return Claim(False, "", outcome.holder, refusal)
+    return Claim(False, "", outcome.holder, refusal, held=outcome.state is State.REFUSED)
 
 
 def release_claim(io: sysio.LockingHost, claim: Claim, *, lock: Lock = ENGINE_LOCK) -> None:

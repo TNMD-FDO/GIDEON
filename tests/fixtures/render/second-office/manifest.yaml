@@ -59,7 +59,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "1abde79ae6c9422179cc594a224644f3bd324294dce6e882258549007645468c"
+    sha256: "214639b5100345caa04d08bf6217f80b89c879a1254a81cb8b2b5d47187feaea"
     mode: "0644"
     owners:
       - "grafana"
@@ -211,6 +211,14 @@ files:
     owners: []
   "systemd/gideon-backup-drill.timer":
     sha256: "46be408953d2627bea7654c7fe68cf0655a7b15aacfc0780be1d1c55a148213c"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-backup-drill-retry.service":
+    sha256: "ee596a0d4ddb92662216f2f300f5a7536fa84c255085643ee5ead0d9a5e457f7"
+    mode: "0644"
+    owners: []
+  "systemd/gideon-backup-drill-retry.timer":
+    sha256: "7ebdee3f7ecb7f4a67d4d4a4cd3ca807560a799d07dd9f81382961b894cb4d29"
     mode: "0644"
     owners: []
   "systemd/gideon-backup-verify.service":

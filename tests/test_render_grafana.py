@@ -20,8 +20,8 @@ from itertools import combinations, groupby
 from pathlib import Path
 from typing import Any, get_args
 
+import test_render
 import yaml  # type: ignore[import-untyped]
-from test_render import render_templates
 
 from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface
 from gideon.host.archive import AUDIT_KIND as ARCHIVE_AUDIT_KIND
@@ -38,7 +38,7 @@ from gideon.host.models import (
     load_models_lock_text,
     select_profile,
 )
-from gideon.host.render import ARTIFACTS, RenderInputs, VerbatimArtifact
+from gideon.host.render import ARTIFACTS, RenderInputs, VerbatimArtifact, render_all
 from gideon.host.render.api import API_JOB_NAME, API_METRICS_JOB_NAME
 from gideon.host.render.compose import PROJECT_NAME, service_blocks
 from gideon.host.render.engine import ENGINE_JOB_NAME
@@ -153,7 +153,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
     assert site is not None and lock is not None and images is not None and models is not None and egress is not None
     profile = select_profile(models, site.hardware_profile)
     assert isinstance(profile, HardwareProfile)
-    templates = render_templates()
+    templates = test_render.render_templates()
     base = RenderInputs(
         site=site,
         lock=lock,
@@ -1373,6 +1373,7 @@ class Alerting(unittest.TestCase):
             "gideon-drill-overdue",
             "gideon-drill-failed",
             "gideon-backup-unit-failed",
+            "gideon-timer-unit-failed",
             "gideon-target-down",
             "gideon-postgres-down",
             "gideon-ingress-probe-failing",
@@ -1447,6 +1448,7 @@ class Alerting(unittest.TestCase):
                     + 259200,
                 )
                 for uid in (
+                    "gideon-timer-unit-failed",
                     "gideon-target-down",
                     "gideon-postgres-down",
                     "gideon-ingress-probe-failing",
@@ -1493,6 +1495,7 @@ class Alerting(unittest.TestCase):
                 )
                 for uid in (
                     "gideon-backup-unit-failed",
+                    "gideon-timer-unit-failed",
                     "gideon-postgres-down",
                     "gideon-ingress-probe-failing",
                     "gideon-frontend-probe-failing",
@@ -1515,6 +1518,106 @@ class Alerting(unittest.TestCase):
                 ):
                     self.assertEqual(rules[uid]["noDataState"], "Alerting")
                     self.assertEqual(rules[uid]["execErrState"], "Alerting")
+
+    def test_timer_services_have_one_failed_state_rule_unless_paged_from_rows(self) -> None:
+        excluded = {
+            "gideon-eval-nightly.service",
+            "gideon-registry.service",
+            "gideon-docker-user.service",
+        }
+        for site_path, no_gpu, build_box in (
+            (EXAMPLE, False, True),
+            (EXAMPLE, False, False),
+            (EXAMPLE, True, False),
+            (SECOND, False, False),
+        ):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                rendered = render_all(test_render.inputs(site_path, no_gpu=no_gpu, build_box=build_box))
+                timer_services = set()
+                rendered_services = set()
+                for path, artifact in rendered.by_path.items():
+                    if not path.startswith("systemd/"):
+                        continue
+                    unit = Path(path)
+                    if unit.suffix == ".timer":
+                        override = re.search(r"(?m)^[ \t]*Unit[ \t]*=[ \t]*(\S+)", artifact.content)
+                        timer_services.add(override[1] if override else unit.with_suffix(".service").name)
+                    elif unit.suffix == ".service":
+                        rendered_services.add(unit.name)
+                self.assertEqual(rendered_services, timer_services)
+
+                alerting_documents = (
+                    yaml.safe_load(artifact.content)
+                    for path, artifact in rendered.by_path.items()
+                    if path.startswith("grafana/provisioning/alerting/") and path.endswith(".yaml")
+                )
+                rules = (
+                    rule
+                    for document in alerting_documents
+                    for group in document.get("groups", [])
+                    for rule in group["rules"]
+                )
+                failed_rules: list[tuple[str, list[str]]] = []
+                for rule in rules:
+                    matchers = []
+                    selectors = (
+                        labels
+                        for item in rule["data"]
+                        for labels in re.findall(
+                            r"\bnode_systemd_unit_state\s*\{([^}]*)\}", item["model"].get("expr", ""),
+                        )
+                    )
+                    for labels in selectors:
+                        if not re.search(r'(?:^|,)\s*state\s*=\s*"failed"\s*(?:,|$)', labels):
+                            continue
+                        matcher = re.search(r'(?:^|,)\s*name\s*(=~?)\s*("(?:\\.|[^"\\])*")', labels)
+                        self.assertIsNotNone(matcher, rule["uid"])
+                        assert matcher is not None
+                        name = json.loads(matcher[2])
+                        matchers.append(re.escape(name) if matcher[1] == "=" else name)
+                    if matchers:
+                        failed_rules.append((rule["uid"], matchers))
+
+                for service in sorted(timer_services | excluded):
+                    matching_rules = [
+                        uid
+                        for uid, matchers in failed_rules
+                        if any(re.fullmatch(pattern, service) for pattern in matchers)
+                    ]
+                    self.assertEqual(len(matching_rules), int(service not in excluded), (service, matching_rules))
+
+    def test_timer_failure_query_bridges_retries_and_clears_on_success_by_name(self) -> None:
+        rendered = render_all(test_render.inputs())
+        sync_timer = rendered.by_path["systemd/gideon-announcements-sync.timer"].content
+        self.assertRegex(sync_timer, r"(?m)^OnCalendar=\*-\*-\* \*:\*:\d{2} \S+$")
+        sync_period_minutes = 1
+
+        document = yaml.safe_load(rendered.by_path[GrafanaRulesArtifact.relative_path].content)
+        metrics = next(group for group in document["groups"] if group["name"] == "metrics")
+        rule = next(rule for rule in metrics["rules"] if rule["uid"] == "gideon-timer-unit-failed")
+        self.assertEqual(rule["condition"], "B")
+        query = next(item for item in rule["data"] if item["refId"] == "A")
+        self.assertEqual(query["datasourceUid"], "prometheus")
+        self.assertIs(query["model"]["instant"], True)
+        threshold = next(item for item in rule["data"] if item["refId"] == rule["condition"])["model"]
+        self.assertEqual(threshold["type"], "threshold")
+        self.assertEqual(threshold["expression"], query["refId"])
+        self.assertEqual(threshold["conditions"][0]["evaluator"], {"type": "gt", "params": [0]})
+
+        windowed_state = r'max by \(name\) \(max_over_time\(node_systemd_unit_state\{name=~"'
+        match = re.fullmatch(
+            rf'(?P<failed>{windowed_state}(?P<names>[^"]+)",state="failed"\}}\[(?P<failed_minutes>\d+)m\]\)\))'
+            rf' \* \(\({windowed_state}(?P=names)",state="inactive"\}}\[(?P<inactive_minutes>\d+)m\]\)\)'
+            r' or (?P=failed) \* 0\) == bool 0\)',
+            query["model"]["expr"],
+        )
+        self.assertIsNotNone(match, query["model"]["expr"])
+        assert match is not None
+        self.assertGreater(int(match["failed_minutes"]), sync_period_minutes)
+        self.assertGreaterEqual(int(match["inactive_minutes"]), sync_period_minutes)
+        self.assertIn("{{ $labels.name }}", rule["annotations"]["summary"])
+        self.assertEqual(rule["annotations"]["runbook"], "docs/runbooks/observability.md §4")
+        self.assertEqual(rule["labels"], {"class": "page"})
 
     def test_every_dashboard_rule_label_has_a_noncontinuing_route(self) -> None:
         for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):

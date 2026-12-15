@@ -18,7 +18,7 @@ from array import array
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from contextlib import suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from functools import partial
 from pathlib import Path
@@ -29,7 +29,7 @@ import psycopg
 
 import gideon.host.cas
 from gideon.host.sysio import RealHost
-from gideon.worker import chunker, lexical, staging, treatment
+from gideon.worker import chunker, latercopies, lexical, staging, treatment
 
 DUPES_TASK: Final = "gideon.worker.tasks.dupes"
 DUPES_QUEUE: Final = "index"
@@ -42,7 +42,7 @@ DUPES_FAILURE_REASONS: Final = frozenset({
 DUPES_COUNT_KEYS: Final = (
     "cluster_chunks", "cluster_texts", "cluster_documents", "cluster_clusters",
     "cluster_members", "cluster_grouped", "cluster_boilerplate", "cluster_flagged",
-    "cluster_seconds", "cluster_reused",
+    "cluster_later_copies", "cluster_seconds", "cluster_reused",
 )
 # exempt: one hour is the clustering's starting budget; past it the clustering turns incremental.
 CLUSTER_BUDGET_SECONDS: Final = 3_600
@@ -97,13 +97,14 @@ class DupesCounts:
     cluster_grouped: int = 0
     cluster_boilerplate: int = 0
     cluster_flagged: int = 0
+    cluster_later_copies: int = 0
     cluster_seconds: int = 0
     cluster_reused: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class Document:
-    """A ready document's canonical object, court, date, and source identity."""
+    """A ready document's canonical object, opinion facts, and source identity."""
 
     doc_id: str
     canonical_text_sha256: str
@@ -111,6 +112,9 @@ class Document:
     decided_date: date
     source: str
     opinion_id: int
+    docket: str | None = field(repr=False)
+    decided_date_is_approximate: bool
+    precedential: str
 
 
 class GenerationRecord(Protocol):
@@ -123,12 +127,12 @@ class GenerationRecord(Protocol):
     def scope(self, collection: str, source: str, snapshot: date, courts: Sequence[str], pipeline: str) -> tuple[int, int]: ...
     def documents_with_opinions(self, collection: str, source: str, snapshot: date, courts: Sequence[str]) -> Iterator[Document]: ...
     def chunks_for(self, doc_ids: Sequence[str], pipeline: str) -> tuple[chunker.NewChunk, ...]: ...
-    def standing(self, name: str) -> tuple[datetime | None, int | None, int | None]: ...
+    def standing(self, name: str) -> tuple[datetime | None, int | None, int | None, bool]: ...
     def start(self, name: str, counts: DupesCounts) -> None: ...
     def progress(self, name: str, counts: Mapping[str, int]) -> None: ...
     def write(
         self, name: str, mapping: Mapping[str, str], counts: DupesCounts,
-        clusters: Mapping[str, tuple[int, int]], *,
+        clusters: Mapping[str, tuple[int, int]], later_copies: Sequence[latercopies.LaterCopy], *,
         remaining: Callable[[], float], stamp: Callable[[], tuple[int, datetime]],
     ) -> DupesCounts: ...
 
@@ -362,14 +366,16 @@ SCOPE_SQL: Final = (
 )
 DOCUMENTS_SQL: Final = lexical.DOCUMENTS_SQL.replace(
     "SELECT d.doc_id, d.canonical_text_sha256, d.source, o.opinion_id",
-    "SELECT d.doc_id, d.canonical_text_sha256, o.court, o.decided_date, d.source, o.opinion_id",
+    "SELECT d.doc_id, d.canonical_text_sha256, o.court, o.decided_date, d.source, o.opinion_id, "
+    "o.docket, o.decided_date_is_approximate, o.precedential",
 )
 CHUNKS_SQL: Final = lexical.CHUNKS_SQL.replace(
     "doc_id = %s", "doc_id = ANY(%s)",
 ).replace("ORDER BY ordinal", "ORDER BY doc_id, ordinal")
 STANDING_SQL: Final = (
     "SELECT clustered_at, (counts->>'cluster_chunks')::bigint, "
-    "(counts->>'cluster_texts')::bigint FROM index_generations WHERE gen_id = %s"
+    "(counts->>'cluster_texts')::bigint, counts ? 'cluster_later_copies' "
+    "FROM index_generations WHERE gen_id = %s"
 )
 START_SQL: Final = (
     "UPDATE index_generations SET counts = (counts - %s::text[]) || %s::jsonb, "
@@ -381,6 +387,13 @@ MAPPING_SQL: Final = (
     "cluster_id text NOT NULL, chunk_count integer, opinion_count integer) ON COMMIT DROP"
 )
 COPY_SQL: Final = "COPY dupe_mapping (content_hash, cluster_id, chunk_count, opinion_count) FROM STDIN"
+LATER_COPIES_TEMP_SQL: Final = (
+    "CREATE TEMPORARY TABLE later_copy_rows (chunk_id text PRIMARY KEY, "
+    "later_chunk_id text NOT NULL, later_precedential text NOT NULL) ON COMMIT DROP"
+)
+LATER_COPIES_COPY_SQL: Final = (
+    "COPY later_copy_rows (chunk_id, later_chunk_id, later_precedential) FROM STDIN"
+)
 CLUSTERS_SQL: Final = (
     "INSERT INTO dupe_clusters (gen_id, cluster_id, chunk_count, opinion_count, boilerplate) "
     "SELECT %s, m.cluster_id, m.chunk_count, m.opinion_count, m.opinion_count >= %s "
@@ -390,6 +403,10 @@ MEMBERS_SQL: Final = (
     "INSERT INTO dupe_members (gen_id, content_hash, cluster_id) "
     "SELECT %s, m.content_hash, m.cluster_id FROM dupe_mapping AS m JOIN dupe_clusters AS k "
     "ON k.gen_id = %s AND k.cluster_id = m.cluster_id WHERE m.cluster_id <> m.content_hash"
+)
+LATER_COPIES_SQL: Final = (
+    "INSERT INTO dupe_later_copies (gen_id, chunk_id, later_chunk_id, later_precedential) "
+    "SELECT %s, chunk_id, later_chunk_id, later_precedential FROM later_copy_rows"
 )
 COUNTS_SQL: Final = (
     "SELECT COUNT(*), (SELECT COUNT(*) FROM dupe_members WHERE gen_id = %s), "
@@ -433,12 +450,12 @@ class PsycopgGenerations(lexical.PsycopgGenerations):
     def chunks_for(self, doc_ids: Sequence[str], pipeline: str) -> tuple[chunker.NewChunk, ...]:
         return tuple(chunker.NewChunk(*row) for row in self._run(CHUNKS_SQL, (list(doc_ids), pipeline), read=True, corpus=True))
 
-    def standing(self, name: str) -> tuple[datetime | None, int | None, int | None]:
+    def standing(self, name: str) -> tuple[datetime | None, int | None, int | None, bool]:
         rows = self._run(STANDING_SQL, (name,), read=True)
         if len(rows) != 1:
             raise DupesFailure("database")
-        at, chunks, texts = rows[0]
-        return at, int(chunks) if chunks is not None else None, int(texts) if texts is not None else None
+        at, chunks, texts, has_later_copies = rows[0]
+        return at, int(chunks) if chunks is not None else None, int(texts) if texts is not None else None, has_later_copies
 
     def start(self, name: str, counts: DupesCounts) -> None:
         self._run(START_SQL, (list(DUPES_COUNT_KEYS), json.dumps(asdict(counts)), name))
@@ -449,7 +466,7 @@ class PsycopgGenerations(lexical.PsycopgGenerations):
 
     def write(
         self, name: str, mapping: Mapping[str, str], counts: DupesCounts,
-        clusters: Mapping[str, tuple[int, int]], *,
+        clusters: Mapping[str, tuple[int, int]], later_copies: Sequence[latercopies.LaterCopy], *,
         remaining: Callable[[], float], stamp: Callable[[], tuple[int, datetime]],
     ) -> DupesCounts:
         connection = self._connection()
@@ -468,12 +485,20 @@ class PsycopgGenerations(lexical.PsycopgGenerations):
                         # Only the canonical row carries totals: the record write joins no corpus table.
                         chunk_count, opinion_count = clusters.get(cluster_id, (None, None)) if content_hash == cluster_id else (None, None)
                         copy.write_row((content_hash, cluster_id, chunk_count, opinion_count))
+                bound()
+                cursor.execute(LATER_COPIES_TEMP_SQL)
+                bound()
+                with cursor.copy(LATER_COPIES_COPY_SQL) as copy:
+                    for row in later_copies:
+                        copy.write_row((row.chunk_id, row.later_chunk_id, row.later_precedential))
                 for sql, parameters in (
                     ("ANALYZE dupe_mapping", ()),
                     ("DELETE FROM dupe_members WHERE gen_id = %s", (name,)),
                     ("DELETE FROM dupe_clusters WHERE gen_id = %s", (name,)),
                     (CLUSTERS_SQL, (name, BOILERPLATE_OPINIONS)),
                     (MEMBERS_SQL, (name, name)),
+                    ("DELETE FROM dupe_later_copies WHERE gen_id = %s", (name,)),
+                    (LATER_COPIES_SQL, (name,)),
                     (COUNTS_SQL, (name, name)),
                 ):
                     bound()
@@ -482,7 +507,8 @@ class PsycopgGenerations(lexical.PsycopgGenerations):
                 seconds, at = stamp()
                 merged = replace(counts, cluster_clusters=int(cluster_count), cluster_members=int(members),
                                  cluster_grouped=int(grouped), cluster_boilerplate=int(boilerplate),
-                                 cluster_flagged=int(flagged), cluster_seconds=seconds, cluster_reused=0)
+                                 cluster_flagged=int(flagged), cluster_later_copies=len(later_copies),
+                                 cluster_seconds=seconds, cluster_reused=0)
                 bound()
                 cursor.execute(FINISH_SQL, (json.dumps(asdict(merged)), at, name))
             connection.commit()
@@ -556,16 +582,26 @@ def _count_selection(
     return chunks, len(hashes)
 
 
+@dataclass(frozen=True, slots=True)
+class _Sightings:
+    """Per-chunk text and document indexes, with one representative per document."""
+
+    text_indexes: array[int]
+    document_indexes: array[int]
+    representatives: list[latercopies.Member]
+
+
 def _sketch_scope(
     parsed: lexical.Inputs, job: int, record: GenerationRecord, signatures: SignatureStore,
     sketcher: Sketcher, counts: DupesCounts, started: float, monotonic: Callable[[], float],
     scope: tuple[str, str, date, Sequence[str], str],
-) -> tuple[DupesCounts, list[int], list[str], Sequence[int], Sequence[int], Mapping[int, set[int]]]:
+) -> tuple[DupesCounts, list[int], list[str], Sequence[int], Sequence[int], Mapping[int, set[int]], _Sightings]:
     indexes: dict[str, int] = {}
     keys: list[int] = []
     chunk_counts: array[int] = array("I")
     first_documents: array[int] = array("I")
     repeated_documents: dict[int, set[int]] = {}
+    sightings = _Sightings(array("I"), array("I"), [])
     pending: dict[Future[tuple[tuple[int, bytes], ...]], None] = {}
     failures: list[BaseException] = []
     failure_lock = Lock()
@@ -607,6 +643,11 @@ def _sketch_scope(
             for offset, document in enumerate(batch):
                 document_index = counts.cluster_documents + offset
                 key = canonical_key(parsed.courts[document.court].level, document.decided_date, document_index)
+                # The document id stands in for a chunk id until the second read.
+                sightings.representatives.append(latercopies.Member(
+                    document.doc_id, document.doc_id, 0, document.court, document.docket,
+                    document.decided_date, document.decided_date_is_approximate, document.precedential,
+                ))
                 new: list[tuple[int, int, int, str]] = []
                 for chunk in sorted(chunks.get(document.doc_id, ()), key=lambda row: row.ordinal):
                     index = indexes.get(chunk.content_hash)
@@ -624,6 +665,8 @@ def _sketch_scope(
                         if first_documents[index] != document_index:
                             repeated_documents.setdefault(index, set()).add(document_index)
                     chunk_counts[index] += 1
+                    sightings.text_indexes.append(index)
+                    sightings.document_indexes.append(document_index)
                 if new:
                     while len(pending) >= TASKS_IN_FLIGHT:
                         drain()
@@ -654,7 +697,7 @@ def _sketch_scope(
     finally:
         for future in pending:
             future.cancel()
-    return counts, keys, list(indexes), chunk_counts, first_documents, repeated_documents
+    return counts, keys, list(indexes), chunk_counts, first_documents, repeated_documents, sightings
 
 
 def _cluster_counts(
@@ -673,6 +716,42 @@ def _cluster_counts(
             documents[root].add(first_documents[index])
             documents[root].update(repeated_documents.get(index, ()))
     return {canonical[root]: (totals[root], len(members)) for root, members in documents.items()}
+
+
+def _derive_later_copies(
+    record: GenerationRecord, pipeline: str, sightings: _Sightings, canonical: Sequence[str],
+    mapping: Mapping[str, str], clusters: Mapping[str, tuple[int, int]], remaining: Callable[[], float],
+) -> tuple[latercopies.LaterCopy, ...]:
+    """Find document matches first, then read their chunks to select the copies."""
+
+    indexes_by_cluster: dict[str, set[int]] = {}
+    for text_index, document_index in zip(sightings.text_indexes, sightings.document_indexes, strict=True):
+        cluster_id = canonical[text_index]
+        totals = clusters.get(cluster_id)
+        if totals is not None and totals[1] > 1:
+            indexes_by_cluster.setdefault(cluster_id, set()).add(document_index)
+
+    selected: dict[str, tuple[latercopies.Member, set[str]]] = {}
+    for cluster_id, indexes in indexes_by_cluster.items():
+        documents = {sightings.representatives[index].doc_id: sightings.representatives[index] for index in indexes}
+        # The ordinal only breaks ties within a document. At this point each
+        # source needs its own chunks and those of its winning document.
+        for row in latercopies.later_copies(documents.values()):
+            for doc_id in (row.chunk_id, row.later_chunk_id):
+                selected.setdefault(doc_id, (documents[doc_id], set()))[1].add(cluster_id)
+
+    members_by_cluster: dict[str, list[latercopies.Member]] = {}
+    for batch in itertools.batched(selected, DOCUMENT_BATCH_SIZE):
+        remaining()
+        for chunk in record.chunks_for(batch, pipeline):
+            document, cluster_ids = selected[chunk.doc_id]
+            cluster_id = mapping[chunk.content_hash]
+            if cluster_id in cluster_ids:
+                member = replace(document, chunk_id=chunk.chunk_id, ordinal=chunk.ordinal)
+                members_by_cluster.setdefault(cluster_id, []).append(member)
+    rows = tuple(row for members in members_by_cluster.values() for row in latercopies.later_copies(members))
+    remaining()
+    return rows
 
 
 def build(
@@ -711,15 +790,15 @@ def build(
                     if parsed.sample is not None else record.scope(*scope)
                 )
                 counts = DupesCounts(cluster_chunks=chunks, cluster_texts=texts)
-                at, standing_chunks, standing_texts = record.standing(parsed.name)
-                if at is not None and (standing_chunks, standing_texts) == (chunks, texts):
+                at, standing_chunks, standing_texts, has_later_copies = record.standing(parsed.name)
+                if at is not None and (standing_chunks, standing_texts) == (chunks, texts) and has_later_copies:
                     # The standing clustering's measured seconds stay its record; only the flag moves.
                     counts = replace(counts, cluster_reused=1)
                     record.progress(parsed.name, {"cluster_reused": 1})
                 else:
                     record.start(parsed.name, counts)
                     signatures.open(signature_path, texts)
-                    counts, keys, hashes, chunk_counts, first_documents, repeated_documents = _sketch_scope(
+                    counts, keys, hashes, chunk_counts, first_documents, repeated_documents, sightings = _sketch_scope(
                         parsed, job, record, signatures, sketcher, counts, started, monotonic, scope,
                     )
 
@@ -742,7 +821,10 @@ def build(
                     canonical = canonical_of(roots, keys, hashes)
                     mapping = dict(zip(hashes, canonical, strict=True))
                     clusters = _cluster_counts(roots, canonical, chunk_counts, first_documents, repeated_documents)
-                    counts = record.write(parsed.name, mapping, counts, clusters, remaining=remaining, stamp=stamp)
+                    later_copies = _derive_later_copies(record, parsed.pipeline, sightings, canonical, mapping, clusters, remaining)
+                    counts = record.write(
+                        parsed.name, mapping, counts, clusters, later_copies, remaining=remaining, stamp=stamp,
+                    )
                 cleanup_error: Exception | None = None
                 for close in (
                     partial(signatures.close, remove=True),

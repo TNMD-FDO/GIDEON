@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 10)
+        self.assertEqual(citation.CITATION_FORMAT, 11)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -281,7 +281,7 @@ class RenderedCitation(unittest.TestCase):
         self.assertEqual(citation.NAMED_SECTIONS.keys(), {"concurrence", "dissent", "concurrence_dissent"})
 
     def test_single_name_accepts_letters_and_internal_apostrophes_or_hyphens(self) -> None:
-        for value in ("Willow", "Áster", "Finch-Willow", "O'Willow", "O’Willow"):
+        for value in ("Willow", "Áster", "Finch-Willow", "O'Willow", "O’Willow", "McQuillwhistle"):
             with self.subTest(value=value):
                 self.assertEqual(citation.single_name(value), value)
 
@@ -289,6 +289,7 @@ class RenderedCitation(unittest.TestCase):
         for value in (
             None, "", "  ", "Rowan Finch", "Justice", "Judge", "Chief", "Court", "The", "Mr",
             "WILLOW", "willow", "W", "Willow-", "Willow’", "Willow.", "Willow2", "Finch--Willow", " Willow",
+            "McQUILLWHISTLE",
         ):
             with self.subTest(value=value):
                 self.assertIsNone(citation.single_name(value))

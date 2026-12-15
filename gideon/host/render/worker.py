@@ -90,7 +90,7 @@ GENERATION_FAILURE_REASONS: Final = (
 DUPES_COUNT_KEYS: Final = (
     "cluster_chunks", "cluster_texts", "cluster_documents", "cluster_clusters",
     "cluster_members", "cluster_grouped", "cluster_boilerplate", "cluster_flagged",
-    "cluster_seconds", "cluster_reused",
+    "cluster_later_copies", "cluster_seconds", "cluster_reused",
 )
 # exempt: one hour is the clustering's starting budget; past it the clustering turns incremental.
 CLUSTER_BUDGET_SECONDS: Final[int] = 3_600

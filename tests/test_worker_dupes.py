@@ -24,7 +24,7 @@ from test_worker_lexical import StreamConnection, configuration
 from gideon.host import cas
 from gideon.host.index import sample
 from gideon.host.sysio import RealHost
-from gideon.worker import chunker, dupes, lexical, logs, treatment
+from gideon.worker import chunker, dupes, latercopies, lexical, logs, treatment
 from gideon.worker.pipeline import PIPELINE_VERSION
 
 TEXT = "α🙂 FICTITIOUS_TEXT_SENTINEL. A fictitious opinion ending."
@@ -321,12 +321,14 @@ class FixtureRecord:
         self.generation: lexical.Generation | None = lexical.Generation(NAME, "caselaw", "e" * 64, PIPELINE_VERSION, "example-space", "built")
         self.clustered_at: datetime | None = NOW
         self.counts = dupes.DupesCounts()
+        self.has_later_copies = False
         self.events: list[str] = []
         self.progress_rows: list[Mapping[str, int]] = []
         self.batch_reads: list[tuple[str, ...]] = []
         self.mapping: dict[str, str] = {}
         self.clusters: dict[str, tuple[int, int, bool]] = {}
         self.members: dict[str, str] = {}
+        self.later_copies: tuple[latercopies.LaterCopy, ...] = ()
         self.scope_reads: list[tuple[object, ...]] = []
         self.timestamps: list[tuple[str, datetime | None]] = []
         self.closed = False
@@ -346,13 +348,14 @@ class FixtureRecord:
         self.scope_reads.append((collection, source, snapshot, tuple(courts), pipeline))
         return len(self.chunk_rows), len({chunk.content_hash for chunk in self.chunk_rows})
 
-    def standing(self, name: str) -> tuple[datetime | None, int, int]:
-        return self.clustered_at, self.counts.cluster_chunks, self.counts.cluster_texts
+    def standing(self, name: str) -> tuple[datetime | None, int, int, bool]:
+        return self.clustered_at, self.counts.cluster_chunks, self.counts.cluster_texts, self.has_later_copies
 
     def start(self, name: str, counts: dupes.DupesCounts) -> None:
         self.events.append("start")
         self.counts = counts
         self.clustered_at = None
+        self.has_later_copies = True
         self.timestamps.append(("start", self.clustered_at))
 
     def progress(self, name: str, counts: Mapping[str, int]) -> None:
@@ -371,7 +374,7 @@ class FixtureRecord:
 
     def write(
         self, name: str, mapping: Mapping[str, str], counts: dupes.DupesCounts,
-        clusters: Mapping[str, tuple[int, int]], *,
+        clusters: Mapping[str, tuple[int, int]], later_copies: Sequence[latercopies.LaterCopy], *,
         remaining: Callable[[], float], stamp: Callable[[], tuple[int, datetime]],
     ) -> dupes.DupesCounts:
         remaining()
@@ -397,11 +400,12 @@ class FixtureRecord:
             cluster_grouped=sum(chunks for chunks, _, _ in self.clusters.values()),
             cluster_boilerplate=sum(flagged for _, _, flagged in self.clusters.values()),
             cluster_flagged=sum(chunks for chunks, _, flagged in self.clusters.values() if flagged),
-            cluster_reused=0,
+            cluster_later_copies=len(later_copies), cluster_reused=0,
         )
         seconds, at = stamp()
         # A write the budget rolls back records no event, as its transaction leaves no row.
         self.events.append("write")
+        self.later_copies = tuple(later_copies)
         self.counts = replace(self.counts, cluster_seconds=seconds)
         self.clustered_at = at
         self.timestamps.append(("write", self.clustered_at))
@@ -480,12 +484,21 @@ class ClusteringJob(unittest.TestCase):
                 document_id = f"{len(self.documents) + 1:064x}"
                 court = "scotus" if group == 0 and member in (10, 17) else "ca6"
                 decided = date(2090, 1, 1) if member == 17 else date(2091, 1, 1) if court == "scotus" else date(2080, 1, member % 28 + 1)
-                self.documents.append(dupes.Document(document_id, digest, court, decided, "fictions", len(self.documents) + 1))
+                docket = {0: "FICTITIOUS_DOCKET 80-1234", 1: "Nos. 80-1234, 80-4321"}.get(member) if group == 2 else None
+                self.documents.append(dupes.Document(
+                    document_id, digest, court, decided, "fictions", len(self.documents) + 1,
+                    docket, False, "published" if member == 1 else "unpublished",
+                ))
                 self.chunks.append(chunker.NewChunk(
-                    document_id, document_id, PIPELINE_VERSION, 0, "b" * 64,
+                    f"{len(self.documents) + 1000:064x}", document_id, PIPELINE_VERSION, 0, "b" * 64,
                     "majority", 0, len(text), content_hash, len(text.split()),
                 ))
             self.groups.append(hashes)
+        self.earlier, self.later = (document for document in self.documents if document.docket is not None)
+        chunk_ids = {chunk.doc_id: chunk.chunk_id for chunk in self.chunks}
+        self.later_copy = latercopies.LaterCopy(
+            chunk_ids[self.earlier.doc_id], chunk_ids[self.later.doc_id], self.later.precedential,
+        )
         self.inputs: dict[str, object] = {
             "name": NAME, "collection": "caselaw", "label": "corpus-2099-01-03",
             "snapshot": "fictions-2099-01-02", "courts": {court: asdict(value) for court, value in GEOGRAPHY.items()},
@@ -561,8 +574,12 @@ class ClusteringJob(unittest.TestCase):
         self.assertEqual(record.clustered_at, NOW)
         self.assertEqual(sorted(signatures.written), list(range(len(expected))))
         self.assertEqual(sum(len(task.chunks) for task in sketcher.tasks), len(expected))
-        self.assertEqual(len(record.batch_reads), (len(self.documents) + 6) // 7)
+        first_read_batches = (len(self.documents) + 6) // 7
+        self.assertEqual(len(record.batch_reads), first_read_batches + 1)
+        self.assertCountEqual(record.batch_reads[-1], (self.earlier.doc_id, self.later.doc_id))
         self.assertTrue(all(len(batch) <= 7 for batch in record.batch_reads))
+        self.assertEqual(record.later_copies, (self.later_copy,))
+        self.assertEqual(counts.cluster_later_copies, len(record.later_copies))
         self.assertEqual(record.scope_reads, [("caselaw", "fictions", date(2099, 1, 2), tuple(sorted(GEOGRAPHY)), PIPELINE_VERSION)])
         self.assertIsNone(record.failure)
         self.assertTrue(record.closed and sketcher.closed)
@@ -574,6 +591,7 @@ class ClusteringJob(unittest.TestCase):
         self.assertEqual(first_record.mapping, second_record.mapping)
         self.assertEqual(first_record.clusters, second_record.clusters)
         self.assertEqual(first_record.members, second_record.members)
+        self.assertEqual(first_record.later_copies, second_record.later_copies)
         self.assertEqual(first, second)
         self.assertEqual(first_record.events.count("write"), 1)
         self.assertEqual(second_record.events.count("write"), 1)
@@ -613,11 +631,34 @@ class ClusteringJob(unittest.TestCase):
                          (len(chunks), len(hashes), len(selected)))
         self.assertEqual(set(self.record.mapping), hashes)
         batches = [tuple(selected[start:start + 7]) for start in range(0, len(selected), 7)]
-        self.assertEqual(self.record.batch_reads, batches * 2)
+        pair = (self.earlier.doc_id, self.later.doc_id)
+        self.assertEqual(self.record.batch_reads[:len(batches) * 2], batches * 2)
+        rereads = self.record.batch_reads[len(batches) * 2:]
+        if set(pair) <= set(selected):
+            self.assertEqual(len(rereads), 1)
+            self.assertCountEqual(rereads[0], pair)
+        else:
+            self.assertEqual(rereads, [])
         self.assertEqual(self.record.scope_reads, [])
         self.assertEqual(self.signatures.opened, [(self.work / f"{NAME}.sigs", len(hashes))])
         self.assertTrue(self.record.clusters)
         self.assertTrue(all(not flagged for _, _, flagged in self.record.clusters.values()))
+
+    def test_selection_excluding_the_later_document_writes_no_later_copy(self) -> None:
+        same_text = next(chunk for chunk in self.chunks if chunk.doc_id == self.earlier.doc_id)
+        other = next(
+            document for document, chunk in zip(self.documents, self.chunks, strict=True)
+            if document not in (self.earlier, self.later) and chunk.content_hash == same_text.content_hash
+        )
+        self.select([self.earlier, other])
+        counts = self.attempt()
+        selected = {doc_id for batch in self.record.batch_reads for doc_id in batch}
+        self.assertIn(self.earlier.doc_id, selected)
+        self.assertNotIn(self.later.doc_id, selected)
+        self.assertIn(same_text.content_hash, self.record.clusters)
+        self.assertEqual(len(self.record.batch_reads), 2)
+        self.assertIn("write", self.record.events)
+        self.assertEqual((counts.cluster_later_copies, self.record.later_copies), (0, ()))
 
     def test_same_selection_reuses_with_only_a_progress_merge(self) -> None:
         self.select(self.documents[:3])
@@ -635,6 +676,7 @@ class ClusteringJob(unittest.TestCase):
         self.assertEqual(self.record.counts, replace(standing, cluster_reused=1))
         self.assertEqual(self.record.progress_rows, [{"cluster_reused": 1}])
         self.assertEqual(self.record.events, ["read", "documents"])
+        self.assertEqual(self.record.later_copies, ())
         self.assertEqual((self.record.clusters, self.record.members), (clusters, members))
         self.assertEqual(self.record.timestamps, timestamps)
         self.assertEqual(self.record.scope_reads, [])
@@ -686,6 +728,7 @@ class ClusteringJob(unittest.TestCase):
             cluster_documents=len(self.documents), cluster_clusters=3, cluster_members=31,
             cluster_grouped=59, cluster_boilerplate=2, cluster_flagged=56,
         )
+        self.record.has_later_copies = True
         standing = self.record.counts
         ticks = iter((10.0, 12.0))
         counts = self.attempt(monotonic=lambda: next(ticks))
@@ -707,11 +750,24 @@ class ClusteringJob(unittest.TestCase):
         self.record.counts = dupes.DupesCounts(
             cluster_chunks=len(self.chunks), cluster_texts=len({chunk.content_hash for chunk in self.chunks}),
         )
+        self.record.has_later_copies = True
         path = self.work / f"{NAME}.sigs"
         path.write_bytes(b"fictitious interrupted cleanup")
         self.assertEqual(self.attempt().cluster_reused, 1)
         self.assertEqual(self.signatures.opened, [])
         self.assertFalse(path.exists())
+
+    def test_equal_standing_scope_without_the_key_reclusters_on_resume(self) -> None:
+        chunks, texts = self.record.scope("caselaw", "fictions", NOW.date(), tuple(GEOGRAPHY), PIPELINE_VERSION)
+        self.record.counts = dupes.DupesCounts(cluster_chunks=chunks, cluster_texts=texts)
+        assert self.record.generation is not None
+        self.record.generation = replace(self.record.generation, state="failed")
+        self.assertEqual(self.record.standing(NAME), (NOW, chunks, texts, False))
+        counts = self.attempt()
+        self.assertEqual(self.record.events, ["read", "resume", "start", "documents", "write"])
+        self.assertEqual(self.record.later_copies, (self.later_copy,))
+        self.assertEqual((counts.cluster_reused, counts.cluster_later_copies), (0, len(self.record.later_copies)))
+        self.assertEqual(self.record.standing(NAME), (NOW, chunks, texts, True))
 
     def test_growth_in_either_scope_count_reclusters(self) -> None:
         chunks, texts = self.record.scope("caselaw", "fictions", NOW.date(), tuple(GEOGRAPHY), PIPELINE_VERSION)
@@ -719,6 +775,7 @@ class ClusteringJob(unittest.TestCase):
             with self.subTest(chunks=earlier_chunks, texts=earlier_texts):
                 self.reset_clients()
                 self.record.counts = dupes.DupesCounts(cluster_chunks=earlier_chunks, cluster_texts=earlier_texts)
+                self.record.has_later_copies = True
                 counts = self.attempt()
                 self.assertEqual((counts.cluster_chunks, counts.cluster_texts, counts.cluster_reused), (chunks, texts, 0))
                 self.assertEqual(self.record.events.count("start"), 1)
@@ -753,7 +810,7 @@ class ClusteringJob(unittest.TestCase):
         for stage, batch_size, times in (
             ("batch", 7, (0.0, 0.0, 0.0, 0.0, past_budget)),
             ("band", len(self.documents), (0.0, 0.0, 0.0, 0.0, 0.0, past_budget)),
-            ("write", len(self.documents), (0.0,) * (5 + dupes.LSH_BANDS + 1) + (past_budget,)),
+            ("write", len(self.documents), (0.0,) * (5 + dupes.LSH_BANDS + 3) + (past_budget,)),
         ):
             with self.subTest(stage=stage):
                 self.reset_clients()
@@ -763,11 +820,24 @@ class ClusteringJob(unittest.TestCase):
                 self.assertIsNone(self.record.clustered_at)
                 assert self.record.generation is not None
                 self.assertEqual(self.record.generation.state, "failed")
-                self.assertEqual(len(self.record.batch_reads), 1)
+                self.assertEqual(len(self.record.batch_reads), 2 if stage == "write" else 1)
                 self.assertEqual(self.signatures.opened, [(self.work / f"{NAME}.sigs", self.record.counts.cluster_texts)])
                 if stage != "batch":
                     self.assertEqual(len(self.signatures.written), self.record.counts.cluster_texts)
                 self.assertFalse((self.work / f"{NAME}.sigs").exists())
+
+    def test_derivation_checks_the_budget_before_each_reread_batch(self) -> None:
+        def monotonic() -> float:
+            if len(self.record.batch_reads) > len(self.documents):
+                return float(dupes.CLUSTER_BUDGET_SECONDS + 1)
+            return 0.0
+
+        with patch.object(dupes, "DOCUMENT_BATCH_SIZE", 1):
+            self.refusal("cluster-budget", monotonic=monotonic)
+        self.assertEqual(len(self.record.batch_reads), len(self.documents) + 1)
+        self.assertIn(self.record.batch_reads[-1], ((self.earlier.doc_id,), (self.later.doc_id,)))
+        self.assertIsNone(self.record.clustered_at)
+        self.assertEqual(self.record.later_copies, ())
 
     def test_invalid_inputs_and_job_ids_refuse_before_start(self) -> None:
         original = self.inputs.copy()
@@ -971,7 +1041,10 @@ class ClusteringJob(unittest.TestCase):
     def test_progress_bands_finish_and_failure_logs_are_content_free_through_the_real_handler(self) -> None:
         text_digest = cas.put(RealHost(), TEXT.encode(), root=self.root)
         assert isinstance(text_digest, str)
-        self.record.document_rows = (dupes.Document("f" * 64, text_digest, "scotus", NOW.date(), "fictions", 1),)
+        docket = "FICTITIOUS_DOCKET_SENTINEL 99-1234"
+        document = dupes.Document("f" * 64, text_digest, "scotus", NOW.date(), "fictions", 1, docket, False, "unknown")
+        self.assertNotIn(docket, repr(document))
+        self.record.document_rows = (document,)
         self.record.chunk_rows = (chunker.NewChunk(
             "f" * 64, "f" * 64, PIPELINE_VERSION, 0, "b" * 64, "majority", 0, len(TEXT), text_digest, len(TEXT.split()),
         ),)
@@ -979,7 +1052,7 @@ class ClusteringJob(unittest.TestCase):
         root = logging.getLogger()
         handlers, level = root.handlers[:], root.level
         ticks = iter((0.0, 0.0, float(dupes.PROGRESS_SECONDS), float(dupes.PROGRESS_SECONDS),
-                      *[float(dupes.PROGRESS_SECONDS)] * (dupes.LSH_BANDS + 3)))
+                      *[float(dupes.PROGRESS_SECONDS)] * (dupes.LSH_BANDS + 4)))
         try:
             logs.install_handler(output)
             counts = self.attempt(monotonic=lambda: next(ticks))
@@ -992,7 +1065,7 @@ class ClusteringJob(unittest.TestCase):
             root.handlers[:] = handlers
             root.setLevel(level)
         emitted = output.getvalue()
-        for sentinel in ("FICTITIOUS_TEXT_SENTINEL", TEXT, text_digest, str(self.root), str(self.work)):
+        for sentinel in ("FICTITIOUS_TEXT_SENTINEL", TEXT, text_digest, docket, "f" * 64, str(self.root), str(self.work)):
             self.assertNotIn(sentinel, emitted)
         for field in ("job_id=17", f"generation={NAME}", "documents=1", "texts=1",
                       "bands=0", f"bands={dupes.LSH_BANDS}", f"seconds={dupes.PROGRESS_SECONDS}"):
@@ -1004,18 +1077,20 @@ class MappingConnection(_CapturedConnection):
 
     def __init__(self) -> None:
         super().__init__()
-        self.copied: list[tuple[str, str, int | None, int | None]] = []
-        self.fail_copy = False
+        self.copied: list[tuple[object, ...]] = []
+        self.fail_copy: str | None = None
+        self.copy_statement: str | None = None
 
     def execute(self, statement: str, parameters: tuple[object, ...] = ()) -> None:
         super().execute(statement, parameters)
 
     def copy(self, statement: str) -> "MappingConnection":
         self.execute(statement)
+        self.copy_statement = statement
         return self
 
-    def write_row(self, row: tuple[str, str, int | None, int | None]) -> None:
-        if self.fail_copy:
+    def write_row(self, row: tuple[object, ...]) -> None:
+        if self.fail_copy == self.copy_statement:
             raise psycopg.OperationalError("fictitious private COPY diagnostic")
         assert self.commits == 0
         self.copied.append(row)
@@ -1043,41 +1118,47 @@ class RecordAdapter(unittest.TestCase):
         mapping = {"a" * 64: "b" * 64, "b" * 64: "b" * 64, "c" * 64: "c" * 64, "d" * 64: "d" * 64}
         gathered = {"b" * 64: (6, 4), "c" * 64: (2, 1)}
         initial = dupes.DupesCounts(cluster_chunks=9, cluster_texts=len(mapping), cluster_documents=7, cluster_reused=1)
+        copies = (latercopies.LaterCopy("e" * 64, "f" * 64, "published"),)
         self.writer.rows = [(2, 1, 1, 6, 8)]
-        merged = self.record.write(NAME, mapping, initial, gathered, remaining=lambda: 2.5, stamp=lambda: (41, NOW))
+        merged = self.record.write(NAME, mapping, initial, gathered, copies, remaining=lambda: 2.5, stamp=lambda: (41, NOW))
         self.assertEqual(self.writer.copied, [
             ("a" * 64, "b" * 64, None, None),
             ("b" * 64, "b" * 64, *gathered["b" * 64]),
             ("c" * 64, "c" * 64, *gathered["c" * 64]),
             ("d" * 64, "d" * 64, None, None),
+            astuple(copies[0]),
         ])
         self.assertEqual(self.stream.statements, [])
-        bounds = [index for index, (sql, _) in enumerate(self.writer.statements) if sql == dupes.TIMEOUT_SQL]
-        self.assertEqual(bounds, list(range(0, 18, 2)))
-        self.assertTrue(all(self.writer.statements[index][1] == ("2500ms",) for index in bounds))
-        self.writer.statements = [row for row in self.writer.statements if row[0] != dupes.TIMEOUT_SQL]
-        self.assertEqual([sql for sql, _ in self.writer.statements], [
-            dupes.MAPPING_SQL, dupes.COPY_SQL, "ANALYZE dupe_mapping",
-            "DELETE FROM dupe_members WHERE gen_id = %s", "DELETE FROM dupe_clusters WHERE gen_id = %s",
-            dupes.CLUSTERS_SQL, dupes.MEMBERS_SQL, dupes.COUNTS_SQL, dupes.FINISH_SQL,
-        ])
         clusters, members, boilerplate, flagged, grouped = self.writer.rows[0]
         assert isinstance(clusters, int) and isinstance(members, int)
         assert isinstance(boilerplate, int) and isinstance(flagged, int)
         assert isinstance(grouped, int)
         self.assertEqual(merged, replace(initial, cluster_clusters=clusters, cluster_members=members,
                                          cluster_grouped=grouped, cluster_boilerplate=boilerplate,
-                                         cluster_flagged=flagged, cluster_seconds=41, cluster_reused=0))
+                                         cluster_flagged=flagged, cluster_later_copies=len(copies),
+                                         cluster_seconds=41, cluster_reused=0))
         self.assertEqual((self.writer.commits, self.writer.rollbacks), (1, 0))
-        self.assertEqual(self.writer.statements[3][1], (NAME,))
-        self.assertEqual(self.writer.statements[4][1], (NAME,))
-        self.assertEqual(self.writer.statements[5][1], (NAME, dupes.BOILERPLATE_OPINIONS))
-        self.assertEqual(self.writer.statements[6][1], (NAME, NAME))
-        self.assertEqual(self.writer.statements[7][1], (NAME, NAME))
         payload, at, name = self.writer.statements[-1][1]
         assert isinstance(payload, str)
         self.assertEqual(json.loads(payload), asdict(merged))
         self.assertEqual((at, name), (NOW, NAME))
+        statements = [
+            (dupes.MAPPING_SQL, ()),
+            (dupes.COPY_SQL, ()),
+            (dupes.LATER_COPIES_TEMP_SQL, ()),
+            (dupes.LATER_COPIES_COPY_SQL, ()),
+            ("ANALYZE dupe_mapping", None),
+            ("DELETE FROM dupe_members WHERE gen_id = %s", (NAME,)),
+            ("DELETE FROM dupe_clusters WHERE gen_id = %s", (NAME,)),
+            (dupes.CLUSTERS_SQL, (NAME, dupes.BOILERPLATE_OPINIONS)),
+            (dupes.MEMBERS_SQL, (NAME, NAME)),
+            ("DELETE FROM dupe_later_copies WHERE gen_id = %s", (NAME,)),
+            (dupes.LATER_COPIES_SQL, (NAME,)),
+            (dupes.COUNTS_SQL, (NAME, NAME)),
+            (dupes.FINISH_SQL, (payload, at, name)),
+        ]
+        self.assertEqual(self.writer.statements[1::2], statements)
+        self.assertEqual(self.writer.statements[::2], [(dupes.TIMEOUT_SQL, ("2500ms",))] * len(statements))
         for sql, clause in (
             (dupes.MAPPING_SQL, "ON COMMIT DROP"),
             (dupes.MAPPING_SQL, "chunk_count integer, opinion_count integer"),
@@ -1086,6 +1167,9 @@ class RecordAdapter(unittest.TestCase):
             (dupes.CLUSTERS_SQL, "m.opinion_count >= %s"),
             (dupes.MEMBERS_SQL, "WHERE m.cluster_id <> m.content_hash"),
             (dupes.MEMBERS_SQL, "k.gen_id = %s AND k.cluster_id = m.cluster_id"),
+            (dupes.LATER_COPIES_TEMP_SQL, "ON COMMIT DROP"),
+            (dupes.LATER_COPIES_COPY_SQL, "(chunk_id, later_chunk_id, later_precedential)"),
+            (dupes.LATER_COPIES_SQL, "INSERT INTO dupe_later_copies (gen_id, chunk_id, later_chunk_id, later_precedential)"),
             (dupes.FINISH_SQL, "counts = counts || %s::jsonb, clustered_at = %s"),
             (dupes.COUNTS_SQL, "COALESCE(SUM(chunk_count), 0)"),
         ):
@@ -1093,16 +1177,20 @@ class RecordAdapter(unittest.TestCase):
                 self.assertIn(clause, sql)
         for sql, _ in self.writer.statements:
             with self.subTest(sql=sql):
-                self.assertNotRegex(sql, r"\b(?:chunks|documents)\b")
+                self.assertNotRegex(sql, r"\b(?:chunks|documents|opinions)\b")
 
     def test_write_errors_roll_back_without_committing_or_exposing_diagnostics(self) -> None:
-        for failure in ("fail_execute", "fail_copy", "fail_commit"):
+        for failure, value in (
+            ("fail_execute", True), ("fail_commit", True),
+            ("fail_copy", dupes.COPY_SQL), ("fail_copy", dupes.LATER_COPIES_COPY_SQL),
+        ):
             with self.subTest(failure=failure):
                 writer = MappingConnection()
                 writer.rows = [(0, 0, 0, 0, 0)]
-                setattr(writer, failure, True)
+                setattr(writer, failure, value)
+                copies = (latercopies.LaterCopy("e" * 64, "f" * 64, "published"),)
                 with patch.object(self.record, "_connection", return_value=writer), self.assertRaises(dupes.DupesFailure) as raised:
-                    self.record.write(NAME, {"a" * 64: "a" * 64}, dupes.DupesCounts(), {},
+                    self.record.write(NAME, {"a" * 64: "a" * 64}, dupes.DupesCounts(), {}, copies,
                                       remaining=lambda: 60.0, stamp=lambda: (1, NOW))
                 self.assertEqual((raised.exception.reason, raised.exception.error), ("database", "OperationalError"))
                 self.assertNotIn("diagnostic", str(raised.exception))
@@ -1115,7 +1203,7 @@ class RecordAdapter(unittest.TestCase):
         class Cancelling(MappingConnection):
             def execute(self, statement: str, parameters: tuple[object, ...] = ()) -> None:
                 super().execute(statement, parameters)
-                if statement == dupes.CLUSTERS_SQL:
+                if statement == dupes.LATER_COPIES_SQL:
                     raise psycopg.errors.QueryCanceled("fictitious statement timeout")
 
         for case in ("remaining", "stamp", "cancelled"):
@@ -1130,15 +1218,18 @@ class RecordAdapter(unittest.TestCase):
                     return 1, NOW
 
                 with patch.object(self.record, "_connection", return_value=writer), self.assertRaises(dupes.DupesFailure) as raised:
-                    self.record.write(NAME, {"a" * 64: "a" * 64}, dupes.DupesCounts(), {},
+                    self.record.write(NAME, {"a" * 64: "a" * 64}, dupes.DupesCounts(), {}, (),
                                       remaining=remaining, stamp=stamp)
                 self.assertEqual(raised.exception.reason, "cluster-budget")
                 self.assertEqual((writer.commits, writer.rollbacks), (0, 1))
                 self.assertNotIn(dupes.FINISH_SQL, [sql for sql, _ in writer.statements])
 
     def test_scope_chunk_reads_start_and_partial_progress_are_bound(self) -> None:
-        self.writer.rows = [(NOW, 9, 4)]
-        self.assertEqual(self.record.standing(NAME), tuple(self.writer.rows[0]))
+        for standing in ((NOW, 9, 4, True), (NOW, 9, 4, False), (None, None, None, True)):
+            self.writer.rows = [standing]
+            self.assertEqual(self.record.standing(NAME), standing)
+            self.assertEqual(self.writer.statements[-1], (dupes.STANDING_SQL, (NAME,)))
+        self.assertIn("counts ? 'cluster_later_copies'", dupes.STANDING_SQL)
         self.stream.rows = [(9, 4)]
         self.assertEqual(self.record.scope(*self.scope), tuple(self.stream.rows[0]))
         self.assertEqual(self.stream.statements[-1], (
@@ -1156,6 +1247,7 @@ class RecordAdapter(unittest.TestCase):
         reset, payload, name = self.writer.statements[-1][1]
         assert isinstance(payload, str)
         self.assertEqual((reset, json.loads(payload), name), (list(dupes.DUPES_COUNT_KEYS), asdict(counts), NAME))
+        self.assertEqual(json.loads(payload)["cluster_later_copies"], 0)
         self.assertIn("clustered_at = NULL", dupes.START_SQL)
         self.record.progress(NAME, {"cluster_reused": 1, "cluster_seconds": 2})
         payload, name = self.writer.statements[-1][1]
@@ -1169,8 +1261,8 @@ class RecordAdapter(unittest.TestCase):
     def test_documents_stream_without_writer_commits_closing_the_cursor(self) -> None:
         self.record.start(NAME, dupes.DupesCounts())
         self.stream.rows = [
-            ("a" * 64, "b" * 64, "scotus", NOW.date(), "fictions", 1),
-            ("c" * 64, "d" * 64, "ca6", NOW.date(), "fictions", 2),
+            ("a" * 64, "b" * 64, "scotus", NOW.date(), "fictions", 1, "No. 99-1234", False, "published"),
+            ("c" * 64, "d" * 64, "ca6", NOW.date(), "fictions", 2, None, True, "unpublished"),
         ]
         documents = self.record.documents_with_opinions(*self.scope[:4])
         first = next(documents)

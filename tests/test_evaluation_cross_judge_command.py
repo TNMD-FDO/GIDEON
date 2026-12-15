@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 import test_evaluation_cross_judge as fixture
-from forms_harness import assert_logs_fix, command_form
+from forms_harness import assert_logs_fix, command_form, host_without_units
 from test_engine_verify import completed, models_text, ps_output, site_text
 from test_evaluation_record import read_psql_set
 from test_judge import engine_output, valid_content
@@ -191,7 +191,7 @@ def invoke_cli(
         contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
         patch.object(cross_judge_command, "run_cross_judge", side_effect=injected),
     ):
-        code = main(["eval", "cross-judge", "--run", run_id, "--kept", str(path), *flags])
+        code = main(["eval", "cross-judge", "--run", run_id, "--kept", str(path), *flags], host=host_without_units())
     return code, stdout.getvalue(), stderr.getvalue()
 
 

@@ -15,6 +15,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import test_legal_pipe
+from forms_harness import host_without_units
 from test_turn_legs import turn_fixture
 
 from gideon import guardrail
@@ -682,7 +683,7 @@ class CandidateCommand(unittest.TestCase):
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
-            result = main(argv)
+            result = main(argv, host=host_without_units())
         return result, stdout.getvalue(), stderr.getvalue()
 
     def test_cli_writes_private_files_in_order_for_absent_and_empty_directories(self) -> None:

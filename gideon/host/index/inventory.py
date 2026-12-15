@@ -1,7 +1,6 @@
 """Print the corpus lockfiles and index generations held by the record."""
 
 import argparse
-import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -11,7 +10,6 @@ from gideon.host.corpus.record import CutRow, read_lockfiles
 from gideon.host.index import buildreport, generations, record
 from gideon.host.index.treatment import RISK_STATES
 from gideon.host.render.worker import (
-    GENERATION_PATTERN,
     PRECEDENTIAL_VALUES,
     TEXT_SOURCES,
 )
@@ -279,9 +277,7 @@ def run_index_report(
     listing_fix = (
         f"Run {report.command(COMMAND_PATH)} to list the recorded generations, then name one."
     )
-    if name is not None and (
-        re.fullmatch(GENERATION_PATTERN, name) is None or len(name.encode()) >= 255
-    ):
+    if name is not None and not generations.valid_generation_name(name):
         print(report.refusal(COMMAND_PATH, "generation name is invalid", listing_fix), file=sys.stderr)
         return 2
 

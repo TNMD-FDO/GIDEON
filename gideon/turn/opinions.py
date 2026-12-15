@@ -59,14 +59,9 @@ class EvidenceRecord:
     section_authors: Mapping[str, str] = field(repr=False)
 
     def section_author(self, doc_id: str, section_id: str, section_type: str) -> str | None:
-        """Return a separate writing's author from the opinion header or section record."""
+        """Return the author kept for a separate writing's section."""
 
-        if section_type not in NAMED_SECTIONS:
-            return None
-        source = self.typed_by.get(section_id)
-        if source == "row":
-            return self.headers[doc_id].author
-        if source == "line":
+        if section_type in NAMED_SECTIONS and self.typed_by.get(section_id) in ("row", "line"):
             return self.section_authors.get(section_id)
         return None
 

@@ -24,16 +24,21 @@ from typing import Final, Literal
 
 import gideon
 from gideon.host import cli as host_cli
-from gideon.host import menu, report, startscreen
+from gideon.host import menu, report, startscreen, style, unitstate
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, STACKS
 from gideon.host.render.stackroots import DRILL_STACK
 from gideon.host.secrets import RotationClass, rotatable_names_by_class
+from gideon.host.sysio import Host, RealHost
 
 # The eval run's named baselines, held equal to the evaluation registry by the CLI
 # surface test, so the parser stays free of evaluation imports.
 BASELINE_CHOICES: Final = ("off", "plan-off", "plan-on", "rerank-off", "floor-0", "rescore-off")
+
+_PLAIN_FLAG: Final = "--plain"
+_PLAIN_ENVIRONMENT: Final = {"TERM": "dumb", "PYTHON_COLORS": "0"}
+_FOREIGN_STDOUT_COMMANDS: Final = frozenset({"logs", "tables read", "audit query", "render", "feedback review"})
 
 _LANDING: Final = {
     "host gpu": "the escape hatch, pulled only on eval evidence of reranker latency during bulk embedding",
@@ -61,7 +66,7 @@ def _rotation_name_help() -> str:
     )
 
 
-def _start(_args: argparse.Namespace, *, parser: argparse.ArgumentParser) -> int:
+def _start(_args: argparse.Namespace, *, parser: menu.CommandParser) -> int:
     if sys.stdin.isatty() and sys.stdout.isatty():
         return menu.run_menu(parser)
     print(startscreen.start_screen())
@@ -74,12 +79,12 @@ def _stub(args: argparse.Namespace) -> int:
     return 1
 
 
-def _stub_parser(
-    parent: argparse._SubParsersAction[argparse.ArgumentParser],
+def _stub_parser[Parser: argparse.ArgumentParser](
+    parent: argparse._SubParsersAction[Parser],
     name: str,
     command_path: str,
     summary: str,
-) -> argparse.ArgumentParser:
+) -> Parser:
     """Add a stub parser whose help, description, and refusal share its landing text."""
     landing = _LANDING[command_path]
     labeled = f"{summary} ({landing})"
@@ -88,7 +93,7 @@ def _stub_parser(
     return parser
 
 
-def _label_stub_groups(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+def _label_stub_groups[Parser: argparse.ArgumentParser](commands: argparse._SubParsersAction[Parser]) -> None:
     """Label each group whose every subcommand is a stub with their landings on its top-level help line."""
     for name, group in commands.choices.items():
         # argparse exposes nested choices and their help lines only through _actions and _choices_actions.
@@ -181,14 +186,18 @@ def _run_status(args: argparse.Namespace) -> int:
     return host_cli._guarded("status", command.run_status, args)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def build_parser() -> menu.CommandParser:
+    parser = menu.CommandParser(
         prog="gideon",
         description="GIDEON product CLI. Run gideon alone to see where to start.",
     )
     parser.set_defaults(handler=partial(_start, parser=parser), command_path="")
     parser.add_argument(
         "--version", action="version", version=f"gideon {gideon.__version__}"
+    )
+    parser.add_argument(
+        _PLAIN_FLAG, action="store_true",
+        help="print the same plain text as a pipe, for a screen reader or to paste into a ticket",
     )
     commands = parser.add_subparsers(dest="command", metavar="<command>", required=False)
 
@@ -728,6 +737,11 @@ def build_parser() -> argparse.ArgumentParser:
     drill = backup_sub.add_parser(
         "drill", help="restore drill into the gideon-drill project"
     )
+    drill.add_argument(
+        "--retry", action="store_true",
+        help="start the scheduled drill if its last run was refused because another command held the engine, "
+        "otherwise do nothing",
+    )
     drill.set_defaults(handler=host_cli.run_backup_drill, command_path="backup drill")
 
     archive = commands.add_parser(
@@ -868,8 +882,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    report.set_form_from_environment(os.environ)
-    args = build_parser().parse_args(argv)
-    result: int = args.handler(args)
-    return result
+def _plain_requested(argv: Sequence[str]) -> bool:
+    """Read the top-level plain option before argparse can colour its output."""
+
+    for token in argv:
+        if token in ("-", "--") or not token.startswith("-"):
+            break
+        # This flag's long-option prefixes are unambiguous among the top-level options.
+        if token.startswith("--") and _PLAIN_FLAG.startswith(token):
+            return True
+    return False
+
+
+def main(argv: Sequence[str] | None = None, *, host: Host | None = None) -> int:
+    tokens = sys.argv[1:] if argv is None else argv
+    plain = _plain_requested(tokens)
+    previous = {key: os.environ.get(key) for key in _PLAIN_ENVIRONMENT} if plain else {}
+    try:
+        if plain:
+            os.environ.update(_PLAIN_ENVIRONMENT)
+        report.set_form_from_environment(os.environ)
+        parser = build_parser()
+        args = parser.parse_args(tokens)
+        with style.styled_output(
+            plain=args.plain or not args.command_path,
+            environment=os.environ,
+            foreign_stdout=args.command_path in _FOREIGN_STDOUT_COMMANDS,
+            bound=partial(menu.display_command_bound, parser=parser),
+        ):
+            result: int = args.handler(args)
+            if result != 0 or not args.command_path:
+                return result
+            return unitstate.clear_failed(RealHost() if host is None else host, args, parser.parse_silently)
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value

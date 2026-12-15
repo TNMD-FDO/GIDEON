@@ -1,5 +1,5 @@
 {
-  "citation_format": 10,
+  "citation_format": 11,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -135,6 +135,14 @@
     "named concurrence": {
       "hit": {"section_type": "concurrence", "section_author": "Willow"},
       "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., concurring) [1]"
+    },
+    "concurrence with adjacent capitals in the author name": {
+      "hit": {"section_type": "concurrence", "section_author": "McQUILLWHISTLE"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (concurring opinion) [1]"
+    },
+    "concurrence with a cased author name": {
+      "hit": {"section_type": "concurrence", "section_author": "McQuillwhistle"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (McQuillwhistle, J., concurring) [1]"
     },
     "named concurrence and dissent": {
       "hit": {"section_type": "concurrence_dissent", "section_author": "Willow"},

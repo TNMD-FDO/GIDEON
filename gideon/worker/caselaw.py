@@ -59,6 +59,8 @@ _FEDERAL_APPENDIX: Final = frozenset({"F. App'x", "F. App’x", "Fed. Appx."})
 _FEDERAL_REPORTER: Final = frozenset({"F.2d", "F.3d", "F.4th"})
 # exempt: the letter of a cluster's source naming the court's own copy, whose status upstream reads right.
 _COURT_COPY: Final = "C"
+# The separate opinion types, held equal to the segmenter's by test.
+_SEPARATE_TYPES: Final = frozenset({"concurrence", "dissent", "concurrence_dissent"})
 # exempt: two attempts are a starting value; only a stopped parse spends one.
 MAX_ATTEMPTS: Final = 2
 # exempt: the bound limits a queue argument and exceeds any one court's rows.
@@ -90,7 +92,7 @@ PRESENT_SQL: Final = (
     "o.author IS NOT NULL AS authored, o.en_banc IS NOT NULL AS en_banc_read, "
     "o.citation_count IS NOT NULL AS citation_count_read, "
     "EXISTS (SELECT 1 FROM sections AS s WHERE s.doc_id = d.doc_id AND s.pipeline = %s "
-    "AND s.typed_by = 'line' AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
+    "AND s.typed_by IN ('row', 'line') AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
     "AND NOT EXISTS (SELECT 1 FROM section_authors AS sa "
     "WHERE sa.section_id = s.section_id AND sa.pipeline = s.pipeline)) AS section_authors_missing, "
     "o.precedential "
@@ -122,6 +124,7 @@ READ_VOLUME_DATES_SQL: Final = (
 WRITE_DATE_CONTRADICTIONS_SQL: Final = (
     "UPDATE opinions SET decided_date_contradicted = %s WHERE doc_id = ANY(%s)"
 )
+READ_AUTHORED_SECTION_IDS_SQL: Final = "SELECT section_id FROM section_authors WHERE doc_id = %s AND pipeline = %s"
 RETRY_SQL: Final = "UPDATE documents SET attempts = attempts + 1 WHERE doc_id = %s"
 GIVE_BACK_SQL: Final = (
     "UPDATE documents SET attempts = GREATEST(attempts - 1, 0) WHERE doc_id = %s"
@@ -348,6 +351,7 @@ class DocumentRecord(Protocol):
     def write_citation_count(self, doc_id: str, citation_count: int) -> None: ...
     def write_precedential(self, doc_id: str, precedential: str) -> None: ...
     def read_court_authors(self, court: str) -> tuple[str, ...]: ...
+    def read_authored_section_ids(self, doc_id: str, pipeline: str) -> frozenset[str]: ...
     def write_section_authors(
         self, doc_id: str, pipeline: str, rows: tuple[sectionauthors.SectionAuthorRow, ...],
     ) -> None: ...
@@ -576,6 +580,12 @@ class PsycopgRecord:
         rows = self._run(((READ_COURT_AUTHORS_SQL, (court,)),), read=True)
         return tuple(author for (author,) in rows)
 
+    def read_authored_section_ids(self, doc_id: str, pipeline: str) -> frozenset[str]:
+        """Read the section ids with an author row for this document and pipeline."""
+
+        rows = self._run(((READ_AUTHORED_SECTION_IDS_SQL, (doc_id, pipeline)),), read=True)
+        return frozenset(section_id for (section_id,) in rows)
+
     def write_section_authors(
         self, doc_id: str, pipeline: str, rows: tuple[sectionauthors.SectionAuthorRow, ...],
     ) -> None:
@@ -754,7 +764,7 @@ class _Cluster:
 class _PendingSectionAuthor:
     section_id: str
     author: str | None = field(repr=False)
-    author_basis: str
+    author_basis: str | None
 
 
 _SectionAuthorQueue = dict[str, tuple[_PendingSectionAuthor, ...]]
@@ -1074,15 +1084,19 @@ def _section_rows(
 def _queue_section_authors(
     queue: _SectionAuthorQueue, doc_id: str,
     section_rows: tuple[NewSection, ...], section_result: tuple[sections.Section, ...],
+    row_author: str, *, authored_section_ids: frozenset[str] = frozenset(),
 ) -> None:
-    # The segmenter supplies a basis only for a named section typed by line.
-    pending = tuple(
-        _PendingSectionAuthor(row.section_id, section.author, section.author_basis)
-        for row, section in zip(section_rows, section_result, strict=True)
-        if section.author_basis is not None
-    )
+    pending: list[_PendingSectionAuthor] = []
+    for row, section in zip(section_rows, section_result, strict=True):
+        if row.section_id in authored_section_ids:
+            continue
+        if section.author_basis is not None:
+            pending.append(_PendingSectionAuthor(row.section_id, section.author, section.author_basis))
+        elif section.typed_by == "row" and section.section_type in _SEPARATE_TYPES:
+            basis = None if row_author else "no_recorded_author"
+            pending.append(_PendingSectionAuthor(row.section_id, row_author, basis))
     if pending:
-        queue[doc_id] = pending
+        queue[doc_id] = tuple(pending)
 
 
 def _anchor_rows(
@@ -1179,7 +1193,7 @@ def _parse_opinion(
     citing: treatment.Geography, cluster_court: Mapping[int, str],
     geography: Mapping[str, treatment.Geography],
     pipeline: Pipeline, count: Counter,
-    *, section_author_queue: _SectionAuthorQueue,
+    *, author: str, section_author_queue: _SectionAuthorQueue,
 ) -> None:
     if chosen is None:
         record.finish_failed(doc_id, "no-text", clock())
@@ -1216,7 +1230,7 @@ def _parse_opinion(
         doc_id, pipeline.version, original, canonical, clock(), section_rows, anchor_rows, citation_rows,
         signal_rows, chunk_rows,
     )
-    _queue_section_authors(section_author_queue, doc_id, section_rows, section_result)
+    _queue_section_authors(section_author_queue, doc_id, section_rows, section_result, author)
     progress.ready += 1
     progress.anchored += 1
     progress.pgmap_checked += checked
@@ -1246,7 +1260,7 @@ def _read_original(
 
 def _backfill_section_authors(
     record: DocumentRecord, present: PresentRow, pipeline: str, staged_text: Mapping[str, str],
-    *, opinion_type: str, per_curiam: bool, queue: _SectionAuthorQueue,
+    *, opinion_type: str, per_curiam: bool, author: str, queue: _SectionAuthorQueue,
 ) -> bool:
     """Queue staged section authors if the walk reproduces the recorded sections."""
 
@@ -1269,13 +1283,16 @@ def _backfill_section_authors(
         for row, saved in zip(section_rows, recorded, strict=True)
     ):
         return False
-    _queue_section_authors(queue, present.doc_id, section_rows, section_result)
+    authored_section_ids = record.read_authored_section_ids(present.doc_id, pipeline)
+    _queue_section_authors(
+        queue, present.doc_id, section_rows, section_result, author, authored_section_ids=authored_section_ids,
+    )
     return True
 
 
 def _backfill(
     record: DocumentRecord, host: RealHost, store_root: Path, present: PresentRow,
-    *, opinion_type: str, per_curiam: bool, progress: _Progress,
+    *, opinion_type: str, per_curiam: bool, author: str, progress: _Progress,
     clock: Callable[[], datetime],
     find: Callable[[str], tuple[FoundCitation, ...]],
     resolve: citations.Resolver,
@@ -1309,7 +1326,7 @@ def _backfill(
             present.doc_id, pipeline.version, section_rows, anchor_rows,
             citation_rows, signal_rows, chunk_rows, clock(),
         )
-        _queue_section_authors(section_author_queue, present.doc_id, section_rows, section_result)
+        _queue_section_authors(section_author_queue, present.doc_id, section_rows, section_result, author)
         progress.sectioned += 1
         progress.anchored += 1
         progress.pgmap_checked += checked
@@ -1545,7 +1562,8 @@ def ingest(
                             staged_text = {name: fields[columns[name]] for name in opiniontext.TEXT_SOURCES}
                             if not _backfill_section_authors(
                                 record, previous, pipeline, staged_text,
-                                opinion_type=opinion_type, per_curiam=per_curiam, queue=section_author_queue,
+                                opinion_type=opinion_type, per_curiam=per_curiam, author=author,
+                                queue=section_author_queue,
                             ):
                                 progress.section_author_mismatched += 1
                         if (previous is not None and previous.status == "ready"
@@ -1554,7 +1572,7 @@ def ingest(
                                          and previous.chunked)):
                             _backfill(
                                 record, host, store_root, previous,
-                                opinion_type=opinion_type, per_curiam=per_curiam,
+                                opinion_type=opinion_type, per_curiam=per_curiam, author=author,
                                 progress=progress, clock=clock, find=find,
                                 resolve=cite_map.get,
                                 citing=geography[court], cluster_court=cluster_court,
@@ -1616,7 +1634,7 @@ def ingest(
                                 find, cite_map.get,
                                 geography[court], cluster_court, geography,
                                 selected_pipeline, count,
-                                section_author_queue=section_author_queue,
+                                author=author, section_author_queue=section_author_queue,
                             )
                         except CaselawFailure as exc:
                             if active_doc is not None and exc.reason in {

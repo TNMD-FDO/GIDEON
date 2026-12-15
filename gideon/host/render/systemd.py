@@ -1,21 +1,25 @@
 """Pure systemd service and timer artifacts."""
 
 from collections.abc import Mapping
+from datetime import time
 from pathlib import Path
 from string import Template
 from typing import Final
 
 from gideon.host.render import Artifact, RenderInputs
 
+NIGHTLY_SERVICE_UNIT: Final = "gideon-eval-nightly.service"
+DRILL_SERVICE_UNIT: Final = "gideon-backup-drill.service"
+
 _SERVICE_TEMPLATE = "systemd/gideon-users-reconcile.service.tmpl"
 _TIMER_TEMPLATE = "systemd/gideon-users-reconcile.timer.tmpl"
 _BACKUP_SERVICE_TEMPLATE = "systemd/gideon-backup.service.tmpl"
 _BACKUP_TIMER_TEMPLATE = "systemd/gideon-backup.timer.tmpl"
-_DRILL_SERVICE_TEMPLATE = "systemd/gideon-backup-drill.service.tmpl"
+_DRILL_SERVICE_TEMPLATE = f"systemd/{DRILL_SERVICE_UNIT}.tmpl"
 _DRILL_TIMER_TEMPLATE = "systemd/gideon-backup-drill.timer.tmpl"
 _VERIFY_SERVICE_TEMPLATE = "systemd/gideon-backup-verify.service.tmpl"
 _VERIFY_TIMER_TEMPLATE = "systemd/gideon-backup-verify.timer.tmpl"
-_NIGHTLY_SERVICE_TEMPLATE = "systemd/gideon-eval-nightly.service.tmpl"
+_NIGHTLY_SERVICE_TEMPLATE = f"systemd/{NIGHTLY_SERVICE_UNIT}.tmpl"
 _NIGHTLY_TIMER_TEMPLATE = "systemd/gideon-eval-nightly.timer.tmpl"
 _WEEKLY_SERVICE_TEMPLATE = "systemd/gideon-eval-weekly.service.tmpl"
 _WEEKLY_TIMER_TEMPLATE = "systemd/gideon-eval-weekly.timer.tmpl"
@@ -120,6 +124,13 @@ DRILL_ENGINE_WAIT_SECONDS: Final = 7200
 # and one for starting the stores, putting back the indexes, and serving a turn.
 DRILL_TIMEOUT_START_SECONDS: Final = 18000
 
+# Use the drill's hour in the quiet window. Skip missed firings so a restart
+# during office hours does not start a drill while the engine serves users.
+DRILL_RETRY_TIME: Final = time(4)
+DRILL_RETRY_CALENDAR: Final = f"*-*-* {DRILL_RETRY_TIME.isoformat()}"
+# The service reads the record and queues a job. The drill has its own bound.
+DRILL_RETRY_TIMEOUT_START_SECONDS: Final = 60
+
 DRILL_CALENDAR: Final[Mapping[str, str]] = {
     "1w": "Sat *-*-* 04:00:00",
     "2w": "Sat *-*-1..7,15..21 04:00:00",
@@ -222,7 +233,7 @@ class DrillServiceArtifact(_SystemdArtifact):
     """Render the backup restore-drill service."""
 
     name = "gideon-backup-drill-service"
-    relative_path = "systemd/gideon-backup-drill.service"
+    relative_path = f"systemd/{DRILL_SERVICE_UNIT}"
     template_paths = (_DRILL_SERVICE_TEMPLATE,)
 
     def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
@@ -248,6 +259,38 @@ class DrillTimerArtifact(_SystemdArtifact):
                 "Correct backup.drill_interval, then re-run render."
             ) from exc
         substitutions["calendar"] = _calendar_with_zone(calendar, inputs)
+        return substitutions
+
+
+class DrillRetryServiceArtifact(_SystemdArtifact):
+    """Render the service that queues a drill after an engine-lock refusal."""
+
+    name = "gideon-backup-drill-retry-service"
+    relative_path = "systemd/gideon-backup-drill-retry.service"
+    template_paths = (f"{relative_path}.tmpl",)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        return not inputs.no_gpu
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["timeout_start_seconds"] = str(DRILL_RETRY_TIMEOUT_START_SECONDS)
+        return substitutions
+
+
+class DrillRetryTimerArtifact(_SystemdArtifact):
+    """Render the daily drill retry timer in office time."""
+
+    name = "gideon-backup-drill-retry-timer"
+    relative_path = "systemd/gideon-backup-drill-retry.timer"
+    template_paths = (f"{relative_path}.tmpl",)
+
+    def applies(self, inputs: RenderInputs) -> bool:
+        return not inputs.no_gpu
+
+    def _substitutions(self, inputs: RenderInputs) -> Mapping[str, str]:
+        substitutions = dict(super()._substitutions(inputs))
+        substitutions["calendar"] = _calendar_with_zone(DRILL_RETRY_CALENDAR, inputs)
         return substitutions
 
 
@@ -281,7 +324,7 @@ class NightlyServiceArtifact(_SystemdArtifact):
     """Render the suites in one undashed command, then the build box's challenger."""
 
     name = "gideon-eval-nightly-service"
-    relative_path = "systemd/gideon-eval-nightly.service"
+    relative_path = f"systemd/{NIGHTLY_SERVICE_UNIT}"
     template_paths = (_NIGHTLY_SERVICE_TEMPLATE,)
 
     def applies(self, inputs: RenderInputs) -> bool:

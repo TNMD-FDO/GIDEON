@@ -57,7 +57,7 @@ from unittest.mock import ANY, Mock, patch
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from forms_harness import assert_logs_fix
+from forms_harness import assert_logs_fix, host_without_units
 from test_evaluation_baselines import OVERRIDE_REFUSALS
 from test_evaluation_record import read_psql_set
 from test_evaluation_sampling import REPOSITORY, REVISION
@@ -395,7 +395,7 @@ def _invoke(argv: list[str], **run_kwargs: Any) -> tuple[int, str, str]:
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), patch.object(
         command, "run_eval", side_effect=injected
     ):
-        code = main(argv)
+        code = main(argv, host=host_without_units())
     return code, stdout.getvalue(), stderr.getvalue()
 
 

@@ -91,6 +91,7 @@ EXCLUDED = {
     "test_index_build": "The module reads a pin file as one input of a command test.",
     "test_judgments_pool": "The module reads a pin file as one input of a command test.",
     "test_judgments_slice": "The module reads a pin file as one input of a command test.",
+    "test_menu": "The module names models.lock as a patched read's path and reads no pin file.",
     "test_office_values": "The module walks the whole tree and reads no pinned value.",
     "test_render_api": "The module imports the fixture lockfiles' courts as one input of the court file's render.",
     "test_smoke_slice": "The module reads a pin file as one input of a command test.",

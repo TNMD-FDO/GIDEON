@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
+from forms_harness import host_without_units
 from test_evaluation_record import read_psql_set
 from test_evaluation_run import NOW, ROOT, RUN_ID, EvalHost
 from test_evaluation_set import count_gate_case
@@ -396,7 +397,10 @@ class Command(CountGatesFixture):
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), patch.object(
             command, "run_eval", side_effect=run,
         ), patch("gideon.evaluation.stacks.secrets.select_directory"):
-            code = main(["eval", "run", "--slice", "count-gates", "--stack", CI_STACK, "--generation", GENERATION.name])
+            code = main(
+                ["eval", "run", "--slice", "count-gates", "--stack", CI_STACK, "--generation", GENERATION.name],
+                host=host_without_units(),
+            )
         self.assertEqual((code, stderr.getvalue()), (0, ""), stdout.getvalue())
         writes = [sql for _argv, sql in self.host.calls if sql and "INSERT INTO eval_runs" in sql]
         self.assertEqual(len(writes), 1)

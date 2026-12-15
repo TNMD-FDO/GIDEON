@@ -15,6 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
+from forms_harness import host_without_units
 from test_corpus_cut import CUT_AT, RENDERED, ROOT, SNAPSHOT_DATE, FakeHost
 
 from gideon.cli import main
@@ -586,7 +587,7 @@ class Watch(unittest.TestCase):
 
     def test_cli_route_and_no_cut_import(self) -> None:
         with mock.patch.object(watch, "run_corpus_watch", return_value=0) as run:
-            self.assertEqual(main(["corpus", "watch"]), 0)
+            self.assertEqual(main(["corpus", "watch"], host=host_without_units()), 0)
         self.assertEqual(run.call_args.args[0].command_path, "corpus watch")
         tree = ast.parse(Path(watch.__file__).read_text())
         imports = [

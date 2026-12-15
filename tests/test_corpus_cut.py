@@ -19,7 +19,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
 
-from forms_harness import assert_logs_fix, command_form
+from forms_harness import assert_logs_fix, command_form, host_without_units
 
 from gideon.cli import main
 from gideon.host import backuplock, fetch, nogpu, report, stack, worker
@@ -349,7 +349,7 @@ class Cut(unittest.TestCase):
                     mock.patch.dict(os.environ, environment, clear=True),
                     mock.patch.object(cut, "run_corpus_cut", wraps=runner),
                 ):
-                    code = main(argv)
+                    code = main(argv, host=host_without_units())
         return code, out.getvalue(), err.getvalue()
 
     def prepare_base(self) -> Lockfile:

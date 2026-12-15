@@ -17,7 +17,7 @@ from typing import Any, cast, get_args
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from forms_harness import assert_logs_fix, command_form
+from forms_harness import assert_logs_fix, command_form, host_without_units
 from test_backuplock import LockFake
 
 from gideon.cli import main
@@ -338,7 +338,7 @@ def sit(
         patch.object(stdout, "isatty", return_value=terminals[1]),
         redirect_stdout(stdout), redirect_stderr(stderr),
     ):
-        status = main([*review.COMMAND_PATH.split(), "--reviewer", reviewer])
+        status = main([*review.COMMAND_PATH.split(), "--reviewer", reviewer], host=host_without_units())
     return status, stdout.getvalue(), stderr.getvalue()
 
 

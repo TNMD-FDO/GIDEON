@@ -2,10 +2,11 @@
 
 from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Final
 
 BASES: Final = frozenset({
-    "written", "recorded", "surname", "no_author_line", "two_judges", "unmatched", "ambiguous",
+    "written", "recorded", "surname", "no_author_line", "two_judges", "no_recorded_author", "unmatched", "ambiguous",
 })
 
 
@@ -27,15 +28,25 @@ def build_index(authors: Iterable[str]) -> dict[str, set[str]]:
     return index
 
 
+def is_cased(name: str) -> bool:
+    """Check for a leading capital, a lowercase letter, and no adjacent capitals."""
+    return (
+        bool(name)
+        and name[0].isupper()
+        and any(character.islower() for character in name)
+        and not any(left.isupper() and right.isupper() for left, right in pairwise(name))
+    )
+
+
 def resolve(
     author: str | None, author_basis: str | None, index: Mapping[str, Set[str]],
 ) -> tuple[str, str]:
-    """Return the author to keep and its basis for a named section typed by line."""
+    """Return the author to keep and its basis for a named section typed by row or line."""
     if not author:
-        if author_basis == "no_author_line" or author_basis == "two_judges":
+        if author_basis in ("no_author_line", "two_judges", "no_recorded_author"):
             return "", author_basis
-        raise ValueError("An empty section author requires its segmenter basis.")
-    if any(character.islower() for character in author):
+        raise ValueError("An empty section author requires a basis for the missing name.")
+    if is_cased(author):
         return author, "written"
 
     spellings = index.get(author.casefold())
@@ -48,10 +59,7 @@ def resolve(
     if not spellings:
         return "", "unmatched"
 
-    proper = [
-        spelling for spelling in spellings
-        if spelling[0].isupper() and any(character.islower() for character in spelling)
-    ]
-    if len(proper) == 1:
-        return proper[0], basis
+    cased = [spelling for spelling in spellings if is_cased(spelling)]
+    if len(cased) == 1:
+        return cased[0], basis
     return "", "ambiguous"

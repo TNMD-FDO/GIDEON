@@ -31,6 +31,10 @@ from gideon.host.render.searxng import SEARXNG_JOB_NAME, search_enabled
 from gideon.host.render.systemd import (
     NIGHTLY_GENERATION_SUITES,
     ArchivePushServiceArtifact,
+    BackupServiceArtifact,
+    DrillServiceArtifact,
+    NightlyServiceArtifact,
+    VerifyServiceArtifact,
     nightly_suites,
 )
 from gideon.host.steps.command import INSTALL_HOME
@@ -158,6 +162,24 @@ NIGHTLY_OVERDUE_SECONDS: Final = 36 * 3600
 # The generation record's served state, a copy of the table's check held by test:
 # without one, the nightly rules read nothing for a suite that reads a generation.
 NIGHTLY_LIVE_STATE: Final = "live"
+# The timer services another rule pages for. Any service missing here is read by
+# "Timer unit failed", so a unit added later pages by default.
+_TIMER_SERVICES_PAGED_ELSEWHERE: Final = frozenset({
+    # Backup unit failed.
+    BackupServiceArtifact.relative_path,
+    DrillServiceArtifact.relative_path,
+    VerifyServiceArtifact.relative_path,
+    # Archive push failed.
+    ArchivePushServiceArtifact.relative_path,
+    # Nightly run failed, Nightly run aborted, and Nightly run overdue.
+    NightlyServiceArtifact.relative_path,
+})
+# exempt: sampling window, a starting value that bridges the announcements sync's
+# restart each minute and leaves room for a minute of missed scrapes.
+TIMER_FAILED_WINDOW: Final = "3m"
+# exempt: sampling window, a starting value equal to the announcements sync's period,
+# so a success in the last minute is seen whenever the rule is evaluated.
+TIMER_INACTIVE_WINDOW: Final = "1m"
 # exempt: schedule — the weekly archive push plus one day's grace.
 ARCHIVE_PUSH_OVERDUE_SECONDS: Final = 8 * 86400
 # exempt: schedule — a new upstream notice pages for one full weekly interval.
@@ -264,6 +286,22 @@ def drill_overdue_seconds(interval: str) -> int:
             "Render input backup.drill_interval is unsupported. "
             "Correct backup.drill_interval, then re-run render."
         ) from exc
+
+
+def _timer_failure_units(inputs: RenderInputs) -> tuple[str, ...]:
+    """Return the rendered timer services that need a failure page."""
+
+    # The registry imports the Grafana artifacts.
+    from gideon.host.render import ARTIFACTS
+
+    return tuple(sorted(
+        PurePosixPath(artifact.relative_path).name
+        for artifact in ARTIFACTS
+        if artifact.relative_path.startswith("systemd/")
+        and artifact.relative_path.endswith(".service")
+        and artifact.relative_path not in _TIMER_SERVICES_PAGED_ELSEWHERE
+        and artifact.applies(inputs)
+    ))
 
 
 class GrafanaLdapArtifact(Artifact):
@@ -415,6 +453,7 @@ class GrafanaRulesArtifact(Artifact):
         # The upstream rule belongs to the build box. Other hosts delete it
         # explicitly because file provisioning retains omitted rules.
         # The incident rule renders where gideon-api does since only its turns write the rows.
+        # Timer unit failed covers rendered timer services without their own failure page.
         # Target down's exclusion of the engine job is one text on every host,
         # inert where no engine job exists.
         driver = inputs.lock.driver.tested
@@ -547,6 +586,9 @@ class GrafanaRulesArtifact(Artifact):
                 "reserve_multiplier": ALERT_RESERVE_MULTIPLIER,
                 "certificate_threshold": CERTIFICATE_EXPIRING_SECONDS,
                 "certificate_days": CERTIFICATE_EXPIRING_SECONDS // 86400,
+                "timer_failure_units": "|".join(_timer_failure_units(inputs)),
+                "timer_failed_window": TIMER_FAILED_WINDOW,
+                "timer_inactive_window": TIMER_INACTIVE_WINDOW,
                 "search_rules": search_rule,
                 "api_rules": api_rule,
                 "turn_rules": turn_rules,

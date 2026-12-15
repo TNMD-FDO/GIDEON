@@ -13,9 +13,10 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Protocol
+from zoneinfo import ZoneInfo
 
 import gideon
 from gideon.host import (
@@ -36,6 +37,7 @@ from gideon.host import (
     site,
     stack,
     stores,
+    unitstate,
 )
 from gideon.host.images import load_image_lock
 from gideon.host.index import level
@@ -65,7 +67,11 @@ from gideon.host.render.qdrant import (
     QDRANT_SERVICE_NAME,
     QDRANT_SNAPSHOTS_ROOT,
 )
-from gideon.host.render.systemd import DRILL_ENGINE_WAIT_SECONDS
+from gideon.host.render.systemd import (
+    DRILL_ENGINE_WAIT_SECONDS,
+    DRILL_RETRY_TIME,
+    NIGHTLY_SERVICE_UNIT,
+)
 from gideon.host.render.worker import GENERATION_PATTERN
 from gideon.host.render.yamlout import dump
 from gideon.host.report import (
@@ -100,6 +106,9 @@ _CLEANUP_NAMES: Final = (
     os.path.basename(DRILL_OPENSEARCH_SNAPSHOTS_ROOT),
 )
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
+AUDIT_KIND: Final = "backup_drill"
+REFUSED_LOCK_KEY: Final = "refused_lock"
+ENGINE_LOCK_CODE: Final = "engine"
 
 
 class DrillHost(ReadBytesHost, LockingHost, Protocol):
@@ -915,17 +924,36 @@ def _claim_engine(
     io: LockingHost, now: datetime, sleep: Callable[[float], None],
 ) -> backuplock.Claim:
     announced = False
+    nightly_active = False
+
+    def nightly_condition() -> backuplock.Condition:
+        nonlocal nightly_active
+        active = unitstate.is_active(io, NIGHTLY_SERVICE_UNIT)
+        if isinstance(active, Problem):
+            return backuplock.Condition(active)
+        nightly_active = active
+        if not active:
+            return backuplock.Condition()
+        return backuplock.Condition(
+            Problem(
+                f"the engine lock is kept for the nightly run ({NIGHTLY_SERVICE_UNIT}).",
+                "Wait for the nightly run to finish, then retry.",
+            ),
+            held=True,
+        )
 
     def poll(seconds: float) -> None:
         nonlocal announced
         if not announced:
-            try:
-                holder = backuplock.held_by(io, lock=backuplock.ENGINE_LOCK).record
-            except (OSError, UnicodeError):
-                holder = None
-            who = "another GIDEON command"
-            if holder is not None:
-                who = f"{report.one_line(holder.command)} (pid {holder.pid})"
+            who = NIGHTLY_SERVICE_UNIT
+            if not nightly_active:
+                try:
+                    holder = backuplock.held_by(io, lock=backuplock.ENGINE_LOCK).record
+                except (OSError, UnicodeError):
+                    holder = None
+                who = "another GIDEON command"
+                if holder is not None:
+                    who = f"{report.one_line(holder.command)} (pid {holder.pid})"
             print(f"put-back: waiting for the engine lock held by {who}", flush=True)
             announced = True
         sleep(seconds)
@@ -933,6 +961,7 @@ def _claim_engine(
     return backuplock.claim(
         io, command=report.command_name("backup drill"), now=now, lock=backuplock.ENGINE_LOCK,
         wait_seconds=DRILL_ENGINE_WAIT_SECONDS, poll_seconds=_ENGINE_POLL_SECONDS, sleep=poll,
+        condition=nightly_condition,
     )
 
 
@@ -956,6 +985,7 @@ class _PutBackOutcome:
     live_generation: str | None
     started: float | None
     lost_index: drillturn.TurnReply | None
+    engine_refused: bool
 
 
 def _put_back_stage(
@@ -976,13 +1006,15 @@ def _put_back_stage(
     live_generation: str | None = None
     lost_index: drillturn.TurnReply | None = None
 
-    def result(ok: bool, detail: str, fix: str = "", *, show_seconds: bool = False) -> _PutBackOutcome:
+    def result(
+        ok: bool, detail: str, fix: str = "", *, show_seconds: bool = False, engine_refused: bool = False,
+    ) -> _PutBackOutcome:
         seconds = max(0.0, clock() - started) if clock is not None and started is not None else 0.0
         if show_seconds:
             detail += f"; {seconds:.1f} s"
         return _PutBackOutcome(
             StageResult(name, ok, detail, fix), seconds, recovered, level_report,
-            live_generation, started, lost_index,
+            live_generation, started, lost_index, engine_refused,
         )
 
     replayed = stores.replay_reach(io, DRILL_ROOT, sleep=sleep)
@@ -1003,7 +1035,7 @@ def _put_back_stage(
     if live_generation is not None:
         claim = _claim_engine(io, now, sleep)
         if claim.refusal is not None:
-            return result(False, claim.refusal.detail, claim.refusal.fix)
+            return result(False, claim.refusal.detail, claim.refusal.fix, engine_refused=claim.held)
         if claim.taken:
             engine_lock.callback(backuplock.release_claim, io, claim, lock=backuplock.ENGINE_LOCK)
 
@@ -1123,6 +1155,24 @@ def _served_turn_stage(
     return result(detail, row.citation_count)
 
 
+def next_drill_retry(finished: datetime, zone: ZoneInfo) -> datetime:
+    """Return the first scheduled retry strictly after an aware finish time."""
+
+    if finished.tzinfo is None or finished.utcoffset() is None:
+        raise ValueError("drill finish time must be timezone-aware")
+    finished_utc = finished.astimezone(UTC)
+    day = finished_utc.astimezone(zone).date()
+    while True:
+        local = datetime.combine(day, DRILL_RETRY_TIME)
+        for fold in (0, 1):
+            instant = local.replace(tzinfo=zone, fold=fold).astimezone(UTC)
+            candidate = instant.astimezone(zone)
+            # The round trip filters out local times skipped by a clock change.
+            if instant > finished_utc and candidate.replace(tzinfo=None) == local:
+                return candidate
+        day += timedelta(days=1)
+
+
 def _audit_stage(
     io: Host,
     rendered_dir: PathLike,
@@ -1134,6 +1184,7 @@ def _audit_stage(
     objects: int | None,
     seconds: Mapping[str, float],
     result: str,
+    teardown_ok: bool,
     put_back: _PutBackOutcome | None,
     served_turn: _ServedTurnOutcome | None,
 ) -> StageResult:
@@ -1146,6 +1197,12 @@ def _audit_stage(
         "seconds": dict(seconds),
         "result": result,
     }
+    summary = f"backup drill {result}"
+    if teardown_ok and put_back is not None and put_back.engine_refused:
+        retry = next_drill_retry(finished, ZoneInfo(context.config.office.timezone))
+        detail[REFUSED_LOCK_KEY] = ENGINE_LOCK_CODE
+        detail["retry_at"] = retry.isoformat()
+        summary = f"backup drill refused on the engine lock and runs again at {retry:%Y-%m-%d %H:%M %Z}"
     if objects is not None:
         detail["objects"] = objects
     if put_back is not None:
@@ -1164,7 +1221,7 @@ def _audit_stage(
             }
     row = audit.AuditRow(
         str(uuid.uuid4()),
-        "backup_drill",
+        AUDIT_KIND,
         None,
         None,
         None,
@@ -1179,7 +1236,7 @@ def _audit_stage(
             f"backup drill audit write failed: {problem}",
             stack.logs_fix(rendered_dir, "postgres"),
         )
-    return StageResult("audit", True, f"backup drill {result}", "")
+    return StageResult("audit", True, summary, "")
 
 
 def run_backup_drill(
@@ -1206,7 +1263,33 @@ def run_backup_drill(
             "backup drill's clock value must be timezone-aware.",
             "Use an aware UTC time, then retry.",
         )
-    checkout = Path(__file__).parents[2] if root is None else Path(root)
+    claim = backuplock.claim(
+        io, command=report.command_name("backup drill"), now=effective_now, lock=backuplock.DRILL_LOCK,
+    )
+    if claim.refusal is not None:
+        return _refuse(claim.refusal.detail, claim.refusal.fix)
+    try:
+        checkout = Path(__file__).parents[2] if root is None else Path(root)
+        return _run_drill(
+            io, rendered_dir=rendered_dir, site_path=site_path, checkout=checkout, started=effective_now,
+            measured=now is None, sleep=sleep, clock=clock, client_factory=client_factory,
+        )
+    finally:
+        backuplock.release_claim(io, claim, lock=backuplock.DRILL_LOCK)
+
+
+def _run_drill(
+    io: DrillHost,
+    *,
+    rendered_dir: PathLike,
+    site_path: PathLike,
+    checkout: Path,
+    started: datetime,
+    measured: bool,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+    client_factory: Callable[[], owui.Client] | None,
+) -> int:
     context = _context(
         io,
         rendered_dir=rendered_dir,
@@ -1218,8 +1301,6 @@ def run_backup_drill(
 
     before = _teardown_before(io)
     print_stage(before)
-    if not before.ok:
-        return 1
 
     assert context.local_set.manifest is not None
     checks: dict[str, str] = {
@@ -1233,17 +1314,17 @@ def run_backup_drill(
         "put_back": "skipped",
         "served_turn": "skipped",
     }
-    failed = False
-    measured = now is None
+    failed = not before.ok
     seconds = {"cas_walk": 0.0, "retrieval_read": 0.0, "put_back": 0.0, "served_turn": 0.0}
     objects: int | None = None
     put_back: _PutBackOutcome | None = None
     served_turn: _ServedTurnOutcome | None = None
     teardown: StageResult | None = None
     try:
-        prepare = _prepare_stage(io, context, rendered_dir=rendered_dir)
-        print_stage(prepare)
-        failed = not prepare.ok
+        if not failed:
+            prepare = _prepare_stage(io, context, rendered_dir=rendered_dir)
+            print_stage(prepare)
+            failed = not prepare.ok
 
         if not failed:
             tarball = _tarball_stage(io, context)
@@ -1307,10 +1388,13 @@ def run_backup_drill(
                 stage_clock = clock if measured else None
                 with ExitStack() as engine_lock:
                     put_back = _put_back_stage(
-                        io, context, engine_lock=engine_lock, now=effective_now,
+                        io, context, engine_lock=engine_lock, now=started,
                         sleep=sleep, clock=stage_clock,
                     )
-                    checks["put_back"] = "pass" if put_back.stage.ok else "failed"
+                    if put_back.engine_refused:
+                        checks["put_back"] = "refused"
+                    else:
+                        checks["put_back"] = "pass" if put_back.stage.ok else "failed"
                     seconds["put_back"] = put_back.seconds
                     print_stage(put_back.stage)
                     failed = not put_back.stage.ok
@@ -1322,21 +1406,23 @@ def run_backup_drill(
                         print_stage(served_turn.stage)
                         failed = not served_turn.stage.ok
     finally:
-        teardown = _teardown_after(io)
-        print_stage(teardown)
+        if before.ok:
+            teardown = _teardown_after(io)
+            print_stage(teardown)
 
-    assert teardown is not None
-    result = "pass" if not failed and teardown.ok else "failed"
+    teardown_ok = teardown is not None and teardown.ok
+    result = "pass" if not failed and teardown_ok else "failed"
     audit_result = _audit_stage(
         io,
         rendered_dir,
         context=context,
-        started=effective_now,
-        finished=effective_now if now is not None else datetime.now(UTC),
+        started=started,
+        finished=datetime.now(UTC) if measured else started,
         checks=checks,
         objects=objects,
         seconds=seconds,
         result=result,
+        teardown_ok=teardown_ok,
         put_back=put_back,
         served_turn=served_turn,
     )

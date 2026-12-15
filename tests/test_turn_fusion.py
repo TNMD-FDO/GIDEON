@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.fusion import LegHit, PinnedHit, fuse
+from gideon.turn.latercopy import LaterCopy, substitute
 from gideon.turn.tier import Jurisdiction, authority_tier
 
 JURISDICTION = Jurisdiction(("fixture-scotus",), ("fixture-circuit",), (), ())
@@ -342,3 +343,41 @@ class Fusion(unittest.TestCase):
             "union": 24, "after_collapse": 24, "weighted": 0, "cut": 14, "pinned": 3, "pinned_cut": 0,
             **NO_CONTROLLING_COUNTS, "reserved": 7, "reserved_cut": 13,
         })
+
+    def test_two_substituted_legs_vote_for_the_same_later_chunk(self) -> None:
+        dense = LegHit("fixture-dense-copy", 1, "fixture-shared-cluster", False, "fixture-circuit", "unpublished")
+        lexical = replace(dense, chunk_id="fixture-lexical-copy", rank=3)
+        later = LaterCopy("fixture-later-copy", "published")
+        rows = dict.fromkeys((dense.chunk_id, lexical.chunk_id), later)
+        dense_hits, _ = substitute("dense", (dense,), rows)
+        lexical_hits, _ = substitute("lexical", (lexical,), rows)
+        k = 5
+
+        result = fuse(
+            {"dense": dense_hits, "lexical": lexical_hits}, tier_for=tier_for,
+            rrf_k=k, boilerplate_weight=1, collapse=True, pool_cap=2,
+        )
+
+        (entry,) = result.entries
+        self.assertEqual(entry.chunk_id, later.later_chunk_id)
+        self.assertEqual(entry.authority_tier, "circuit_published")
+        self.assertEqual(dict(entry.leg_ranks), {"dense": dense.rank, "lexical": lexical.rank})
+        self.assertAlmostEqual(entry.score, 1 / (k + dense.rank) + 1 / (k + lexical.rank))
+        self.assertEqual(result.counts["union"], 1)
+
+    def test_a_pinned_earlier_copy_wins_over_its_substituted_later_copy(self) -> None:
+        earlier = LegHit("fixture-pinned-copy", 1, "fixture-shared-cluster", False, "fixture-circuit", "unpublished")
+        later = LaterCopy("fixture-later-copy", "published")
+        hits, _ = substitute("dense", (earlier,), {earlier.chunk_id: later})
+
+        result = fuse(
+            {"dense": hits}, tier_for=tier_for, rrf_k=5, boilerplate_weight=1, collapse=True, pool_cap=2,
+            pins=(PinnedHit(earlier, 0),), reservation=1,
+        )
+
+        (entry,) = result.entries
+        self.assertEqual(entry.chunk_id, earlier.chunk_id)
+        self.assertEqual((entry.pinned, entry.object), (True, 0))
+        self.assertEqual(entry.leg_ranks, ())
+        self.assertEqual(entry.authority_tier, "circuit_unpublished")
+        self.assertEqual((result.counts["union"], result.counts["after_collapse"]), (2, 1))

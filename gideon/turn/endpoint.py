@@ -36,6 +36,7 @@ from gideon.turn import (
     dense,
     events,
     finalset,
+    latercopy,
     lexical,
     measures,
     messagebound,
@@ -253,6 +254,9 @@ class TurnEndpoint:
     ) -> None:
         self._settings = settings
         self._read_generation = read_generation if connect is None else partial(read_generation, connect=connect)
+        self._read_later_copies = (
+            latercopy.read_later_copies if connect is None else partial(latercopy.read_later_copies, connect=connect)
+        )
         self._read_opinions = read_opinions if connect is None else partial(read_opinions, connect=connect)
         self._read_treatment = risk.read_treatment if connect is None else partial(risk.read_treatment, connect=connect)
         self._read_canonical = read_canonical if connect is None else partial(read_canonical, connect=connect)
@@ -797,6 +801,29 @@ class TurnEndpoint:
             with anyio.CancelScope(shield=True):
                 await _cancel_pending(*store_tasks)
 
+        leg_hits = {**dense_legs, **lexical_legs, "controlling": controlling_hits}
+        later_copies: dict[str, object] = {"read": 0, "substituted": 0, "substitutions": []}
+        later_copies_span = None
+        if collapse and (chunk_ids := tuple(dict.fromkeys(hit.chunk_id for hits in leg_hits.values() for hit in hits))):
+            copies = await self._read_later_copies(settings.record, generation.gen_id, chunk_ids, clock=self._clock)
+            later_copies_span = copies.span
+            turn_log.timings_ms["later_copies"] = later_copies_span.seconds * 1000
+            substitutions: list[latercopy.Substitution] = []
+            for name, hits in leg_hits.items():
+                leg_hits[name], records = latercopy.substitute(name, hits, copies.rows)
+                substitutions.extend(records)
+            later_copies = {
+                "read": len(chunk_ids),
+                "substituted": len(substitutions),
+                "substitutions": [
+                    {"leg": row.leg, "rank": row.rank, "from": row.chunk_id, "to": row.later_chunk_id}
+                    for row in substitutions[:latercopy.SUBSTITUTION_CAP]
+                ],
+            }
+        # Merged now, read or not, so a turn failing at a later stage keeps the entry.
+        turn_log.provenance = {**(turn_log.provenance or {}), "later_copies": later_copies}
+        fused_controlling_hits = leg_hits.pop("controlling")
+
         fusion_started = self._clock()
         # A leg two objects share is seated once, by the first object that names it.
         pins = tuple(
@@ -807,17 +834,18 @@ class TurnEndpoint:
             for hit in result.hits
         )
         fusion = fuse(
-            {**dense_legs, **lexical_legs}, rrf_k=config["rrf.k"],
+            leg_hits, rrf_k=config["rrf.k"],
             boilerplate_weight=config["boilerplate_weight"], collapse=collapse, pool_cap=config["pool_cap"],
             pins=pins, reservation=reservation,
-            controlling_hits=controlling_hits, controlling_reservation=controlling_reservation,
+            controlling_hits=fused_controlling_hits, controlling_reservation=controlling_reservation,
             tier_for=lambda hit: authority_tier(TURN_COLLECTION, hit.court, hit.precedential, self._jurisdiction),
         )
         fusion_seconds = self._clock() - fusion_started
         turn_log.timings_ms["fusion"] = fusion_seconds * 1000
         dense_spans, lexical_spans = tuple(leg_spans["dense"]), tuple(leg_spans["lexical"])
         turn_log.timings_ms["retrieval"] = retrieval_milliseconds(
-            (*dense_spans, controlling_span, *lexical_spans, object_leg.span, *servable_spans), fusion_seconds,
+            (*dense_spans, controlling_span, *lexical_spans, object_leg.span, *servable_spans, later_copies_span),
+            fusion_seconds,
         )
 
         ranked = fusion
@@ -904,6 +932,7 @@ class TurnEndpoint:
         body = reply_body(
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
+            later_copies=later_copies,
             sub_queries=[{"source": "message"}] if planned is None else [
                 {"source": "plan", "index": index} for index in query_indices
             ],
@@ -922,7 +951,7 @@ class TurnEndpoint:
                 dense=dense_spans, lexical=lexical_spans, objects=object_leg.span, controlling=controlling_span,
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
                 rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
-                servable=servable_spans,
+                servable=servable_spans, later_copies=later_copies_span,
             ),
         )
         # A copy: later stages add their timings here, never to the reply's own mapping.

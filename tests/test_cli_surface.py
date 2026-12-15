@@ -8,12 +8,18 @@ or prints the start screen. Every stub names where it lands.
 import argparse
 import contextlib
 import io
+import os
 import re
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from forms_harness import host_without_units
+from test_style import FakeTerminal, sgr_codes, strip_sgr
+
 from gideon.cli import (
+    _FOREIGN_STDOUT_COMMANDS,
     _ROTATION_CLASS_PHRASES,
     BASELINE_CHOICES,
     _label_stub_groups,
@@ -23,6 +29,7 @@ from gideon.cli import (
 )
 from gideon.evaluation import self_agreement
 from gideon.evaluation.baselines import BASELINES
+from gideon.host import report
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.secrets import ROTATABLE_CLASSES, SECRET_REGISTRY, SUPPLIED_NAMES
 from gideon.host.startscreen import SITUATIONS, start_screen
@@ -70,6 +77,7 @@ class Start(unittest.TestCase):
             with self.subTest(input_terminal=input_terminal, output_terminal=output_terminal):
                 stdin = io.StringIO("unread fixture input\n")
                 out, err = io.StringIO(), io.StringIO()
+                host = host_without_units()
                 with (
                     patch("sys.stdin", stdin),
                     patch.object(stdin, "isatty", return_value=input_terminal),
@@ -77,11 +85,12 @@ class Start(unittest.TestCase):
                     contextlib.redirect_stdout(out),
                     contextlib.redirect_stderr(err),
                 ):
-                    code = main([])
+                    code = main([], host=host)
                 self.assertEqual(code, 0)
                 self.assertEqual(err.getvalue(), "")
                 self.assertEqual(stdin.tell(), 0)
                 self.assertEqual(out.getvalue(), f"{start_screen()}\n")
+                self.assertEqual(host.calls, [])
         screen = out.getvalue()
         self.assertEqual(screen.splitlines()[2:5], [
             "An alert email arrived, or something looks wrong",
@@ -100,6 +109,7 @@ class Start(unittest.TestCase):
     def test_bare_invocation_with_both_sides_terminal_opens_the_menu(self) -> None:
         stdin = io.StringIO("1\nb\nq\n")
         out, err = io.StringIO(), io.StringIO()
+        host = host_without_units()
         with (
             patch("sys.stdin", stdin),
             patch.object(stdin, "isatty", return_value=True),
@@ -107,12 +117,13 @@ class Start(unittest.TestCase):
             contextlib.redirect_stdout(out),
             contextlib.redirect_stderr(err),
         ):
-            code = main([])
+            code = main([], host=host)
         self.assertEqual(code, 0)
         self.assertEqual(err.getvalue(), "")
         self.assertIn("  1. gideon status\n  2. gideon logs <service>\n", out.getvalue())
         self.assertIn("Enter to run", out.getvalue())
         self.assertEqual(stdin.read(), "")
+        self.assertEqual(host.calls, [])
 
     def test_start_screen_names_the_card_under_a_given_tree(self) -> None:
         root = Path("/tmp/fictitious-tree")
@@ -600,11 +611,40 @@ class Help(unittest.TestCase):
                 self.assertIn(phrase, help_text)
 
 
+class BackupDrill(unittest.TestCase):
+    def test_retry_flag_dispatches_to_the_retry_handler(self) -> None:
+        for retry in (False, True):
+            with (
+                self.subTest(retry=retry),
+                patch("gideon.host.drill.run_backup_drill", return_value=0) as drill,
+                patch("gideon.host.drillretry.run_backup_drill_retry", return_value=0) as schedule,
+            ):
+                argv = ["backup", "drill"]
+                if retry:
+                    argv.append("--retry")
+                self.assertEqual(main(argv, host=host_without_units()), 0)
+                if retry:
+                    schedule.assert_called_once()
+                    drill.assert_not_called()
+                else:
+                    drill.assert_called_once()
+                    schedule.assert_not_called()
+
+    def test_retry_help_names_when_the_job_starts(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            main(["backup", "drill", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = collapsed(out.getvalue())
+        self.assertIn("--retry", help_text)
+        self.assertIn("another command held the engine, otherwise do nothing", help_text)
+
+
 class TablesCommands(unittest.TestCase):
     def test_read_dispatches_repeatable_bindings_through_the_guard(self) -> None:
         bindings = ["label=fictitious observatory", "count=7"]
         with patch("gideon.host.tablesread.run_tables_read", return_value=0) as run:
-            self.assertEqual(main(["tables", "read", "--set", bindings[0], "--set", bindings[1]]), 0)
+            self.assertEqual(main(["tables", "read", "--set", bindings[0], "--set", bindings[1]], host=host_without_units()), 0)
             run.assert_called_once()
             args = run.call_args.args[0]
             self.assertEqual(args.command_path, "tables read")
@@ -624,7 +664,7 @@ class TablesCommands(unittest.TestCase):
 class AnnouncementsCommands(unittest.TestCase):
     def test_sync_dispatches_through_the_guard(self) -> None:
         with patch("gideon.host.announcesync.run_announcements_sync", return_value=0) as run:
-            self.assertEqual(main(["announcements", "sync"]), 0)
+            self.assertEqual(main(["announcements", "sync"], host=host_without_units()), 0)
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0].command_path, "announcements sync")
         error = io.StringIO()
@@ -660,7 +700,7 @@ class FeedbackCommands(unittest.TestCase):
         self.assertIn("required: --reviewer", err.getvalue())
 
         with patch("gideon.improvement.review.run_review", return_value=0) as run:
-            self.assertEqual(main([*argv, "--reviewer", "<role-id>"]), 0)
+            self.assertEqual(main([*argv, "--reviewer", "<role-id>"], host=host_without_units()), 0)
             run.assert_called_once()
             args = run.call_args.args[0]
             self.assertEqual((args.command_path, args.reviewer), ("feedback review", "<role-id>"))
@@ -684,7 +724,7 @@ class EvalPairCommands(unittest.TestCase):
         argv = ["eval", "pair", "--run", tested_id, "--against", comparand_id,
                 "--run", tested_second, "--against", comparand_second]
         with patch("gideon.evaluation.pair_command.run_pair", return_value=0) as run:
-            self.assertEqual(main(argv), 0)
+            self.assertEqual(main(argv, host=host_without_units()), 0)
             run.assert_called_once()
             args = run.call_args.args[0]
             self.assertEqual((args.command_path, args.run, args.against), (
@@ -743,7 +783,7 @@ class WindowCommands(unittest.TestCase):
         for subcommand, flags, expected in cases:
             with self.subTest(subcommand=subcommand), patch(f"gideon.host.window.run_window_{subcommand}") as run:
                 run.return_value = 0
-                self.assertEqual(main(["window", subcommand, *flags]), 0)
+                self.assertEqual(main(["window", subcommand, *flags], host=host_without_units()), 0)
                 run.assert_called_once()
                 args = run.call_args.args[0]
                 self.assertEqual(args.command_path, f"window {subcommand}")
@@ -785,7 +825,7 @@ class EvalCrossJudgeCommands(unittest.TestCase):
                 "--judge", "example/fictional-judge", "--rehearsal", "--force"]
         handler = "gideon.evaluation.cross_judge_command.run_cross_judge"
         with patch(handler, return_value=0) as run:
-            self.assertEqual(main(argv), 0)
+            self.assertEqual(main(argv, host=host_without_units()), 0)
             run.assert_called_once()
             args = run.call_args.args[0]
             self.assertEqual((args.command_path, args.run, args.kept, args.judge), (
@@ -974,7 +1014,7 @@ class IndexBuild(unittest.TestCase):
             self.assertFalse(args.sample)
             self.assertFalse(hasattr(args, "dense_limit"))
             with patch("gideon.host.index.build.run_index_build", return_value=0) as run:
-                self.assertEqual(main(["index", "build", COLLECTIONS[0].name, *flags]), 0)
+                self.assertEqual(main(["index", "build", COLLECTIONS[0].name, *flags], host=host_without_units()), 0)
             self.assertEqual(run.call_args.args[0].lockfile, label)
             self.assertNotIn("dense_limit", run.call_args.kwargs)
 
@@ -1039,11 +1079,246 @@ class EntryStreams(unittest.TestCase):
             self.assertTrue(stream.line_buffering)
 
 
+class TerminalOutput(unittest.TestCase):
+    stage = report.StageResult("fixture stage", True, "A fictitious result.", "")
+    foreign_commands = (
+        (("logs", "fixture-service"), "host_cli.run_logs"),
+        (("tables", "read"), "host_cli.run_tables_read"),
+        (("audit", "query", "--kb", "fixture-kb"), "host_cli.run_audit_query"),
+        (("render",), "host_cli.run_render"),
+        (("feedback", "review", "--reviewer", "fixture-reviewer"), "_run_review"),
+    )
+
+    def setUp(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"TERM": "xterm"}, clear=True))
+        self.enterContext(patch("os.isatty", return_value=True))
+        self.enterContext(patch("os.get_terminal_size", return_value=os.terminal_size((80, 24))))
+        self.addCleanup(report.set_installed_form, report.installed_form())
+
+    def run_rows(
+        self, args: tuple[str, ...], stdout: io.StringIO, stderr: io.StringIO,
+        *, handler: str = "host_cli.run_apply",
+    ) -> tuple[bool, bool]:
+        streams = []
+
+        def emit(_args: argparse.Namespace) -> int:
+            streams.append((sys.stdout is stdout, sys.stderr is stderr))
+            report.print_stage(self.stage)
+            print(report.stage_line(self.stage), file=sys.stderr)
+            return 0
+
+        with (
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            patch(f"gideon.cli.{handler}", side_effect=emit),
+        ):
+            self.assertEqual(main(args, host=host_without_units()), 0)
+        (identities,) = streams
+        return identities
+
+    def test_stdout_and_stderr_are_judged_independently(self) -> None:
+        plain = report.stage_line(self.stage) + "\n"
+        for stdout_terminal in (False, True):
+            with self.subTest(stdout_terminal=stdout_terminal):
+                terminal, file = FakeTerminal(), io.StringIO()
+                stdout, stderr = (terminal, file) if stdout_terminal else (file, terminal)
+                self.assertEqual(self.run_rows(("apply",), stdout, stderr), (not stdout_terminal, stdout_terminal))
+                self.assertEqual(file.getvalue(), plain)
+                self.assertIn("√", strip_sgr(terminal.getvalue()))
+                self.assertIn(self.stage.detail, strip_sgr(terminal.getvalue()))
+
+    def test_piped_stage_keeps_its_text_and_streams(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        self.assertEqual(self.run_rows(("apply",), stdout, stderr), (True, True))
+        self.assertEqual(stdout.getvalue(), "fixture stage: ok — A fictitious result.\n")
+        self.assertEqual(stderr.getvalue(), stdout.getvalue())
+
+    def test_dumb_terminal_and_plain_flags_keep_both_streams(self) -> None:
+        plain = report.stage_line(self.stage) + "\n"
+        for term, flags in (("dumb", ()), ("xterm", ("--plain",)), ("xterm", ("--pl",))):
+            with self.subTest(term=term, flags=flags), patch.dict(os.environ, {"TERM": term}):
+                stdout, stderr = FakeTerminal(), FakeTerminal(102)
+                self.assertEqual(self.run_rows((*flags, "apply"), stdout, stderr), (True, True))
+                self.assertEqual((stdout.getvalue(), stderr.getvalue()), (plain, plain))
+
+    def test_ascii_terminal_is_left_plain(self) -> None:
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        stdout.encoding = "ascii"
+        self.assertEqual(self.run_rows(("apply",), stdout, stderr), (True, False))
+        self.assertEqual(stdout.getvalue(), report.stage_line(self.stage) + "\n")
+        self.assertIn("√", strip_sgr(stderr.getvalue()))
+
+    def test_no_color_drops_foregrounds_and_keeps_emphasis(self) -> None:
+        stage = report.StageResult(self.stage.name, True, self.stage.detail, "Read the example again.")
+        neutral = report.Row("stage", name="fixture neutral", state="inert", detail="No sample was needed.")
+
+        def emit(_args: argparse.Namespace) -> int:
+            report.print_stage(stage)
+            print(report.write_row(neutral))
+            return 0
+
+        output = []
+        for no_color, codes in (("1", {0, 1, 2}), ("", {0, 1, 2, 32})):
+            with self.subTest(no_color=no_color), patch.dict(os.environ, {"NO_COLOR": no_color}):
+                stdout = FakeTerminal()
+                with (
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()),
+                    patch("gideon.cli.host_cli.run_apply", side_effect=emit),
+                ):
+                    self.assertEqual(main(["apply"], host=host_without_units()), 0)
+                self.assertEqual(set(sgr_codes(stdout.getvalue())), codes)
+                output.append(strip_sgr(stdout.getvalue()))
+        self.assertEqual(output[0], output[1])
+        self.assertIn("√", output[0])
+        self.assertIn("·", output[0])
+
+    def test_foreign_stdout_set_matches_paths_in_the_parser(self) -> None:
+        parser = build_parser()
+        paths = {parser.parse_args(argv).command_path for argv, _ in self.foreign_commands}
+        self.assertEqual(_FOREIGN_STDOUT_COMMANDS, paths)
+
+    def test_foreign_text_keeps_stdout_and_styles_stderr(self) -> None:
+        for argv, handler in self.foreign_commands:
+            with self.subTest(argv=argv):
+                stdout, stderr = FakeTerminal(), FakeTerminal(102)
+                self.assertEqual(self.run_rows(argv, stdout, stderr, handler=handler), (True, False))
+                self.assertEqual(stdout.getvalue(), report.stage_line(self.stage) + "\n")
+                self.assertIn("√", strip_sgr(stderr.getvalue()))
+
+    def test_terminal_refusal_uses_the_parser_bound_for_its_fix(self) -> None:
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        with patch.object(report, "_installed_form", True):
+            listing = report.command("index report")
+            incomplete = report.command("corpus install")
+        line = report.refusal(
+            "logs", "The fixture could not be read.",
+            f"Run {listing} to list the examples, then see {incomplete}.",
+        )
+
+        def emit(_args: argparse.Namespace) -> int:
+            print(line)
+            print(line, file=sys.stderr)
+            return 1
+
+        with (
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            patch("gideon.cli.host_cli.run_logs", side_effect=emit),
+        ):
+            self.assertEqual(main(["logs", "fixture-service"]), 1)
+        self.assertEqual(stdout.getvalue(), line + "\n")
+        drawn = stderr.getvalue()
+        self.assertIn("× gideon logs", strip_sgr(drawn))
+        self.assertIn(f"\x1b[36m{listing}\x1b[0m to list", drawn)
+        self.assertIn(f"\x1b[36m{incomplete}\x1b[0m.", drawn)
+
+    def assert_run_restores(
+        self, plain: bool, failure: type[BaseException] | None, original: dict[str, str],
+    ) -> None:
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+
+        def handler(_args: argparse.Namespace) -> int:
+            if plain:
+                self.assertIs(sys.stdout, stdout)
+                self.assertIs(sys.stderr, stderr)
+                self.assertEqual(os.environ["TERM"], "dumb")
+                self.assertEqual(os.environ["PYTHON_COLORS"], "0")
+            else:
+                self.assertIsNot(sys.stdout, stdout)
+                self.assertIsNot(sys.stderr, stderr)
+            if failure is not None:
+                raise failure("fictitious handler exit")
+            return 7
+
+        argv = ["--plain", "apply"] if plain else ["apply"]
+        with (
+            patch.dict(os.environ, original, clear=True),
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            patch("gideon.cli.host_cli.run_apply", side_effect=handler),
+        ):
+            if failure is None:
+                self.assertEqual(main(argv), 7)
+            else:
+                with self.assertRaises(failure):
+                    main(argv)
+            self.assertIs(sys.stdout, stdout)
+            self.assertIs(sys.stderr, stderr)
+            self.assertEqual(dict(os.environ), original)
+
+    def test_run_restores_streams_and_environment_on_every_exit(self) -> None:
+        for plain in (False, True):
+            for original in ({"TERM": "xterm"}, {"PYTHON_COLORS": "1"}):
+                for failure in (None, RuntimeError, KeyboardInterrupt, SystemExit):
+                    with self.subTest(plain=plain, original=original, failure=failure):
+                        self.assert_run_restores(plain, failure, original)
+
+    def test_plain_suppresses_argparse_colour_even_with_force_color(self) -> None:
+        for flag in ("--plain", "--pl"):
+            for option, code in (("--help", 0), ("--fixture-unknown", 2)):
+                with self.subTest(flag=flag, option=option), patch.dict(os.environ, {"FORCE_COLOR": "1"}):
+                    stdout, stderr = FakeTerminal(), FakeTerminal(102)
+                    with (
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+                        self.assertRaises(SystemExit) as exit_,
+                    ):
+                        main([flag, "apply", option])
+                    self.assertEqual(exit_.exception.code, code)
+                    if code == 0:
+                        self.assertIn("usage: gideon apply", stdout.getvalue())
+                    else:
+                        self.assertIn(option, stderr.getvalue())
+                    self.assertNotIn("\x1b", stdout.getvalue() + stderr.getvalue())
+                    self.assertEqual(os.environ["TERM"], "xterm")
+                    self.assertNotIn("PYTHON_COLORS", os.environ)
+
+    def test_plain_after_the_command_is_a_usage_error(self) -> None:
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        with (
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as exit_,
+        ):
+            main(["apply", "--plain"])
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertIn("--plain", stderr.getvalue())
+
+    def test_bare_invocation_keeps_both_streams_unwrapped(self) -> None:
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+
+        def menu(_parser: argparse.ArgumentParser) -> int:
+            self.assertIs(sys.stdout, stdout)
+            self.assertIs(sys.stderr, stderr)
+            return 7
+
+        for argv in ([], ["--plain"]):
+            with (
+                self.subTest(argv=argv), patch("sys.stdin", FakeTerminal(103)),
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+                patch("gideon.cli.menu.run_menu", side_effect=menu),
+            ):
+                self.assertEqual(main(argv), 7)
+
+    def test_leaving_after_a_handler_closes_stdout_preserves_the_result(self) -> None:
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+
+        def handler(_args: argparse.Namespace) -> int:
+            self.assertIsNot(sys.stdout, stdout)
+            sys.stdout.close()
+            return 7
+
+        with (
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            patch("gideon.cli.host_cli.run_apply", side_effect=handler),
+        ):
+            self.assertEqual(main(["apply"]), 7)
+            self.assertIs(sys.stdout, stdout)
+            self.assertIs(sys.stderr, stderr)
+            self.assertTrue(stdout.closed)
+            self.assertFalse(stderr.closed)
+
+
 class ProvisionList(unittest.TestCase):
     def test_list_prints_registry_names_and_summaries(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = main(["host", "provision", "--list"])
+            code = main(["host", "provision", "--list"], host=host_without_units())
         self.assertEqual(code, 0)
         self.assertEqual(
             out.getvalue(),

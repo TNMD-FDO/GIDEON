@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import astuple, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import psycopg
 from test_opinion_text import FICTIONAL_OPINION, cipher_text
@@ -130,7 +130,7 @@ class _Row:
     ingested_at: datetime | None = None
     anchored_at: datetime | None = None
     sections: dict[str, tuple[caselaw.NewSection, ...]] = field(default_factory=dict)
-    section_authors: dict[str, tuple[sectionauthors.SectionAuthorRow, ...]] = field(default_factory=dict)
+    section_authors: dict[str, dict[str, sectionauthors.SectionAuthorRow]] = field(default_factory=dict)
     anchors: dict[str, tuple[caselaw.NewAnchor, ...]] = field(default_factory=dict)
     citations: dict[str, tuple[citations.NewCitation, ...]] = field(default_factory=dict)
     cited_at: datetime | None = None
@@ -279,10 +279,12 @@ class _Record:
                 row.author is not None,
                 row.en_banc is not None,
                 row.citation_count is not None,
-                bool({
-                    section.section_id for section in row.sections.get(pipeline_version, ())
-                    if section.typed_by == "line" and section.section_type in {"concurrence", "dissent", "concurrence_dissent"}
-                } - {author.section_id for author in row.section_authors.get(pipeline_version, ())}),
+                any(
+                    section.typed_by in ("row", "line")
+                    and section.section_type in {"concurrence", "dissent", "concurrence_dissent"}
+                    and section.section_id not in row.section_authors.get(pipeline_version, {})
+                    for section in row.sections.get(pipeline_version, ())
+                ),
                 row.opinion.precedential if row.opinion is not None else "published",
             )
             for opinion_id, row in self.rows.items()
@@ -352,17 +354,22 @@ class _Record:
         self.events.append(("read_court_authors", court))
         return tuple(sorted({row.author for row in self.rows.values() if row.court == court and row.author}))
 
+    def read_authored_section_ids(self, doc_id: str, pipeline: str) -> frozenset[str]:
+        return frozenset(self._row(doc_id).section_authors.get(pipeline, {}))
+
     def write_section_authors(
         self, doc_id: str, pipeline: str, rows: tuple[sectionauthors.SectionAuthorRow, ...],
     ) -> None:
         row = self._row(doc_id)
-        assert row.status == "ready" and pipeline not in row.section_authors
+        assert row.status == "ready"
         section_ids = {section.section_id for section in row.sections[pipeline]}
-        assert rows and len({section.section_id for section in rows}) == len(rows)
-        assert all(section.section_id in section_ids for section in rows)
+        inserted = {section.section_id: section for section in rows}
+        saved = row.section_authors.get(pipeline, {})
+        assert rows and len(inserted) == len(rows)
+        assert inserted.keys() <= section_ids and inserted.keys().isdisjoint(saved)
         assert all(section.author == " ".join(section.author.split()) and section.basis in sectionauthors.BASES
                    for section in rows)
-        row.section_authors[pipeline] = rows
+        row.section_authors[pipeline] = saved | inserted
         self.events.append(("section_authored", doc_id))
 
     def read_volume_dates(
@@ -932,6 +939,9 @@ class WorkerCaselaw(unittest.TestCase):
                 self.assertEqual(row.opinion.author, expected)
                 self.assertEqual(row.author, expected)
 
+    def test_separate_types_equal_the_segmenters(self) -> None:
+        self.assertEqual(caselaw._SEPARATE_TYPES, sections._SEPARATE)
+
     def test_new_document_section_authors_use_the_courts_record_after_the_stream(self) -> None:
         name = "Quillwhistle"
         self.stage(opinions=[
@@ -939,8 +949,10 @@ class WorkerCaselaw(unittest.TestCase):
                 f"Fictitious court reasoning.\n\n{name.upper()}, J., dissenting.\n\nFictitious dissent."
                 "\n\nCONCURRENCE\n\nFictitious concurrence."
             )),
-            _opinion("2", "100", type="040dissent", author_str=name, plain_text="Fictitious row dissent."),
+            _opinion("2", "100", type="040dissent", author_str=f"  {name.upper()}\t", plain_text="Fictitious row dissent."),
             _opinion("3", "100", plain_text="Justice Mosswicket, concurring.\n\nFictitious reasoning."),
+            _opinion("4", "100", type="030concurrence", author_str=name, plain_text="Fictitious row concurrence."),
+            _opinion("5", "100", type="035concurrenceinpart", author_str=" \t ", plain_text="Fictitious separate opinion."),
         ])
         read_volume_dates = self.record.read_volume_dates
 
@@ -948,8 +960,8 @@ class WorkerCaselaw(unittest.TestCase):
             source: str, snapshot_date: date, court: str,
         ) -> tuple[tuple[volumedates.VolumeDateRow, bool | None], ...]:
             self.assertEqual(self.record.closed, 0)
-            self.assertEqual(set(self.record.rows), {1, 2, 3})
-            self.assertTrue(all(self.record.rows[i].section_authors[self.pipeline] for i in (1, 3)))
+            self.assertEqual(set(self.record.rows), {1, 2, 3, 4, 5})
+            self.assertTrue(all(self.record.rows[i].section_authors[self.pipeline] for i in (1, 2, 3, 4, 5)))
             with self.lock_path.open("r+") as lock, self.assertRaises(BlockingIOError):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             return read_volume_dates(source, snapshot_date, court)
@@ -957,25 +969,38 @@ class WorkerCaselaw(unittest.TestCase):
         with patch.object(self.record, "read_volume_dates", side_effect=read_while_locked) as read:
             counts = self.run_ingest()
         read.assert_called_once_with(self.source, self.snapshot_date, self.court)
-        self.assertEqual((counts.ready, counts.section_authored, counts.section_author_mismatched), (3, 2, 0))
-        first, second, third = (self.record.rows[opinion_id] for opinion_id in (1, 2, 3))
+        self.assertEqual((counts.ready, counts.section_authored, counts.section_author_mismatched), (5, 5, 0))
+        first, second, third, fourth, fifth = (self.record.rows[opinion_id] for opinion_id in (1, 2, 3, 4, 5))
         majority, dissent, concurrence = first.sections[self.pipeline]
         self.assertEqual((majority.typed_by, dissent.typed_by, concurrence.typed_by), ("row", "line", "line"))
-        self.assertEqual(first.section_authors[self.pipeline], (
+        self.assertEqual(tuple(first.section_authors[self.pipeline].values()), (
             sectionauthors.SectionAuthorRow(dissent.section_id, name, "recorded"),
             sectionauthors.SectionAuthorRow(concurrence.section_id, "", "no_author_line"),
         ))
-        self.assertEqual(second.section_authors, {})
+        for row, section_type, recorded_author, kept_author, basis in (
+            (second, "dissent", name.upper(), name, "recorded"),
+            (fourth, "concurrence", name, name, "written"),
+            (fifth, "concurrence_dissent", "", "", "no_recorded_author"),
+        ):
+            with self.subTest(section_type=section_type):
+                section, = row.sections[self.pipeline]
+                self.assertEqual((section.section_type, section.typed_by, row.author), (section_type, "row", recorded_author))
+                self.assertEqual(tuple(row.section_authors[self.pipeline].values()), (
+                    sectionauthors.SectionAuthorRow(section.section_id, kept_author, basis),
+                ))
         third_section, = third.sections[self.pipeline]
-        self.assertEqual(third.section_authors[self.pipeline], (
+        self.assertEqual(tuple(third.section_authors[self.pipeline].values()), (
             sectionauthors.SectionAuthorRow(third_section.section_id, "Mosswicket", "written"),
         ))
         self.assertEqual(self.record.events, [
             ("begin", first.document.doc_id), ("ready", first.document.doc_id),
             ("begin", second.document.doc_id), ("ready", second.document.doc_id),
             ("begin", third.document.doc_id), ("ready", third.document.doc_id),
+            ("begin", fourth.document.doc_id), ("ready", fourth.document.doc_id),
+            ("begin", fifth.document.doc_id), ("ready", fifth.document.doc_id),
             ("read_court_authors", self.court), ("section_authored", first.document.doc_id),
-            ("section_authored", third.document.doc_id),
+            ("section_authored", second.document.doc_id), ("section_authored", third.document.doc_id),
+            ("section_authored", fourth.document.doc_id), ("section_authored", fifth.document.doc_id),
         ])
         self.assertEqual(self.record.closed, 1)
 
@@ -2311,7 +2336,7 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertTrue(row.sections.get(self.pipeline, ()))
         self.assertTrue(row.anchors.get(self.pipeline, ()))
         self.assertEqual(row.anchored_at, self.now)
-        self.assertEqual(row.section_authors[self.pipeline], (
+        self.assertEqual(tuple(row.section_authors[self.pipeline].values()), (
             sectionauthors.SectionAuthorRow(row.sections[self.pipeline][-1].section_id, "Quillwhistle", "recorded"),
         ))
         events = [("walked", row.document.doc_id), ("read_court_authors", self.court),
@@ -2334,6 +2359,7 @@ class WorkerCaselaw(unittest.TestCase):
         with (
             patch.object(cas, "get", side_effect=AssertionError("no store object read")) as get,
             patch.object(opiniontext, "walk", wraps=opiniontext.walk) as walk,
+            patch.object(self.record, "read_authored_section_ids", wraps=self.record.read_authored_section_ids) as read,
             self.assertLogs(caselaw.logger, level="INFO") as logged,
         ):
             first = self.run_ingest()
@@ -2343,11 +2369,12 @@ class WorkerCaselaw(unittest.TestCase):
             self.assertEqual(walk.call_count, 1)
             self.assertIn("opinion 2.", walk.call_args.args[1])
         get.assert_not_called()
+        read.assert_called_once_with(ready.document.doc_id, self.pipeline)
         self.assertEqual((ready.attempts, mismatched.attempts), attempts)
         self.assertEqual((first.present, first.retried, first.section_authored, first.section_author_mismatched), (2, 0, 1, 1))
         self.assertEqual((second.present, second.retried, second.section_authored, second.section_author_mismatched), (2, 0, 0, 1))
         _, dissent, concurrence = ready.sections[self.pipeline]
-        self.assertEqual(ready.section_authors[self.pipeline], (
+        self.assertEqual(tuple(ready.section_authors[self.pipeline].values()), (
             sectionauthors.SectionAuthorRow(dissent.section_id, "Quillwhistle", "recorded"),
             sectionauthors.SectionAuthorRow(concurrence.section_id, "", "no_author_line"),
         ))
@@ -2357,6 +2384,62 @@ class WorkerCaselaw(unittest.TestCase):
         self.assertEqual(len(ends), 2)
         for line, count in zip(ends, (1, 0), strict=True):
             self.assertIn(f"section_authored={count} section_author_mismatched=1", line)
+
+    def test_section_author_backfill_restores_missing_row_authors_and_keeps_saved_authors(self) -> None:
+        name = "Quillwhistle"
+        self.stage(opinions=[
+            _opinion("1", "100", type="040dissent", author_str=name, plain_text="Fictitious dissent."),
+            _opinion("2", "100", type="030concurrence", author_str=name, plain_text=(
+                "Fictitious concurrence.\n\nDISSENT\n\nFictitious dissent."
+            )),
+        ])
+        self.assertEqual(self.run_ingest().section_authored, 2)
+        ready, partial = (self.record.rows[opinion_id] for opinion_id in (1, 2))
+        row_dissent, = ready.sections[self.pipeline]
+        row_concurrence, line_dissent = partial.sections[self.pipeline]
+        self.assertEqual(
+            (row_dissent.typed_by, row_concurrence.typed_by, line_dissent.typed_by), ("row", "row", "line"),
+        )
+        ready.section_authors.clear()
+        del partial.section_authors[self.pipeline][row_concurrence.section_id]
+        kept = partial.section_authors[self.pipeline][line_dissent.section_id]
+        self.assertEqual((kept.author, kept.basis), ("", "no_author_line"))
+        restored = sectionauthors.SectionAuthorRow(row_dissent.section_id, name, "written")
+        added = sectionauthors.SectionAuthorRow(row_concurrence.section_id, name, "written")
+
+        with (
+            patch.object(cas, "get", side_effect=AssertionError("no store object read")) as get,
+            patch.object(self.record, "write_section_authors", wraps=self.record.write_section_authors) as write,
+        ):
+            first = self.run_ingest()
+            second = self.run_ingest()
+
+        get.assert_not_called()
+        self.assertEqual((first.present, first.section_authored, first.section_author_mismatched), (2, 2, 0))
+        self.assertEqual((second.present, second.section_authored, second.section_author_mismatched), (2, 0, 0))
+        self.assertEqual(write.call_args_list, [
+            call(ready.document.doc_id, self.pipeline, (restored,)),
+            call(partial.document.doc_id, self.pipeline, (added,)),
+        ])
+        self.assertEqual(ready.section_authors[self.pipeline], {restored.section_id: restored})
+        self.assertEqual(partial.section_authors[self.pipeline], {kept.section_id: kept, added.section_id: added})
+        self.assertIs(partial.section_authors[self.pipeline][kept.section_id], kept)
+
+    def test_section_author_backfill_does_not_count_a_document_with_all_authors_held(self) -> None:
+        row, = self._ready_without_section_authors(1)
+        present = self.record.present(self.source, self.snapshot_date, self.court, self.pipeline)
+        self.assertTrue(present[row.opinion_id].section_authors_missing)
+        _, dissent, concurrence = row.sections[self.pipeline]
+        held = {
+            dissent.section_id: sectionauthors.SectionAuthorRow(dissent.section_id, "Quillwhistle", "recorded"),
+            concurrence.section_id: sectionauthors.SectionAuthorRow(concurrence.section_id, "", "no_author_line"),
+        }
+        row.section_authors[self.pipeline] = held.copy()
+        with patch.object(self.record, "present", return_value=present):
+            counts = self.run_ingest()
+        self.assertEqual((counts.present, counts.section_authored, counts.section_author_mismatched), (1, 0, 0))
+        self.assertEqual(row.section_authors[self.pipeline], held)
+        self.assertEqual(self.record.events, [])
 
     def test_section_author_backfill_counts_every_section_comparison_mismatch(self) -> None:
         row, = self._ready_without_section_authors(1)
@@ -2873,7 +2956,7 @@ class WorkerCaselaw(unittest.TestCase):
             self.assertIn("ambiguous=", line)
         self.assertEqual(self.record.rows[1].citations[self.pipeline][0].raw_cite, sentinel)
         self.assertEqual(self.record.rows[1].case_name, sentinel)
-        section_author, = self.record.rows[1].section_authors[self.pipeline]
+        section_author, = self.record.rows[1].section_authors[self.pipeline].values()
         self.assertEqual(section_author.author, section_author_sentinel)
         self.assertNotIn(section_author_sentinel, repr(self.record.rows[1]))
         opinion = self.record.rows[1].opinion
@@ -3187,7 +3270,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
         self.assertEqual(caselaw.PRESENT_SQL.count("AND pipeline = %s"), 2)
         self.assertIn(
             "EXISTS (SELECT 1 FROM sections AS s WHERE s.doc_id = d.doc_id AND s.pipeline = %s "
-            "AND s.typed_by = 'line' AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
+            "AND s.typed_by IN ('row', 'line') AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
             "AND NOT EXISTS (SELECT 1 FROM section_authors AS sa WHERE sa.section_id = s.section_id "
             "AND sa.pipeline = s.pipeline)) AS section_authors_missing, o.precedential FROM opinions AS o",
             self.connection.statements[0][0],
@@ -3207,7 +3290,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
                 columns = statement.split("(", 1)[1].split(")", 1)[0].split(", ")
                 self.assertEqual(columns[position], "pipeline")
 
-    def test_section_author_statements_bind_the_court_and_commit_once_per_document(self) -> None:
+    def test_section_author_statements_bind_the_court_document_and_pipeline(self) -> None:
         record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)
         self.addCleanup(record.close)
         author = "Quillwhistle"
@@ -3220,14 +3303,18 @@ class PsycopgDocumentRecord(unittest.TestCase):
         version = "1000.0.0"
         first = sectionauthors.SectionAuthorRow("b" * 64, author, "recorded")
         second = sectionauthors.SectionAuthorRow("c" * 64, "", "two_judges")
+        self.connection.rows = [(first.section_id,), (second.section_id,)]
+        self.assertEqual(record.read_authored_section_ids(doc_id, version), frozenset((first.section_id, second.section_id)))
+        self.assertEqual(self.connection.commits, 2)
         record.write_section_authors(doc_id, version, (first, second))
         insert = "INSERT INTO section_authors (section_id, doc_id, pipeline, author, basis) VALUES (%s, %s, %s, %s, %s)"
         self.assertEqual(self.connection.statements, [
             ("SELECT DISTINCT author FROM opinions WHERE court = %s AND author <> ''", (court,)),
+            ("SELECT section_id FROM section_authors WHERE doc_id = %s AND pipeline = %s", (doc_id, version)),
             (insert, (first.section_id, doc_id, version, first.author, first.basis)),
             (insert, (second.section_id, doc_id, version, second.author, second.basis)),
         ])
-        self.assertEqual((self.connection.commits, self.connection.rollbacks), (2, 0))
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (3, 0))
 
         with (
             patch.object(self.connection, "execute", side_effect=[None, psycopg.errors.UniqueViolation(author)]),
@@ -3236,7 +3323,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
             record.write_section_authors(doc_id, version, (first, second))
         self.assertEqual((raised.exception.reason, raised.exception.error), ("database", "UniqueViolation"))
         self.assertNotIn(author, str(raised.exception))
-        self.assertEqual((self.connection.commits, self.connection.rollbacks), (2, 1))
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (3, 1))
 
     def test_precedential_update_binds_status_and_document_and_commits_once(self) -> None:
         record = caselaw.PsycopgRecord(connect=self.connect, worker_settings=self.configuration)

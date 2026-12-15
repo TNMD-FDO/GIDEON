@@ -19,7 +19,7 @@ from unittest import mock
 import test_backup_push
 import test_models_lock
 import yaml  # type: ignore[import-untyped]
-from forms_harness import assert_logs_fix, command_form
+from forms_harness import assert_logs_fix, command_form, host_without_units
 
 from gideon.cli import main
 from gideon.host import archive, backuplock, models, nogpu, report, weights
@@ -330,7 +330,7 @@ def invoke(host: FakeHost, *, installed: bool = False) -> tuple[int, str, str]:
         mock.patch.object(archive, "run_archive_push", wraps=runner),
         contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
     ):
-        code = main(["archive", "push"])
+        code = main(["archive", "push"], host=host_without_units())
     return code, out.getvalue(), err.getvalue()
 
 

@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
+from forms_harness import host_without_units
 from regenerate_render_fixtures import fixture_lockfile_inputs
 
 from gideon.cli import build_parser, main
@@ -517,6 +518,8 @@ class Registry(unittest.TestCase):
                 "systemd/gideon-backup.timer",
                 "systemd/gideon-backup-drill.service",
                 "systemd/gideon-backup-drill.timer",
+                "systemd/gideon-backup-drill-retry.service",
+                "systemd/gideon-backup-drill-retry.timer",
                 "systemd/gideon-backup-verify.service",
                 "systemd/gideon-backup-verify.timer",
                 "systemd/gideon-eval-nightly.service",
@@ -1613,7 +1616,8 @@ class Core(unittest.TestCase):
             [
                 "grafana-gpu", "grafana-retrieval", "grafana-generation", "grafana-eval",
                 "api-instruction", "api-courts", "model-servers-route-guard",
-                "model-servers-score-template", "gideon-egress-env", "gideon-eval-nightly-service",
+                "model-servers-score-template", "gideon-egress-env",
+                "gideon-backup-drill-retry-service", "gideon-backup-drill-retry-timer", "gideon-eval-nightly-service",
                 "gideon-eval-nightly-timer", "gideon-eval-weekly-service",
                 "gideon-eval-weekly-timer", "gideon-archive-push-service",
                 "gideon-archive-push-timer", "dcgm-counters",
@@ -1783,12 +1787,36 @@ class Core(unittest.TestCase):
             mock.patch.object(command, "load_set_with_courts", return_value=EvalSetLoadResult()) as load,
         ):
             suites_exit = main(suites)
-            challenger_exit = main(challenger_run)
+            challenger_exit = main(challenger_run, host=host_without_units())
         self.assertEqual(stderr.getvalue(), "")
         self.assertEqual((suites_exit, challenger_exit), (1, 0), stdout.getvalue())
         self.assertEqual(load.call_count, len(systemd.NIGHTLY_SUITES), stdout.getvalue())
         self.assertIn("challenger: ok", stdout.getvalue())
         self.assertEqual(host.calls, [])
+
+    def test_drill_retry_units_are_gpu_only_zoned_and_skip_missed_firings(self) -> None:
+        service_path = systemd.DrillRetryServiceArtifact.relative_path
+        timer_path = systemd.DrillRetryTimerArtifact.relative_path
+        for name, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(host=name):
+                rendered_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box, checkout="/tmp/fictitious-checkout")
+                files = render_all(rendered_inputs).by_path
+                if no_gpu:
+                    self.assertNotIn(service_path, files)
+                    self.assertNotIn(timer_path, files)
+                    continue
+                service = files[service_path].content.splitlines()
+                timer = files[timer_path].content.splitlines()
+                for line in (
+                    "Requires=docker.service", "After=docker.service", "Type=oneshot",
+                    f"WorkingDirectory={rendered_inputs.checkout}",
+                    "ExecStart=/usr/bin/python3 -m gideon backup drill --retry",
+                    f"TimeoutStartSec={systemd.DRILL_RETRY_TIMEOUT_START_SECONDS}",
+                ):
+                    self.assertIn(line, service)
+                self.assertIn(f"OnCalendar={systemd.DRILL_RETRY_CALENDAR} {rendered_inputs.site.office.timezone}", timer)
+                self.assertIn("WantedBy=timers.target", timer)
+                self.assertFalse(any(line.startswith("Persistent=") for line in timer))
 
     def test_weekly_units_are_gpu_only_zoned_bounded_and_carry_no_secrets(self) -> None:
         self.assertEqual(systemd.WEEKLY_CALENDAR, "Sat *-*-* 07:00:00")
@@ -2126,6 +2154,8 @@ class Core(unittest.TestCase):
                 "systemd/gideon-backup.timer",
                 "systemd/gideon-backup-drill.service",
                 "systemd/gideon-backup-drill.timer",
+                "systemd/gideon-backup-drill-retry.service",
+                "systemd/gideon-backup-drill-retry.timer",
                 "systemd/gideon-backup-verify.service",
                 "systemd/gideon-backup-verify.timer",
                 "systemd/gideon-eval-nightly.service",

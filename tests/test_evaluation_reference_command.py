@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
+from forms_harness import host_without_units
+
 import gideon
 from gideon.cli import main
 from gideon.evaluation import (
@@ -247,7 +249,7 @@ def _invoke(host: WriterHost, checkout: Path, run_id: str = RUN_ID) -> tuple[int
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), patch.object(
         reference_command, "run_reference", side_effect=injected
     ):
-        code = main(["eval", "reference", "--run", run_id])
+        code = main(["eval", "reference", "--run", run_id], host=host_without_units())
     return code, stdout.getvalue(), stderr.getvalue()
 
 

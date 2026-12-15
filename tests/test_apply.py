@@ -104,7 +104,6 @@ from gideon.host.render.owui import (
 )
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.stackroots import PRODUCTION_STACK
-from gideon.host.render.systemd import NightlyTimerArtifact
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.stack import compose_argv, exec_argv
 from gideon.host.sysio import Command, Host, PathLike
@@ -171,6 +170,9 @@ SYSTEMCTL_ACTIVE_BACKUP = ("systemctl", "is-active", "gideon-backup.timer")
 SYSTEMCTL_LINK_DRILL = ("systemctl", "link", f"{RENDERED}/systemd/gideon-backup-drill.service")
 SYSTEMCTL_ENABLE_DRILL = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-backup-drill.timer")
 SYSTEMCTL_ACTIVE_DRILL = ("systemctl", "is-active", "gideon-backup-drill.timer")
+SYSTEMCTL_LINK_DRILL_RETRY = ("systemctl", "link", f"{RENDERED}/systemd/gideon-backup-drill-retry.service")
+SYSTEMCTL_ENABLE_DRILL_RETRY = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-backup-drill-retry.timer")
+SYSTEMCTL_ACTIVE_DRILL_RETRY = ("systemctl", "is-active", "gideon-backup-drill-retry.timer")
 SYSTEMCTL_LINK_VERIFY = ("systemctl", "link", f"{RENDERED}/systemd/gideon-backup-verify.service")
 SYSTEMCTL_ENABLE_VERIFY = ("systemctl", "enable", "--now", f"{RENDERED}/systemd/gideon-backup-verify.timer")
 SYSTEMCTL_ACTIVE_VERIFY = ("systemctl", "is-active", "gideon-backup-verify.timer")
@@ -196,6 +198,7 @@ TIMER_STARTS = (
     (SYSTEMCTL_ENABLE, SYSTEMCTL_ACTIVE),
     (SYSTEMCTL_ENABLE_BACKUP, SYSTEMCTL_ACTIVE_BACKUP),
     (SYSTEMCTL_ENABLE_DRILL, SYSTEMCTL_ACTIVE_DRILL),
+    (SYSTEMCTL_ENABLE_DRILL_RETRY, SYSTEMCTL_ACTIVE_DRILL_RETRY),
     (SYSTEMCTL_ENABLE_VERIFY, SYSTEMCTL_ACTIVE_VERIFY),
     (SYSTEMCTL_ENABLE_NIGHTLY, SYSTEMCTL_ACTIVE_NIGHTLY),
     (SYSTEMCTL_ENABLE_WEEKLY, SYSTEMCTL_ACTIVE_WEEKLY),
@@ -659,6 +662,9 @@ def healthy_commands(
         SYSTEMCTL_LINK_DRILL: done(SYSTEMCTL_LINK_DRILL),
         SYSTEMCTL_ENABLE_DRILL: done(SYSTEMCTL_ENABLE_DRILL),
         SYSTEMCTL_ACTIVE_DRILL: done(SYSTEMCTL_ACTIVE_DRILL, stdout="active\n"),
+        SYSTEMCTL_LINK_DRILL_RETRY: done(SYSTEMCTL_LINK_DRILL_RETRY),
+        SYSTEMCTL_ENABLE_DRILL_RETRY: done(SYSTEMCTL_ENABLE_DRILL_RETRY),
+        SYSTEMCTL_ACTIVE_DRILL_RETRY: done(SYSTEMCTL_ACTIVE_DRILL_RETRY, stdout="active\n"),
         SYSTEMCTL_LINK_VERIFY: done(SYSTEMCTL_LINK_VERIFY),
         SYSTEMCTL_ENABLE_VERIFY: done(SYSTEMCTL_ENABLE_VERIFY),
         SYSTEMCTL_ACTIVE_VERIFY: done(SYSTEMCTL_ACTIVE_VERIFY, stdout="active\n"),
@@ -2365,20 +2371,21 @@ class NoGpuModeSwitch(unittest.TestCase):
             PS,
             stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True)),
         )
-        eval_disables = (
+        gpu_unit_disables = (
+            ("systemctl", "disable", "--now", SYSTEMCTL_ACTIVE_DRILL_RETRY[-1]),
+            ("systemctl", "disable", "--now", Path(SYSTEMCTL_LINK_DRILL_RETRY[-1]).name),
             ("systemctl", "disable", "--now", "gideon-eval-nightly.timer"),
             ("systemctl", "disable", "--now", "gideon-eval-nightly.service"),
             ("systemctl", "disable", "--now", "gideon-eval-weekly.timer"),
             ("systemctl", "disable", "--now", "gideon-eval-weekly.service"),
         )
-        for argv in eval_disables:
+        for argv in gpu_unit_disables:
             host.commands[argv] = done(argv)
         host.calls.clear()
 
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
-        # The eval units need an engine, so both pairs leave with it.
-        for argv in eval_disables:
+        for argv in gpu_unit_disables:
             self.assertIn(argv, argv_calls(host))
         self.assertNotIn(f"{RENDERED}/grafana/dashboards/gpu.json", host.files)
         self.assertNotIn("dcgm-exporter", yaml.safe_load(host.files[f"{RENDERED}/compose.yaml"])["services"])
@@ -2396,6 +2403,7 @@ class NoGpuModeSwitch(unittest.TestCase):
 
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
+        self.assertIn(SYSTEMCTL_ENABLE_DRILL_RETRY, argv_calls(host))
         self.assertIn(f"{RENDERED}/grafana/dashboards/gpu.json", host.files)
         self.assertIn("dcgm-exporter", yaml.safe_load(host.files[f"{RENDERED}/compose.yaml"])["services"])
         self.assertIn("dcgm-exporter:9400", host.files[f"{RENDERED}/prometheus/prometheus.yml"])
@@ -2747,19 +2755,21 @@ class NewStages(unittest.TestCase):
         self.assertEqual(host.frontend.banners, [banner])
 
     def _restored_onto_a_no_gpu_host(self, disable_stderr: str, load_state: str) -> ApplyHost:
-        # A set restored from a GPU host carries an applied record naming the
-        # eval units, which this host's render omits and never linked.
+        # The restored applied record names GPU-only units this host never linked.
         host = ApplyHost(healthy_commands(), base_files())
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
         host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
-        host.commands[PS] = done(
-            PS, stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True))
-        )
-        for unit in (
-            "gideon-eval-nightly.timer", "gideon-eval-nightly.service",
-            "gideon-eval-weekly.timer", "gideon-eval-weekly.service",
-        ):
+        no_gpu_inputs = inputs(EXAMPLE, no_gpu=True)
+        host.commands[PS] = done(PS, stdout=running_rows(render_inputs=no_gpu_inputs))
+        for artifact in ARTIFACTS:
+            if (
+                not artifact.relative_path.startswith("systemd/")
+                or not artifact.applies(_EXAMPLE_INPUTS)
+                or artifact.applies(no_gpu_inputs)
+            ):
+                continue
+            unit = Path(artifact.relative_path).name
             disable = ("systemctl", "disable", "--now", unit)
             host.commands[disable] = done(disable, 1, stderr=disable_stderr.format(unit=unit))
             show = ("systemctl", "show", "--property=LoadState", "--value", unit)
@@ -2778,12 +2788,14 @@ class NewStages(unittest.TestCase):
             ("systemctl", "show", "--property=LoadState", "--value", "gideon-eval-nightly.timer"),
             argv_calls(host),
         )
+        for unit in (SYSTEMCTL_ACTIVE_DRILL_RETRY[-1], Path(SYSTEMCTL_LINK_DRILL_RETRY[-1]).name):
+            self.assertIn(("systemctl", "show", "--property=LoadState", "--value", unit), argv_calls(host))
 
     def test_stale_unit_disable_failure_on_a_loaded_unit_still_refuses(self) -> None:
         host = self._restored_onto_a_no_gpu_host("Failed to disable unit: Access denied\n", "loaded")
         code, out, _ = apply(host)
         self.assertEqual(code, 1)
-        self.assertIn("timers: refuse — systemctl disable failed for gideon-eval-nightly.timer", out)
+        self.assertIn(f"timers: refuse — systemctl disable failed for {SYSTEMCTL_ACTIVE_DRILL_RETRY[-1]}", out)
         self.assertNotIn(f"{RENDERED}/applied.yaml", host.writes)
 
     def test_timer_that_will_not_activate_refuses_with_the_logs_fix(self) -> None:
@@ -2823,7 +2835,7 @@ class NewStages(unittest.TestCase):
                 code, out, err = apply(stale)
                 self.assertEqual((code, err), (1, ""))
                 row = next(line for line in out.splitlines() if line.startswith("timers: refuse"))
-                unit = Path(NightlyTimerArtifact.relative_path).name
+                unit = SYSTEMCTL_ACTIVE_DRILL_RETRY[-1]
                 assert_logs_fix(self, row.partition(" Fix: ")[2], (unit,), PRODUCTION_STACK)
 
     def test_person_stopped_timer_stays_stopped_and_is_reported(self) -> None:

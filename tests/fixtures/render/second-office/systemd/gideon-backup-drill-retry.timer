@@ -1,0 +1,8 @@
+[Unit]
+Description=Check for a GIDEON restore drill to retry
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 America/Denver
+
+[Install]
+WantedBy=timers.target

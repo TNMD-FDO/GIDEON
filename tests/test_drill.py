@@ -13,10 +13,11 @@ import sys
 import unittest
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import (
@@ -66,7 +67,12 @@ from gideon.host.render.qdrant import (
 )
 from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
 from gideon.host.render.stackroots import DRILL_STACK
-from gideon.host.render.systemd import DRILL_ENGINE_WAIT_SECONDS
+from gideon.host.render.systemd import (
+    DRILL_ENGINE_WAIT_SECONDS,
+    DRILL_RETRY_CALENDAR,
+    DRILL_RETRY_TIME,
+    NIGHTLY_SERVICE_UNIT,
+)
 from gideon.host.report import StageResult
 from gideon.host.steps.disk import data_directory_permissions
 from gideon.host.sysio import Command, Host, PathLike
@@ -78,6 +84,7 @@ RENDERED = "/etc/gideon/rendered"
 SITE_PATH = "/etc/gideon/site.yaml"
 SET_LABEL = "20260902T110000Z"
 NOW = datetime(2026, 9, 2, 12, 0, tzinfo=UTC)
+NIGHTLY_STATE_ARGV = ("systemctl", "show", "--property=ActiveState", "--value", NIGHTLY_SERVICE_UNIT)
 TARBALL = b"drill tarball"
 TARBALL_SHA256 = hashlib.sha256(TARBALL).hexdigest()
 CANONICAL_TEXT = "fictitious café Ω canonical text"
@@ -250,6 +257,8 @@ class FakeHost:
         self.fail_postgres = fail_postgres
         self.fail_counts = fail_counts
         self.fail_inventory = fail_inventory
+        self.fail_down = False
+        self.nightly_reply = (0, "inactive\n")
         self.counts = {database: dict(counts) for database, counts in self.manifest.row_counts.items()}
         self.tables = {database: set(counts) for database, counts in self.counts.items()}
         self.count_output: dict[str, str] = {}
@@ -261,6 +270,7 @@ class FakeHost:
         self.fail_listing_pin = fail_listing_pin
         self.running: set[str] = set()
         self.locks: dict[str, str] = {}
+        self.inaccessible_locks: set[str] = set()
         self.lock_events: list[tuple[str, str, int]] = []
         self.lock_records: list[str] = []
         self.door_replies = [(0, _turn_failure(State.NO_LIVE_GENERATION)), (0, _turn_answer())]
@@ -332,6 +342,11 @@ class FakeHost:
         )
         if command and command[0] == "docker" and "gideon_audit" in command:
             return completed(command, returncode=int(self.fail_audit))
+        if command == NIGHTLY_STATE_ARGV:
+            returncode, stdout = self.nightly_reply
+            return completed(command, returncode=returncode, stdout=stdout)
+        if self.fail_down and command == tuple(stack.compose_argv(DRILL_ROOT, "down", "-v", "--remove-orphans")):
+            return completed(command, returncode=1, stderr="fictitious compose teardown failure")
         if "id" in command:
             value = "1000" if "-u" in command else "1001"
             return completed(command, stdout=value + "\n")
@@ -607,6 +622,8 @@ class FakeHost:
         key = os.fspath(path)
         self.lock_events.append(("take", key, len(self.calls)))
         self.lock_records.append(record)
+        if key in self.inaccessible_locks:
+            raise PermissionError("fictitious lock access failure")
         if key in self.locks:
             return self.locks[key]
         self.locks[key] = record
@@ -682,6 +699,62 @@ class Preconditions(unittest.TestCase):
                     code = run(host)
                 self.assertEqual(code, 1)
                 self.assertIn(expected, err.getvalue())
+                self.assertEqual(host.locks, {})
+                if name == "root":
+                    self.assertEqual(host.lock_events, [])
+
+    def test_naive_clock_is_refused_before_the_drill_lock(self) -> None:
+        host = FakeHost()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(run(host, now=NOW.replace(tzinfo=None)), 1)
+        self.assertIn("clock value must be timezone-aware", err.getvalue())
+        self.assertEqual(host.lock_events, [])
+
+    def test_second_drill_refuses_before_touching_the_first_drills_project(self) -> None:
+        host = FakeHost(leftover=True)
+        lock = backuplock.DRILL_LOCK.path
+        holder = backuplock.Record("fictitious first drill", os.getpid() + 1, NOW)
+        host.locks[lock] = holder.to_json()
+        host.running = {"postgres"}
+        files = dict(host.files)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(host, "read_text", side_effect=AssertionError("the context must stay unread")),
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(run(host), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(f"the drill lock is held by {holder.command}", err.getvalue())
+        self.assertIn(f"ps -p {holder.pid}", err.getvalue())
+        self.assertEqual((host.files, host.running, host.calls), (files, {"postgres"}, []))
+        self.assertEqual(host.locks, {lock: holder.to_json()})
+
+    def test_drill_leaves_its_same_process_hold_in_place(self) -> None:
+        host = FakeHost(no_gpu=True)
+        lock = backuplock.DRILL_LOCK.path
+        record = backuplock.Record("fictitious enclosing drill", os.getpid(), NOW).to_json()
+        host.locks[lock] = record
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run(host), 0)
+        self.assertEqual(host.lock_events, [("take", lock, 0)])
+        self.assertEqual(host.locks, {lock: record})
+
+    def test_drill_releases_its_lock_on_an_exception(self) -> None:
+        host = FakeHost()
+        lock = backuplock.DRILL_LOCK.path
+
+        def fail_read(path: PathLike) -> bool:
+            self.assertIn(lock, host.locks)
+            raise RuntimeError(f"fictitious inspection failure at {path}")
+
+        with (
+            mock.patch.object(host, "exists", side_effect=fail_read),
+            self.assertRaisesRegex(RuntimeError, "fictitious inspection failure"),
+        ):
+            run(host)
+        self.assertEqual(host.lock_events, [("take", lock, 0), ("release", lock, 0)])
+        self.assertEqual(host.locks, {})
 
 
 class StoreChecks(unittest.TestCase):
@@ -692,6 +765,7 @@ class StoreChecks(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(drill.audit, "write_rows", return_value=None) as writer:
             code = run(host, now=now, clock=clock, sleep=sleep)
+        writer.assert_called_once()
         return code, out.getvalue(), writer.call_args.args[2][0].detail
 
     def test_walk_row_and_audit_hold_objects_documents_and_zero_seconds_with_supplied_now(self) -> None:
@@ -983,7 +1057,11 @@ class StoreChecks(unittest.TestCase):
         self.assertEqual(cast(Mapping[str, str], detail["checks"])["served_turn"], "pass")
         self.assertNotIn("turn", detail)
         self.assertNotIn(API_SERVICE_NAME, host.running)
-        self.assertEqual(host.lock_events, [])
+        self.assertEqual(host.lock_events, [
+            ("take", backuplock.DRILL_LOCK.path, 0),
+            ("release", backuplock.DRILL_LOCK.path, len(host.calls)),
+        ])
+        self.assertNotIn(NIGHTLY_STATE_ARGV, [call[0] for call in host.calls])
         self.assertEqual(host.turn_ids, [])
 
     def test_put_back_recovers_the_drill_copies_and_leaves_the_generation_live(self) -> None:
@@ -1135,7 +1213,11 @@ class StoreChecks(unittest.TestCase):
                 self.assertNotIn("served-turn:", output)
                 self.assertEqual(len(host.turn_ids), 1)
                 self.assertEqual(host.turn_row_ids, [])
-                self.assertEqual(cast(Mapping[str, str], detail["checks"])["served_turn"], "skipped")
+                checks = cast(Mapping[str, str], detail["checks"])
+                self.assertEqual((checks["put_back"], checks["served_turn"]), ("failed", "skipped"))
+                self.assertEqual(detail["result"], "failed")
+                self.assertTrue({"refused_lock", "retry_at"}.isdisjoint(detail))
+                self.assertIn("audit: ok — backup drill failed", output)
                 for text in (drillturn.QUESTION, TURN_TEXT):
                     self.assertNotIn(text, output)
                     self.assertNotIn(text, repr(detail))
@@ -1169,8 +1251,13 @@ class StoreChecks(unittest.TestCase):
     def test_engine_wait_refuses_at_the_bound_with_the_last_holder(self) -> None:
         host = self._live_host()
         lock = backuplock.ENGINE_LOCK.path
-        first = backuplock.Record("fictitious first evaluation", os.getpid() + 1, NOW)
-        last = backuplock.Record("fictitious last evaluation", first.pid + 1, NOW)
+        zone = ZoneInfo("America/Chicago")
+        host.files[SITE_PATH] = SITE.replace("Etc/UTC", zone.key)
+        scheduled = datetime.combine(NOW.date(), DRILL_RETRY_TIME, tzinfo=zone)
+        finished = scheduled.astimezone(UTC) + timedelta(minutes=5)
+        started = finished - timedelta(seconds=DRILL_ENGINE_WAIT_SECONDS)
+        first = backuplock.Record("fictitious first evaluation", os.getpid() + 1, started)
+        last = backuplock.Record("fictitious last evaluation", first.pid + 1, started)
         host.locks[lock] = first.to_json()
         sleeps: list[float] = []
 
@@ -1178,7 +1265,12 @@ class StoreChecks(unittest.TestCase):
             sleeps.append(seconds)
             host.locks[lock] = last.to_json()
 
-        code, output, _ = self._observe(host, sleep=sleep)
+        with (
+            mock.patch.object(drill, "aware_now", return_value=started),
+            mock.patch.object(drill, "datetime", wraps=datetime) as wall_clock,
+        ):
+            wall_clock.now.return_value = finished
+            code, output, detail = self._observe(host, now=None, sleep=sleep)
         self.assertEqual(code, 1)
         self.assertEqual(sum(sleeps), DRILL_ENGINE_WAIT_SECONDS)
         self.assertTrue(all(delay == drill._ENGINE_POLL_SECONDS for delay in sleeps))
@@ -1187,9 +1279,99 @@ class StoreChecks(unittest.TestCase):
         self.assertIn(last.command, row)
         self.assertIn(f"ps -p {last.pid}", row)
         self.assertIn("teardown: ok", output)
-        self.assertEqual(host.locks[lock], last.to_json())
+        self.assertEqual(host.locks, {lock: last.to_json()})
         self.assertEqual(host.running, {"postgres", "open-webui"})
         self.assertEqual(host.turn_ids, [])
+        checks = cast(Mapping[str, str], detail["checks"])
+        self.assertEqual((checks["put_back"], checks["served_turn"]), ("refused", "skipped"))
+        self.assertEqual(detail["result"], "failed")
+        self.assertEqual(detail["refused_lock"], "engine")
+        retry = scheduled + timedelta(days=1)
+        self.assertEqual(detail["retry_at"], retry.isoformat())
+        self.assertEqual(detail["duration_s"], DRILL_ENGINE_WAIT_SECONDS)
+        self.assertIn(f"audit: ok — backup drill refused on the engine lock and runs again at {retry:%Y-%m-%d %H:%M %Z}", output)
+        self.assertNotIn(first.command, repr(detail))
+        self.assertNotIn(last.command, repr(detail))
+
+    def test_engine_lock_access_failure_is_not_retried(self) -> None:
+        host = self._live_host()
+        host.inaccessible_locks.add(backuplock.ENGINE_LOCK.path)
+        sleeps: list[float] = []
+        code, output, detail = self._observe(host, sleep=sleeps.append)
+        self.assertEqual(code, 1)
+        self.assertIn("the engine lock could not be taken: fictitious lock access failure", output)
+        self.assertIn("Repair access to the engine lock, then retry.", output)
+        self.assertIn("audit: ok — backup drill failed", output)
+        self.assertEqual(detail["result"], "failed")
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "failed")
+        self.assertTrue({"refused_lock", "retry_at"}.isdisjoint(detail))
+        self.assertEqual((sleeps, host.locks), ([], {}))
+
+    def test_engine_refusal_with_failed_teardown_has_no_retry(self) -> None:
+        host = self._live_host()
+        host.fail_down = True
+        host.nightly_reply = (0, "activating\n")
+        code, output, detail = self._observe(host)
+        self.assertEqual(code, 1)
+        self.assertIn("teardown: refuse", output)
+        self.assertIn("audit: ok — backup drill failed", output)
+        self.assertEqual(detail["result"], "failed")
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "refused")
+        self.assertTrue({"refused_lock", "retry_at"}.isdisjoint(detail))
+        self.assertEqual(host.locks, {})
+
+    def test_active_nightly_keeps_the_engine_unclaimed_at_the_bound(self) -> None:
+        host = self._live_host()
+        host.nightly_reply = (0, "activating\n")
+        sleeps: list[float] = []
+        code, output, detail = self._observe(host, sleep=sleeps.append)
+        self.assertEqual(code, 1)
+        self.assertEqual(sum(sleeps), DRILL_ENGINE_WAIT_SECONDS)
+        self.assertEqual([call[0] for call in host.calls].count(NIGHTLY_STATE_ARGV), len(sleeps) + 1)
+        self.assertEqual(output.count(f"waiting for the engine lock held by {NIGHTLY_SERVICE_UNIT}"), 1)
+        self.assertIn("the engine lock is kept for the nightly run", output)
+        self.assertIn("Wait for the nightly run to finish, then retry.", output)
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "refused")
+        self.assertEqual(detail["refused_lock"], "engine")
+        self.assertEqual(host.lock_events, [
+            ("take", backuplock.DRILL_LOCK.path, 0),
+            ("release", backuplock.DRILL_LOCK.path, len(host.calls)),
+        ])
+
+    def test_nightly_ending_during_the_wait_allows_the_engine_take(self) -> None:
+        host = self._live_host()
+        host.nightly_reply = (0, "activating\n")
+        sleeps: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            self.assertNotIn(backuplock.ENGINE_LOCK.path, host.locks)
+            self.assertNotIn(API_SERVICE_NAME, host.running)
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                host.nightly_reply = (0, "inactive\n")
+
+        code, output, detail = self._observe(host, sleep=sleep)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual([call[0] for call in host.calls].count(NIGHTLY_STATE_ARGV), len(sleeps) + 1)
+        self.assertEqual(output.count(f"waiting for the engine lock held by {NIGHTLY_SERVICE_UNIT}"), 1)
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "pass")
+        self.assertTrue({"refused_lock", "retry_at"}.isdisjoint(detail))
+        self._assert_engine_released_before_teardown(host)
+
+    def test_unreadable_nightly_state_refuses_without_retry_or_engine_take(self) -> None:
+        host = self._live_host()
+        host.nightly_reply = (1, "inactive\n")
+        sleeps: list[float] = []
+        code, output, detail = self._observe(host, sleep=sleeps.append)
+        self.assertEqual(code, 1)
+        self.assertIn(f"could not read the state of {NIGHTLY_SERVICE_UNIT}", output)
+        self.assertIn(f"Fix: Run systemctl status {NIGHTLY_SERVICE_UNIT}", output)
+        self.assertIn("audit: ok — backup drill failed", output)
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["put_back"], "failed")
+        self.assertTrue({"refused_lock", "retry_at"}.isdisjoint(detail))
+        self.assertEqual(sleeps, [])
+        self.assertTrue(all(path != backuplock.ENGINE_LOCK.path for _, path, _ in host.lock_events))
 
     def test_served_turn_refusals_have_their_fixes_and_release_the_lock(self) -> None:
         for returncode, stdout, count, reason, fix in (
@@ -1313,6 +1495,25 @@ class Counts(unittest.TestCase):
         self.assertEqual(result.detail, "absent from the restored database: public.users")
 
 
+class RetryTime(unittest.TestCase):
+    def test_next_retry_uses_the_scheduled_local_time_across_both_clock_changes(self) -> None:
+        zone = ZoneInfo("America/Chicago")
+        self.assertEqual(DRILL_RETRY_CALENDAR.split(), ["*-*-*", DRILL_RETRY_TIME.isoformat()])
+        for previous_day, hours in ((date(2026, 3, 7), 23), (date(2026, 10, 31), 25)):
+            with self.subTest(previous_day=previous_day):
+                finished = datetime.combine(previous_day, DRILL_RETRY_TIME, tzinfo=zone)
+                retry = drill.next_drill_retry(finished, zone)
+                self.assertEqual(retry.date(), previous_day + timedelta(days=1))
+                self.assertEqual(retry.time(), DRILL_RETRY_TIME)
+                self.assertEqual(retry.astimezone(UTC) - finished.astimezone(UTC), timedelta(hours=hours))
+
+    def test_finishing_before_the_retry_time_keeps_the_same_day(self) -> None:
+        zone = ZoneInfo("America/Chicago")
+        retry = datetime.combine(NOW.date(), DRILL_RETRY_TIME, tzinfo=zone)
+        finished = retry.astimezone(UTC) - timedelta(microseconds=1)
+        self.assertEqual(drill.next_drill_retry(finished, zone).isoformat(), retry.isoformat())
+
+
 class DrillContracts(unittest.TestCase):
     def test_document_prepare_identity_upload_and_teardown(self) -> None:
         host = FakeHost(leftover=True)
@@ -1412,6 +1613,32 @@ class DrillContracts(unittest.TestCase):
             commands = [call[0] for call in host.calls]
             self.assertFalse(any("restore" in command for command in commands))
             self.assertTrue(any(command[0:2] == ("docker", "compose") and "down" in command for command in commands))
+
+    def test_failed_teardown_before_writes_a_failed_row_with_every_check_skipped(self) -> None:
+        host = FakeHost(leftover=True)
+        host.fail_down = True
+        out = io.StringIO()
+        with (
+            mock.patch.object(drill.audit, "write_rows", wraps=drill.audit.write_rows) as writer,
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(run(host), 1)
+        writer.assert_called_once()
+        row, = writer.call_args.args[2]
+        self.assertEqual(row.kind, "backup_drill")
+        self.assertEqual(row.detail["result"], "failed")
+        checks = cast(Mapping[str, str], row.detail["checks"])
+        self.assertTrue(checks)
+        self.assertEqual(set(checks.values()), {"skipped"})
+        self.assertTrue({"refused_lock", "retry_at"}.isdisjoint(row.detail))
+        self.assertEqual([line.split(":", 1)[0] for line in out.getvalue().splitlines()], ["teardown-before", "audit"])
+        self.assertIn("teardown-before: refuse", out.getvalue())
+        self.assertIn("audit: ok — backup drill failed", out.getvalue())
+        self.assertEqual(host.lock_events, [
+            ("take", backuplock.DRILL_LOCK.path, 0),
+            ("release", backuplock.DRILL_LOCK.path, len(host.calls)),
+        ])
+        self.assertEqual(host.locks, {})
 
     def test_counts_drift_names_only_the_table_and_frontend_can_fail(self) -> None:
         host = FakeHost()

@@ -24,6 +24,7 @@ from gideon.host.stack import exec_argv, logs_fix
 from gideon.host.stores import _PASSWORDLESS_VALID_UNTIL, ROLE_SPECS, converge
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import keptfeedback
+from gideon.worker import latercopies, sectionauthors
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/etc/gideon/rendered"
@@ -102,6 +103,8 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0055_opinions_date_contradicted.sql": (
         ROOT / "migrations/0055_opinions_date_contradicted.sql"
     ).read_text(),
+    f"{ROOT}/migrations/0056_section_authors_cased.sql": (ROOT / "migrations/0056_section_authors_cased.sql").read_text(),
+    f"{ROOT}/migrations/0057_dupe_later_copies.sql": (ROOT / "migrations/0057_dupe_later_copies.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -278,6 +281,8 @@ class Converge(unittest.TestCase):
                 "0053_panel_claims",
                 "0054_opinions_citation_count",
                 "0055_opinions_date_contradicted",
+                "0056_section_authors_cased",
+                "0057_dupe_later_copies",
             ),
         )
 
@@ -333,6 +338,11 @@ class Converge(unittest.TestCase):
         # the pg_monitor membership is the superuser's, re-granted every run.
         self.assertNotIn("GRANT pg_monitor", metrics_migration)
         self.assertTrue(metrics_migration.endswith("INSERT INTO schema_migrations (version) VALUES ('0002_metrics_reader');\n"))
+        later_copies = MIGRATIONS[f"{ROOT}/migrations/0057_dupe_later_copies.sql"]
+        self.assertEqual(
+            migration_runs[-1][1],
+            later_copies + "INSERT INTO schema_migrations (version) VALUES ('0057_dupe_later_copies');\n",
+        )
         self.assertLess(argvs.index(psql("gideon", "gideon", *STATEMENT)), argvs.index(psql("gideon", "gideon", *QUERY)))
 
     def test_second_pass_only_reasserts_roles_and_database_access(self) -> None:
@@ -554,6 +564,8 @@ class Converge(unittest.TestCase):
                 "0053_panel_claims",
                 "0054_opinions_citation_count",
                 "0055_opinions_date_contradicted",
+                "0056_section_authors_cased",
+                "0057_dupe_later_copies",
             ),
         )
 
@@ -1469,3 +1481,122 @@ class Migration0055(unittest.TestCase):
         text = MIGRATIONS[f"{ROOT}/migrations/0055_opinions_date_contradicted.sql"]
         sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
         self.assertEqual(sql, "ALTER TABLE opinions ADD COLUMN IF NOT EXISTS decided_date_contradicted boolean;")
+
+
+class Migration0056(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0056_section_authors_cased.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_removal_precedes_replacing_the_basis_check(self) -> None:
+        delete, drop, add, end = self.sql.split(";")
+        self.assertTrue(delete.startswith("DELETE FROM section_authors WHERE "))
+        self.assertEqual(drop.strip(), "ALTER TABLE section_authors DROP CONSTRAINT section_authors_basis_check")
+        check = re.fullmatch(
+            r"ALTER TABLE section_authors ADD CONSTRAINT section_authors_basis_check CHECK \(basis IN \(([^)]*)\)\)",
+            add.strip(),
+        )
+        assert check is not None
+        words = re.findall(r"'([^']+)'", check[1])
+        self.assertEqual(len(words), 8)
+        self.assertEqual(frozenset(words), sectionauthors.BASES)
+        self.assertEqual(end, "")
+
+    def test_removal_excludes_empty_authors_and_checks_the_catalog_before_deleting(self) -> None:
+        delete = self.sql.split(";", 1)[0]
+        self.assertEqual(
+            delete,
+            "DELETE FROM section_authors WHERE ( basis = 'ambiguous' OR ( author <> '' AND ( "
+            "author ~ '[[:upper:]][[:upper:]]' OR author !~ '^[[:upper:]]' OR author !~ '[[:lower:]]' ) ) ) "
+            "AND NOT EXISTS ( SELECT 1 FROM pg_constraint WHERE conrelid = 'section_authors'::regclass "
+            "AND contype = 'c' AND strpos(pg_get_constraintdef(oid), '''no_recorded_author''') > 0 )",
+        )
+
+    def test_keeps_existing_grants(self) -> None:
+        self.assertNotRegex(self.sql, r"\b(?:GRANT|REVOKE)\b")
+
+
+class Migration0057(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = MIGRATIONS[f"{ROOT}/migrations/0057_dupe_later_copies.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", self.text).split())
+
+    def test_table_has_derived_keys_and_only_the_named_grants(self) -> None:
+        ddl = self.sql.split(";", 1)[0]
+        chunks = (ROOT / "migrations/0016_chunks.sql").read_text()
+        chunk_check = re.search(r"CHECK \(chunk_id ~ ('[^']+')\)", chunks)
+        opinions = MIGRATIONS[f"{ROOT}/migrations/0010_documents_opinions.sql"]
+        precedential = re.search(r"CHECK \(precedential IN \(([^)]+)\)\)", opinions)
+        later_precedential = re.search(
+            r"later_precedential text NOT NULL CHECK \(later_precedential IN \(([^)]+)\)\)", ddl,
+        )
+        assert chunk_check is not None and precedential is not None and later_precedential is not None
+        self.assertEqual(re.findall(r"'[^']+'", later_precedential[1]), re.findall(r"'[^']+'", precedential[1]))
+        self.assertTrue(ddl.startswith("CREATE TABLE IF NOT EXISTS dupe_later_copies ("))
+        for clause in (
+            f"chunk_id text NOT NULL CHECK (chunk_id ~ {chunk_check[1]})",
+            f"later_chunk_id text NOT NULL CHECK (later_chunk_id ~ {chunk_check[1]})",
+            "PRIMARY KEY (gen_id, chunk_id)",
+            "CHECK (chunk_id <> later_chunk_id)",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, ddl)
+        self.assertEqual(re.findall(r"REFERENCES [^,]+", ddl), [
+            "REFERENCES index_generations(gen_id) ON DELETE CASCADE",
+        ])
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), [
+            "GRANT SELECT, INSERT, DELETE ON TABLE dupe_later_copies TO gideon_worker;",
+            "GRANT SELECT ON TABLE dupe_later_copies TO gideon_ro_metrics, gideon_ro_session, gideon_ro_turn;",
+        ])
+        self.assertNotIn("schema_migrations", self.sql)
+
+    def test_fill_is_bounded_and_guarded_for_reruns_and_separate_corpus(self) -> None:
+        self.assertRegex(self.text, r"(?m)^-- exempt: .*\nSET LOCAL statement_timeout = '15min';$")
+        self.assertIn("SET LOCAL statement_timeout = '15min'; WITH eligible AS", self.sql)
+        eligible = self.sql.split("WITH eligible AS", 1)[1].split("manifest AS", 1)[0]
+        for guard in (
+            "g.clustered_at IS NOT NULL",
+            "g.state IN ('built', 'live')",
+            "NOT (g.counts ? 'cluster_later_copies')",
+            "AND EXISTS ( SELECT 1 FROM generation_documents AS d WHERE d.gen_id = g.gen_id )",
+            "AND NOT EXISTS ( SELECT 1 FROM generation_documents AS d WHERE d.gen_id = g.gen_id "
+            "AND NOT EXISTS (SELECT 1 FROM opinions AS o WHERE o.doc_id = d.doc_id) )",
+        ):
+            with self.subTest(guard=guard):
+                self.assertIn(guard, eligible)
+        self.assertIn("FROM eligible AS g JOIN generation_documents AS d ON d.gen_id = g.gen_id", self.sql)
+        self.assertIn("FROM opinion_keys AS o JOIN chunks AS c ON c.doc_id = o.doc_id AND c.pipeline = o.pipeline", self.sql)
+        self.assertIn("m.gen_id = o.gen_id AND m.content_hash = c.content_hash", self.sql)
+        self.assertIn(
+            "k.gen_id = o.gen_id AND k.cluster_id = COALESCE(m.cluster_id, c.content_hash) AND k.opinion_count > 1",
+            self.sql,
+        )
+
+    def test_docket_patterns_and_latest_copy_order_match_the_worker(self) -> None:
+        digits = re.findall(r"regexp_replace\(o\.docket, '([^']+)', '', 'g'\)", self.sql)
+        numbers = re.findall(r"regexp_matches\(o\.docket, '([^']+)', 'g'\)", self.sql)
+        self.assertEqual(digits, [latercopies.DOCKET_NON_DIGITS])
+        self.assertEqual(numbers, [latercopies.DOCKET_NUMBER])
+        for clause in (
+            "WHERE NOT o.decided_date_is_approximate AND o.docket IS NOT NULL",
+            "WHERE o.digits <> ''",
+            "SELECT DISTINCT ON (gen_id, cluster_id, court, docket_key)",
+            "JOIN latest_by_key AS later USING (gen_id, cluster_id, court, docket_key)",
+            "WHERE later.decided_date > earlier.decided_date AND later.doc_id <> earlier.doc_id",
+            'ORDER BY gen_id, cluster_id, court, docket_key, decided_date DESC, doc_id COLLATE "C" ASC, ordinal ASC',
+            'later.decided_date DESC, later.doc_id COLLATE "C" ASC, later.ordinal ASC',
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, self.sql)
+
+    def test_fill_marks_eligible_generations_with_inserted_counts_including_zero(self) -> None:
+        self.assertIn(
+            "RETURNING gen_id ), inserted_counts AS ( SELECT gen_id, COUNT(*) AS copies FROM inserted GROUP BY gen_id )",
+            self.sql,
+        )
+        self.assertIn(
+            "UPDATE index_generations AS g "
+            "SET counts = g.counts || jsonb_build_object('cluster_later_copies', COALESCE(n.copies, 0)) "
+            "FROM eligible AS e LEFT JOIN inserted_counts AS n ON n.gen_id = e.gen_id WHERE g.gen_id = e.gen_id;",
+            self.sql,
+        )

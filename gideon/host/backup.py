@@ -33,6 +33,7 @@ from gideon.host import (
     site,
     sshtarget,
     stack,
+    unitstate,
 )
 from gideon.host.render.systemd import BACKUP_TIMEOUT_START_SECONDS
 from gideon.host.report import (
@@ -1637,16 +1638,8 @@ def _prune_deadline(
         return _PruneDeadline(fallback_deadline, "this run", "run")
     fallback = _PruneDeadline(fallback_deadline, "this run (unit start unavailable)", "run")
     try:
-        cgroup = io.read_text("/proc/self/cgroup")
-        unit = ""
-        for line in cgroup.splitlines():
-            fields = line.split(":", 2)
-            if len(fields) != 3:
-                continue
-            for component in fields[2].split("/"):
-                if component.endswith(".service"):
-                    unit = component
-        if not unit:
+        unit = unitstate.own_unit(io)
+        if unit is None:
             return fallback
         result = io.run([
             "systemctl", "show", "-p", "InactiveExitTimestampMonotonic", "--value", unit,

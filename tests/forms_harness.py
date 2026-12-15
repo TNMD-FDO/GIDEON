@@ -10,6 +10,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from unittest.mock import patch
 
+from test_host_steps import FakeHost
+
 from gideon import cli
 from gideon.host import logs, report
 from gideon.host.render.ci import PRODUCTION_STACK
@@ -18,6 +20,12 @@ from gideon.host.sysio import Command, CompletedText, PathLike, RealHost
 LONG_FORM = re.compile(r"\bpython(?:3)?(?: -B)? -m gideon\b")
 COMMAND_PREFIXES = {False: "sudo python3 -m gideon", True: "gideon"}
 PLAIN_COMMAND_PREFIXES = {False: "python3 -m gideon", True: "gideon"}
+
+
+def host_without_units() -> FakeHost:
+    """Give a CLI entry a host with an empty rendered unit directory."""
+
+    return FakeHost()
 
 
 @contextlib.contextmanager
@@ -102,7 +110,7 @@ def run_entry(
         contextlib.redirect_stdout(out),
         contextlib.redirect_stderr(err),
     ):
-        code = cli.main(argv)
+        code = cli.main(argv, host=host_without_units())
 
     test.assertEqual(geteuid.call_count, geteuid_calls, "box geteuid calls")
     test.assertEqual([Path(call.args[0]) for call in read_text.call_args_list], list(reads))

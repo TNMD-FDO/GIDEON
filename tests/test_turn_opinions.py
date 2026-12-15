@@ -14,9 +14,10 @@ from psycopg import DataError, OperationalError
 from test_turn_generation import record_with_rows
 
 from gideon.api.settings import RecordCoordinates
+from gideon.turn import citation
 from gideon.turn.opinions import TYPED_BY, OpinionHeader, read_opinions
 from gideon.turn.states import State, TurnFailure
-from gideon.worker import sections
+from gideon.worker import sectionauthors, sections
 
 _DOCUMENT = "fixture-moonbell-opinion"
 _CASE_NAME = "Moonbell v. Cobalt Harbor"
@@ -36,6 +37,16 @@ _SECTIONS_QUERY = (
     "LEFT JOIN public.section_authors AS sa ON sa.section_id = s.section_id AND sa.pipeline = s.pipeline "
     "WHERE s.section_id = ANY(%s)"
 )
+
+
+class SectionAuthorCasing(unittest.TestCase):
+    def test_turn_and_worker_agree_on_cased_names(self) -> None:
+        for name in (
+            "", "Quillwhistle", "quillwhistle", "QUILLWHISTLE", "Q", "McQuillwhistle", "McQUILLWHISTLE",
+            "DeMosswicket", "O’Quillwhistle", "O'Quillwhistle", "Fable-Quillwhistle", "Élanquill", "ÉLanternquill",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(citation._is_cased(name), sectionauthors.is_cased(name))
 
 
 class TurnOpinions(unittest.IsolatedAsyncioTestCase):
@@ -114,12 +125,13 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
     async def test_separate_section_authors_follow_the_typing_source(self) -> None:
         self.assertEqual(TYPED_BY, sections.TYPED_BY)
         section_sources = {f"fixture-separate-{source}": source for source in sections.TYPED_BY}
-        empty, absent = "fixture-empty-section-author", "fixture-absent-section-author"
-        section_sources.update({empty: "line", absent: "line"})
+        empty = {f"fixture-empty-{source}-author": source for source in ("row", "line")}
+        absent = {f"fixture-absent-{source}-author": source for source in ("row", "line")}
+        section_sources.update(empty | absent)
         section_name = "Fictitiousquillwhistle"
         saved_authors = {f"fixture-separate-{source}": section_name for source in ("row", "line", "element")}
         self.cursor.fetchall.side_effect = ([_ROW], [
-            (section_id, None, source, "" if section_id == empty else saved_authors.get(section_id))
+            (section_id, None, source, "" if section_id in empty else saved_authors.get(section_id))
             for section_id, source in section_sources.items()
         ])
 
@@ -127,6 +139,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(record.typed_by, section_sources)
         self.assertEqual(record.section_authors, saved_authors)
+        self.assertEqual(record.headers[_DOCUMENT].author, _AUTHOR)
         self.assertNotIn(section_name, repr(record))
         self.assertEqual(self.cursor.execute.await_args_list, [
             call(_OPINIONS_QUERY, ([_DOCUMENT],)),
@@ -138,11 +151,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         ):
             for section_id, source in section_sources.items():
                 with self.subTest(section_type=section_type, section_id=section_id):
-                    expected = None
-                    if named and source == "row":
-                        expected = _AUTHOR
-                    elif named and source == "line":
-                        expected = saved_authors.get(section_id)
+                    expected = saved_authors.get(section_id) if named and source in ("row", "line") else None
                     self.assertEqual(record.section_author(_DOCUMENT, section_id, section_type), expected)
 
     def assert_refusal(self, failure: TurnFailure, state: State, status: HTTPStatus) -> None:

@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from typing import Any, Literal
@@ -286,14 +287,23 @@ class Legs(unittest.TestCase):
     def test_multi_leg_timings_report_the_union_by_kind_and_across_stores(self) -> None:
         """The timings count elapsed retrieval time once even when requests overlap."""
 
-        timings = TurnTimings(
+        stages = TurnTimings(
             record=0, extraction=0, plan=0, embedding=0,
             dense=(RequestSpan(7, 9), RequestSpan(1, 4), RequestSpan(2, 3), RequestSpan(3, 5)),
             lexical=(RequestSpan(8, 12), RequestSpan(4, 6), RequestSpan(5, 7)),
             controlling=RequestSpan(13, 14), objects=RequestSpan(0, 1.5),
             fusion=0.25, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=15,
-        ).to_milliseconds()
+        )
+        timings = stages.to_milliseconds()
 
         self.assertEqual(timings["dense"], 6000)  # [1, 5] and [7, 9]
         self.assertEqual(timings["lexical"], 7000)  # [4, 7] and [8, 12]
         self.assertEqual(timings["retrieval"], 13250)  # [0, 12] and [13, 14] plus fusion
+        self.assertEqual(timings["later_copies"], 0)
+
+        for span, retrieval in ((RequestSpan(11, 15), 15250), (RequestSpan(14.25, 14.75), 13750)):
+            with self.subTest(span=span):
+                with_later_copies = replace(stages, later_copies=span).to_milliseconds()
+                self.assertEqual(with_later_copies, {
+                    **timings, "later_copies": span.seconds * 1000, "retrieval": retrieval,
+                })

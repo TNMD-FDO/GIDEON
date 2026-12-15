@@ -3,16 +3,20 @@
 import argparse
 import ast
 import re
+import shlex
 import unittest
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import Path
+from unittest.mock import patch
 
 import test_apply
 import test_index_reseed
+import test_models_lock
 from forms_harness import LONG_FORM, PLAIN_COMMAND_PREFIXES
 
 from gideon.cli import build_parser
-from gideon.host import derivedstores, logs, report
+from gideon.host import derivedstores, logs, menu, models, report
+from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render.stackroots import CI_STACK, DRILL_STACK, PRODUCTION_STACK
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -503,6 +507,113 @@ def _test_compose_logs_findings(sources: Sources) -> list[str]:
     ]
 
 
+_COLLECTION = COLLECTIONS[0].name
+# These interpolations stand for a parser choice, typed value, or sequence of arguments.
+_BOUND_VALUES: Mapping[str, Mapping[str, str]] = {
+    "gideon/evaluation/command.py": {
+        "set_flag": "", "flags": "", "selection": "--unsigned", "retry_budget": "off",
+    },
+    "gideon/evaluation/generation.py": {"COLLECTION": _COLLECTION},
+    "gideon/evaluation/graded.py": {"flags": "--run <value> --against <value>"},
+    "gideon/evaluation/pairing.py": {"path": "eval run --slice judgments --generation <value>"},
+    "gideon/host/corpus/artifacts.py": {"command_path": "corpus install"},
+    "gideon/host/corpus/install.py": {"COMMAND_PATH": "corpus install"},
+    "gideon/host/index/inventory.py": {"row.collection": _COLLECTION},
+    "gideon/host/index/retire.py": {"collection": _COLLECTION},
+}
+# Some writers supply explicit command arguments immediately after the renderer call.
+_BOUND_SUFFIXES: Mapping[tuple[str, str], tuple[str, ...]] = {
+    ("gideon/host/checks/artifacts.py", "corpus cut"): (" --base <value> --add-courts <value>",),
+    ("gideon/host/corpus/cut.py", "corpus cut"): (
+        " --line <name> --courts <ids>", " --base <label> --add-courts <ids>",
+        " --line <value> --courts <ids>",
+    ),
+    ("gideon/host/corpus/cut.py", "corpus install"): (" <value>",),
+    ("gideon/host/corpus/record.py", "corpus install"): (" <value>",),
+}
+# These instructions name the required argument in prose or add it at the caller.
+_INCOMPLETE_BOUND_COMMANDS = {
+    (
+        "gideon/host/corpus/record.py",
+        "A label's counts are recorded once: make a new lockfile with gideon corpus cut, "
+        "then install it with gideon corpus install.",
+        "corpus install",
+    ),
+    ("gideon/host/rotate.py", "gideon secrets rotate", "secrets rotate"),
+}
+
+
+def _bound_sentences(source: str, tree: ast.Module) -> Iterator[tuple[int, str, dict[int, str]]]:
+    imports = _report_imports(tree)
+    if source == REPORT_MODULE:
+        imports["command"] = "command"
+    values = _BOUND_VALUES.get(source, {})
+    paths: dict[ast.expr, str] = {}
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or _report_call_name(call, imports) != "command":
+            continue
+        path = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == "path"), None)
+        if isinstance(path, ast.JoinedStr) or isinstance(path, ast.Constant) and isinstance(path.value, str):
+            paths[call] = _text(path, lambda value: values.get(ast.unparse(value), "<value>"))
+
+    embedded: set[ast.expr] = set()
+    for node in _text_nodes(tree):
+        if not isinstance(node, ast.JoinedStr):
+            continue
+        pieces = []
+        starts: dict[int, str] = {}
+        offset = 0
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                text = part.value
+            elif isinstance(part, ast.FormattedValue) and part.value in paths:
+                path_text = paths[part.value]
+                text = report.command(path_text)
+                starts[offset] = path_text
+                embedded.add(part.value)
+            else:
+                text = "<value>"
+            pieces.append(text)
+            offset += len(text)
+        if starts:
+            yield node.lineno, "".join(pieces), starts
+    for call, path_text in paths.items():
+        if call not in embedded:
+            yield call.lineno, report.command(path_text), {0: path_text}
+
+
+def _bound_findings(sources: Sources, parser: menu.CommandParser) -> tuple[int, list[str]]:
+    sentences = 0
+    findings = []
+    for source, tree in sources.items():
+        for line, sentence, starts in _bound_sentences(source, tree):
+            sentences += 1
+            runs = {run.prefix_start: run for run in report.positioned_command_runs(sentence)}
+            for offset, path in starts.items():
+                suffix = next((
+                    tail for tail in _BOUND_SUFFIXES.get((source, path), ())
+                    if sentence.startswith(tail, offset + len(report.command(path)))
+                ), "")
+                # Treat a multiword placeholder as one argument in the path oracle.
+                shell_path = re.sub(r"<[^>]* [^>]*>", lambda match: shlex.quote(match[0]), path + suffix)
+                expected = tuple(shlex.split(shell_path))
+                run = runs.get(offset)
+                if run is None:
+                    findings.append(f"{source}:{line}: command {path!r} was not found in {sentence!r}")
+                    continue
+                bound = menu.command_bound(run.words, parser)
+                if (
+                    (source, sentence, path) in _INCOMPLETE_BOUND_COMMANDS
+                    and bound == 0 and run.words[:len(expected)] == expected
+                ):
+                    continue
+                if run.words[:bound] != expected:
+                    findings.append(
+                        f"{source}:{line}: {sentence!r} bounds {run.words[:bound]!r}, expected {expected!r}"
+                    )
+    return sentences, findings
+
+
 class CommandForms(unittest.TestCase):
     sources: Sources
     bare_form: re.Pattern[str]
@@ -520,6 +631,26 @@ class CommandForms(unittest.TestCase):
         assert len(subparsers) == 1
         words = sorted(subparsers[0].choices, key=len, reverse=True)
         cls.bare_form = re.compile(r"\bgideon (?:" + "|".join(map(re.escape, words)) + r")\b")
+
+    def test_sentences_keep_the_command_paths_their_writers_passed(self) -> None:
+        sources = {path: tree for path, tree in self.sources.items() if path.startswith("gideon/")}
+        with (
+            patch.object(report, "_installed_form", True),
+            patch.object(models.RealHost, "read_text", return_value=test_models_lock.VALID),
+        ):
+            sentences, findings = _bound_findings(sources, build_parser())
+        self.assertGreaterEqual(sentences, 225)
+        self.assertFalse(findings, "\n".join(findings))
+
+    def test_command_bound_rule_finds_a_planted_argument_outside_the_path(self) -> None:
+        source = "gideon/fixture.py"
+        tree = ast.parse('sentence = f"Run {report.command(\'index report\')} <generation> to inspect it."')
+        with patch.object(report, "_installed_form", True):
+            sentences, findings = _bound_findings({source: tree}, build_parser())
+        self.assertEqual(sentences, 1)
+        finding, = findings
+        self.assertIn(f"{source}:1:", finding)
+        self.assertIn("bounds ('index', 'report', '<generation>'), expected ('index', 'report')", finding)
 
     def test_entries_name_no_ticket(self) -> None:
         findings = [

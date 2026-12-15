@@ -61,7 +61,7 @@ class ControllingLegRun(LegRun):
 
 @dataclass(frozen=True, slots=True)
 class RequestSpan:
-    """A store request's start and end on the monotonic clock in seconds."""
+    """A retrieval request's start and end on the monotonic clock in seconds."""
 
     start: float
     end: float
@@ -87,14 +87,14 @@ def span_union_seconds(spans: Sequence[RequestSpan | None]) -> float:
 
 
 def retrieval_milliseconds(spans: Sequence[RequestSpan | None], fusion_seconds: float) -> float:
-    """Return elapsed store time, counting overlap once, plus fusion time."""
+    """Return elapsed retrieval request time, counting overlap once, plus fusion time."""
 
     return (span_union_seconds(spans) + fusion_seconds) * 1000
 
 
 @dataclass(frozen=True, slots=True)
 class TurnTimings:
-    """Elapsed seconds for the turn stages and spans for the store requests."""
+    """Elapsed seconds for the turn stages and spans for the retrieval requests."""
 
     record: float
     extraction: float
@@ -112,6 +112,7 @@ class TurnTimings:
     total: float
     history: float = 0.0
     servable: Sequence[RequestSpan] = ()
+    later_copies: RequestSpan | None = None
 
     def to_milliseconds(self) -> dict[str, float]:
         return {
@@ -124,13 +125,14 @@ class TurnTimings:
             "controlling": self.controlling.seconds * 1000 if self.controlling is not None else 0.0,
             "lexical": span_union_seconds(self.lexical) * 1000,
             "objects": self.objects.seconds * 1000 if self.objects is not None else 0.0,
+            "later_copies": self.later_copies.seconds * 1000 if self.later_copies is not None else 0.0,
             "fusion": self.fusion * 1000,
             "rerank_passages": self.rerank_passages * 1000,
             "rerank_queue": self.rerank_queue * 1000,
             "rerank": self.rerank * 1000,
             "passages": self.passages * 1000,
             "retrieval": retrieval_milliseconds(
-                (*self.dense, self.controlling, *self.lexical, self.objects, *self.servable), self.fusion,
+                (*self.dense, self.controlling, *self.lexical, self.objects, *self.servable, self.later_copies), self.fusion,
             ),
             "total": self.total * 1000,
         }
@@ -331,6 +333,7 @@ def retrieval_provenance(
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
+    later_copies: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
@@ -401,6 +404,7 @@ def retrieval_provenance(
             },
         },
         "tools": [],
+        "later_copies": later_copies if later_copies is not None else {"read": 0, "substituted": 0, "substitutions": []},
         "fusion": dict(fusion.counts),
         "rerank": {
             "stage1": config["rerank.stage1"],
@@ -433,6 +437,7 @@ def reply_body(
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
+    later_copies: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -453,6 +458,7 @@ def reply_body(
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             case_cite_outcomes=case_cite_outcomes,
+            later_copies=later_copies,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

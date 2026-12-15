@@ -13,6 +13,7 @@ from functools import partial
 from typing import TextIO
 from unittest.mock import Mock, patch
 
+from forms_harness import host_without_units
 from test_stores import FakeHost as StoreHost
 
 from gideon.cli import main
@@ -61,7 +62,7 @@ def invoke(
         contextlib.redirect_stdout(out),
         contextlib.redirect_stderr(err),
     ):
-        code = main(["tables", "read", *flags])
+        code = main(["tables", "read", *flags], host=host_without_units())
     return code, out.getvalue(), err.getvalue()
 
 

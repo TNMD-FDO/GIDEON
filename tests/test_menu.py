@@ -1,5 +1,6 @@
 """Terminal menu sessions over scripted input and child output."""
 
+import argparse
 import contextlib
 import io
 import os
@@ -13,6 +14,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_index_level
+import test_index_record
+import test_models_lock
 import test_restore
 from forms_harness import COMMAND_PREFIXES
 from test_host_steps import FakeHost
@@ -24,11 +27,12 @@ from gideon.host import (
     backupset,
     logs,
     menu,
+    models,
     report,
     restore,
     startscreen,
 )
-from gideon.host.index import level
+from gideon.host.index import level, record
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.sysio import Command, CommandStream, PathLike
 from gideon.improvement import review
@@ -113,6 +117,121 @@ class ScriptedHost(FakeHost):
             yield stream
         finally:
             self.closed_streams.append(stream.returncode)
+
+
+class CommandBounds(unittest.TestCase):
+    def setUp(self) -> None:
+        self.parser = build_parser()
+
+    def bound_words(self, sentence: str) -> tuple[tuple[str, ...], ...]:
+        return tuple(run[:menu.command_bound(run, self.parser)] for run in report.command_runs(sentence))
+
+    def test_models_candidate_is_read_from_the_running_trees_lock(self) -> None:
+        known = test_models_lock.CANDIDATE.replace("alternate-embed", "alternate")
+        lock_path = ROOT / "models.lock"
+        with (
+            patch.object(menu.tree, "tree_root", return_value=ROOT),
+            patch.object(models.RealHost, "read_text", return_value=test_models_lock.VALID + known) as read,
+        ):
+            self.assertEqual(self.bound_words("Run gideon models pull."), (("models", "pull"),))
+            self.assertEqual(self.bound_words("Run gideon models pull <candidate>."), (("models", "pull", "<candidate>"),))
+            read.assert_not_called()
+            self.assertEqual(
+                self.bound_words("Run gideon models pull to restore the pinned snapshot, then retry."),
+                (("models", "pull"),),
+            )
+            self.assertEqual(
+                self.bound_words("Run gideon models pull alternate to restore the pinned snapshot."),
+                (("models", "pull", "alternate"),),
+            )
+            read.return_value = test_models_lock.VALID
+            self.assertEqual(
+                self.bound_words("Run gideon models pull alternate to restore the pinned snapshot."),
+                (("models", "pull"),),
+            )
+            for response in ("[unfinished", FileNotFoundError("fixture lock is missing")):
+                with self.subTest(response=response):
+                    read.side_effect = [response]
+                    self.assertEqual(
+                        self.bound_words("Run gideon models pull alternate to restore the pinned snapshot."),
+                        (("models", "pull", "alternate"),),
+                    )
+            self.assertEqual(read.call_count, 5)
+            for call in read.call_args_list:
+                self.assertEqual(call.args, (lock_path,))
+
+    def test_index_report_does_not_take_the_sentence_as_a_generation(self) -> None:
+        for prose in ("to list them", "and read the result", "lists the current generations"):
+            with self.subTest(prose=prose):
+                self.assertEqual(self.bound_words(f"Run gideon index report {prose}."), (("index", "report"),))
+        name = test_index_record.NAME
+        self.assertEqual(self.bound_words(f"Run gideon index report {name} again."), (("index", "report", name),))
+        overlong = name + "x" * 255
+        self.assertEqual(self.bound_words(f"Run gideon index report {overlong}."), (("index", "report"),))
+
+    def test_index_record_fix_keeps_the_named_and_bare_reports_whole(self) -> None:
+        name = test_index_record.NAME
+        problem = record.demote_generation(
+            test_index_record.FakeHost(), RENDERED, name,
+            lexical_short=False, dense_short=False, command_path="index report",
+        )
+        self.assertIsInstance(problem, report.Problem)
+        assert isinstance(problem, report.Problem)
+        self.assertEqual(self.bound_words(problem.fix), (("index", "report", name), ("index", "report")))
+
+    def test_upgrade_keeps_tags_and_placeholders_and_leaves_prose(self) -> None:
+        for tag in ("v9999.0.0-fixture", "<tag>"):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.bound_words(f"Run gideon upgrade {tag} again."), (("upgrade", tag),))
+        for invalid in ("again", "9999.0.0-fixture"):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.bound_words(f"Run gideon upgrade {invalid}."), (("upgrade",),))
+
+    def test_logs_keep_two_known_sources_but_leave_the_prose(self) -> None:
+        first, second = logs.source_names()[0][:2]
+        self.assertEqual(
+            self.bound_words(f"Run gideon logs {first} {second} to read more."),
+            (("logs", first, second),),
+        )
+
+    def test_required_positional_keeps_a_bare_word(self) -> None:
+        self.assertEqual(
+            self.bound_words("Run gideon corpus install fixturelabel to stage it."),
+            (("corpus", "install", "fixturelabel"),),
+        )
+        self.assertEqual(menu.command_bound(("fixture-command",), self.parser), 0)
+        self.assertEqual(menu.command_bound((), self.parser), 0)
+
+    def test_display_bound_keeps_registered_paths_when_arguments_do_not_parse(self) -> None:
+        for words, bound, displayed in (
+            (("corpus", "install"), 0, 2),
+            (("index",), 0, 1),
+            (("fixture-command", "apply"), 0, 0),
+            (("index", "report", test_index_record.NAME, "again"), 3, 3),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(menu.command_bound(words, self.parser), bound)
+                self.assertEqual(menu.display_command_bound(words, self.parser), displayed)
+
+    def test_silent_parse_leaves_streams_alone_for_errors_help_and_version(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        parse_args = self.parser.parse_args
+
+        def observe(argv: tuple[str, ...]) -> argparse.Namespace:
+            self.assertIs(sys.stdout, stdout)
+            self.assertIs(sys.stderr, stderr)
+            return parse_args(argv)
+
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with patch.object(self.parser, "parse_args", side_effect=observe):
+                for args in (("index", "build"), ("index", "report", "--help"), ("--help",), ("--version",)):
+                    with self.subTest(args=args):
+                        self.assertIsNone(self.parser.parse_silently(args))
+                        self.assertIs(sys.stdout, stdout)
+                        self.assertIs(sys.stderr, stderr)
+                        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+            self.parser.print_help()
+            self.assertIn("usage:", stdout.getvalue())
 
 
 class Menu(unittest.TestCase):

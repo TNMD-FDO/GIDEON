@@ -22,16 +22,22 @@ def command_text(home: Path) -> str:
         "as docs/runbooks/install-upgrade.md §1 says, then re-run."
     )
     enter_refusal = f"gideon: cannot enter {home}. Fix: repair access to {home}, then re-run."
+    installed = shlex.quote(str(COMMAND_PATH))
     return (
         "#!/bin/sh\n"
         "# Owned by gideon host provision, which rewrites it at every run: an edit does not survive.\n"
         f"# Runs {home}'s release as root from {home}, whatever the working directory.\n"
         f"[ -f {shlex.quote(str(home / 'gideon' / '__main__.py'))} ] || "
         f"{{ echo {shlex.quote(refusal)} >&2; exit 2; }}\n"
-        f"[ \"$(id -u)\" = 0 ] || exec sudo {shlex.quote(str(COMMAND_PATH))} \"$@\"\n"
+        "if [ \"$(id -u)\" != 0 ]; then\n"
+        "    if [ -n \"${NO_COLOR-}\" ] && [ \"${1-}\" != --plain ]; then\n"
+        f"        exec sudo --preserve-env=NO_COLOR {installed} \"$@\"\n"
+        "    fi\n"
+        f"    exec sudo {installed} \"$@\"\n"
+        "fi\n"
         f"cd {shlex.quote(str(home))} || "
         f"{{ echo {shlex.quote(enter_refusal)} >&2; exit 2; }}\n"
-        f"export {GIDEON_INSTALLED_COMMAND}={shlex.quote(str(COMMAND_PATH))}\n"
+        f"export {GIDEON_INSTALLED_COMMAND}={installed}\n"
         "exec python3 -m gideon \"$@\"\n"
     )
 

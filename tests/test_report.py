@@ -1,4 +1,4 @@
-"""Shared command forms, next steps, refusal shapes, and fix sentences."""
+"""Shared command forms, plain report rows, and fix sentences."""
 
 import os
 import shlex
@@ -7,6 +7,9 @@ import unittest
 from dataclasses import fields
 
 from gideon.host import report
+from gideon.host.checks import Severity
+from gideon.host.provision import StepOutcome
+from gideon.host.registry import MirrorOutcome
 from gideon.host.report import Problem, Timeout, command_detail, failure_lines, refusal
 
 
@@ -128,6 +131,42 @@ class CommandRuns(unittest.TestCase):
             with self.subTest(sentence=sentence):
                 self.assertEqual(report.command_runs(sentence), ())
 
+    def test_positions_slice_two_commands_without_the_closing_punctuation(self) -> None:
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                prefix = report.command()
+                quoted = "'2099-04-05 01:02:03+00'"
+                placeholder = "<fixture gideon run>"
+                sentence = (
+                    f"Run `{prefix} restore --at {quoted}`, "
+                    f"then run {prefix} eval pair --against {placeholder}."
+                )
+                first, second = report.positioned_command_runs(sentence)
+                for run, start, source_words, words in (
+                    (first, sentence.index(prefix), ("restore", "--at", quoted), ("restore", "--at", quoted[1:-1])),
+                    (second, sentence.index(f"{prefix} eval"), ("eval", "pair", "--against", placeholder),
+                     ("eval", "pair", "--against", placeholder)),
+                ):
+                    self.assertEqual(run.prefix_start, start)
+                    self.assertEqual(sentence[run.prefix_start:run.prefix_end], prefix)
+                    self.assertEqual(run.words, words)
+                    beginnings = (run.prefix_end, *run.word_ends[:-1])
+                    self.assertEqual(
+                        tuple(sentence[a:b].lstrip() for a, b in zip(beginnings, run.word_ends, strict=True)),
+                        source_words,
+                    )
+                self.assertEqual(report.command_runs(sentence), (first.words, second.words))
+
+    def test_bare_prefix_has_positions_and_no_words(self) -> None:
+        for sentence in ("Run gideon", "Run gideon.", "Run sudo python3 -m gideon !"):
+            with self.subTest(sentence=sentence):
+                run, = report.positioned_command_runs(sentence)
+                self.assertEqual(sentence[run.prefix_start:run.prefix_end], sentence.removeprefix("Run ").rstrip(". !"))
+                self.assertEqual((run.words, run.word_ends), ((), ()))
+                self.assertEqual(report.command_runs(sentence), ())
+
 
 class FailureLines(unittest.TestCase):
     """A report's failure: its problem line when given, then its fix, nothing collapsed."""
@@ -156,6 +195,93 @@ class NextStep(unittest.TestCase):
                 self.assertIsNone(report.next_step_command(f"Fixture output. {line}"))
                 self.assertIsNone(report.next_step_command(f"fixture: refuse — try again. Fix: Run {command}."))
                 self.assertIsNone(report.next_step_command("Next: \n"))
+
+
+class ReportRows(unittest.TestCase):
+    """A script reads the plain report text, so every row shape reads back to the same bytes."""
+
+    def assert_round_trip(self, line: str, expected: report.Row) -> None:
+        row = report.read_row(line)
+        if row is None:
+            self.fail(f"Could not read report row {line!r}")
+        self.assertEqual(row, expected)
+        self.assertEqual(report.write_row(row), line)
+
+    def test_stage_rows_keep_the_first_state_and_the_last_fix(self) -> None:
+        child = refusal("fixture child", "the fixture failed", "Repair the child.")
+        detail = f"child returned {child}; fixture check: failed — stopped"
+        result = report.StageResult("fixture run: group A", False, detail, "Retry  the fixture. ")
+        self.assert_round_trip(
+            report.stage_line(result),
+            report.Row("stage", name=result.name, state="refuse", detail=detail, fix=result.fix),
+        )
+
+    def test_stage_rows_distinguish_an_empty_fix_from_no_fix(self) -> None:
+        for fix, expected_fix in (("", None), ("\n", "")):
+            with self.subTest(fix=fix):
+                result = report.StageResult("fixture check", True, "", fix)
+                self.assert_round_trip(
+                    report.stage_line(result),
+                    report.Row("stage", name=result.name, state="ok", fix=expected_fix),
+                )
+
+    def test_refusal_takes_precedence_over_a_quoted_stage(self) -> None:
+        stage = report.StageResult("fixture check", False, "the fixture failed", "Repair the fixture.")
+        problem = f"child returned {report.stage_line(stage)}"
+        fix = "Retry the fixture."
+        self.assert_round_trip(
+            refusal("fixture run", problem, fix),
+            report.Row("refusal", name=report.command_name("fixture run"), state="refuse",
+                       detail=problem, fix=fix),
+        )
+        self.assertIs(report.STATE_TONES["refuse"], report.Tone.FAILING)
+
+    def test_fix_line_keeps_its_whole_sentence(self) -> None:
+        child = refusal("fixture child", "the fixture failed", "Repair the child.")
+        fix = f"Check the child refusal: {child}"
+        _, line = failure_lines(fix, "The parent fixture stopped.")
+        self.assert_round_trip(line, report.Row("fix", fix=fix))
+
+    def test_next_steps_round_trip_in_both_command_forms(self) -> None:
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        for installed in (False, True):
+            with self.subTest(installed=installed):
+                report.set_installed_form(installed)
+                path = "backup run --full"
+                line = report.next_step(path)
+                command = report.command(path)
+                report.set_installed_form(not installed)
+                self.assert_round_trip(line, report.Row("next", command=command))
+
+    def test_near_misses_pass_through(self) -> None:
+        for line in (
+            "  fixture check: ok — details",
+            "fixture check: unknown — details",
+            "gideon fixture stub: not implemented; planned for a later slice",
+            "2099-04-05T00:00:00.000+00:00 fixture.service: INFO fixture started",
+            "fixture check: ok — details\x1b[0m",
+            "fixture check: ok — details\tmore",
+            "fixture check: ok — details\x85",
+            f"{report.NEXT_LABEL}gideon fixture run",
+            f"{report.NEXT_LABEL}  gideon fixture run",
+            f"{report.NEXT_LABEL} gideon fixture run ",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(report.read_row(line))
+
+    def test_vocabulary_matches_the_reported_outcomes(self) -> None:
+        stage_words = {
+            report.stage_line(report.StageResult("fixture", ok, "", "")).partition(": ")[2].partition(" — ")[0]
+            for ok in (False, True)
+        }
+        self.assertEqual(
+            set(report.STATE_TONES),
+            {outcome.value for outcome in StepOutcome}
+            | {outcome.value for outcome in MirrorOutcome}
+            | {severity.value for severity in Severity}
+            | stage_words
+            | {"declared", "would declare"},
+        )
 
 
 class TimeoutProblem(unittest.TestCase):

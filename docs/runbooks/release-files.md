@@ -228,7 +228,7 @@ The file is outside the secrets directory and every backup set. Keep no second t
 
 1. Restore the account's Viewer Uploader grant on the archive folder if it was revoked. On a seat with a browser, run `rclone authorize "box"` and sign in as the archive account.
 2. As root, paste the printed token into the configuration file's `token` line. On a rebuilt box, recreate its single remote with `type = box` and the `root_folder_id` from the CSAs' records. Keep the file root-owned and mode 0600; do not paste the token into a command line or transcript.
-3. Run `gideon archive push` by hand. After it succeeds, clear a failed unit with `sudo systemctl reset-failed gideon-archive-push.service`.
+3. Run `gideon archive push` by hand. The successful push clears the unit's failed state.
 
 `gideon corpus install <label>` takes a committed lockfile on the selected profile's line onto a box. A label on another line is refused before fetching, and the refusal names two fixes: the profile line's newest label, or a change to `hardware_profile` in `/etc/gideon/site.yaml` that selects the other line.
 

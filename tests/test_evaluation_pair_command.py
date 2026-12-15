@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_evaluation_graded
+from forms_harness import host_without_units
 from test_evaluation_assessments import FIXTURE_MODEL, FIXTURE_PROMPT
 from test_evaluation_pairing import (
     COMPARAND_ID,
@@ -159,7 +160,7 @@ def _invoke(
         contextlib.redirect_stderr(stderr),
         patch.object(pair_command, "run_pair", side_effect=injected),
     ):
-        code = main(argv)
+        code = main(argv, host=host_without_units())
     return code, stdout.getvalue(), stderr.getvalue()
 
 

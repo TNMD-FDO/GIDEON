@@ -1,0 +1,12 @@
+[Unit]
+Description=Retry a GIDEON restore drill refused on the engine lock
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=$checkout
+ExecStart=/usr/bin/python3 -m gideon backup drill --retry
+TimeoutStartSec=$timeout_start_seconds
+StandardOutput=journal
+StandardError=journal

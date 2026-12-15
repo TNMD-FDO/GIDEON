@@ -44,6 +44,7 @@ EXCLUDED_PREFIXES = (
     "tools/cycles.py",  # the cycles record
     "tools/proofs.py",  # the proofs queue
     "tools/briefing.py",  # the morning brief's composer
+    "tools/awaits.py",  # the notes lines' awaited-run reader
     "tools/archi.py",  # the architecture index check
     "tools/settings.py",  # the settings board
     "tools/settings_registry.py",  # the settings board's registry
@@ -51,6 +52,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_tracker.py",  # the tracker board's tests
     "tests/test_cycles.py",  # the cycles record's tests
     "tests/test_proofs.py",  # the proofs queue's tests
+    "tests/test_awaits.py",  # the awaited-run reader's tests
     "tests/test_archi.py",  # the architecture index check's tests
     "tests/test_settings.py",  # the settings board's tests
     "tests/test_upstream.py",  # the upstream registry tool's tests

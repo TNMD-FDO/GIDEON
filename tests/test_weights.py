@@ -16,6 +16,7 @@ from unittest import mock
 from urllib.parse import quote
 
 import yaml  # type: ignore[import-untyped]
+from forms_harness import host_without_units
 
 from gideon.cli import main
 from gideon.host import nogpu, report
@@ -1342,7 +1343,10 @@ class ArchiveNextStep(unittest.TestCase):
             mock.patch("gideon.host.weights.run_models_pull", wraps=runner),
             redirect_stdout(output), redirect_stderr(error),
         ):
-            code = main(["models", "pull", *([candidate] if candidate is not None else [])])
+            code = main(
+                ["models", "pull", *([candidate] if candidate is not None else [])],
+                host=host_without_units(),
+            )
         return code, output.getvalue(), error.getvalue()
 
     def test_archive_next_step_follows_fetched_rows_on_the_build_box_in_both_forms(self) -> None:

@@ -5,20 +5,61 @@ import shlex
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum, auto
+from types import MappingProxyType
+from typing import Literal
 
 GIDEON_INSTALLED_COMMAND = "GIDEON_INSTALLED_COMMAND"
 _INSTALLED_COMMAND = "gideon"
 _PLAIN_COMMAND = "python3 -m gideon"
 _SUDO_COMMAND = f"sudo {_PLAIN_COMMAND}"
 NEXT_LABEL = "Next:"
+FIX_LABEL = "Fix:"
+_NEXT_PREFIX = f"{NEXT_LABEL} "
+_FIX_PREFIX = f"{FIX_LABEL} "
+_FIX_SEPARATOR = f" {_FIX_PREFIX}"
 _COMMAND_FORMS = "|".join(map(re.escape, (_SUDO_COMMAND, _PLAIN_COMMAND, _INSTALLED_COMMAND)))
-# Match complete placeholders as a unit before looking for a command prefix.
-_COMMAND_PREFIX = re.compile(rf"<[^>]*>|(?<![\w./-])(?P<command>{_COMMAND_FORMS})(?=\s|$)")
-# A word is bare characters, placeholders, and shell-quoted spans, as shlex.join writes a value with a space.
-_COMMAND_WORD = re.compile(r"""\s*((?:<[^>]*>|'[^']*'|"[^"]*"|[^\s<'"])+)""")
 # A closing backtick ends a command set in code marks as sentence punctuation does.
 _SENTENCE_PUNCTUATION = ".,;:!?)]`"
+# Match complete placeholders as a unit before looking for a command prefix.
+_COMMAND_PREFIX = re.compile(
+    rf"<[^>]*>|(?<![\w./-])(?P<command>{_COMMAND_FORMS})"
+    rf"(?=\s|$|[{re.escape(_SENTENCE_PUNCTUATION)}]+(?:\s|$))"
+)
+# A word is bare characters, placeholders, and shell-quoted spans, as shlex.join writes a value with a space.
+_COMMAND_WORD = re.compile(r"""\s*((?:<[^>]*>|'[^']*'|"[^"]*"|[^\s<'"])+)""")
 _installed_form = False
+
+
+class Tone(Enum):
+    """The display tone of an operator-facing state."""
+
+    PASSING = auto()
+    ATTENTION = auto()
+    NEUTRAL = auto()
+    FAILING = auto()
+
+
+STATE_TONES: Mapping[str, Tone] = MappingProxyType({
+    "ok": Tone.PASSING,
+    "pass": Tone.PASSING,
+    "applied": Tone.PASSING,
+    "mirrored": Tone.PASSING,
+    "present": Tone.PASSING,
+    "declared": Tone.PASSING,
+    "warn": Tone.ATTENTION,
+    "blocked": Tone.ATTENTION,
+    "would-apply": Tone.ATTENTION,
+    "would declare": Tone.ATTENTION,
+    "reboot-required": Tone.ATTENTION,
+    "inert": Tone.NEUTRAL,
+    "skipped": Tone.NEUTRAL,
+    "refuse": Tone.FAILING,
+    "failed": Tone.FAILING,
+})
+_STAGE_HEADER = re.compile(rf": (?P<state>{'|'.join(map(re.escape, STATE_TONES))}) — ")
+_REFUSAL_HEADER = re.compile(rf"(?P<name>{re.escape(_INSTALLED_COMMAND)} [^:\s]+(?: [^:\s]+)*): ")
+_LINE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 def set_installed_form(installed: bool) -> None:
@@ -64,31 +105,54 @@ def _unquoted(word: str) -> str:
     return parts[0] if len(parts) == 1 else word
 
 
-def _command_words(sentence: str, start: int, end: int) -> tuple[str, ...]:
+@dataclass(frozen=True, slots=True)
+class CommandRun:
+    """A command prefix and the words following it, with offsets in the sentence."""
+
+    prefix_start: int
+    prefix_end: int
+    words: tuple[str, ...]
+    word_ends: tuple[int, ...]
+
+
+def _command_words(sentence: str, start: int, end: int) -> tuple[tuple[str, ...], tuple[int, ...]]:
     words = []
+    word_ends = []
     # Match only at the current position so an unclosed bracket or quote ends the run.
     while match := _COMMAND_WORD.match(sentence, start, end):
         word = match[1]
         stem = word.rstrip(_SENTENCE_PUNCTUATION)
         if stem:
             words.append(_unquoted(stem) if "'" in stem or '"' in stem else stem)
+            word_ends.append(match.start(1) + len(stem))
         if stem != word:
             break
         start = match.end()
-    return tuple(words)
+    return tuple(words), tuple(word_ends)
+
+
+def positioned_command_runs(sentence: str) -> tuple[CommandRun, ...]:
+    """Read command prefixes, including bare ones, and each word's end before punctuation."""
+
+    prefixes = [match for match in _COMMAND_PREFIX.finditer(sentence) if match["command"] is not None]
+    runs = []
+    boundary = len(sentence)
+    for prefix in reversed(prefixes):
+        start, end = prefix.span("command")
+        if end < len(sentence) and not sentence[end].isspace():
+            # A bare prefix with closing punctuation never bounded an earlier run's words.
+            runs.append(CommandRun(start, end, (), ()))
+            continue
+        words, word_ends = _command_words(sentence, end, boundary)
+        runs.append(CommandRun(start, end, words, word_ends))
+        boundary = start
+    return tuple(reversed(runs))
 
 
 def command_runs(sentence: str) -> tuple[tuple[str, ...], ...]:
     """Read words after each command prefix up to closing punctuation, the next prefix, or sentence end."""
 
-    prefixes = [match for match in _COMMAND_PREFIX.finditer(sentence) if match["command"] is not None]
-    if not prefixes:
-        return ()
-    ends =[match.start() for match in prefixes[1:]] + [len(sentence)]
-    return tuple(
-        words for match, end in zip(prefixes, ends, strict=True)
-        if (words := _command_words(sentence, match.end(), end))
-    )
+    return tuple(run.words for run in positioned_command_runs(sentence) if run.words)
 
 
 def apply_fix() -> str:
@@ -124,15 +188,19 @@ def one_line(value: object) -> str:
 def refusal(command: str, problem: object, fix: str) -> str:
     """The one refusal shape: the command, what is wrong, and the fix last."""
 
-    return f"{command_name(command)}: {one_line(problem)} Fix: {fix}"
+    return _refusal_text(command_name(command), one_line(problem), fix)
+
+
+def _refusal_text(name: str, problem: str, fix: str) -> str:
+    return f"{name}: {problem}{_FIX_SEPARATOR}{fix}"
 
 
 def failure_lines(fix: str, problem: str | None = None) -> tuple[str, ...]:
     """Return a report's problem line when present, then its fix line."""
 
     if problem is None:
-        return (f"Fix: {fix}",)
-    return (problem, f"Fix: {fix}")
+        return (_FIX_PREFIX + fix,)
+    return (problem, _FIX_PREFIX + fix)
 
 
 def next_step(path: str) -> str:
@@ -141,7 +209,7 @@ def next_step(path: str) -> str:
     A reason for the step belongs in the row or sentence printed before it.
     """
 
-    return f"{NEXT_LABEL} {command(path)}"
+    return _NEXT_PREFIX + command(path)
 
 
 def next_step_command(line: str) -> str | None:
@@ -201,9 +269,14 @@ def stage_line(result: StageResult) -> str:
     """One stage row in the shared operator-facing shape: ``name: ok|refuse — detail [Fix: …]``."""
 
     outcome = "ok" if result.ok else "refuse"
-    line = f"{result.name}: {outcome} — {one_line(result.detail)}"
-    if result.fix:
-        line += f" Fix: {one_line(result.fix)}"
+    fix = one_line(result.fix) if result.fix else None
+    return _stage_text(result.name, outcome, one_line(result.detail), fix)
+
+
+def _stage_text(name: str, state: str, detail: str, fix: str | None) -> str:
+    line = f"{name}: {state} — {detail}"
+    if fix is not None:
+        line += _FIX_SEPARATOR + fix
     return line
 
 
@@ -211,3 +284,59 @@ def print_stage(result: StageResult) -> None:
     """Print one stage row with the shared operator-facing shape."""
 
     print(stage_line(result))
+
+
+@dataclass(frozen=True, slots=True)
+class Row:
+    """A plain report line, with a missing fix distinct from an empty fix."""
+
+    kind: Literal["stage", "refusal", "fix", "next"]
+    name: str = ""
+    state: str = ""
+    detail: str = ""
+    fix: str | None = None
+    command: str = ""
+
+
+def write_row(row: Row) -> str:
+    """Write a row as a plain line without its newline."""
+
+    match row.kind:
+        case "stage":
+            return _stage_text(row.name, row.state, row.detail, row.fix)
+        case "refusal":
+            return _refusal_text(row.name, row.detail, row.fix or "")
+        case "fix":
+            return _FIX_PREFIX + (row.fix or "")
+        case "next":
+            return _NEXT_PREFIX + row.command
+
+
+def read_row(line: str) -> Row | None:
+    """Read a plain line without its newline when its row can reproduce it exactly."""
+
+    if not line or line[0].isspace() or _LINE_CONTROL.search(line):
+        return None
+    if line.startswith(_FIX_PREFIX):
+        return Row("fix", fix=line[len(_FIX_PREFIX):])
+    if line.startswith(NEXT_LABEL):
+        step = next_step_command(line)
+        if step is None:
+            return None
+        row = Row("next", command=step)
+        return row if write_row(row) == line else None
+
+    # A refusal's problem may quote an entire stage row.
+    if header := _REFUSAL_HEADER.match(line):
+        problem, separator, fix = line[header.end():].rpartition(_FIX_SEPARATOR)
+        if separator:
+            return Row("refusal", name=header["name"], state="refuse", detail=problem, fix=fix)
+
+    if (header := _STAGE_HEADER.search(line)) and header.start() > 0:
+        text = line[header.end():]
+        detail, separator, fix = text.rpartition(_FIX_SEPARATOR)
+        return Row(
+            "stage", name=line[:header.start()], state=header["state"],
+            detail=detail if separator else text, fix=fix if separator else None,
+        )
+    return None

@@ -26,11 +26,17 @@ COLLECTIONS: tuple[Collection, ...] = (
 )
 
 
+def valid_generation_name(name: str) -> bool:
+    """Check the generation grammar and index name byte limit."""
+
+    return re.fullmatch(worker.GENERATION_PATTERN, name) is not None and len(name.encode()) < 255
+
+
 def generation_name(collection: str, label: str, space_id: str) -> str:
     """Name a generation using safe components within the index byte limit."""
 
     name = f"{collection}__{label}__{space_id}"
-    if re.fullmatch(worker.GENERATION_PATTERN, name) is None or len(name.encode()) >= 255:
+    if not valid_generation_name(name):
         raise ValueError(
             "Invalid generation name. Fix: use a registered collection, a corpus-YYYY-MM-DD "
             "label, and a lowercase embedding space id within the index name byte limit."

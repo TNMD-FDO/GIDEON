@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import NoReturn, cast, get_args
 from unittest.mock import Mock, patch
 
-from forms_harness import assert_logs_fix, command_form
+from forms_harness import assert_logs_fix, command_form, host_without_units
 from test_improvement_feedback import (
     SITE_PATH,
     SITE_TEXT,
@@ -383,7 +383,7 @@ class ReportCase(unittest.TestCase):
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
-            code = cli.main(argv)
+            code = cli.main(argv, host=host_without_units())
         return code, stdout.getvalue(), stderr.getvalue()
 
     def _registry(self, host: ReadOnlyHost) -> triggers.TriggerRegistry:
@@ -1016,7 +1016,7 @@ class RecordCase(unittest.TestCase):
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
-            code = cli.main(["proposals", "--record"])
+            code = cli.main(["proposals", "--record"], host=host_without_units())
         return code, stdout.getvalue(), stderr.getvalue()
 
     def _section(self, state: RowState = "not fired") -> Section:

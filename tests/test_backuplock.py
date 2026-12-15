@@ -563,6 +563,94 @@ class WaitingClaim(unittest.TestCase):
         self.assertEqual(self.io.take_calls, [self.lock.path] * 4)
 
 
+class ConditionalClaim(unittest.TestCase):
+    def setUp(self) -> None:
+        self.io = LockFake()
+        self.host = cast(LockingHost, self.io)
+        self.lock = backuplock.DRILL_LOCK
+        self.problem = Problem("fictitious holder is busy", "Wait for the fictitious holder, then retry.")
+
+    def test_condition_is_read_before_each_attempt_and_held_skips_the_take(self) -> None:
+        holder = backuplock.Record("fictitious competing drill", os.getpid() + 1, NOW)
+        self.io.locks[self.lock.path] = holder.to_json()
+        reads: list[int] = []
+        states = iter((backuplock.Condition(), backuplock.Condition(self.problem, held=True), backuplock.Condition()))
+        sleeps: list[float] = []
+
+        def condition() -> backuplock.Condition:
+            reads.append(len(self.io.take_calls))
+            return next(states)
+
+        def sleep(seconds: float) -> None:
+            if not sleeps:
+                self.io.release_lock(self.lock.path)
+            sleeps.append(seconds)
+
+        claim = backuplock.claim(
+            self.host, command="backup drill", now=NOW, lock=self.lock,
+            wait_seconds=5, poll_seconds=2, sleep=sleep, condition=condition,
+        )
+        self.assertEqual(self.lock.path, f"{backuplock.LOCK_DIR}/drill.lock")
+        self.assertEqual(claim, backuplock.Claim(True, "drill lock taken", None, None))
+        self.assertEqual(reads, [0, 1, 1])
+        self.assertEqual(sleeps, [2, 2])
+        self.assertEqual(self.io.take_calls, [self.lock.path] * 2)
+
+    def test_held_condition_spends_the_bound_and_refuses_with_the_last_problem(self) -> None:
+        sleeps: list[float] = []
+        last = Problem("fictitious next holder is busy", "Wait for the next holder, then retry.")
+        problems = iter([self.problem] * 3 + [last])
+        claim = backuplock.claim(
+            self.host, command="backup drill", now=NOW, lock=self.lock,
+            wait_seconds=5, poll_seconds=2, sleep=sleeps.append,
+            condition=lambda: backuplock.Condition(next(problems), held=True),
+        )
+        self.assertEqual(claim, backuplock.Claim(
+            False, "", None, StageResult("preconditions", False, last.problem, last.fix), held=True,
+        ))
+        self.assertEqual(sleeps, [2, 2, 1])
+        self.assertEqual(self.io.take_calls, [])
+
+    def test_unreadable_condition_stops_immediately(self) -> None:
+        unreadable = Problem("fictitious condition is unreadable", "Repair the fictitious reader, then retry.")
+        for polls in (0, 1):
+            with self.subTest(polls=polls):
+                sleeps: list[float] = []
+                states = iter([backuplock.Condition(self.problem, held=True)] * polls + [backuplock.Condition(unreadable)])
+                claim = backuplock.claim(
+                    self.host, command="backup drill", now=NOW, lock=self.lock,
+                    wait_seconds=5, poll_seconds=2, sleep=sleeps.append, condition=states.__next__,
+                )
+                self.assertEqual(claim, backuplock.Claim(
+                    False, "", None, StageResult("preconditions", False, unreadable.problem, unreadable.fix),
+                ))
+                self.assertEqual(sleeps, [2] * polls)
+                self.assertEqual(self.io.take_calls, [])
+
+    def test_claim_without_wait_checks_its_condition(self) -> None:
+        claim = backuplock.claim(
+            self.host, command="backup drill", now=NOW, lock=self.lock,
+            condition=lambda: backuplock.Condition(self.problem, held=True),
+        )
+        self.assertTrue(claim.held)
+        self.assertEqual(claim.refusal, StageResult("preconditions", False, self.problem.problem, self.problem.fix))
+        self.assertEqual(self.io.take_calls, [])
+
+    def test_only_another_holder_sets_held_on_a_flock_claim(self) -> None:
+        for pid, held in ((os.getpid(), False), (os.getpid() + 1, True)):
+            with self.subTest(held=held):
+                self.io.locks[self.lock.path] = backuplock.Record("fictitious drill", pid, NOW).to_json()
+                claim = backuplock.claim(self.host, command="backup drill", now=NOW, lock=self.lock)
+                self.assertFalse(claim.taken)
+                self.assertEqual(claim.held, held)
+                self.assertEqual(claim.refusal is not None, held)
+        self.io.take_error = PermissionError("fictitious lock access failure")
+        claim = backuplock.claim(self.host, command="backup drill", now=NOW, lock=self.lock)
+        self.assertFalse(claim.held)
+        assert claim.refusal is not None
+        self.assertIn("fictitious lock access failure", claim.refusal.detail)
+
+
 class RealLockContracts(unittest.TestCase):
     def test_real_lock_refuses_then_reopens_after_release(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

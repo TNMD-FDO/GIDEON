@@ -37,6 +37,7 @@ class GideonCommandWrapperTests(unittest.TestCase):
         elsewhere.mkdir()
         env = os.environ.copy()
         env.pop(GIDEON_INSTALLED_COMMAND, None)
+        env.pop("NO_COLOR", None)
         env.update(
             {
                 "PATH": f"{fake_bin}{os.pathsep}/usr/bin:/bin",
@@ -51,9 +52,11 @@ class GideonCommandWrapperTests(unittest.TestCase):
         path.write_text(f"#!/bin/sh\n{body}")
         path.chmod(0o755)
 
-    def _run(self, wrapper: Path, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self, wrapper: Path, cwd: Path, env: dict[str, str], *, leading: tuple[str, ...] = (),
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["/bin/sh", str(wrapper), "two words", "--flag=with space"],
+            ["/bin/sh", str(wrapper), *leading, "two words", "--flag=with space"],
             cwd=cwd,
             env=env,
             capture_output=True,
@@ -70,6 +73,24 @@ class GideonCommandWrapperTests(unittest.TestCase):
                 Path(env["GIDEON_LOG"]).read_text().splitlines(),
                 ["", "", str(elsewhere), str(COMMAND_PATH), "two words", "--flag=with space"],
             )
+
+    def test_sudo_preserves_only_nonempty_no_color_without_leading_plain(self) -> None:
+        for no_color, leading, sudo_options in (
+            ("1", (), ("--preserve-env=NO_COLOR",)),
+            ("", (), ()),
+            (None, (), ()),
+            ("1", ("--plain",), ()),
+        ):
+            with self.subTest(no_color=no_color, leading=leading), tempfile.TemporaryDirectory() as directory:
+                wrapper, _, elsewhere, env = self._fixture(Path(directory))
+                if no_color is not None:
+                    env["NO_COLOR"] = no_color
+                result = self._run(wrapper, elsewhere, env, leading=leading)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    Path(env["GIDEON_LOG"]).read_text().splitlines(),
+                    ["", "", str(elsewhere), *sudo_options, str(COMMAND_PATH), *leading, "two words", "--flag=with space"],
+                )
 
     def test_root_runs_module_from_install_home_not_callers_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

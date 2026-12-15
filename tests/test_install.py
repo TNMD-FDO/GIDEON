@@ -342,7 +342,10 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(code, 0, output.getvalue())
         self.assertIn("drill: ok — backup drill completed", output.getvalue())
         self.assertIn("served-turn: ok — the restored record holds no live generation and there is no turn to serve", output.getvalue())
-        self.assertEqual(host.lock_events, [])
+        self.assertEqual([(action, path) for action, path, _ in host.lock_events], [
+            ("take", backuplock.DRILL_LOCK.path),
+            ("release", backuplock.DRILL_LOCK.path),
+        ])
         self.assertNotIn(API_SERVICE_NAME, host.running)
         self.assertEqual(host.turn_ids, [])
 
