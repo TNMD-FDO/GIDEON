@@ -18,6 +18,9 @@ by ``tests/test_export_boundary.py``.
 A version's ``research-qa/candidates.jsonl`` and ``judgments/queries.jsonl``
 leave the export, with their boundary and attributes lines added by the commit
 that writes them.
+A version's sign-offs file leaves the export whole because its harvest lines
+name excluded cases, with its boundary and attributes lines added by the commit
+that writes it.
 """
 
 import re
@@ -44,6 +47,7 @@ EXCLUDED_PREFIXES = (
     "tools/cycles.py",  # the cycles record
     "tools/proofs.py",  # the proofs queue
     "tools/briefing.py",  # the morning brief's composer
+    "tools/briefwaits.py",  # the morning brief's window waits
     "tools/awaits.py",  # the notes lines' awaited-run reader
     "tools/archi.py",  # the architecture index check
     "tools/settings.py",  # the settings board
@@ -72,6 +76,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_dispatch.py",  # bin/dispatch's tests
     "tests/test_brief.py",  # bin/brief's tests
     "tests/test_briefing.py",  # the morning brief composer's tests
+    "tests/test_briefwaits.py",  # the morning brief's window waits tests
     "tests/test_release_export.py",  # bin/release-export's tests
     "tests/test_codex_rounds.py",  # the Codex rounds record's tests
     "tests/test_codex_detached.py",  # bin/codex-detached's tests
@@ -80,6 +85,7 @@ EXCLUDED_PREFIXES = (
     "eval/sets/eval-v1/judgments/queries.jsonl",  # harvest-derived judgment queries pending a CSA ruling
     "eval/sets/eval-v1/judgments/judgments.jsonl",  # grades leave with the queries they name
     "eval/sets/eval-v1/research-qa/harvest.jsonl",  # harvest-derived research questions pending the same ruling
+    "eval/sets/eval-v1/research-qa/signoffs.jsonl",  # the sign-offs name the excluded harvest cases and leave whole
     "tools/judgments",  # judgment intake tooling that loads the excluded flagger
     "tools/signoffs",  # the sign-off kit tooling
     "tests/test_judgments_assess.py",  # model assessor kit tests
@@ -93,6 +99,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_judgments_topup.py",  # judgment pool top-up tests
     "tests/test_judgments_batch.py",  # grading batch selector tests
     "tests/test_signoffs_kit.py",  # the sign-off kit excluded tests
+    "tests/test_signoffs_successors.py",  # the successor builder's tests, which import the kit
     "eval/sets/eval-v1/build-gates/extraction.jsonl",  # the labelled harvest questions pending the same ruling
     "eval/sets/eval-v1/build-gates/extraction-variants.jsonl",  # the harvest questions' variants, pending the same ruling
     "eval/sets/eval-v1/slices/extraction/harvest.ids",  # the harvest slice ids must leave with their excluded cases

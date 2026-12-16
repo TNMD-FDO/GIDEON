@@ -87,6 +87,7 @@ from test_research_qa_slice import (
     _coordinate,
     _set,
     _synthesis_case,
+    signed_must_cite,
 )
 
 import gideon
@@ -1290,7 +1291,7 @@ class Command(unittest.TestCase):
                 if slice_name in (SECTION_ATTRIBUTION, TREATMENT):
                     research.queue_report_turn(case)
                 else:
-                    research.queue_gold_turn(case)
+                    research.queue_gold_turn(case, must_cite=signed_must_cite(loaded, case_id))
                 if grading_content is not None:
                     research.queue_grade(engine_output(grading_content))
             return SLICE_RUNNERS[slice_name].runner(loaded, slice_name, replace(context, host=research))
@@ -1769,6 +1770,8 @@ class Command(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             copied = Path(directory) / "eval-v1"
             shutil.copytree(ROOT / SET_ROOT, copied)
+            signoff_path = signoffs.path_for(copied)
+            signoff_path.unlink(missing_ok=True)
             ids_path = copied / "slices" / slice_name / "cases.ids"
             ids_path.parent.mkdir(parents=True)
             ids_path.write_text("research-qa-001\n", encoding="utf-8")
@@ -1777,7 +1780,6 @@ class Command(unittest.TestCase):
                     ["eval", "run", "--slice", slice_name, "--set", str(copied)],
                     **_run_kwargs(EvalHost()),
                 )
-            signoff_path = copied / signoffs.SIGNOFFS_PATH
             signoff_path.parent.mkdir(parents=True, exist_ok=True)
             signoff_path.write_text(
                 signoffs.serialize(
@@ -1804,11 +1806,11 @@ class Command(unittest.TestCase):
         self.assertIn("run: ok — 1 active cases evaluated, 1 tuning, 0 held out, 0 unsigned excluded", signed_stdout)
 
     def test_runner_result_for_unsigned_case_refuses_before_record(self) -> None:
-        if absent_from_export(RESEARCH_QA_CASES_PATH, ROOT):
-            self.skipTest("in an export the only sign-off-taking cases are absent, so none is unsigned")
         loaded = load_set(ROOT / SET_ROOT).loaded
         self.assertIsNotNone(loaded)
         assert loaded is not None
+        if not loaded.unsigned_ids:
+            self.skipTest("the committed evaluation set has no unsigned cases")
         unsigned_id = min(loaded.unsigned_ids)
         bad_result = SliceResult(
             True,
@@ -3923,10 +3925,16 @@ class SliceRegistry(unittest.TestCase):
                     self.skipTest("in an export this slice's lists and cases are absent")
                 self.assertTrue(spec.categories)
                 selection = select_cases(loaded, slice_name)
-                # These frozen slices remain unsigned until their labels or sign-offs arrive.
+                # The synthesis slice counts its signed cases alone, its harvest and
+                # rewrite questions unsigned until a sign-off names them.
                 if slice_name == SYNTHESIS:
-                    self.assertEqual(selection.unsigned, loaded.slice_lists[slice_name].get("harvest", ()))
-                    self.assertEqual(selection.counted, ())
+                    signed = {signoff.case_id for signoff in loaded.signoffs}
+                    listed = tuple(case_id for case_id in loaded.slices[slice_name] if case_id in loaded.active_ids)
+                    self.assertEqual(
+                        selection.counted,
+                        tuple(case_id for case_id in listed if case_id in signed and case_id not in loaded.disputed_ids),
+                    )
+                    self.assertEqual(selection.unsigned, tuple(case_id for case_id in listed if case_id in loaded.unsigned_ids))
                 elif slice_name not in {"segmenter-300", "gold-drop"}:
                     self.assertTrue(selection.counted)
                 for case_id in (*selection.counted, *selection.unsigned):

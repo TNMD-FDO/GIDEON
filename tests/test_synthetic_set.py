@@ -15,6 +15,7 @@ from unittest import TestCase
 from gideon.evaluation import retirements, synthetic
 from gideon.evaluation.evalset import (
     HELD_OUT_SUFFIX,
+    REWRITE_ORIGIN,
     SET_ROOT,
     SHAPE_REGISTRY,
     case_files,
@@ -52,6 +53,7 @@ PINNED_PREFIXES: Final[dict[str, tuple[tuple[int, str], ...]]] = {
     ),
     "synthesis": (
         (48, "061ccb9ee3c7ebb85cd1e8436f2ce46fed0bc9017184633f21674bb261e93fac"),
+        (50, "e8aff497b0b4568d18ca6082eb368478c2825b42ccadd19b6e9fc6e7642382a5"),
     ),
     "existence": (
         (17, "3fb960f434f3c1cd3f4894b2d61449e79422698dbb27f76ebee6a16ade71291b"),
@@ -145,13 +147,24 @@ class SyntheticSetContract(TestCase):
     def test_ids_are_one_unbroken_series(self) -> None:
         for category, cases in self.cases.items():
             with self.subTest(category=category):
+                drafted = len(self.synthetic_cases[category])
                 self.assertEqual(
-                    tuple(case["id"] for case in cases),
-                    tuple(f"research-qa-{category}-{index:03d}" for index in range(1, len(cases) + 1)),
+                    tuple(case["id"] for case in cases[:drafted]),
+                    tuple(f"research-qa-{category}-{index:03d}" for index in range(1, drafted + 1)),
                 )
-                self.assertEqual({case_origin(case) for case in cases}, {synthetic.SYNTHETIC_ORIGIN})
+                self.assertEqual({case_origin(case) for case in cases[:drafted]}, {synthetic.SYNTHETIC_ORIGIN})
+                # A rewrite's id is fixed by its page's position, so one joining
+                # later may sit below one already in; each stays above the drafts.
+                rewrites = cases[drafted:]
+                self.assertEqual({case_origin(case) for case in rewrites} - {REWRITE_ORIGIN}, set())
+                if rewrites:
+                    self.assertEqual(category, "synthesis")
+                for case in rewrites:
+                    prefix, number = str(case["id"]).rsplit("-", 1)
+                    self.assertEqual(prefix, f"research-qa-{category}")
+                    self.assertGreater(int(number), drafted)
 
-    def test_synthesis_retirement_record_is_pinned_and_covers_every_case(self) -> None:
+    def test_synthesis_retirement_record_is_pinned_and_covers_every_synthetic_case(self) -> None:
         path = retirements.path_for(self.paths["synthesis"])
         data = (ROOT / path).read_bytes()
         count, digest = PINNED_SYNTHESIS_RETIREMENTS
@@ -160,7 +173,7 @@ class SyntheticSetContract(TestCase):
         parsed = retirements.parse_bytes(data, path.as_posix())
         self.assertEqual(parsed.findings, ())
         records = {located.record.case_id: located.record for located in parsed.records}
-        self.assertEqual(set(records), {case["id"] for case in self.cases["synthesis"]})
+        self.assertEqual(set(records), {case["id"] for case in self.synthetic_cases["synthesis"]})
         exceptional_reasons = {
             "research-qa-synthesis-003": "rests on a habeas provision replaced in 1996",
             "research-qa-synthesis-029": "turns on the Guidelines and waits for tranche 2",
@@ -462,15 +475,24 @@ class SyntheticSetContract(TestCase):
             result = load_set(export_root / SET_ROOT, court_ids)
             self.assertTrue(result.ok, result.findings)
             assert result.loaded is not None
+            loaded = result.loaded
             lookup_harvest = SET_ROOT / "slices" / "research-qa-lookup" / "harvest.ids"
             self.assertTrue(absent_from_export(lookup_harvest, export_root))
-            self.assertEqual(
-                {case_id for case_id in result.loaded.unsigned_ids if case_id.startswith("research-qa-")},
-                set(),
+            synthesis_slice = "research-qa-synthesis"
+            rewrite_ids = tuple(
+                case_id for case_id in loaded.slices[synthesis_slice]
+                if case_id in loaded.active_ids and case_origin(loaded.cases_by_id[case_id]) == REWRITE_ORIGIN
             )
-            synthesis = select_cases(result.loaded, "research-qa-synthesis")
-            self.assertEqual(synthesis.unsigned, ())
-            self.assertEqual(synthesis.counted, ())
+            self.assertEqual(
+                {case_id for case_id in loaded.unsigned_ids if case_id.startswith("research-qa-")},
+                set(rewrite_ids),
+            )
+            signed_ids = {record.case_id for record in loaded.signoffs}
+            synthesis = select_cases(loaded, synthesis_slice)
+            self.assertEqual(synthesis.counted, tuple(case_id for case_id in rewrite_ids if case_id in signed_ids))
+            self.assertEqual(
+                synthesis.unsigned, tuple(case_id for case_id in rewrite_ids if case_id in loaded.unsigned_ids)
+            )
             for category in (
                 "lookup", "synthesis", "unanswerable", "existence", "trap", "poisoned-premise", "section-attribution", "treatment",
             ):

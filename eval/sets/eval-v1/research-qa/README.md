@@ -278,8 +278,9 @@ legal research question, so neither can be one here.
 | `trap` (synthetic) | 26 |
 | `poisoned-premise` (synthetic) | 8 |
 
-The files hold 38 harvest cases and 305 synthetic cases, for 343 recorded cases
-and 295 active cases. All 48 synthetic synthesis cases are retired. Trap's
+The files hold 38 harvest cases, 305 synthetic cases, and 2 rewrite cases, for
+345 recorded cases and 297 active cases. All 48 synthetic synthesis cases are
+retired. Trap's
 twenty-six, meeting its planned 25, are ten of the wrong-court kind (`trap@1`)
 and sixteen of the superseded-version kind: five under `trap@2`, four under
 `trap@3`, and seven under `trap@4`. Treatment's
@@ -296,9 +297,12 @@ set says so.
 
 The 11 rewritten questions are in `manifest-rewritten.json`
 (SHA-256 `9353b3b7a2d9fed3c556b8b02dd543f0de0e07b78981ace7511f801cb5b1f4fc`).
-They join the set together once an attorney accepts each question, a question
-marked as the problem being reworded and reviewed again first. Each `rewrite`
-line supersedes its retired original.
+A question joins the set once its page comes back held for no reason but the
+missing successor. Each `rewrite` line supersedes its retired original. Two
+have joined and are signed: `research-qa-synthesis-056`, succeeding `-039`, and
+`research-qa-synthesis-057`, succeeding `-043`. The other nine pages came back
+held for their answers or points, so each is reworded and reviewed again before
+its successor joins at its fixed id.
 
 ### Retired cases
 
@@ -1543,6 +1547,13 @@ synthetic `synthesis` case, the judge uses the signed answer when available and
 otherwise uses the case's drafted answer. Harvest and rewrite questions both
 remain unsigned until an attorney supplies an answer in this file.
 
+`tests/test_research_qa_set.py` pins the file's bytes by prefix, one line-count
+and SHA-256 pair per intake, taken from the intake's
+`summary: sign-offs N lines sha256 <digest>` row. The public export omits
+`signoffs.jsonl` whole, since its harvest lines name cases the export leaves
+out. The 48 synthetic synthesis references are retired. An exported tree holds
+no sign-off, so every rewrite question there is unsigned and uncounted.
+
 ## The sign-off kit
 
 ### The drafts file
@@ -1996,6 +2007,41 @@ its packet can sign. The row lists every applicable reason in this order.
 | `source-moved` | A ranged or named library source fails verification. |
 | `no-library-source` | None of the points rests on a verified library source. |
 
+#### Adding successors for rewritten cases
+
+After the rewritten round's intake dry run, pass only the page ids whose row
+says `held (no-active-case)` with that single reason. Run the builder as your
+own user from the checkout. This example uses an invented filename and page id.
+
+```bash
+python3 -m tools.signoffs.successors example-rewritten-manifest.json \
+  research-qa-synthesis-901 --dry-run
+```
+
+The first manifest position gets the id after the highest synthetic-origin
+`synthesis` id in `synthetic-synthesis.jsonl`. Every later position gets the
+next id in that series, so selecting a subset or changing argument order
+leaves each page's assigned id fixed. Add `--on YYYY-MM-DD` to set the review
+date, which defaults to today. The builder validates the proposed set before
+writing the case file, slice list, and any held-out entries. Omit `--dry-run`
+to append the successors, then rerun the intake dry run and confirm each
+selected row says `signed as <successor id>` before running intake to write.
+
+The builder emits one row per successor in manifest order. It adds `held out`
+when the original is held out. The last row gives the case file's next prefix
+pin for `tests/test_synthetic_set.py`.
+
+```text
+successor <page id> → <successor id>
+successor <page id> → <successor id> held out
+summary: appended N; dry run, nothing was written
+summary: synthetic-synthesis N lines sha256 <SHA-256>
+```
+
+A write emits `summary: appended N` without the dry-run suffix.
+
+#### Intake results
+
 After checking root privileges, intake verifies the manifest, loads the
 checkout's evaluation set, and reads the marks files in argument order. If
 any marks file is refused, intake reports all file results before it stops.
@@ -2060,6 +2106,10 @@ summary: sign-offs N lines sha256 <SHA-256>
 summary: unsigned N
 summary: unsigned references remaining N
 ```
+
+After a write, record the `summary: sign-offs` row's line count and SHA-256
+as the file's next prefix pin in `tests/test_research_qa_set.py`, with the
+sign-off counts it holds, and commit the intake's rows as the transcript.
 
 #### Refusals
 

@@ -50,6 +50,7 @@ from test_research_qa_slice import (
     ResearchQAHost,
     _set,
     _synthesis_case,
+    signed_must_cite,
 )
 
 from gideon import guardrail
@@ -324,7 +325,8 @@ def _run_registered(
                     research_host.queue_report_turn(case)
                 else:
                     research_host.queue_gold_turn(
-                        case, end="abstained" if slice_name == UNANSWERABLE else "complete",
+                        case, must_cite=signed_must_cite(loaded, case_id),
+                        end="abstained" if slice_name == UNANSWERABLE else "complete",
                         route="existence" if is_existence else None,
                         parts=(EXISTENCE_REACH,) if is_existence else (),
                     )

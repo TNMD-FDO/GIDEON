@@ -100,8 +100,9 @@ export boundary with that file. `synthetic.ids` selects the cases in
 every id of that file, retired ones included, and the loader decides which
 cases are active. Each list changes only by append, a successor appended after
 its predecessor when it joins the set. The held-out split comes from each case
-file's `<name>.held-out.ids` sidecar. Until a synthesis case is signed the slice
-counts none, and a run of it reads `no-cases`.
+file's `<name>.held-out.ids` sidecar. The slice counts a question only once a
+sign-off names it. An exported tree holds no sign-off, so there the slice counts
+none, and a run of it reads `no-cases`.
 
 The `research-qa-lookup` slice has two lists. `harvest.ids` selects the lookup
 questions in `../research-qa/harvest.jsonl` and leaves at the export boundary

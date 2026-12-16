@@ -45,6 +45,8 @@ _START_LIMIT: Final = timedelta(days=90)
 # exempt: operational starting value. Allow cleared alerts time to stop sending resolved notifications.
 _SILENCE_TAIL: Final = timedelta(minutes=20)
 _HEARTBEAT_LABEL: Final = "heartbeat"
+_INCIDENT_LABEL: Final = "incident"
+_AUDIT_UNCONFIRMED_UID: Final = "gideon-audit-row-unconfirmed"
 _NIGHTLY_OVERDUE_UID: Final = "gideon-nightly-run-overdue"
 _SILENCE_CREATOR: Final = report.command_name(_SET)
 _NOTICE_WARNING: Final = (
@@ -203,17 +205,33 @@ def _read_rules(io: Host, rendered_dir: PathLike) -> tuple[_Rule, ...] | Problem
     return tuple(rules)
 
 
+def _never_silenced(rule: _Rule) -> str | None:
+    if _HEARTBEAT_LABEL in rule.labels:
+        return "the channel heartbeat is never silenced."
+    if _INCIDENT_LABEL in rule.labels:
+        return (
+            "the conflicts-wall incident rule is never silenced, "
+            "because its email is how a refused request reaches a person."
+        )
+    if rule.uid == _AUDIT_UNCONFIRMED_UID:
+        return (
+            "the unconfirmed audit row rule is never silenced, "
+            "because it is the only page for a refused request whose audit row was not kept."
+        )
+    return None
+
+
 def _check_silence_titles(titles: Sequence[str], rules: Sequence[_Rule]) -> tuple[_Rule, ...] | Problem:
     by_title = {rule.title: rule for rule in rules}
-    heartbeats = {rule.title for rule in rules if _HEARTBEAT_LABEL in rule.labels}
+    refusals = {rule.title: problem for rule in rules if (problem := _never_silenced(rule)) is not None}
     command = report.command(_SET)
     without_flag = f"Run {command} without --silence."
     admitted: list[_Rule] = []
     for title in dict.fromkeys(titles):
-        if title in heartbeats:
-            return Problem("the channel heartbeat is never silenced.", without_flag)
+        if title in refusals:
+            return Problem(refusals[title], without_flag)
         if title not in by_title:
-            available = ", ".join(name for name in by_title if name not in heartbeats)
+            available = ", ".join(name for name in by_title if name not in refusals)
             fix = (
                 f"Run {command} with --silence naming one of this server's alert rules: {available}."
                 if available else without_flag

@@ -704,6 +704,16 @@ class RuleTable(unittest.TestCase):
             "Grafana keeps sending a cleared rule's resolved alert for 15 minutes", section_five
         )
 
+    def test_the_rules_that_page_a_conflicts_wall_denial_are_never_silenced(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        titles = {rule["uid"]: rule["title"] for group in groups for rule in group["rules"]}
+        incident = titles["gideon-conflicts-wall-incident"]
+        unconfirmed = titles["gideon-audit-row-unconfirmed"]
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        section_five = re.sub(r"\s+", " ", text.split("## 5.", 1)[1].split("## 6.", 1)[0])
+        self.assertIn(f"Do not silence `{incident}` or `{unconfirmed}` either, because", section_five)
+        self.assertIn("leave them out of any silence you create by hand", section_five)
+
 
 class WeeklyNudge(unittest.TestCase):
     def test_upstream_notice_count_and_tally_refresh(self) -> None:

@@ -269,6 +269,8 @@ class WindowSilences(unittest.TestCase):
     ORDINARY = "Fictitious service alert"
     NIGHTLY = "Fictitious nightly alert"
     HEARTBEAT = "Fictitious keepalive alert"
+    INCIDENT = "Fictitious denial alert"
+    UNCONFIRMED = "Fictitious missing row alert"
     PRIVATE = "fictitious private text"
 
     def silence_host(self) -> FakeHost:
@@ -278,6 +280,8 @@ class WindowSilences(unittest.TestCase):
             {"rules": [
                 {"uid": window._NIGHTLY_OVERDUE_UID, "title": self.NIGHTLY, "labels": {}},
                 {"uid": "fictitious-keepalive", "title": self.HEARTBEAT, "labels": {"heartbeat": "true"}},
+                {"uid": "fictitious-denial", "title": self.INCIDENT, "labels": {window._INCIDENT_LABEL: "true"}},
+                {"uid": window._AUDIT_UNCONFIRMED_UID, "title": self.UNCONFIRMED, "labels": {}},
             ]},
         ]})
         return host
@@ -322,25 +326,30 @@ class WindowSilences(unittest.TestCase):
                 self.assertIn(f"Fix: {report.apply_fix()}", out)
                 self.assertEqual([str(call.args[0]) for call in read.call_args_list], [SITE_PATH, self.RULES_PATH])
 
-    def test_unknown_title_and_heartbeat_refuse_before_lock(self) -> None:
+    def test_unknown_title_and_never_silenced_rules_refuse_before_lock(self) -> None:
+        never_silenced = (self.HEARTBEAT, self.INCIDENT, self.UNCONFIRMED)
         for title, problem in (
             (self.PRIVATE, "--silence names no alert rule this server provisions"),
             (self.HEARTBEAT, "the channel heartbeat is never silenced"),
+            (self.INCIDENT, "the conflicts-wall incident rule is never silenced, because its email is how"),
+            (self.UNCONFIRMED, "the unconfirmed audit row rule is never silenced, because it is the only page"),
         ):
-            with self.subTest(title=title):
-                host = self.silence_host()
-                factory = Mock()
-                code, out, err = record_window(host, silence=(self.ORDINARY, title), client_factory=factory)
-                self.assert_before_record(host, factory, out, err, code)
-                self.assertIn(problem, out)
-                self.assertNotIn(title, out)
-                fix = out.split("Fix: ")[1]
-                if title == self.HEARTBEAT:
-                    self.assertEqual(fix.strip(), f"Run {report.command('window set')} without --silence.")
-                else:
-                    self.assertIn(self.ORDINARY, fix)
-                    self.assertIn(self.NIGHTLY, fix)
-                    self.assertNotIn(self.HEARTBEAT, fix)
+            for silence in ((title,), (self.ORDINARY, title), (title, self.ORDINARY)):
+                with self.subTest(silence=silence):
+                    host = self.silence_host()
+                    factory = Mock()
+                    code, out, err = record_window(host, silence=silence, client_factory=factory)
+                    self.assert_before_record(host, factory, out, err, code)
+                    self.assertIn(problem, out)
+                    self.assertNotIn(title, out)
+                    fix = out.split("Fix: ")[1]
+                    if title in never_silenced:
+                        self.assertEqual(fix.strip(), f"Run {report.command('window set')} without --silence.")
+                    else:
+                        self.assertIn(self.ORDINARY, fix)
+                        self.assertIn(self.NIGHTLY, fix)
+                        for refused in never_silenced:
+                            self.assertNotIn(refused, fix)
 
     def test_set_creates_silences_once_per_title_in_flag_order_after_read_back(self) -> None:
         host = self.silence_host()
@@ -501,6 +510,26 @@ class WindowSilences(unittest.TestCase):
         rules = {rule["title"]: rule for group in document["groups"] for rule in group["rules"]}
         self.assertEqual(set(rules["Channel heartbeat"]["labels"]) - {"class"}, {window._HEARTBEAT_LABEL})
         self.assertEqual(rules["Nightly run overdue"]["uid"], window._NIGHTLY_OVERDUE_UID)
+        self.assertEqual(set(rules["Conflicts-wall incident"]["labels"]) - {"class"}, {window._INCIDENT_LABEL})
+        self.assertEqual(rules["Audit row unconfirmed"]["uid"], window._AUDIT_UNCONFIRMED_UID)
+
+        host = FakeHost()
+        host.files[self.RULES_PATH] = example.read_text(encoding="utf-8")
+        rendered = window._read_rules(host, RENDERED)
+        assert not isinstance(rendered, report.Problem)
+        never_silenced = {"Channel heartbeat", "Conflicts-wall incident", "Audit row unconfirmed"}
+        for title in rules:
+            with self.subTest(title=title):
+                checked = window._check_silence_titles((title,), rendered)
+                if title in never_silenced:
+                    self.assertIsInstance(checked, report.Problem)
+                else:
+                    assert not isinstance(checked, report.Problem), checked
+                    self.assertEqual([rule.title for rule in checked], [title])
+        unknown = window._check_silence_titles((self.PRIVATE,), rendered)
+        assert isinstance(unknown, report.Problem)
+        offered = unknown.fix.split("alert rules: ", 1)[1].removesuffix(".").split(", ")
+        self.assertEqual(set(offered), set(rules) - never_silenced)
 
     def test_move_expires_only_active_and_pending_silences_with_the_old_comment(self) -> None:
         host = self.silence_host()

@@ -10,9 +10,16 @@ from pathlib import Path
 from typing import Final, cast
 
 from gideon.evaluation import signoffs, synthetic
-from gideon.evaluation.evalset import SET_ROOT, load_set
+from gideon.evaluation.evalset import (
+    RESEARCH_QA_ID_PATTERN,
+    REWRITE_ORIGIN,
+    SET_ROOT,
+    LoadedSet,
+    case_origin,
+    load_set,
+)
 from gideon.host.courts import load_court_map
-from tools.exportboundary import absent_from_export
+from tools.exportboundary import absent_from_export, is_excluded
 
 ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 CASES_PATH: Final[Path] = Path("eval/sets/eval-v1/research-qa/harvest.jsonl")
@@ -21,6 +28,16 @@ README_PATH: Final[Path] = Path("eval/sets/eval-v1/research-qa/README.md")
 PINNED_PREFIXES: Final[tuple[tuple[int, str], ...]] = (
     (38, "5f2844da57a4bac19cef177cc5f362169f9f307234c5169107724c9507c82df7"),
 )
+SIGNOFFS_PINNED_PREFIXES: Final[tuple[tuple[int, str], ...]] = (
+    (14, "1bf02a9cd48ffc08a1acd7d1505eb109763d3c833f59e19d565491225a25fadd"),
+    (16, "d4d25d7c38719bf1b3f685ed3a5618ffe67fd0c09837f801f29ab5d8bfecaaff"),
+)
+SIGNOFFS_COUNTS: Final[dict[str, int]] = {
+    "signed_references": 0,
+    "disputes": 0,
+    "signed_harvest": 14,
+    "signed_rewrites": 2,
+}
 EXPECTED_MAPPING: Final[tuple[tuple[str, str, str], ...]] = (
     ("research-qa-001", "HARV-001", "synthesis"),
     ("research-qa-002", "HARV-007", "edition"),
@@ -72,6 +89,23 @@ def _read_lines(path: Path) -> tuple[dict[str, object], ...]:
     return tuple(values)
 
 
+def _assert_pinned_prefixes(
+    test: unittest.TestCase, data: bytes, prefixes: tuple[tuple[int, str], ...]
+) -> None:
+    raw_lines = data.splitlines(keepends=True)
+    test.assertTrue(prefixes)
+    for count, expected_digest in prefixes:
+        actual_digest = hashlib.sha256(b"".join(raw_lines[:count])).hexdigest()
+        test.assertEqual(actual_digest, expected_digest)
+    test.assertEqual(len(raw_lines), prefixes[-1][0])
+
+
+def _unsigned_harvest_ids(loaded: LoadedSet) -> set[str]:
+    return {
+        case_id for case_id in loaded.unsigned_ids if RESEARCH_QA_ID_PATTERN.fullmatch(case_id)
+    }
+
+
 class ResearchQAContract(unittest.TestCase):
     """The committed cases remain the reviewed harvest rows, never prose fixtures."""
 
@@ -89,12 +123,7 @@ class ResearchQAContract(unittest.TestCase):
         return _read_lines(ROOT / QUERIES_PATH)
 
     def test_every_committed_line_is_pinned(self) -> None:
-        raw_lines = self.case_data.splitlines(keepends=True)
-        self.assertTrue(PINNED_PREFIXES)
-        for count, expected_digest in PINNED_PREFIXES:
-            actual_digest = hashlib.sha256(b"".join(raw_lines[:count])).hexdigest()
-            self.assertEqual(actual_digest, expected_digest)
-        self.assertEqual(len(raw_lines), PINNED_PREFIXES[-1][0])
+        _assert_pinned_prefixes(self, self.case_data, PINNED_PREFIXES)
 
     def test_ids_are_one_unbroken_series(self) -> None:
         expected = tuple(f"research-qa-{index:03d}" for index in range(1, 39))
@@ -184,10 +213,11 @@ class ResearchQAContract(unittest.TestCase):
         self.assertEqual(stated, counts)
 
 
-class UnsignedResearchCases(unittest.TestCase):
-    """The unsigned research cases are the harvest that the tree carries."""
 
-    def test_every_case_is_unsigned_and_no_signoffs_file_is_committed(self) -> None:
+class UnsignedResearchCases(unittest.TestCase):
+    """The unsigned research cases are the harvest that the tree carries, less the signed."""
+
+    def test_harvest_cases_without_signoffs_are_exactly_the_unsigned_harvest_cases(self) -> None:
         court_map = load_court_map(ROOT / "courts.yaml").court_map
         assert court_map is not None
         result = load_set(ROOT / SET_ROOT, court_map.courts)
@@ -195,13 +225,88 @@ class UnsignedResearchCases(unittest.TestCase):
         assert result.loaded is not None
         harvest = () if absent_from_export(CASES_PATH, ROOT) else _read_lines(ROOT / CASES_PATH)
         harvest_ids = {case["id"] for case in harvest}
-        research_unsigned = {
-            case_id for case_id in result.loaded.unsigned_ids if case_id.startswith("research-qa-")
-        }
-        self.assertEqual(research_unsigned, harvest_ids)
+        signed_ids = {record.case_id for record in result.loaded.signoffs}
+        self.assertEqual(_unsigned_harvest_ids(result.loaded), harvest_ids - signed_ids)
         self.assertEqual(result.loaded.unsigned_reference_ids, frozenset())
-        self.assertEqual(result.loaded.signoffs, ())
-        self.assertFalse((ROOT / SET_ROOT / signoffs.SIGNOFFS_PATH).exists())
+
+
+class SignoffsContract(unittest.TestCase):
+    """The committed sign-offs and unsigned states respect the export boundary."""
+
+    def test_committed_signoffs_match_the_tree(self) -> None:
+        court_map = load_court_map(ROOT / "courts.yaml").court_map
+        assert court_map is not None
+        result = load_set(ROOT / SET_ROOT, court_map.courts)
+        self.assertTrue(result.ok, result.findings)
+        assert result.loaded is not None
+        loaded = result.loaded
+        synthesis_cases = loaded.cases_by_file[synthetic.case_path("synthesis")]
+        reference_ids = set(loaded.active_ids).intersection(
+            case["id"] for case in synthesis_cases
+            if case_origin(case) == synthetic.SYNTHETIC_ORIGIN
+        )
+        rewrite_ids = set(loaded.active_ids).intersection(
+            case["id"] for case in synthesis_cases if case_origin(case) == REWRITE_ORIGIN
+        )
+        unsigned_rewrite_ids = loaded.unsigned_ids & rewrite_ids
+        relative = signoffs.path_for(SET_ROOT)
+        path = ROOT / relative
+        unsigned_harvest_ids = _unsigned_harvest_ids(loaded)
+        if absent_from_export(CASES_PATH, ROOT):
+            self.assertFalse(path.exists())
+            self.assertEqual(len(loaded.signoffs), 0)
+            self.assertEqual(len(loaded.disputes), 0)
+            self.assertEqual(loaded.disputed_ids, set())
+            self.assertEqual(loaded.unsigned_reference_ids, reference_ids)
+            self.assertEqual(unsigned_harvest_ids, set())
+            self.assertEqual(unsigned_rewrite_ids, rewrite_ids)
+            return
+
+        self.assertEqual(path.exists(), bool(SIGNOFFS_PINNED_PREFIXES))
+        if SIGNOFFS_PINNED_PREFIXES:
+            self.assertTrue(is_excluded(relative.as_posix()))
+            prefix_counts = [count for count, _ in SIGNOFFS_PINNED_PREFIXES]
+            self.assertGreater(prefix_counts[0], 0)
+            self.assertEqual(prefix_counts, sorted(set(prefix_counts)))
+            data = path.read_bytes()
+            self.assertTrue(data.endswith(b"\n"), "sign-offs file must end with a newline")
+            _assert_pinned_prefixes(self, data, SIGNOFFS_PINNED_PREFIXES)
+
+        signed_origins = {
+            record.case_id: case_origin(loaded.cases_by_id[record.case_id])
+            for record in loaded.signoffs
+        }
+        signed_reference_ids = {
+            case_id for case_id, origin in signed_origins.items() if origin == synthetic.SYNTHETIC_ORIGIN
+        }
+        signed_harvest_ids = {
+            case_id for case_id, origin in signed_origins.items() if origin == "harvest"
+        }
+        signed_rewrite_ids = {
+            case_id for case_id, origin in signed_origins.items() if origin == REWRITE_ORIGIN
+        }
+        self.assertEqual(
+            len(loaded.signoffs), len(signed_reference_ids) + len(signed_harvest_ids) + len(signed_rewrite_ids)
+        )
+        self.assertEqual(
+            {
+                "signed_references": len(signed_reference_ids),
+                "disputes": len(loaded.disputes),
+                "signed_harvest": len(signed_harvest_ids),
+                "signed_rewrites": len(signed_rewrite_ids),
+            },
+            SIGNOFFS_COUNTS,
+        )
+        self.assertEqual(loaded.disputed_ids, {record.case_id for record in loaded.disputes})
+        self.assertCountEqual(
+            (*signed_reference_ids, *loaded.disputed_ids, *loaded.unsigned_reference_ids),
+            reference_ids,
+        )
+        self.assertCountEqual((*signed_rewrite_ids, *unsigned_rewrite_ids), rewrite_ids)
+        harvest_ids = {
+            case["id"] for case in loaded.cases_by_file[CASES_PATH.relative_to(SET_ROOT).as_posix()]
+        }
+        self.assertEqual(unsigned_harvest_ids, harvest_ids - signed_harvest_ids)
 
 
 class SyntheticListsContract(unittest.TestCase):

@@ -35,6 +35,7 @@ from gideon.evaluation.evalset import (
     candidate_seed,
     case_files,
     case_findings,
+    case_origin,
     held_out_path,
     load_set,
     reference_answer,
@@ -1206,6 +1207,12 @@ class OrderAndProvenance(unittest.TestCase):
         ))
         if not research_absent:
             self.assertEqual(research_ids, tuple(f"research-qa-{i:03d}" for i in range(1, 39)))
+        signed_ids = {record.case_id for record in result.loaded.signoffs}
+        unsigned_research_ids = frozenset(research_ids) - signed_ids
+        unsigned_rewrite_ids = {
+            case_id for case_id in result.loaded.active_ids
+            if case_origin(result.loaded.cases_by_id[case_id]) == REWRITE_ORIGIN
+        } - signed_ids
         # An active drawn segmenter case stays unsigned until its checked
         # label lands; a superseded one is neither counted nor unsigned.
         segmenter_ids = frozenset(
@@ -1213,7 +1220,9 @@ class OrderAndProvenance(unittest.TestCase):
             for case in result.loaded.cases_by_file["build-gates/segmenter-300.jsonl"]
             if isinstance(case["id"], str) and case["id"] in result.loaded.active_ids
         ) - {label.case_id for label in result.loaded.segmenter_labels}
-        self.assertEqual(result.loaded.unsigned_ids, frozenset(research_ids) | segmenter_ids)
+        self.assertEqual(
+            result.loaded.unsigned_ids, unsigned_research_ids | unsigned_rewrite_ids | segmenter_ids
+        )
 
 
 def _judgment_case(case_id: str = "judgments-001", question: str = SENTINEL) -> dict[str, object]:
@@ -2833,7 +2842,9 @@ class ShapeRefusals(unittest.TestCase):
         loader_ids = set(result.loaded.active_ids)
         scorer_ids = set(_scorer_active_ids(result.loaded))
         self.assertLessEqual(loader_ids, scorer_ids)
-        self.assertEqual(scorer_ids - loader_ids, result.loaded.retired_ids)
+        # A retired case a later line supersedes leaves both views; the loader
+        # drops exactly the retired cases the scorer still holds.
+        self.assertEqual(scorer_ids - loader_ids, result.loaded.retired_ids & scorer_ids)
 
     def test_judgment_shape_rejects_fields_and_review_contract(self) -> None:
         cases = [

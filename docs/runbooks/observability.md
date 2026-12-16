@@ -173,7 +173,11 @@ For planned work such as a restore or driver move, record the start and end of t
 
 A silence stops the email alone, so the rule stays listed on the Overview's *Needs attention* panel until its condition clears, while `gideon status` marks it `silenced` and does not count it. The command starts each silence at the window's start and normally ends it 20 minutes after the window ends. Grafana keeps sending a cleared rule's resolved alert for 15 minutes, so the extra time keeps a resolved email from going out just after the work.
 
-Do not silence the heartbeat, because a missing heartbeat signals a problem with Grafana or the email path. The command refuses to silence `Channel heartbeat`. Before an engine restart expected to take longer than five minutes, such as a model or image bump's cold recreate on a server whose compile cache is gone or a first install, silence `Engine down`. A plain stop/start and an ordinary apply's recreate stay under the rule's period and need no silence.
+Do not silence the heartbeat, because a missing heartbeat signals a problem with Grafana or the email path. The command refuses to silence `Channel heartbeat`.
+
+Do not silence `Conflicts-wall incident` or `Audit row unconfirmed` either, because their emails are how a request the conflicts wall refused reaches a person. A silence holds back an incident's email until the silence ends. An unconfirmed audit row's alert can clear while the silence still stands, so its email may never go out, and it is the only page for a refusal whose audit row was not kept. No planned work needs either rule silenced. The command refuses both, but Grafana's silences page accepts them, so leave them out of any silence you create by hand.
+
+Before an engine restart expected to take longer than five minutes, such as a model or image bump's cold recreate on a server whose compile cache is gone or a first install, silence `Engine down`. A plain stop/start and an ordinary apply's recreate stay under the rule's period and need no silence.
 
 Include `Nightly run overdue` for a decision weekend because the planned work skips the nightly runs. The command finds the first 21:00 office-time nightly start after the window ends, then adds the nightly service's ten-hour start timeout and a further 20 minutes. The timeout covers the full run, so the silence ends at 07:20 office time on an ordinary night. Both durations are measured in elapsed time, so the local end time shifts when the clocks change overnight.
 

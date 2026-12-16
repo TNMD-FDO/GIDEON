@@ -293,16 +293,25 @@ class ResearchQAHost(FakeHost):
         self.responses.append(reply)
 
     def queue_gold_turn(
-        self, case: Case, *, end: events.EndWord = "complete", route: plan.PlanIntent | None = None,
-        parts: Sequence[events.ClosingPartPayload] = (),
+        self, case: Case, *, must_cite: Sequence[str] = (), end: events.EndWord = "complete",
+        route: plan.PlanIntent | None = None, parts: Sequence[events.ClosingPartPayload] = (),
     ) -> None:
-        pool = tuple(
-            self.add_chunk((
-                cast(str, gold["source_id"]), cast(str, gold["sha256"]),
-                cast(int, gold["start"]), cast(int, gold["end"]),
-            ))
-            for gold in cast(list[dict[str, object]], case["gold"])
+        # A signed case with no gold of its own is graded on its sign-off's
+        # sources at document level, so any passage of each source serves.
+        if "gold" not in case and not must_cite:
+            raise AssertionError(f"{case['id']} has no gold; pass its sign-off's must_cite")
+        coordinates: tuple[Coordinates, ...] = (
+            tuple(
+                (
+                    cast(str, gold["source_id"]), cast(str, gold["sha256"]),
+                    cast(int, gold["start"]), cast(int, gold["end"]),
+                )
+                for gold in cast(list[dict[str, object]], case["gold"])
+            )
+            if "gold" in case
+            else tuple((source_id, sha256(PASSAGE.encode()).hexdigest(), 0, len(PASSAGE)) for source_id in must_cite)
         )
+        pool = tuple(self.add_chunk(coordinate) for coordinate in coordinates)
         self.queue_turn(pool, () if end == "abstained" else pool, end=end, route=route, parts=parts)
 
     def queue_claim_turn(self, case_index: int, *claims: str, attribution: str = ATTRIBUTION) -> str:
@@ -542,6 +551,12 @@ class KeyedResearchQAHost(ResearchQAHost):
         finally:
             with self._lock:
                 self.active -= 1
+
+
+def signed_must_cite(loaded: LoadedSet, case_id: str) -> tuple[str, ...]:
+    """A signed case's sources, which stand for its gold where it has none."""
+
+    return next((signoff.must_cite for signoff in loaded.signoffs if signoff.case_id == case_id), ())
 
 
 def _coordinate(index: int) -> Coordinates:
@@ -2823,7 +2838,7 @@ class CaseSelection(unittest.TestCase):
                 )
                 for case_id in tuning_ids:
                     host.queue_gold_turn(
-                        eval_set.cases_by_id[case_id], end=end,
+                        eval_set.cases_by_id[case_id], must_cite=signed_must_cite(eval_set, case_id), end=end,
                         route="existence" if slice_name == EXISTENCE else None,
                         parts=(EXISTENCE_REACH,) if slice_name == EXISTENCE else (),
                     )

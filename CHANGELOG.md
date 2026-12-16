@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.4.51](docs/release-notes/v0.4.51.md) — 2026-12-16 — attorneys' first signed answers join the evaluation set, and a window cannot hold back two alert emails
 - [v0.4.50](docs/release-notes/v0.4.50.md) — 2026-12-15 — a slip opinion and its reported version cite as one case, and a risk note names the case that acted
 - [v0.4.49](docs/release-notes/v0.4.49.md) — 2026-12-15 — `gideon apply` shows its step under way and its verdict, and the API drops an idle connection before its server does
 - [v0.4.48](docs/release-notes/v0.4.48.md) — 2026-12-15 — commands print styled rows on a terminal, a failed timer unit pages, and a Legal hit reads a later decision's copy

@@ -315,13 +315,14 @@ def _rule_case_sidecars(root: Path, suffix: str, label: str, kind: str) -> list[
 
 
 def rule_intake_files(root: Path) -> list[Finding]:
-    """Find candidates case files and judgments queries files the export keeps."""
+    """Find candidates, judgments queries, and sign-offs files the export keeps."""
 
     findings: list[Finding] = []
     for version in sorted((root / evalset.SET_ROOT.parent).glob("eval-v*")):
         for filename, label in (
             ("research-qa/candidates.jsonl", "candidates case file"),
             ("judgments/queries.jsonl", "judgments queries file"),
+            ("research-qa/signoffs.jsonl", "sign-offs file"),
         ):
             path = version / filename
             relative = path.relative_to(root).as_posix()
@@ -752,22 +753,24 @@ class SeededTrees(unittest.TestCase):
             "in the commit that writes the record.",
         )])
 
-    def test_candidates_and_queries_files_are_reported_until_listed(self) -> None:
+    def test_intake_files_are_reported_until_listed(self) -> None:
         intake_files = {
             evalset.SET_ROOT.parent / version / filename: problem
             for version in ("eval-v901", "eval-v903")
             for filename, problem in (
                 ("research-qa/candidates.jsonl", "candidates case file is kept in the export"),
                 ("judgments/queries.jsonl", "judgments queries file is kept in the export"),
+                ("research-qa/signoffs.jsonl", "sign-offs file is kept in the export"),
             )
         }
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for relative in intake_files:
                 path = root / relative
-                path.parent.mkdir(parents=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('{"id":"fictional-reviewed-question"}\n', encoding="utf-8")
             items = rule_intake_files(root)
+            self.assertEqual(len(items), len(intake_files))
             self.assertEqual({item.path: item.problem for item in items}, intake_files)
             for item in items:
                 prefix = item.path.as_posix()
