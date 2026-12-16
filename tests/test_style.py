@@ -7,7 +7,15 @@ import string
 import sys
 import unittest
 from collections import Counter
-from contextlib import AbstractContextManager, redirect_stderr, redirect_stdout
+from collections.abc import Iterator
+from contextlib import (
+    AbstractContextManager,
+    contextmanager,
+    nullcontext,
+    redirect_stderr,
+    redirect_stdout,
+)
+from threading import Event, Thread, current_thread
 from unittest.mock import Mock, call, patch
 
 from gideon.host import report, style
@@ -59,6 +67,53 @@ def strip_sgr(text: str) -> str:
 
 def sgr_codes(text: str) -> list[int]:
     return [int(code) for sequence in _SGR.findall(text) for code in sequence.split(";")]
+
+
+class Screen:
+    """Replay the terminal's carriage returns, erases, and newlines."""
+
+    def __init__(self, raw: str) -> None:
+        self.frames: list[str] = []
+        self.lines: list[str] = []
+        line, column = "", 0
+        for part in re.split(r"(\r|\x1b\[K|\n)", strip_sgr(raw)):
+            if part == "\r":
+                if line:
+                    self.frames.append(line)
+                column = 0
+            elif part == "\x1b[K":
+                line = line[:column]
+            elif part == "\n":
+                self.lines.append(line)
+                line, column = "", 0
+            elif part:
+                line = line[:column] + part + line[column + len(part):]
+                column += len(part)
+        self.partial = line
+
+
+@contextmanager
+def terminal_output(
+    stdout: FakeTerminal, stderr: FakeTerminal, *, width: int = 100, colour: bool = True,
+) -> Iterator[None]:
+    """Route styled stdout and stderr to fixture terminals of the same width."""
+
+    environment = {"TERM": "xterm"} if colour else {"TERM": "xterm", "NO_COLOR": "1"}
+    with (
+        redirect_stdout(stdout), redirect_stderr(stderr),
+        patch("os.get_terminal_size", return_value=os.terminal_size((width, 24))),
+        style.styled_output(plain=False, environment=environment, foreign_stdout=False, bound=fixture_bound),
+    ):
+        yield
+
+
+def drawn_output(plain: str, width: int, *, colour: bool = True, bound: style.CommandBound = fixture_bound) -> str:
+    """Draw the plain run's report rows and keep its other lines as printed."""
+
+    return "".join(
+        (style.draw_row(row, width, colour=colour, bound=bound) if (row := report.read_row(line)) else line) + "\n"
+        for line in plain.splitlines()
+    )
 
 
 class DrawnRows(unittest.TestCase):
@@ -357,3 +412,453 @@ class BufferedRows(unittest.TestCase):
             print("Fixture diagnostic.", file=sys.stderr)
             report.print_stage(_STAGE)
         self.assertEqual(sink, [self.drawn_stage(), "Fixture diagnostic.\n", self.drawn_stage()])
+
+
+class RowTimes(unittest.TestCase):
+    def test_elapsed_is_dim_at_the_right_and_detail_wraps_before_it(self) -> None:
+        detail = "Compare the example readings before saving the sample result and recording its source."
+        row = read_row(report.stage_line(report.StageResult("fixture", True, detail, "")))
+        for elapsed, duration in ((38.9, "38s"), (192.8, "3m 12s"), (3723.7, "1h 02m 03s")):
+            for colour in (False, True):
+                with self.subTest(duration=duration, colour=colour):
+                    drawn = style.draw_row(row, 80, colour=colour, bound=fixture_bound, elapsed=elapsed)
+                    first, *rest = strip_sgr(drawn).splitlines()
+                    before = first.removesuffix(duration)
+                    self.assertEqual(len(first), 80)
+                    self.assertTrue(before.endswith("  "))
+                    self.assertTrue(before.rstrip().endswith(tuple(detail.split())))
+                    self.assertIn(f"\x1b[2m{duration}\x1b[0m", drawn)
+                    self.assertTrue(rest)
+                    self.assertEqual(" ".join([before, *rest]).split(), ["√", row.name, row.state, *detail.split()])
+
+    def test_elapsed_takes_its_own_line_when_the_header_leaves_no_room(self) -> None:
+        name = "fixture result name with room"
+        row = read_row(report.stage_line(report.StageResult(name, True, "Example detail.", "")))
+        drawn = style.draw_row(row, 40, colour=False, bound=fixture_bound, elapsed=3723.5)
+        lines = strip_sgr(drawn).splitlines()
+        self.assertIn(name, lines[0])
+        self.assertEqual(lines[1], "1h 02m 03s".rjust(40))
+        self.assertEqual(lines[2].strip(), row.detail)
+        self.assertTrue(all(len(line) <= 40 and line == line.rstrip() for line in lines))
+
+
+class LiveOutput(unittest.TestCase):
+    stages = ("collect", "compare")
+    refused = report.Row(
+        "stage", name="compare", state="failed", detail="The fictitious comparison differed.",
+        fix="Retry the example comparison.",
+    )
+
+    def setUp(self) -> None:
+        self.now = 0.0
+        self.sink: list[str] = []
+        self.stdout = FakeTerminal(sink=self.sink)
+        self.stderr = FakeTerminal(102, sink=self.sink)
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        report.set_installed_form(True)
+
+    def assert_screen(self, width: int = 100) -> Screen:
+        raw = "".join(self.sink)
+        screen = Screen(raw)
+        self.assertEqual(screen.partial, "")
+        self.assertLessEqual(set(strip_sgr(raw).replace("\r", "").replace("\x1b[K", "")), _SAFE_CHARACTERS)
+        for line in re.split(r"[\r\n]", raw):
+            codes = sgr_codes(line)
+            self.assertLessEqual(set(codes), {0, 1, 2} | set(range(30, 38)))
+            if codes:
+                self.assertEqual(codes[-1], 0)
+        for frame in screen.frames:
+            self.assertLess(len(frame), min(width, 100), frame)
+            self.assertEqual(frame, frame.rstrip())
+        return screen
+
+    def assert_refusal_once(self, screen: Screen, row: report.Row) -> None:
+        words = " ".join(line.strip("│ ") for line in screen.lines).split()
+        readable = " ".join(words)
+        self.assertEqual(readable.count(row.detail), 1, readable)
+        self.assertEqual(readable.count(f"{report.FIX_LABEL} {row.fix}"), 1, readable)
+
+    def test_frames_timed_rows_and_success_at_each_width(self) -> None:
+        for width in (40, 80, 120, 220):
+            for colour in (False, True):
+                with self.subTest(width=width, colour=colour):
+                    self.sink.clear()
+                    self.now = 0.0
+                    with (
+                        terminal_output(self.stdout, self.stderr, width=width, colour=colour),
+                        style.live_run(
+                            "fixture", "sampled", self.stages, clock=lambda: self.now, threaded=False,
+                        ) as run,
+                    ):
+                        self.now = 4.0
+                        for name in (*self.stages, "clear"):
+                            report.start_stage(name)
+                            self.now += 1.5
+                            run.tick()
+                            report.print_stage(report.StageResult(name, True, "The example passed.", ""))
+                        self.assertEqual(run.finish(0), 0)
+
+                    screen = self.assert_screen(width)
+                    self.assertGreaterEqual(len(screen.frames), 6)
+                    fractions = [re.search(r"\b(\d+)/(\d+)  ", frame) for frame in screen.frames]
+                    self.assertTrue(all(fractions), screen.frames)
+                    counts = [int(match[1]) for match in fractions if match]
+                    self.assertEqual(counts, sorted(counts))
+                    self.assertEqual(set(counts), set(range(len(self.stages) + 1)))
+                    self.assertEqual({int(match[2]) for match in fractions if match}, {len(self.stages)})
+                    for name, done in zip((*self.stages, "clear"), range(len(self.stages) + 1), strict=True):
+                        frames = [frame for frame in screen.frames if f" {name} " in frame]
+                        self.assertTrue(frames, name)
+                        self.assertTrue(all(f"{done}/{len(self.stages)}" in frame for frame in frames))
+                        row, = [line for line in screen.lines if line.startswith(f"  √ {name} ")]
+                        self.assertEqual(len(row), min(width, 100))
+                        self.assertTrue(row.endswith("  1s"), row)
+                    top, bottom = screen.lines[-2:]
+                    self.assertIn("√ sampled in 8s", top)
+                    self.assertIn("exit 0", top)
+                    self.assertTrue(bottom.startswith("└") and bottom.endswith("┘"))
+                    self.assertEqual((len(top), len(bottom)), (min(width, 100),) * 2)
+
+    def test_bar_drops_out_before_the_name_is_cut(self) -> None:
+        name = "fictitious measurement"
+        for width, cut in ((36, False), (24, True)):
+            with (
+                self.subTest(width=width), terminal_output(self.stdout, self.stderr, width=width),
+                style.live_run("fixture", "sampled", (name,), threaded=False) as run,
+            ):
+                self.sink.clear()
+                report.start_stage(name)
+                run.finish(0)
+            frame, = self.assert_screen(width).frames
+            self.assertNotRegex(frame, r"[█░]")
+            self.assertTrue(frame.endswith("0/1  0s"), frame)
+            shown = frame[4:].split("  ", 1)[0]
+            self.assertTrue(name.startswith(shown))
+            self.assertEqual(shown == name, not cut)
+
+    def test_panel_keeps_refusals_and_next_steps_at_each_width(self) -> None:
+        command = report.command(_COMMAND_PATH)
+        refusal = report.Row(
+            "stage", name="compare", state="failed", detail=self.refused.detail, fix=command,
+        )
+        next_steps = (report.next_step(_COMMAND_PATH), report.next_step("fixture review"))
+        for width in (40, 80, 120, 220):
+            for colour in (False, True):
+                for result, held_refusal in ((0, False), (0, True), (1, True)):
+                    with (
+                        self.subTest(width=width, colour=colour, result=result, held_refusal=held_refusal),
+                        terminal_output(self.stdout, self.stderr, width=width, colour=colour),
+                        style.live_run("fixture", "sampled", self.stages, threaded=False) as run,
+                    ):
+                        self.sink.clear()
+                        report.start_stage(refusal.name)
+                        if held_refusal:
+                            print(report.write_row(refusal))
+                        before = len(self.sink)
+                        print(*next_steps, sep="\n")
+                        self.assertEqual(len(self.sink), before)
+                        run.finish(result)
+
+                    screen = self.assert_screen(width)
+                    top = next(index for index, line in enumerate(screen.lines) if line.startswith("┌"))
+                    panel = screen.lines[top:]
+                    self.assertTrue(all(len(line) == min(width, 100) for line in panel), panel)
+                    self.assertEqual(sum(f"exit {result}" in line for line in panel), 1)
+                    self.assertIn("× fixture stopped at compare" if result else "√ sampled in", panel[0])
+                    self.assertTrue(panel[-1].endswith("┘"))
+                    body = [line.strip("│ ") for line in panel[1:-1]]
+                    next_body = [line for line in body if line.startswith(report.NEXT_LABEL)]
+                    self.assertEqual(next_body, list(next_steps))
+                    drawn = next(text for text in self.sink if strip_sgr(text).startswith("┌"))
+                    self.assertIn(31 if result and colour else 32 if colour else 1, sgr_codes(drawn))
+                    self.assertIn(f"\x1b[2mexit {result}\x1b[0m", drawn)
+                    if held_refusal:
+                        self.assertIn("refused, below", "\n".join(screen.lines[:top]))
+                        self.assert_refusal_once(screen, refusal)
+                        self.assertEqual(body[:4], [refusal.detail, "", f"Fix: {command}", ""])
+                        if width == 40 and result:
+                            self.assertIn("exit 1", panel[-1])
+                        self.assertIn(f"\x1b[36m{command}\x1b[0m" if colour else command, drawn)
+
+    def test_overwide_command_stays_whole_and_uses_an_open_body_line(self) -> None:
+        path = f"{_COMMAND_PATH} --fixture-option {'sample-' * 10}value"
+        command = report.command(path)
+        with (
+            terminal_output(self.stdout, self.stderr, width=40),
+            style.live_run("fixture", "sampled", self.stages, threaded=False) as run,
+        ):
+            report.start_stage("compare")
+            print(report.next_step(path))
+            run.finish(0)
+
+        screen = self.assert_screen(40)
+        line, = [line for line in screen.lines if command in line]
+        self.assertGreater(len(line), 40)
+        self.assertTrue(line.startswith("│ "))
+        self.assertTrue(line.endswith(command))
+
+    def test_long_title_wraps_inside_the_panel_and_exit_moves_to_the_bottom(self) -> None:
+        title = "× Fictitious collection stopped while comparing the example records"
+        for colour in (False, True):
+            with self.subTest(colour=colour):
+                panel = style.draw_panel(title, "exit 7", ("Example body.",), 40, report.Tone.FAILING, colour=colour)
+                top, *body, bottom = strip_sgr(panel).splitlines()
+                self.assertEqual(top, f"┌{'─' * 38}┐")
+                self.assertIn("exit 7", bottom)
+                self.assertEqual(" ".join(line.strip("│ ") for line in body[:-1]), title)
+                self.assertEqual(body[-1].strip("│ "), "Example body.")
+                self.assertTrue(all(len(line) == 40 for line in (top, *body, bottom)))
+
+    def test_exception_and_interrupt_preserve_the_error_and_restore_next_steps(self) -> None:
+        next_steps = (report.next_step(_COMMAND_PATH), report.next_step("fixture review"))
+        for failure in (RuntimeError("fixture work failed"), KeyboardInterrupt()):
+            with (
+                self.subTest(failure=failure), self.assertRaises(type(failure)) as caught,
+                terminal_output(self.stdout, self.stderr),
+                style.live_run("fixture", "sampled", self.stages, threaded=False),
+            ):
+                self.sink.clear()
+                report.start_stage("compare")
+                print(*next_steps, sep="\n")
+                raise failure
+            self.assertIs(caught.exception, failure)
+            screen = self.assert_screen()
+            self.assertTrue(screen.frames)
+            self.assertEqual(screen.lines, list(next_steps))
+
+    def test_exception_after_a_refusal_has_a_panel_without_an_exit_code(self) -> None:
+        refusal = self.refused
+        failure = RuntimeError("fixture cleanup failed")
+        with (
+            self.assertRaises(RuntimeError) as caught, terminal_output(self.stdout, self.stderr),
+            style.live_run("fixture", "sampled", self.stages, threaded=False),
+        ):
+            report.start_stage(refusal.name)
+            print(report.write_row(refusal))
+            raise failure
+        screen = self.assert_screen()
+        self.assertIs(caught.exception, failure)
+        self.assertIn("× fixture stopped at compare", "\n".join(screen.lines))
+        self.assertNotRegex("\n".join(screen.lines), r"\bexit \d")
+        self.assert_refusal_once(screen, refusal)
+
+    def test_interrupt_writing_a_short_row_still_shows_the_held_problem(self) -> None:
+        write = self.stdout.write
+        interrupt = KeyboardInterrupt()
+
+        def interrupt_short(text: str) -> int:
+            if "refused, below" in text:
+                raise interrupt
+            return write(text)
+
+        with (
+            self.assertRaises(KeyboardInterrupt) as caught,
+            patch.object(self.stdout, "write", side_effect=interrupt_short),
+            terminal_output(self.stdout, self.stderr),
+            style.live_run("fixture", "sampled", self.stages, threaded=False),
+        ):
+            report.start_stage(self.refused.name)
+            print(report.write_row(self.refused))
+        screen = self.assert_screen()
+        self.assertIs(caught.exception, interrupt)
+        self.assert_refusal_once(screen, self.refused)
+        self.assertTrue(screen.lines[0].startswith("┌"))
+
+    def test_panel_fault_restores_every_held_line_in_order(self) -> None:
+        first = report.StageResult("collect", False, "The example input differed.", "Retry the example input.")
+        next_line = report.next_step(_COMMAND_PATH)
+        write = self.stdout.write
+
+        def fail_panel(text: str) -> int:
+            if strip_sgr(text).startswith("┌"):
+                raise OSError("fixture panel write failed")
+            return write(text)
+
+        for fault in (
+            patch.object(style, "draw_panel", side_effect=ValueError("fixture panel layout failed")),
+            patch.object(self.stdout, "write", side_effect=fail_panel),
+        ):
+            with (
+                self.subTest(fault=fault.attribute), fault, terminal_output(self.stdout, self.stderr),
+                style.live_run("fixture", "sampled", self.stages, threaded=False) as run,
+            ):
+                self.sink.clear()
+                print(next_line)
+                report.start_stage(first.name)
+                report.print_stage(first)
+                report.start_stage(self.refused.name)
+                print(report.write_row(self.refused))
+                run.finish(1)
+            screen = self.assert_screen()
+            self.assertEqual(screen.lines[-3:], [
+                report.stage_line(first), report.write_row(self.refused), next_line,
+            ])
+            self.assert_refusal_once(screen, read_row(report.stage_line(first)))
+            self.assert_refusal_once(screen, self.refused)
+
+    def test_closed_stream_preserves_the_handler_outcome(self) -> None:
+        for failure in (None, RuntimeError("fixture handler fault")):
+            stdout = FakeTerminal(sink=self.sink)
+            raised = self.assertRaises(RuntimeError)
+            expected = raised if failure else nullcontext()
+            with (
+                self.subTest(failure=failure), expected,
+                terminal_output(stdout, self.stderr),
+                style.live_run("fixture", "sampled", self.stages, threaded=False) as run,
+            ):
+                self.sink.clear()
+                report.start_stage(self.refused.name)
+                print(report.write_row(self.refused))
+                stdout.close()
+                if failure:
+                    raise failure
+                self.assertEqual(run.finish(1), 1)
+            if failure:
+                self.assertIs(raised.exception, failure)
+            self.assertTrue(stdout.closed)
+            self.assertTrue(self.assert_screen().frames)
+
+    def test_unreadable_refusal_prints_whole_and_clear_does_not_change_the_title(self) -> None:
+        refusal = report.Row(
+            "stage", name=self.refused.name, state="refuse", detail=f"{self.refused.detail} \x07",
+            fix=self.refused.fix,
+        )
+        plain = report.write_row(refusal)
+        for clear in (False, True):
+            with (
+                self.subTest(clear=clear), terminal_output(self.stdout, self.stderr),
+                style.live_run("fixture", "sampled", self.stages, threaded=False) as run,
+            ):
+                self.sink.clear()
+                report.start_stage(refusal.name)
+                print(plain)
+                if clear:
+                    report.start_stage("clear")
+                    report.print_stage(report.StageResult("clear", True, "The example cleared.", ""))
+                run.finish(1)
+            raw = "".join(self.sink)
+            self.assertEqual(raw.count(plain + "\n"), 1)
+            self.assertEqual(raw.count("\x07"), 1)
+            self.sink[:] = [raw.replace("\x07", "")]
+            screen = self.assert_screen()
+            self.assertIn("× fixture stopped at compare", screen.lines[-2])
+            self.assertTrue(screen.lines[-1].startswith("└"))
+            self.assert_refusal_once(screen, self.refused)
+
+    def test_neighbour_rows_are_drawn_whole_above_the_live_stage(self) -> None:
+        model = report.Row("stage", name="fixture model", state="failed", detail="Example model stopped.",
+                           fix="Retry the example model.")
+        diagnostic = read_row(report.refusal("fixture scan", "Example stderr refusal.", "Inspect the sample."))
+        with (
+            terminal_output(self.stdout, self.stderr),
+            style.live_run("fixture", "sampled", self.stages, clock=lambda: self.now, threaded=False) as run,
+        ):
+            report.start_stage(self.refused.name)
+            print(report.write_row(model))
+            print(report.write_row(diagnostic), file=sys.stderr)
+            print(report.write_row(self.refused), file=sys.stderr)
+            self.now = 38.0
+            run.tick()
+            report.print_stage(report.StageResult(self.refused.name, True, "Example comparison passed.", ""))
+            run.finish(0)
+        screen = self.assert_screen()
+        expected = "".join(drawn_output(report.write_row(row), 100) for row in (model, diagnostic, self.refused))
+        self.assertEqual(screen.lines[:len(expected.splitlines())], strip_sgr(expected).splitlines())
+        self.assertTrue(all(" compare " in frame for frame in screen.frames))
+        self.assertTrue(any(line.startswith("  √ compare ") and line.endswith("38s") for line in screen.lines))
+        self.assert_refusal_once(screen, self.refused)
+
+    def test_flushed_fragment_pauses_ticks_until_newline_or_the_panel(self) -> None:
+        for stream_name in ("stdout", "stderr"):
+            for newline in (False, True):
+                with (
+                    self.subTest(stream=stream_name, newline=newline), terminal_output(self.stdout, self.stderr),
+                    style.live_run("fixture", "sampled", self.stages, clock=lambda: self.now, threaded=False) as run,
+                ):
+                    self.sink.clear()
+                    report.start_stage("compare")
+                    stream = getattr(sys, stream_name)
+                    print("Fictitious prompt", end="", file=stream, flush=True)
+                    before = len(self.sink)
+                    self.now += 1
+                    run.tick()
+                    self.assertEqual(len(self.sink), before)
+                    print(" completed.", end="\n" if newline else "", file=stream)
+                    if newline:
+                        self.assertTrue(Screen("".join(self.sink)).partial)
+                    run.finish(0)
+                screen = self.assert_screen()
+                self.assertEqual(screen.lines[0], "Fictitious prompt completed.")
+                self.assertTrue(screen.lines[1].startswith("┌"))
+
+
+class TickTerminal(FakeTerminal):
+    """Signal when two redraws have reached stdout from the background thread."""
+
+    def __init__(self, sink: list[str]) -> None:
+        super().__init__(sink=sink)
+        self.main = current_thread()
+        self.ticks: list[Thread] = []
+        self.ready = Event()
+
+    def write(self, text: str, /) -> int:
+        result = super().write(text)
+        if current_thread() is not self.main:
+            self.ticks.append(current_thread())
+            if len(self.ticks) >= 2:
+                self.ready.set()
+        return result
+
+
+class RedrawThread(unittest.TestCase):
+    def test_real_ticks_and_neighbour_writes_leave_a_clean_screen_on_every_exit(self) -> None:
+        for failure in (None, RuntimeError("fixture fault"), KeyboardInterrupt()):
+            with self.subTest(failure=failure):
+                sink: list[str] = []
+                stdout, stderr = TickTerminal(sink), FakeTerminal(102, sink=sink)
+                with terminal_output(stdout, stderr):
+                    error: BaseException | None = None
+                    try:
+                        with style.live_run("fixture", "sampled", (_STAGE.name,)) as run:
+                            report.start_stage(_STAGE.name)
+                            self.assertTrue(stdout.ready.wait(3), "the daemon did not draw twice")
+                            print("Fictitious stdout.")
+                            print("Fictitious stderr.", file=sys.stderr)
+                            stdout.ready.clear()
+                            self.assertTrue(stdout.ready.wait(3), "redraws did not continue after output")
+                            if failure:
+                                raise failure
+                            report.print_stage(_STAGE)
+                            self.assertEqual(run.finish(0), 0)
+                    except (RuntimeError, KeyboardInterrupt) as caught:
+                        error = caught
+                    self.assertIs(error, failure)
+                    screen = Screen("".join(sink))
+                    self.assertEqual(screen.lines[:2], ["Fictitious stdout.", "Fictitious stderr."])
+                    self.assertEqual(screen.partial, "")
+                    self.assertGreaterEqual(len(screen.frames), 3)
+                    self.assertTrue(all(" fixture stage " in frame and len(frame) < 100 for frame in screen.frames))
+                    self.assertEqual(len(set(stdout.ticks)), 1)
+                    worker = stdout.ticks[0]
+                    self.assertTrue(worker.daemon)
+                    self.assertFalse(worker.is_alive())
+                    self.assertLessEqual(
+                        set(strip_sgr("".join(sink)).replace("\r", "").replace("\x1b[K", "")), _SAFE_CHARACTERS,
+                    )
+                    self.assertLessEqual(set(sgr_codes("".join(sink))), {0, 1, 2, 32, 36})
+
+    def test_failed_thread_start_preserves_the_row_and_the_verdict(self) -> None:
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        with (
+            patch.object(style.Thread, "start", side_effect=RuntimeError("fixture thread unavailable")),
+            terminal_output(stdout, stderr),
+            style.live_run("fixture", "sampled", (_STAGE.name,), clock=lambda: 0.0) as run,
+        ):
+            report.start_stage(_STAGE.name)
+            report.print_stage(_STAGE)
+            run.finish(0)
+        screen = Screen(stdout.getvalue())
+        self.assertEqual(screen.partial, "")
+        row = style.draw_row(read_row(report.stage_line(_STAGE)), 100, colour=True, bound=fixture_bound, elapsed=0)
+        self.assertEqual(screen.lines[:-2], strip_sgr(row).splitlines())
+        self.assertIn("√ sampled in 0s", screen.lines[-2])

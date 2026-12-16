@@ -6,6 +6,7 @@ import logging
 import re
 import tempfile
 import unittest
+from inspect import signature
 from itertools import combinations
 from pathlib import Path
 from typing import Any
@@ -17,12 +18,13 @@ from starlette.applications import Starlette
 
 from gideon import guardrail
 from gideon.api import __main__ as api_main
+from gideon.api import upstream
 from gideon.api.app import create_app
 from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.relay import UPSTREAM_ERROR
 from gideon.api.settings import RecordCoordinates, Settings, load_settings
 from gideon.api.upstream import UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS, EngineClient
-from gideon.turn import measures, objects
+from gideon.turn import frontend, measures, objects
 from gideon.turn.endpoint import TurnEndpoint
 from gideon.turn.scope import CourtFileError
 
@@ -176,6 +178,51 @@ class ApiService(unittest.TestCase):
     async def _adapter_state(self, app: Starlette) -> tuple[objects.CaseExtractor | None, objects.CitationFinder | None]:
         async with app.router.lifespan_context(app):
             return app.state.case_extractor, app.state.citation_finder
+
+    def test_lifespan_gives_every_upstream_client_the_shared_pool_limits(self) -> None:
+        async def run(app: Starlette) -> None:
+            async with app.router.lifespan_context(app):
+                pass
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        key_file = root / "reranker-key"
+        key_file.write_text("fictitious-reranker-key\n", encoding="utf-8")
+        settings = load_settings({
+            **self.loaded_settings_environment(root),
+            "GIDEON_API_RERANK_URL": "http://fictitious-reranker:7004",
+            "GIDEON_API_RERANK_KEY_FILE": str(key_file),
+        })
+        for name in frontend.TRANSPORT_LOGGERS:
+            logger = logging.getLogger(name)
+            self.enterContext(patch.object(logger, "filters", logger.filters.copy()))
+
+        default_limits = signature(httpx.AsyncClient).parameters["limits"].default
+        with (
+            patch.object(api_main, "load_settings", return_value=settings),
+            patch.object(api_main.uvicorn, "run") as serve,
+            patch.object(httpx, "AsyncClient", wraps=httpx.AsyncClient) as clients,
+        ):
+            api_main.main()
+            serve.assert_called_once()
+            asyncio.run(run(serve.call_args.args[0]))
+
+        self.assertCountEqual(
+            [call.kwargs.get("base_url") for call in clients.call_args_list],
+            [
+                None, settings.embed_url, settings.qdrant_url, settings.opensearch_url,
+                settings.rerank_url, frontend.FRONTEND_URL,
+            ],
+        )
+        for call in clients.call_args_list:
+            with self.subTest(base_url=call.kwargs.get("base_url", "engine")):
+                self.assertIsNone(call.kwargs.get("transport"))
+                limits = call.kwargs.get("limits")
+                self.assertIs(limits, upstream.UPSTREAM_LIMITS)
+                assert limits is not None
+                self.assertEqual(limits.keepalive_expiry, upstream.UPSTREAM_KEEPALIVE_EXPIRY_SECONDS)
+                self.assertLess(limits.keepalive_expiry, 5.0)
+                self.assertEqual(limits.max_connections, default_limits.max_connections)
+                self.assertEqual(limits.max_keepalive_connections, default_limits.max_keepalive_connections)
 
     def test_lifespan_starts_and_awaits_the_lag_probe_without_opening_a_record_connection(self) -> None:
         async def run() -> None:

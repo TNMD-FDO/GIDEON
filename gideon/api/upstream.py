@@ -1,4 +1,4 @@
-"""The bounded HTTP client for the upstream serving engine."""
+"""The upstream serving engine client and the pool limits shared by the API's clients."""
 
 import logging
 from copy import copy
@@ -20,6 +20,15 @@ UPSTREAM_CONNECT_TIMEOUT_SECONDS: Final[float] = 2.0
 UPSTREAM_READ_TIMEOUT_SECONDS: Final[float] = 5.0
 # exempt: completion read bound from the host's FRONTEND_TURN_TIMEOUT_SECONDS and the discovery ruling.
 UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS: Final[float] = 600.0
+
+# exempt: starting bound below the 5 s default of the pinned vLLM, Qdrant, and uvicorn. Re-read when any of those pins moves.
+UPSTREAM_KEEPALIVE_EXPIRY_SECONDS: Final[float] = 2.0
+# exempt: restate httpx's default caps because Limits otherwise leaves both uncapped.
+UPSTREAM_LIMITS: Final = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=20,
+    keepalive_expiry=UPSTREAM_KEEPALIVE_EXPIRY_SECONDS,
+)
 
 
 def _bounds(read: float) -> httpx.Timeout:
@@ -53,6 +62,7 @@ class EngineClient:
         self._client = httpx.AsyncClient(
             headers={"Authorization": f"Bearer {settings.engine_api_key}"},
             timeout=_bounds(UPSTREAM_READ_TIMEOUT_SECONDS),
+            limits=UPSTREAM_LIMITS,
             transport=transport,
             trust_env=False,
         )

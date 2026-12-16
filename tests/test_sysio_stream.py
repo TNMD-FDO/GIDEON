@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TextIO
 from unittest.mock import patch
 
+from gideon.host.report import GIDEON_PASSTHROUGH_CHILD
 from gideon.host.sysio import _STREAM_STDERR_LIMIT, LstatHost, RealHost, TerminalHost
 
 
@@ -114,6 +115,40 @@ raise SystemExit(23)
                 self.assertEqual(stderr.read(), f"{absent}: command not found\n")
             with self.assertRaises(FileNotFoundError):
                 RealHost().run_attached([sys.executable], cwd=absent)
+
+
+class PassthroughRun(unittest.TestCase):
+    def test_marker_is_added_only_to_passthrough_children(self) -> None:
+        key = "FIXTURE_CHILD_VALUE"
+        child = (
+            "import os, sys\n"
+            "print(os.environ.get(sys.argv[1], 'absent'))\n"
+            "print(os.environ[sys.argv[2]])\n"
+        )
+        argv = [sys.executable, "-B", "-c", child, GIDEON_PASSTHROUGH_CHILD, key]
+        host = RealHost()
+        with patch.dict(os.environ, {key: "fixture parent"}):
+            os.environ.pop(GIDEON_PASSTHROUGH_CHILD, None)
+            parent = dict(os.environ)
+            explicit = {**parent, key: "fixture explicit"}
+            for env, value in ((None, parent[key]), (explicit, explicit[key])):
+                with (
+                    self.subTest(env=value),
+                    tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdin,
+                    tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdout,
+                    tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stderr,
+                ):
+                    with inherited_descriptors(stdin, stdout, stderr), redirect_stdout(stdout), redirect_stderr(stderr):
+                        result = host.run(argv, env=env, passthrough=True)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                    stdout.seek(0)
+                    self.assertEqual(stdout.read(), f"1\n{value}\n")
+                    captured = host.run(argv, env=env)
+                    self.assertEqual((captured.returncode, captured.stdout, captured.stderr), (
+                        0, f"absent\n{value}\n", "",
+                    ))
+                    self.assertEqual(dict(os.environ), parent)
+                    self.assertNotIn(GIDEON_PASSTHROUGH_CHILD, explicit)
 
 
 class Stream(unittest.TestCase):

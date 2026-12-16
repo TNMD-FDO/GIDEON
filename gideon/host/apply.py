@@ -64,9 +64,21 @@ from gideon.host.render.compose import (
 from gideon.host.render.grafana import GRAFANA_ADMIN_USER
 from gideon.host.render.owui import BREAK_GLASS
 from gideon.host.render.services import slow_start_services
-from gideon.host.report import StageResult, command_detail, print_stage, refusal
+from gideon.host.report import (
+    StageResult,
+    command_detail,
+    print_stage,
+    refusal,
+    start_stage,
+)
 from gideon.host.site import SiteConfig
 from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
+
+# The rows a whole apply prints, in order; `clear` follows a raised announcement alone.
+STAGES: Final = (
+    "preconditions", "secrets", "render", "announce", "network", "registry", "pull", "models",
+    "recreate", "stores", "start", "apply-manifest", "verify", "timers", "record", "prune",
+)
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -1427,6 +1439,7 @@ def converge(
 ) -> int:
     """Run apply's convergence stages after the command preconditions row."""
 
+    start_stage("secrets")
     secrets_result, ensured = _secrets_stage(io)
     print_stage(secrets_result)
     if not secrets_result.ok:
@@ -1434,6 +1447,7 @@ def converge(
     if ensured is not None:
         _print_generated_secrets(ensured)
 
+    start_stage("render")
     rendered_result, context = _render_stage(
         io,
         rendered_dir=rendered_dir,
@@ -1447,38 +1461,46 @@ def converge(
     if not rendered_result.ok or context is None:
         return 1
     if announce is not None:
+        start_stage("announce")
         print_stage(announce(context))
 
+    start_stage("network")
     network_result = _network_stage(io, context)
     print_stage(network_result)
     if not network_result.ok:
         return 1
 
+    start_stage("registry")
     registry_result = _registry_stage(io, context)
     print_stage(registry_result)
     if not registry_result.ok:
         return 1
 
+    start_stage("pull")
     pull_result = _pull_stage(io, rendered_dir, context)
     print_stage(pull_result)
     if not pull_result.ok:
         return 1
 
+    start_stage("models")
     models_result = _models_stage(io, context, models_path, egress_path, pull_models)
     print_stage(models_result)
     if not models_result.ok:
         return 1
 
+    start_stage("recreate")
     recreate_result = _recreate_stage(io, rendered_dir, context)
     print_stage(recreate_result)
     if not recreate_result.ok:
         return 1
 
+    start_stage("stores")
     stores_result = _stores_stage(io, rendered_dir, context, sleep)
     print_stage(stores_result)
     if not stores_result.ok:
         return 1
 
+    start_stage("start")
     start_result = _start_stage(io, rendered_dir, context)
     print_stage(start_result)
     if not start_result.ok:
@@ -1491,6 +1513,7 @@ def converge(
     grafana_factory = grafana_client_factory or grafana.ingress_client_factory(
         context.inputs.site.hostname, ca_path=tls.CA_PATH
     )
+    start_stage("apply-manifest")
     apply_manifest_result = _apply_manifest_stage(
         io, rendered_dir, context, sleep, factory, now=now,
     )
@@ -1498,6 +1521,7 @@ def converge(
     if not apply_manifest_result.ok:
         return 1
 
+    start_stage("verify")
     verify_result = _verify_stage(
         io,
         rendered_dir,
@@ -1512,16 +1536,19 @@ def converge(
     if not verify_result.ok:
         return 1
 
+    start_stage("timers")
     timers_result = _timers_stage(io, rendered_dir, context)
     print_stage(timers_result)
     if not timers_result.ok:
         return 1
 
+    start_stage("record")
     record_result = _record_stage(
         io, rendered_dir, site_path, lock_path, models_path, root, context
     )
     print_stage(record_result)
     if record_result.ok and prune_images:
+        start_stage("prune")
         prune_result = _prune_stage(io, context)
         print_stage(prune_result)
         return int(not prune_result.ok)
@@ -1553,6 +1580,7 @@ def run_apply(
     if io.geteuid() != 0:
         print(refusal("apply", "root is required.", _root_fix()), file=sys.stderr)
         return 1
+    start_stage("preconditions")
     preconditions_result = preconditions(io)
     if not preconditions_result.ok:
         print_stage(preconditions_result)
@@ -1625,6 +1653,7 @@ def run_apply(
         try:
             if raised is not None:
                 handle, hostname, timezone = raised
+                start_stage("clear")
                 cleared = announcesync.clear_announcement(
                     io, rendered_dir, handle, hostname=hostname, timezone=timezone,
                     now=now if now is not None else datetime.now(UTC), client_factory=client_factory,

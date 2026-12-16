@@ -13,7 +13,15 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import test_drill
-from test_apply import SITE, ApplyHost, apply, base_files, healthy_commands
+from test_apply import (
+    SITE,
+    ApplyHost,
+    apply,
+    apply_to_current_streams,
+    base_files,
+    healthy_commands,
+)
+from test_style import FakeTerminal, drawn_output, terminal_output
 
 from gideon.host import audit, backuplock, backupset, install, nogpu, report
 from gideon.host.render.api import API_SERVICE_NAME
@@ -590,6 +598,37 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(out, "")
                 self.assertEqual(runners.calls, [])
                 self.assertEqual(backend.rows, [])
+
+
+class StyledInstall(unittest.TestCase):
+    def test_nested_apply_has_the_same_rows_as_an_unarmed_terminal(self) -> None:
+        def install_with_apply() -> int:
+            host = ApplyHost(healthy_commands(), base_files())
+            io_host = cast(install.InstallHost, host)
+            defaults = install._default_runners(io_host, site_path=SITE, rendered_dir=RENDERED)
+            runners = FakeRunners().mapping()
+            runners["apply"] = defaults["apply"]
+            with patch.object(install.apply, "run_apply", side_effect=lambda *_args, **_kwargs: (
+                apply_to_current_streams(host, now=NOW)
+            )):
+                return install.run_install(
+                    argparse.Namespace(), host=io_host, site_path=SITE, rendered_dir=RENDERED,
+                    runners=runners, audit=FakeAudit(),
+                )
+
+        plain, errors = io.StringIO(), io.StringIO()
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        with contextlib.redirect_stdout(plain), contextlib.redirect_stderr(errors):
+            self.assertEqual(install_with_apply(), 0)
+        with terminal_output(stdout, stderr):
+            self.assertEqual(install_with_apply(), 0)
+
+        text = plain.getvalue()
+        self.assertIn("preconditions: ok", text)
+        self.assertIn("clear: ok", text)
+        self.assertIn("apply: ok", text)
+        self.assertEqual(stdout.getvalue(), drawn_output(text, 100))
+        self.assertEqual((errors.getvalue(), stderr.getvalue()), ("", ""))
 
 
 class ModuleShape(unittest.TestCase):

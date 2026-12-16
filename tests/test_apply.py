@@ -9,6 +9,7 @@ import os
 import shlex
 import stat as stat_module
 import subprocess
+import sys
 import unittest
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -34,6 +35,7 @@ from test_servedpins import (
     MODELS_LOCK_TEXT,
     lock_with_altered_generator,
 )
+from test_style import FakeTerminal, Screen, drawn_output, strip_sgr, terminal_output
 from test_windowrecord import END, EVENT, KEY, START, reply
 
 from gideon.host import (
@@ -50,6 +52,7 @@ from gideon.host import (
     secrets,
     servedpins,
     stack,
+    style,
     weights,
     worker,
 )
@@ -798,12 +801,118 @@ def apply(
     return code, out.getvalue(), err.getvalue()
 
 
+def apply_to_current_streams(
+    host: ApplyHost, pull_models: PullModels | None = None, *, now: datetime | None = None,
+) -> int:
+    """Run the fake-host apply fixture with its output routed to the caller's streams."""
+
+    stdout, stderr = sys.stdout, sys.stderr
+    command = run_apply
+
+    def forward(args: argparse.Namespace, **kwargs: Any) -> int:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            return command(args, **kwargs)
+
+    with patch(f"{__name__}.run_apply", side_effect=forward):
+        return apply(host, pull_models, now=now)[0]
+
+
 def stages(out: str) -> list[str]:
     return [line.split(":")[0] for line in out.splitlines()]
 
 
 def argv_calls(host: ApplyHost) -> list[tuple[str, ...]]:
     return [call[0] for call in host.calls]
+
+
+class ApplyProgress(unittest.TestCase):
+    def test_stage_starts_match_real_rows_and_clear_follows_a_raise(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        self.assertEqual(apply(host, now=START)[0], 0)
+        for raised in (False, True):
+            with self.subTest(raised=raised):
+                if raised:
+                    host.commands[PS] = [
+                        done(PS, stdout=running_rows(states={"open-webui": "exited"})),
+                        done(PS, stdout=running_rows()),
+                    ]
+                with report.observe_stages(lambda name: print(f"Starting {name}")):
+                    code, out, err = apply(host, now=START)
+                self.assertEqual((code, err), (0, ""), out)
+                announced = next(line for line in out.splitlines() if line.startswith("announce:"))
+                self.assertIn(" — raised " if raised else " — nothing raised", announced)
+                events = []
+                for line in out.splitlines():
+                    if line.startswith("Starting "):
+                        events.append(("start", line.removeprefix("Starting ")))
+                    elif (row := report.read_row(line)) and row.kind == "stage":
+                        events.append(("row", row.name))
+                names = (*apply_module.STAGES, "clear") if raised else apply_module.STAGES
+                self.assertEqual(events, [(event, name) for name in names for event in ("start", "row")])
+
+    def test_styled_apply_ends_in_a_verdict_and_root_refusal_has_no_panel(self) -> None:
+        holder = backuplock.Record("fixture lock holder", os.getpid() + 1, START)
+        for euid, lock in ((0, None), (0, holder.to_json()), (42, None)):
+            with self.subTest(euid=euid, lock=lock):
+                stdout, stderr = FakeTerminal(), FakeTerminal(102)
+                host = ApplyHost(healthy_commands(), base_files(), euid=euid, lock_holder=lock)
+                with (
+                    terminal_output(stdout, stderr),
+                    style.live_run("apply", "applied", apply_module.STAGES, threaded=False) as run,
+                ):
+                    code = run.finish(apply_to_current_streams(host, now=START))
+                screen = Screen(stdout.getvalue())
+                self.assertEqual(screen.partial, "")
+                if euid:
+                    self.assertEqual(code, 1)
+                    self.assertIn("root is required.", stderr.getvalue())
+                    self.assertEqual((screen.frames, screen.lines), ([], []))
+                else:
+                    self.assertEqual(code, int(lock is not None))
+                    self.assertTrue(screen.frames)
+                    self.assertTrue(screen.lines[-1].endswith("┘"))
+                    readable = " ".join(" ".join(line.strip("│ ") for line in screen.lines).split())
+                    self.assertIn(f"exit {code}", readable)
+                    if lock:
+                        self.assertIn("× apply stopped at preconditions", readable)
+                        self.assertEqual(readable.count(holder.command), 1)
+                        self.assertEqual(readable.count(report.FIX_LABEL), 1)
+                        self.assertIn("refused, below", readable)
+                    else:
+                        self.assertIn("√ applied in", readable)
+                        self.assertEqual(readable.count(report.FIX_LABEL), 0)
+
+    def test_failed_model_row_stays_whole_above_the_models_refusal_panel(self) -> None:
+        problem, fix = "The fictitious model could not be read.", "Replace the example source."
+        plain_rows: list[str] = []
+
+        def failed(
+            _io: Host, _site: SiteConfig, profile: HardwareProfile, _allowlist: EgressAllowlist,
+            *, candidates: tuple[CandidatePin, ...], candidate: CandidatePin | None = None,
+        ) -> weights.PullOutcome:
+            outcome = weights.ModelOutcome(profile.models[0].role, "failed", (), problem=problem, fix=fix)
+            row = weights.model_row(outcome)
+            plain_rows.append(report.stage_line(row))
+            report.print_stage(row)
+            return weights.PullOutcome((outcome,), (), False, problem, fix)
+
+        host = ApplyHost(healthy_commands(), base_files())
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        with (
+            terminal_output(stdout, stderr),
+            style.live_run("apply", "applied", apply_module.STAGES, threaded=False) as run,
+        ):
+            self.assertEqual(run.finish(apply_to_current_streams(host, failed, now=START)), 1)
+        screen = Screen(stdout.getvalue())
+        self.assertEqual(screen.partial, "")
+        top = next(index for index, line in enumerate(screen.lines) if line.startswith("┌"))
+        above, panel = "\n".join(screen.lines[:top]), "\n".join(screen.lines[top:])
+        self.assertIn(strip_sgr(drawn_output(plain_rows[0], 100)).rstrip(), above)
+        self.assertIn("refused, below", above)
+        self.assertIn("× apply stopped at models", panel)
+        for text in (above, panel):
+            self.assertEqual(text.count(problem), 1)
+            self.assertEqual(text.count(f"{report.FIX_LABEL} {fix}"), 1)
 
 
 class HappyPath(unittest.TestCase):

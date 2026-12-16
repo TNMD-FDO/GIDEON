@@ -3,13 +3,15 @@
 import re
 import shlex
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from types import MappingProxyType
 from typing import Literal
 
 GIDEON_INSTALLED_COMMAND = "GIDEON_INSTALLED_COMMAND"
+GIDEON_PASSTHROUGH_CHILD = "GIDEON_PASSTHROUGH_CHILD"
 _INSTALLED_COMMAND = "gideon"
 _PLAIN_COMMAND = "python3 -m gideon"
 _SUDO_COMMAND = f"sudo {_PLAIN_COMMAND}"
@@ -29,6 +31,7 @@ _COMMAND_PREFIX = re.compile(
 # A word is bare characters, placeholders, and shell-quoted spans, as shlex.join writes a value with a space.
 _COMMAND_WORD = re.compile(r"""\s*((?:<[^>]*>|'[^']*'|"[^"]*"|[^\s<'"])+)""")
 _installed_form = False
+_stage_observer: Callable[[str], None] | None = None
 
 
 class Tone(Enum):
@@ -284,6 +287,27 @@ def print_stage(result: StageResult) -> None:
     """Print one stage row with the shared operator-facing shape."""
 
     print(stage_line(result))
+
+
+@contextmanager
+def observe_stages(observer: Callable[[str], None]) -> Iterator[None]:
+    """Send stage starts to the observer for the duration of the run."""
+
+    global _stage_observer
+    previous = _stage_observer
+    try:
+        _stage_observer = observer
+        yield
+    finally:
+        _stage_observer = previous
+
+
+def start_stage(name: str) -> None:
+    """Announce a stage before its work starts."""
+
+    if (observer := _stage_observer) is not None:
+        with suppress(Exception):  # a display fault cannot stop a stage
+            observer(name)
 
 
 @dataclass(frozen=True, slots=True)

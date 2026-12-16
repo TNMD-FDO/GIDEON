@@ -15,6 +15,7 @@ from urllib.request import Request
 
 import httpx
 
+from gideon.api.upstream import UPSTREAM_LIMITS
 from gideon.guardrail.writer import bounded_id
 
 FRONTEND_URL: Final = "http://open-webui:8080"
@@ -61,6 +62,7 @@ def frontend_client(
         trust_env=False,
         follow_redirects=False,
         timeout=None,
+        limits=UPSTREAM_LIMITS,
         cookies=CookieJar(policy=_RejectCookies()),
     )
 

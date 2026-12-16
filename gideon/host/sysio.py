@@ -19,6 +19,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from gideon.host.report import GIDEON_PASSTHROUGH_CHILD
+
 type PathLike = str | os.PathLike[str]
 type Command = Sequence[str]
 type CompletedText = subprocess.CompletedProcess[str]
@@ -179,6 +181,7 @@ class RealHost:
             # buffered must land first or the rows interleave out of order.
             sys.stdout.flush()
             sys.stderr.flush()
+            env = {**(os.environ if env is None else env), GIDEON_PASSTHROUGH_CHILD: "1"}
         try:
             # The one interactive command the menu starts goes through
             # run_attached; every other child keeps the terminal off stdin.

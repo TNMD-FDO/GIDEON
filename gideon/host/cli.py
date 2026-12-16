@@ -1,6 +1,7 @@
 """Handlers for the bare-host commands."""
 
 import argparse
+import os
 import sys
 from collections.abc import Callable
 
@@ -22,6 +23,7 @@ from gideon.host import (
     restore,
     retention,
     rotate,
+    style,
     tablesread,
     tls,
     uninstall,
@@ -35,7 +37,7 @@ from gideon.host.corpus import cut, watch
 from gideon.host.corpus import install as corpus_install
 from gideon.host.index import build, gc, inventory, promote, reseed, retire
 from gideon.host.render import command as render_command
-from gideon.host.report import refusal
+from gideon.host.report import GIDEON_PASSTHROUGH_CHILD, refusal
 
 
 def run_provision(args: argparse.Namespace) -> int:
@@ -51,7 +53,10 @@ def run_render(args: argparse.Namespace) -> int:
 
 
 def run_apply(args: argparse.Namespace) -> int:
-    return apply.run_apply(args)
+    with style.live_run(
+        "apply", "applied", apply.STAGES, enabled=GIDEON_PASSTHROUGH_CHILD not in os.environ,
+    ) as run:
+        return run.finish(apply.run_apply(args))
 
 
 def run_secrets_rotate(args: argparse.Namespace) -> int:

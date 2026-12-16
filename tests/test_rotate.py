@@ -39,6 +39,7 @@ from test_secrets import (
     seed_pair,
 )
 from test_servedpins import LOCK_NAME, MODELS_LOCK_TEXT
+from test_style import FakeTerminal, drawn_output, terminal_output
 
 from gideon.host import (
     backuplock,
@@ -897,6 +898,27 @@ class RealStack(unittest.TestCase):
         code, _out, err = run_apply_once(host)
         self.assertEqual((code, err), (0, ""))
         return host
+
+
+class StyledRotation(RealStack):
+    def test_converging_rotation_draws_untimed_apply_rows(self) -> None:
+        key = RERANK.secret_name
+        code, plain, errors = run_rotate(self.applied_host(), key)
+        self.assertEqual((code, errors), (0, ""), plain)
+        host = self.applied_host()
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        with terminal_output(stdout, stderr):
+            result = rotate.run_secrets_rotate(
+                argparse.Namespace(name=key), host=host, root=ROOT, pull_models=fake_pull,
+                sleep=lambda _seconds: None, clock=lambda: 0.0,
+                client_factory=client_factory(host), grafana_client_factory=grafana_client_factory(host),
+            )
+
+        self.assertEqual((result, stderr.getvalue()), (0, ""), stdout.getvalue())
+        self.assertIn("rotate: ok", plain)
+        self.assertIn("secrets: ok", plain)
+        self.assertIn("verify: ok", plain)
+        self.assertEqual(stdout.getvalue(), drawn_output(plain, 100))
 
 
 class EngineRotation(RealStack):

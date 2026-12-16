@@ -25,7 +25,7 @@ from .looplag import probe_loop_lag
 from .model import model_listing
 from .relay import UPSTREAM_ERROR, CompletionRelay
 from .settings import Settings
-from .upstream import EngineClient
+from .upstream import UPSTREAM_LIMITS, EngineClient
 
 _HEALTH_PATH = "/health"
 _METRICS_PATH = "/metrics"
@@ -183,6 +183,7 @@ def create_app(
             async def turn_client(url: str, transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
                 return await resources.enter_async_context(httpx.AsyncClient(
                     base_url=url, transport=transport, trust_env=False, follow_redirects=False, timeout=None,
+                    limits=UPSTREAM_LIMITS,
                 ))
 
             application.state.turn_clients = TurnClients(

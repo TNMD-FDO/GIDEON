@@ -168,6 +168,55 @@ class CommandRuns(unittest.TestCase):
                 self.assertEqual(report.command_runs(sentence), ())
 
 
+class StageStarts(unittest.TestCase):
+    def test_unarmed_start_is_silent_and_armed_starts_keep_their_order(self) -> None:
+        names: list[str] = []
+        report.start_stage("before")
+        with report.observe_stages(names.append):
+            report.start_stage("collect")
+            report.start_stage("compare")
+        report.start_stage("after")
+
+        self.assertEqual(names, ["collect", "compare"])
+
+    def test_nested_observer_is_restored_on_every_exit(self) -> None:
+        for failure in (None, RuntimeError("fixture fault"), KeyboardInterrupt()):
+            with self.subTest(failure=failure):
+                outer: list[str] = []
+                inner: list[str] = []
+                with report.observe_stages(outer.append):
+                    report.start_stage("before")
+                    try:
+                        with report.observe_stages(inner.append):
+                            report.start_stage("inside")
+                            if failure is not None:
+                                raise failure
+                    except (RuntimeError, KeyboardInterrupt) as caught:
+                        self.assertIs(caught, failure)
+                    report.start_stage("after")
+                report.start_stage("unarmed")
+                self.assertEqual(outer, ["before", "after"])
+                self.assertEqual(inner, ["inside"])
+
+    def test_observer_fault_is_swallowed_but_interrupt_propagates(self) -> None:
+        names: list[str] = []
+        interrupt = KeyboardInterrupt()
+
+        def observe(name: str) -> None:
+            names.append(name)
+            if name == "interrupt":
+                raise interrupt
+            raise RuntimeError("fixture drawing fault")
+
+        with report.observe_stages(observe):
+            report.start_stage("fault")
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                report.start_stage("interrupt")
+        report.start_stage("unarmed")
+        self.assertIs(caught.exception, interrupt)
+        self.assertEqual(names, ["fault", "interrupt"])
+
+
 class FailureLines(unittest.TestCase):
     """A report's failure: its problem line when given, then its fix, nothing collapsed."""
 

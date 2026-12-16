@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from forms_harness import host_without_units
-from test_style import FakeTerminal, sgr_codes, strip_sgr
+from test_style import FakeTerminal, Screen, drawn_output, sgr_codes, strip_sgr
 
 from gideon.cli import (
     _FOREIGN_STDOUT_COMMANDS,
@@ -1312,6 +1312,47 @@ class TerminalOutput(unittest.TestCase):
             self.assertIs(sys.stderr, stderr)
             self.assertTrue(stdout.closed)
             self.assertFalse(stderr.closed)
+
+
+class ApplyTerminalOutput(unittest.TestCase):
+    def test_main_arms_only_top_level_apply_on_a_styled_terminal(self) -> None:
+        stage = report.StageResult("preconditions", True, "Fictitious inputs are ready.", "")
+        plain = report.stage_line(stage) + "\n"
+
+        def emit(_args: argparse.Namespace) -> int:
+            report.start_stage(stage.name)
+            report.print_stage(stage)
+            return 0
+
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        for case in ("terminal", "pipe", "plain", "dumb", "child"):
+            environment = {"TERM": "dumb" if case == "dumb" else "xterm"}
+            if case == "child":
+                environment[report.GIDEON_PASSTHROUGH_CHILD] = "1"
+            stdout = io.StringIO() if case == "pipe" else FakeTerminal()
+            stderr = FakeTerminal(102)
+            args = ("--plain", "apply") if case == "plain" else ("apply",)
+            with (
+                self.subTest(case=case), patch.dict(os.environ, environment, clear=True),
+                patch("os.get_terminal_size", return_value=os.terminal_size((80, 24))),
+                patch("gideon.host.apply.run_apply", side_effect=emit),
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            ):
+                self.assertEqual(main(args, host=host_without_units()), 0)
+                self.assertEqual(stderr.getvalue(), "")
+                raw = stdout.getvalue()
+                if case == "terminal":
+                    screen = Screen(raw)
+                    self.assertEqual(screen.partial, "")
+                    self.assertTrue(all(stage.name in frame for frame in screen.frames))
+                    self.assertTrue(screen.frames)
+                    self.assertTrue(screen.lines[0].endswith("0s"))
+                    self.assertIn("√ applied in", screen.lines[-2])
+                    self.assertIn("exit 0", screen.lines[-2])
+                    self.assertTrue(screen.lines[-1].startswith("└"))
+                else:
+                    expected = drawn_output(plain, 80) if case == "child" else plain
+                    self.assertEqual(raw, expected)
 
 
 class ProvisionList(unittest.TestCase):
