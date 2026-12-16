@@ -85,8 +85,8 @@ _SourceKey = tuple[str, str]
 
 class _Passage(NamedTuple):
     number: int
-    doc_id: str
-    section_type: str
+    case: str
+    writing: str
     name: str
     citation: str
     risk_state: str | None
@@ -502,7 +502,7 @@ def _closing_parts(payload: dict[str, Any]) -> Iterator[tuple[str, str]]:
 
 
 def _source_key(passage: _Passage) -> _SourceKey:
-    return passage.doc_id, passage.section_type
+    return passage.case, passage.writing
 
 
 def _pill(number: int) -> str:
@@ -821,14 +821,14 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
         return source, None
 
     number = payload.get("number")
-    doc_id, section_type = _text_field(metadata, "doc_id"), _text_field(metadata, "section_type")
+    case, writing = _text_field(metadata, "case"), _text_field(metadata, "writing")
     if (
-        type(number) is not int or number < 1 or not doc_id or not section_type
+        type(number) is not int or number < 1 or not case or not writing
         or "risk_state" not in payload or "risk_parenthetical" not in payload
     ):
         raise _PipeError(_STREAM_ERROR)
     return source, _Passage(
-        number, doc_id, section_type, name, citation, risk_state, risk_parenthetical, badge_keys, bare_citation,
+        number, case, writing, name, citation, risk_state, risk_parenthetical, badge_keys, bare_citation,
     )
 
 

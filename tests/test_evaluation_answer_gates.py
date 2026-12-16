@@ -6,6 +6,7 @@ import sys
 import unittest
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,7 +25,7 @@ from test_turn_notice import (
 from gideon.evaluation import answer_gates, bound, research_door
 from gideon.extraction.grammar import PATTERN_REGISTRY
 from gideon.guardrail.families import REFUSALS
-from gideon.turn import citation, notice, quotes
+from gideon.turn import citation, notice, opinions, quotes
 from tools.exportboundary import absent_from_export
 
 FIXTURE = Path(__file__).with_name("fixtures") / "eval" / "answer-gates.json"
@@ -273,6 +274,124 @@ class AnswerGates(unittest.TestCase):
                     f"{before}{replacement}{after}", case["question"], passages, chunks, report=report,
                 )
                 self.assertEqual(reading.metrics(), baseline.metrics())
+
+    def test_borrowed_full_and_short_citations_pass_and_any_page_beside_one_is_off_page(self) -> None:
+        case_id = "clean-full-short"
+        _, passages, chunks = self.read_case(case_id)
+        case = self.data["cases"][case_id]
+        _, _, report = self._case_evidence(case_id)
+        chunk_id, = chunks
+        chunk = chunks[chunk_id]
+        opinion = chunk.opinion
+        assert opinion is not None
+        borrowed = replace(opinion, reporter_cites=("2099 WL 46",), case_cites=opinion.reporter_cites)
+        chunks[chunk_id] = replace(chunk, opinion=borrowed)
+
+        answer = case["answer"]
+        # The pages the passage's own rows hold are still not the sibling reporter's.
+        reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report)
+        self.assertEqual(reading.citation_precision.codes, ())
+        self.assertEqual(reading.pincite_precision.codes, ("off-page",))
+
+        cite = opinion.reporter_cites[0]
+        series = cite.rsplit(maxsplit=1)[0]
+        first, middle, last = (row.label for row in chunk.pages)
+        full_pages, short_pages = f"{cite}, {first}–{middle}, {last} (", f"{series} at {first} "
+        self.assertEqual((answer.count(full_pages), answer.count(short_pages)), (1, 1))
+        unpaged = answer.replace(full_pages, f"{cite} (").replace(short_pages, f"{cite} ")
+        assert report is not None
+        reading = answer_gates.measure(
+            unpaged, case["question"], passages, chunks, report=replace(report, pinned=0, ranged=0),
+        )
+        self.assertFalse(reading.failed)
+
+        first_page = int(opinion.reporter_cites[0].split()[-1])
+        before_first = answer.replace(f" at {chunk.pages[0].label} ", f" at {first_page - 1} ", 1)
+        self.assertNotEqual(before_first, answer)
+        reading = answer_gates.measure(before_first, case["question"], passages, chunks, report=report)
+        self.assertEqual(reading.citation_precision.codes, ())
+        self.assertIn("before-first-page", reading.pincite_precision.codes)
+
+    def test_docket_is_of_record_only_until_the_case_has_a_reporter(self) -> None:
+        case_id = "docket-only"
+        case = self.data["cases"][case_id]
+        baseline, passages, chunks = self.read_case(case_id)
+        self.assertFalse(baseline.failed)
+        _, _, report = self._case_evidence(case_id)
+        chunk_id, = chunks
+        chunk = chunks[chunk_id]
+        opinion = chunk.opinion
+        assert opinion is not None
+        chunks[chunk_id] = replace(chunk, opinion=replace(opinion, case_cites=("812 Fict. 51",)))
+
+        for answer in (case["answer"], "Fictitious Beacon, 77 Imag. 993 [1]."):
+            with self.subTest(answer=answer):
+                reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report)
+                self.assertEqual(reading.citation_precision.codes, ("cite-not-of-record",))
+
+    def test_located_case_caption_supplies_the_allowance_without_falling_back_to_the_slip(self) -> None:
+        case_id = "recorded-caption-holds-local-lead"
+        case = self.data["cases"][case_id]
+        answer, placed = self._case_answer(case_id)
+        passages, chunks, report = self._case_evidence(case_id)
+        chunk_id, = chunks
+        chunk = chunks[chunk_id]
+        opinion = chunk.opinion
+        assert opinion is not None and opinion.caption is not None
+        common = replace(opinion, reporter_cites=(), docket="99-900", case_cites=opinion.reporter_cites)
+        for slip in (
+            replace(common, caption="Fictitious slip caption", case_caption=opinion.caption),
+            replace(common, case_caption=None),
+        ):
+            with self.subTest(has_case_caption=slip.case_caption is not None):
+                chunks[chunk_id] = replace(chunk, opinion=slip)
+                reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report, placed_citations=placed)
+                self.assertEqual(reading.citation_precision.codes, ())
+                self.assertEqual(reading.fabrication.codes, () if slip.case_caption else ("free-exact-object",))
+
+    def test_the_turn_and_the_measure_agree_on_which_sibling_to_borrow(self) -> None:
+        doc_id, own_cluster = "fixture-slip", 91
+        cited = answer_gates.CaseSibling(92, ("812 Fict. 51", "59 Imag. 711"), "Fictitious reported caption", "published")
+        vendor = answer_gates.CaseSibling(93, ("2099 WL 46", "2099 U.S. App. LEXIS 313", "2099 BL 31"), None, "unknown")
+        absent_caption = replace(cited, caption=None)
+        cases = (
+            ("no sibling", (), None),
+            ("only vendor", (vendor,), None),
+            ("own cluster", (replace(cited, cluster_id=own_cluster),), None),
+            ("one cited", (cited, vendor), cited),
+            ("agreeing rows", (cited, cited), cited),
+            ("empty and absent captions agree", (replace(cited, caption=""), absent_caption), absent_caption),
+            ("two cited clusters", (cited, replace(cited, cluster_id=94)), None),
+            ("different caption", (cited, absent_caption), None),
+            ("different status", (cited, replace(cited, precedential="unknown")), None),
+            ("different cites", (cited, replace(cited, reporter_cites=cited.reporter_cites[::-1])), None),
+            ("one row of a cited cluster is vendor only", (cited, replace(vendor, cluster_id=cited.cluster_id)), None),
+            ("one disputed and one consistent cited cluster", (cited, absent_caption, replace(cited, cluster_id=94)), None),
+        )
+        for own_cites in ((), vendor.reporter_cites):
+            slip = answer_gates.OpinionFacts(own_cites, "99-900", "Fictitious slip caption")
+            headers = opinions._headers([(
+                doc_id, slip.caption, "ca1", date(2099, 3, 4), False, slip.docket, "unknown",
+                list(slip.reporter_cites), own_cluster, None, None, None,
+            )], {doc_id})
+            for label, rows, expected in cases:
+                with self.subTest(case=label, has_vendor_cites=bool(own_cites)):
+                    siblings = opinions._siblings([
+                        (doc_id, row.cluster_id, row.caption, row.precedential, list(row.reporter_cites)) for row in rows
+                    ], {doc_id})
+                    turn_case = opinions._cases(headers, siblings)[doc_id]
+                    turn_sibling = answer_gates.CaseSibling(
+                        turn_case.cluster_id, turn_case.reporter_cites, turn_case.case_name, turn_case.precedential,
+                    ) if turn_case.borrowed else None
+                    self.assertEqual(turn_sibling, expected)
+                    self.assertEqual(answer_gates.cited_sibling(slip, own_cluster, rows), turn_sibling)
+
+    def test_cited_sibling_requires_a_docket_and_no_own_reporter(self) -> None:
+        sibling = answer_gates.CaseSibling(92, ("812 Fict. 51",), None, "published")
+        for docket, cites in ((None, ()), (" \t", ()), ("99-900", ("59 Imag. 711",))):
+            with self.subTest(docket=docket, cites=cites):
+                opinion = answer_gates.OpinionFacts(cites, docket)
+                self.assertIsNone(answer_gates.cited_sibling(opinion, 91, (sibling,)))
 
     def test_rewriting_an_in_re_caption_preserves_answer_metrics(self) -> None:
         name = "In Re Mary Lantern, Movant"

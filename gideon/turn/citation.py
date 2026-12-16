@@ -15,7 +15,8 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-CITATION_FORMAT: Final = 11
+# Bump when rendered citation text or the choice of full and short forms changes.
+CITATION_FORMAT: Final = 13
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -154,7 +155,10 @@ PinciteBasis = Literal["quotation", "passage"]
 
 @dataclass(frozen=True, slots=True)
 class RiskSignal:
-    """The recorded signal and source facts for a full citation's parenthetical."""
+    """The recorded signal and attribution for a full citation's parenthetical.
+
+    For an actor, the name, court form, and year belong to the decision that acted.
+    """
 
     state: RiskState
     source: Literal["pattern", "list"]
@@ -163,6 +167,7 @@ class RiskSignal:
     name: str | None = field(repr=False)
     court_form: str | None = field(repr=False)
     year: int | None = field(repr=False)
+    actor: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +230,13 @@ class CitationHit:
     risk: RiskSignal | None = None
     span: CanonicalSpan | None = field(default=None, repr=False)
     page_facts: PageFacts | None = field(default=None, repr=False)
+    case_key: str | None = None
+
+    @property
+    def case(self) -> str:
+        """Return the case key, falling back to the document id."""
+
+        return self.doc_id if self.case_key is None else self.case_key
 
 
 def is_vendor_reporter(reporter_tokens: Sequence[str]) -> bool:
@@ -234,11 +246,17 @@ def is_vendor_reporter(reporter_tokens: Sequence[str]) -> bool:
 
 
 def shown_cite(hit: CitationHit) -> str | None:
+    """Select the reporter cite shown for a hit."""
+
+    return select_reporter_cite(hit.reporter_cites)
+
+
+def select_reporter_cite(reporter_cites: tuple[str, ...]) -> str | None:
     """Select a stored reporter cite by preference, with ties in record order."""
 
     by_reporter: dict[str, str] = {}
     fallback = None
-    for cite in hit.reporter_cites:
+    for cite in reporter_cites:
         tokens = cite.split()
         if not tokens:
             continue
@@ -713,6 +731,10 @@ def render_risk(risk: RiskSignal) -> str:
 
     if risk.state == "caution" and risk.source == "list":
         raise ValueError("a list risk signal cannot be caution")
+    if risk.actor and risk.state == "caution":
+        raise ValueError("a caution risk signal cannot name an actor")
+    if risk.actor and risk.source == "list":
+        raise ValueError("a list risk signal cannot name an actor")
     signal = SIGNAL_WORDS.get(risk.signal)
     qualifier = QUALIFIER_WORDS.get(risk.qualifier)
     if signal is None or qualifier is None:
@@ -727,7 +749,7 @@ def render_risk(risk: RiskSignal) -> str:
         return f"(negative cite: {source} — check)" if source else "(negative cite — check)"
     label = " ".join(part for part in (signal, qualifier) if part)
     if source:
-        connector = "by" if risk.source == "list" else "— see"
+        connector = "by" if risk.source == "list" or risk.actor else "— see"
         label = f"{label} {connector} {source}"
     return f"({label})"
 
@@ -875,7 +897,7 @@ def build_citation_parts(
 
 
 def render_citation(hit: CitationHit, *, short: bool = False, pincite: MentionPincite | None = None) -> str:
-    """Render one hit, with the caller choosing short form for a document already cited.
+    """Render one hit, with the caller choosing short form for a case already cited.
 
     Supply a decision date only when exact. The Supreme Court's citation form is empty.
     A full docket citation in that form names the court as U.S.
@@ -1297,7 +1319,7 @@ class _CleanText:
 
 
 class CitationRenderer:
-    """Render citations in display order and track which documents have a full form."""
+    """Render citations in display order and track which cases have a full form."""
 
     def __init__(self) -> None:
         self._mentioned: set[str] = set()
@@ -1348,7 +1370,7 @@ class CitationRenderer:
                 pending = layout.citation(len(piece.text))
                 before = "; " if after_citation and piece.joins_previous else pending
                 pincite = pincites[len(citations)] if pincites is not None else None
-                use = CitationUse(piece.hit, piece.hit.doc_id in self._mentioned, pincite)
+                use = CitationUse(piece.hit, piece.hit.case in self._mentioned, pincite)
                 parts = build_citation_parts(use.hit, short=use.short, pincite=use.pincite)
                 placed.append(PlacedCitation(
                     layout.offset, before, parts.whole, piece.hit.number,
@@ -1396,7 +1418,7 @@ class CitationRenderer:
             self._short += 1
         else:
             self._full += 1
-            self._mentioned.add(hit.doc_id)
+            self._mentioned.add(hit.case)
         if (risk := use.risk_state) is not None:
             self._risk_counts[risk] += 1
         self._sections[hit.section_type] += 1

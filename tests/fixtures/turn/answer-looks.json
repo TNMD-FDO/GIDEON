@@ -15,7 +15,9 @@
         "bare_citation": "Fictitious Lantern, folio 3",
         "payload": {
           "doc_id": "fictitious-lantern",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-lantern",
+          "writing": "majority"
         }
       },
       {
@@ -31,7 +33,9 @@
         "bare_citation": "Fictitious Lantern, folio 3",
         "payload": {
           "doc_id": "fictitious-lantern",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-lantern",
+          "writing": "majority"
         }
       },
       {
@@ -50,7 +54,9 @@
         "bare_citation": "Fictitious Quay Dock",
         "payload": {
           "doc_id": "fictitious-quay",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-quay",
+          "writing": "majority"
         }
       },
       {
@@ -68,7 +74,9 @@
         "bare_citation": "",
         "payload": {
           "doc_id": "fictitious-echo",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-echo",
+          "writing": "majority"
         }
       },
       {
@@ -84,7 +92,9 @@
         "bare_citation": "Fictitious Ledger, fictitious folio 3",
         "payload": {
           "doc_id": "fictitious-ledger",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-ledger",
+          "writing": "majority"
         }
       },
       {
@@ -100,7 +110,9 @@
         "bare_citation": "Fictitious Bell, fictitious folio 3",
         "payload": {
           "doc_id": "fictitious-bell",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-bell",
+          "writing": "majority"
         }
       },
       {
@@ -116,7 +128,9 @@
         "bare_citation": "Fictitious Ferry, fictitious folio 3",
         "payload": {
           "doc_id": "fictitious-ferry",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-ferry",
+          "writing": "majority"
         }
       }
     ],
@@ -872,7 +886,9 @@
         "bare_citation": "Fictitious western folio",
         "payload": {
           "doc_id": "fictitious-twin-west",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-twin-west",
+          "writing": "majority"
         }
       },
       {
@@ -888,7 +904,9 @@
         "bare_citation": "Fictitious eastern folio",
         "payload": {
           "doc_id": "fictitious-twin-east",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-twin-east",
+          "writing": "majority"
         }
       },
       {
@@ -904,7 +922,9 @@
         "bare_citation": "Fictitious ruling folio",
         "payload": {
           "doc_id": "fictitious-marker",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-marker",
+          "writing": "majority"
         }
       },
       {
@@ -920,7 +940,9 @@
         "bare_citation": "Fictitious dissent folio",
         "payload": {
           "doc_id": "fictitious-marker",
-          "section_type": "dissent"
+          "section_type": "dissent",
+          "case": "fictitious-marker",
+          "writing": "dissent:document:fictitious-marker"
         }
       }
     ],
@@ -1195,7 +1217,9 @@
         "bare_citation": "",
         "payload": {
           "doc_id": "fictitious-harbor",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-harbor",
+          "writing": "majority"
         }
       },
       {
@@ -1211,7 +1235,9 @@
         "bare_citation": "Fictitious harbor bench folio",
         "payload": {
           "doc_id": "fictitious-harbor",
-          "section_type": "per_curiam"
+          "section_type": "per_curiam",
+          "case": "fictitious-harbor",
+          "writing": "majority"
         }
       },
       {
@@ -1227,7 +1253,9 @@
         "bare_citation": "Fictitious western beacon folio",
         "payload": {
           "doc_id": "fictitious-beacon-west",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-beacon-west",
+          "writing": "majority"
         }
       },
       {
@@ -1243,7 +1271,9 @@
         "bare_citation": "Fictitious eastern beacon folio",
         "payload": {
           "doc_id": "fictitious-beacon-east",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-beacon-east",
+          "writing": "majority"
         }
       },
       {
@@ -1259,7 +1289,9 @@
         "bare_citation": "Fictitious eastern beacon folio",
         "payload": {
           "doc_id": "fictitious-beacon-east",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-beacon-east",
+          "writing": "majority"
         }
       }
     ],
@@ -1413,7 +1445,7 @@
     },
     "cards": {
       "streamed": [
-        ":::source{subject=\"Fictitious Harbor [1]\"}\nThe fictitious harbor log names the quay.[1]\n:::\n\n> [!WARNING]\n> Fictitious Harbor [1]: treatment signal (negative cite: Fictitious Orchard — check).",
+        ":::source{subject=\"Fictitious Harbor\"}\nThe fictitious harbor log names the quay.[1]\n:::\n\n> [!WARNING]\n> Fictitious Harbor: treatment signal (negative cite: Fictitious Orchard — check).",
         "\n\n:::source{subject=\"Fictitious Beacon [3]\"}\nThe western fictitious beacon log names the lamp.[3]\n:::\n\n:::source{subject=\"Fictitious Beacon [4]\"}\nThe eastern fictitious beacon log names the bell.[5]\n:::"
       ],
       "stored": ":::source{subject=\"Fictitious Harbor\"}\nThe fictitious harbor log names the quay.[1]\n:::\n\n> [!WARNING]\n> Fictitious Harbor: treatment signal (negative cite: Fictitious Orchard — check).\n\n:::source{subject=\"Fictitious Beacon [3]\"}\nThe western fictitious beacon log names the lamp.[3]\n:::\n\n:::source{subject=\"Fictitious Beacon [5]\"}\nThe eastern fictitious beacon log names the bell.[5]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Harbor | Published |\n| [3] | Fictitious western beacon folio | Published |\n| [5] | Fictitious eastern beacon folio | Published |",
@@ -1436,7 +1468,9 @@
         "bare_citation": "Fictitious Lantern, folio 3",
         "payload": {
           "doc_id": "fictitious-lantern",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-lantern",
+          "writing": "majority"
         }
       }
     ],
@@ -1539,7 +1573,9 @@
         "bare_citation": "Fictitious Lantern, folio 3",
         "payload": {
           "doc_id": "fictitious-lantern",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-lantern",
+          "writing": "majority"
         }
       }
     ],
@@ -1644,7 +1680,9 @@
         "bare_citation": "Fictitious Lantern, folio 3",
         "payload": {
           "doc_id": "fictitious-lantern",
-          "section_type": "majority"
+          "section_type": "majority",
+          "case": "fictitious-lantern",
+          "writing": "majority"
         }
       }
     ],

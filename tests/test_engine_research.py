@@ -190,7 +190,10 @@ class Attempt(unittest.TestCase):
         passages = [
             _event(events.passage(
                 number, cast(str, passage["chunk_id"]), number, name=cast(str, passage["case_name"]), citation=form,
-                document=cast(str, passage["text"]), payload={},
+                document=cast(str, passage["text"]), payload={
+                    "doc_id": passage["doc_id"], "section_type": passage["section_type"],
+                    "case": passage["doc_id"], "writing": passage["section_type"],
+                },
             ))
             for number, (passage, form) in enumerate(
                 zip(self.case.passages, self.case.citations[::2], strict=True), start=1,

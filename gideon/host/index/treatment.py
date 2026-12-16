@@ -1,7 +1,8 @@
 """Read risk states from the corpus record and write them to a generation's record.
 
-The read script computes the rows and corpus figures; the write script replaces
-one generation's rows atomically and returns their persisted distribution.
+The read script computes corpus figures and rows whose pattern elements carry
+the acting case's cluster. The write script replaces one generation's rows
+atomically and returns their persisted distribution.
 """
 
 import json
@@ -32,9 +33,10 @@ DISTRIBUTION_KEYS: Final = frozenset({
     "treatment_snapshot", "clusters", "by_state", "by_source", "by_signal",
     "outside", "by_no_state_reason",
 })
+# A pattern element carries the acting case's cluster when the citation resolves.
 PATTERN_ELEMENT_KEYS: Final = frozenset({
     "source", "pattern_set", "signal", "qualifier", "state", "section",
-    "citation_id", "doc_id", "citing_cluster", "court", "year",
+    "citation_id", "doc_id", "citing_cluster", "court", "year", "actor_cluster",
 })
 LIST_ELEMENT_KEYS: Final = frozenset({
     "source", "row_id", "signal", "qualifier", "state", "overruling_name",
@@ -67,9 +69,11 @@ WITH payload AS (
     SELECT DISTINCT cluster_id FROM ready_documents
 ), selected_signals AS (
     SELECT s.*, c.to_cluster, d.cluster_id AS citing_cluster,
-           d.court, d.decided_date
+           d.court, d.decided_date, actor.to_cluster AS actor_cluster
     FROM public.citation_signals AS s
     JOIN public.citations AS c ON c.citation_id = s.citation_id
+    LEFT JOIN public.citations AS actor
+        ON actor.citation_id = s.actor_citation_id AND actor.pipeline = s.pipeline
     JOIN ready_documents AS d ON d.doc_id = s.doc_id
     CROSS JOIN payload AS p
     WHERE s.pattern_set = p.value->>'pattern_set'
@@ -84,7 +88,8 @@ WITH payload AS (
                'state', s.state, 'section', s.effective_section,
                'citation_id', s.citation_id, 'doc_id', s.doc_id,
                'citing_cluster', s.citing_cluster, 'court', s.court,
-               'year', extract(year FROM s.decided_date)::integer
+               'year', extract(year FROM s.decided_date)::integer,
+               'actor_cluster', s.actor_cluster
            ) AS element
     FROM selected_signals AS s CROSS JOIN payload AS p
     WHERE (p.value->>'signal_pattern')::boolean

@@ -3879,8 +3879,8 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_pin_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@14")
-        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@8")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@15")
+        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@9")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
         self.assertEqual(names[position:position + 2], (SECTION_ATTRIBUTION, TREATMENT))

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from test_turn_citation import FIXTURE
 
-from gideon.turn import chip, citation, panel, research
+from gideon.turn import chip, citation, panel, research, risk
 from gideon.turn.finalset import FinalHit
 from gideon.turn.passages import Passage
 
@@ -96,7 +96,9 @@ class SourceChips(unittest.TestCase):
                     self.assertIn(parenthetical, source.citation)
                     self.assertNotIn(parenthetical, repr(source))
                 self.assertEqual(source.document, passage.text)
-                self.assertEqual(source.payload, hit.to_wire() | {"section_type": passage.section_type})
+                self.assertEqual(source.payload, hit.to_wire() | {
+                    "section_type": passage.section_type, "case": citation_hit.case, "writing": chip._writing(citation_hit),
+                })
                 self.assertIs(source.treatment_panel, treatment_panel)
                 if treatment_panel is not None:
                     for text in (treatment_panel.heading, *treatment_panel.paragraphs):
@@ -105,6 +107,30 @@ class SourceChips(unittest.TestCase):
                 self.assertNotIn(source.citation, repr(source))
                 self.assertNotIn(source.bare_citation, repr(source))
                 self.assertNotIn(repr(source.document)[1:-1], repr(source))
+
+    def test_each_section_type_has_a_distinct_writing_except_the_courts_two_holding_types(self) -> None:
+        self.assertEqual(chip.HOLDING_SECTIONS, risk._HOLDING_SECTIONS)
+        doc_id = "Quillwhistle"
+        author = doc_id
+        expected = {
+            "syllabus": "syllabus", "headmatter": "headmatter", "majority": "majority", "plurality": "plurality",
+            "per_curiam": "majority", "concurrence": f"concurrence:author:{author}", "dissent": f"dissent:author:{author}",
+            "concurrence_dissent": f"concurrence_dissent:author:{author}", "footnote": "footnote",
+            "appendix": "appendix", "order": "order", "unknown": "unknown",
+        }
+        self.assertEqual(expected.keys(), citation.SECTION_LABELS.keys())
+        for section, writing in expected.items():
+            with self.subTest(section=section):
+                hit = replace(self.hits[0], doc_id=doc_id)
+                passage = replace(self.passages[0], doc_id=doc_id, section_type=section)
+                cite = replace(self.citation_hits[0], doc_id=doc_id, section_type=section, section_author=author)
+                source, = chip.build_chips((hit,), (passage,), (cite,), (None,), research.RESEARCH_CONFIG)
+                self.assertEqual((source.payload["case"], source.payload["writing"]), (doc_id, writing))
+                self.assertNotIn(author, repr(source))
+                if section in citation.NAMED_SECTIONS:
+                    unnamed = replace(cite, section_author=author.upper(), case_key="99001")
+                    source, = chip.build_chips((hit,), (passage,), (unnamed,), (None,), research.RESEARCH_CONFIG)
+                    self.assertEqual((source.payload["case"], source.payload["writing"]), ("99001", f"{section}:document:{doc_id}"))
 
     def test_unsupported_chip_document_raises(self) -> None:
         for value in ("fictitious-neighbour", "", None, False):

@@ -166,7 +166,10 @@ def _turn_failure(state: State) -> str:
 def _turn_answer(end: events.EndWord = "complete") -> str:
     return _door_lines(
         _head(200, "text/event-stream"),
-        _event(events.passage(1, "fictitious-chunk", 1, name=TURN_TEXT, citation=TURN_TEXT, document=TURN_TEXT, payload={})),
+        _event(events.passage(
+            1, "fictitious-chunk", 1, name=TURN_TEXT, citation=TURN_TEXT, document=TURN_TEXT,
+            payload={"doc_id": "fictitious-opinion", "section_type": "majority", "case": "99001", "writing": "majority"},
+        )),
         _event(events.answer(TURN_TEXT, end, {})), END, ELAPSED,
     )
 

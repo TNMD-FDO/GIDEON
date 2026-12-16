@@ -153,7 +153,11 @@ class RenderedTurnText(unittest.TestCase):
     def test_rendered_citations_with_flagged_hits(self) -> None:
         fixture = test_turn_citation.RenderedCitation()
         fixture.setUp()
-        forms = ("negative list without a qualifier", "caution pattern", "short flagged case")
+        forms = (
+            "negative list without a qualifier", "caution pattern", "short flagged case",
+            "negative pattern with a Supreme Court actor", "negative pattern with an actor and no year",
+            "negative pattern on other grounds with an actor",
+        )
         hits = tuple(fixture.hit(form) for form in forms)
         reader = citation.TagReader(hits)
         text = "Fictitious authorities include " + " ".join(f"[SRC:{hit.number}]" for hit in hits) + "."

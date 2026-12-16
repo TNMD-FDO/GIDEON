@@ -1,5 +1,5 @@
 {
-  "citation_format": 11,
+  "citation_format": 13,
   "en banc with a pincite": {
     "form": "full",
     "bare": "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc)",
@@ -55,6 +55,18 @@
     "badge_keys": []
   },
   "short reporter citation with an unavailable pincite": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42",
+    "line": null,
+    "badge_keys": []
+  },
+  "full borrowed reporter citation": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": "(pincite unavailable — no page data for this text)",
+    "badge_keys": []
+  },
+  "short borrowed reporter citation": {
     "form": "short",
     "bare": "Beacon, 999 F.3d 42",
     "line": null,
@@ -387,6 +399,30 @@
   "negative pattern in part": {
     "form": "full",
     "bare": "United States v. Bricker, 123 F.3d 456, 460 (6th Cir. 1999)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern in part with an actor": {
+    "form": "full",
+    "bare": "United States v. Bricker, 123 F.3d 456, 460 (6th Cir. 1999)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern with a Supreme Court actor": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern with an actor and no year": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+    "line": null,
+    "badge_keys": []
+  },
+  "negative pattern on other grounds with an actor": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
     "line": null,
     "badge_keys": []
   },

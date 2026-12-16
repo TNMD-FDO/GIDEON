@@ -34,7 +34,7 @@ PASSAGE: dict[str, object] = {
     "number": 1, "chunk_id": "fictitious-chunk", "name": "Fictitious Lantern", "citation": "Fictitious Lantern",
     "bare_citation": "Fictitious Lantern", "document": "Fictitious source text.", "badges": [],
     "risk_state": None, "risk_parenthetical": None,
-    "payload": {"doc_id": "fictitious-document", "section_type": "majority"},
+    "payload": {"doc_id": "fictitious-document", "section_type": "majority", "case": "99001", "writing": "majority"},
 }
 
 

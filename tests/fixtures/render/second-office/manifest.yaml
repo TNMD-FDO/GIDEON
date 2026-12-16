@@ -124,7 +124,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "730608c64bee1f8e7dec25bf2336d2bee0daf16566d36d39252c3c810c62ecaa"
+    sha256: "8b11f5b2db6cb3e2bd5fea23c1f0e21af392c069072ade0b293ff437b3e5a15b"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":

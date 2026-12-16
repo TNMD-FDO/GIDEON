@@ -24,7 +24,7 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `badges` | Array of strings | The applicable badge keys in display order. The array can be empty. |
 | `bare_citation` | String | The full-form citation with any section label retained and the treatment parenthetical, badges, and passage marker omitted. |
 | `treatment_panel` | Object or `null` | The panel's `heading` string and `paragraphs` array of strings in display order. |
-| `payload` | Object | Retrieval metadata for this passage. Passages from the same document share its `doc_id`. The `section_type` names the kind of section containing the passage. A frontend can group passages by these two fields. |
+| `payload` | Object | Retrieval metadata for this passage, including its `doc_id` and `section_type`. Passages from the same case share `case`. Passages from the same writing within that case share `writing`. Group passages into sources by `case` and `writing` together. |
 
 The two risk fields are `null` together when there is no signal to display. When the fields are set, `citation` still includes the same parenthetical.
 
@@ -217,8 +217,8 @@ The `text` field includes all the parts omitted from `bare_text`. The server sen
 
 | Form | Meaning |
 |---|---|
-| `full` | The first displayed citation to a document in the answer. |
-| `short` | A later displayed citation to the same document. |
+| `full` | The first displayed citation to a case in the answer. |
+| `short` | A later displayed citation to the same case. |
 
 ## Quotation entries
 

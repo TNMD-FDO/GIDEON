@@ -5,15 +5,23 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
-from gideon.turn.citation import build_citation_parts, render_citation, source_party
+from gideon.turn.citation import (
+    NAMED_SECTIONS,
+    build_citation_parts,
+    render_citation,
+    shown_section_attribution,
+    source_party,
+)
 
 if TYPE_CHECKING:
     from gideon.turn.citation import CitationHit, RiskState
     from gideon.turn.finalset import FinalHit
     from gideon.turn.panel import Panel
     from gideon.turn.passages import Passage
+
+HOLDING_SECTIONS: Final = ("majority", "per_curiam")
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +31,7 @@ class Chip:
     name: str = field(repr=False)
     citation: str = field(repr=False)
     document: str = field(repr=False)
-    payload: Mapping[str, object]
+    payload: Mapping[str, object] = field(repr=False)
     risk_state: RiskState | None
     risk_parenthetical: str | None = field(repr=False)
     badge_keys: tuple[str, ...] = field(repr=False)
@@ -42,6 +50,18 @@ def render_name(hit: CitationHit) -> str:
     court_year = " ".join(part for part in (hit.court_form, year) if part)
     parenthetical = f" ({court_year})" if court_year else ""
     return f"{party}{parenthetical} [{hit.number}]"
+
+
+def _writing(hit: CitationHit) -> str:
+    """Identify the writing within the case using its displayed attribution."""
+
+    section = hit.section_type
+    if section in HOLDING_SECTIONS:
+        return "majority"
+    if section in NAMED_SECTIONS:
+        _, author = shown_section_attribution(hit)
+        return f"{section}:author:{author}" if author is not None else f"{section}:document:{hit.doc_id}"
+    return section
 
 
 def build_chips(
@@ -69,7 +89,9 @@ def build_chips(
         if name in seen_names:
             raise ValueError("duplicate chip name")
         seen_names.add(name)
-        payload = MappingProxyType(hit.to_wire() | {"section_type": passage.section_type})
+        payload = MappingProxyType(hit.to_wire() | {
+            "section_type": passage.section_type, "case": citation_hit.case, "writing": _writing(citation_hit),
+        })
         risk = citation_hit.risk
         chips.append(Chip(
             name, citation, passage.text, payload,

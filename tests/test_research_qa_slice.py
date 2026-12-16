@@ -434,6 +434,8 @@ class ResearchQAHost(FakeHost):
                         "opinion": {
                             "reporter_cites": self.reporter_cites.get(cast(str, row["doc_id"]), ()),
                             "docket": None, "caption": None,
+                            "cluster_id": self.opinion_facts.get(cast(str, row["doc_id"]), {}).get("cluster_id", 99001),
+                            "siblings": [],
                         },
                     }
                     for chunk_id, row in rows.items()

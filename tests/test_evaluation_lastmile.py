@@ -91,7 +91,10 @@ def stream(
             passages.append(events.passage(
                 number, hit["chunk_id"], hit["pool_rank"],
                 name=f"{LABEL} [{number}]", citation=f"{CITATION} [{number}]", document=CHIP_DOCUMENT,
-                payload={**hit, "doc_id": f"fictitious-opinion-{number}", "section_type": "majority"},
+                payload={
+                    **hit, "doc_id": f"fictitious-opinion-{number}", "section_type": "majority",
+                    "case": str(99000 + number), "writing": "majority",
+                },
                 risk_state="negative" if number == 1 else None,
                 risk_parenthetical="(overruled by Fictitious Octopus)" if number == 1 else None,
                 bare_citation=CITATION if number == 1 else "",

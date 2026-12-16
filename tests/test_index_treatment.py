@@ -477,6 +477,11 @@ class Materialize(unittest.TestCase):
         selected = sql.split("selected_signals AS (", 1)[1].split("), pattern AS (", 1)[0]
         self.assertIn("JOIN public.citations AS c ON c.citation_id = s.citation_id", selected)
         self.assertIn("AND c.pipeline = p.value->>'pipeline'", selected)
+        self.assertIn("actor.to_cluster AS actor_cluster", selected)
+        self.assertIn("LEFT JOIN public.citations AS actor", selected)
+        self.assertIn("ON actor.citation_id = s.actor_citation_id AND actor.pipeline = s.pipeline", selected)
+        self.assertIn("'actor_cluster', s.actor_cluster", sql)
+        self.assertIn("actor_cluster", treatment.PATTERN_ELEMENT_KEYS)
         self.assertIn("jsonb_agg(k.element ORDER BY k.arm, k.element_id)", sql)
         self.assertIn("jsonb_agg(to_jsonb(g) ORDER BY g.cluster_id)", sql)
         self.assertNotIn("public.documents", treatment.WRITE_SQL)

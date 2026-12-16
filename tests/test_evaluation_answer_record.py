@@ -72,15 +72,20 @@ class PassageRead(unittest.TestCase):
         first_page = answer_gates.PageRow("51", 0, 80, "fictitious")
         next_page = answer_gates.PageRow("52", 80, 140, "fictitious")
         self.facts = answer_gates.ChunkFacts("c" * 64, "1000.0.7", 25, 90, "d" * 64, opinion, (first_page, next_page))
-        self.chunk = {"chunk_id": self.chunk_id, **asdict(self.facts)}
-        self.opinion = asdict(opinion)
+        self.opinion = {
+            "reporter_cites": list(opinion.reporter_cites), "docket": opinion.docket, "caption": opinion.caption,
+            "cluster_id": 91, "siblings": [],
+        }
+        self.chunk = {"chunk_id": self.chunk_id, **asdict(self.facts), "opinion": self.opinion}
+        self.sibling_facts = answer_gates.CaseSibling(92, ("812 Fict. 51",), "Fictitious reported caption", "published")
+        self.sibling = asdict(self.sibling_facts)
         self.page = asdict(first_page)
         self.next_page = asdict(next_page)
 
     def test_one_production_read_binds_distinct_chunk_ids_and_projects_only_citation_facts(self) -> None:
         second = replace(self.facts, char_start=90, char_end=110, pages=self.facts.pages[1:])
         ids = (self.second_id, self.chunk_id, self.second_id)
-        output = completed(self.chunk, {"chunk_id": self.second_id, **asdict(second)})
+        output = completed(self.chunk, {"chunk_id": self.second_id, **asdict(second), "opinion": self.opinion})
         with patch.object(self.host, "run", return_value=output) as run:
             result = answer_record.read_passages(ids, self.context)
 
@@ -97,7 +102,17 @@ class PassageRead(unittest.TestCase):
         query = " ".join(sql.split())
         for fragment in (
             "SELECT c.chunk_id, c.doc_id, c.pipeline, c.char_start, c.char_end, c.content_hash,",
-            "json_build_object('reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name)",
+            "json_build_object( 'reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name, "
+            "'cluster_id', o.cluster_id, 'siblings', COALESCE(",
+            "json_build_object( 'cluster_id', s.cluster_id, 'reporter_cites', s.reporter_cites, "
+            "'caption', s.case_name, 'precedential', s.precedential)",
+            "FROM public.documents AS d JOIN public.opinions AS s "
+            "ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date",
+            "JOIN public.documents AS sd ON sd.doc_id = s.doc_id AND sd.source = d.source "
+            "AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready'",
+            "WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]' AND s.cluster_id <> o.cluster_id",
+            "AND NOT o.decided_date_is_approximate AND o.decided_date_contradicted IS NOT TRUE",
+            "AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE), '[]'::json)",
             "FROM public.opinions AS o WHERE o.doc_id = c.doc_id",
             "json_build_object('label', a.label, 'char_start', a.char_start, "
             "'char_end', a.char_end, 'scheme', a.attrs ->> 'scheme')",
@@ -114,7 +129,10 @@ class PassageRead(unittest.TestCase):
 
     def test_missing_opinion_remains_distinct_from_an_opinion_without_references(self) -> None:
         missing = {**self.chunk, "opinion": None, "pages": []}
-        present = {**missing, "chunk_id": self.second_id, "opinion": {"reporter_cites": [], "docket": None, "caption": None}}
+        present = {
+            **missing, "chunk_id": self.second_id,
+            "opinion": {**self.opinion, "reporter_cites": [], "docket": None, "caption": None},
+        }
         absent_id = "e" * 64
         with patch.object(self.host, "run", return_value=completed(missing, present)):
             result = answer_record.read_passages((self.chunk_id, self.second_id, absent_id), self.context)
@@ -123,6 +141,23 @@ class PassageRead(unittest.TestCase):
         self.assertEqual(result[self.chunk_id].pages, ())
         self.assertEqual(result[self.second_id].opinion, answer_gates.OpinionFacts((), None))
         self.assertNotIn(absent_id, result)
+
+    def test_a_valid_sibling_adds_case_facts_without_replacing_the_opinions_facts(self) -> None:
+        cites = ["2099 WL 37"]
+        row = {**self.chunk, "opinion": {**self.opinion, "reporter_cites": cites, "siblings": [self.sibling]}}
+        with patch.object(self.host, "run", return_value=completed(row)):
+            result = answer_record.read_passages((self.chunk_id,), self.context)
+
+        assert isinstance(result, dict)
+        opinion = result[self.chunk_id].opinion
+        original = self.facts.opinion
+        assert original is not None and self.sibling_facts.caption is not None
+        self.assertEqual(opinion, replace(
+            original, reporter_cites=tuple(cites), case_cites=self.sibling_facts.reporter_cites,
+            case_caption=self.sibling_facts.caption,
+        ))
+        for text in (self.caption, self.sibling_facts.caption, *cites, *self.sibling_facts.reporter_cites):
+            self.assertNotIn(text, repr(result))
 
     def test_empty_and_blank_captions_are_read_as_absent(self) -> None:
         opinion = self.facts.opinion
@@ -169,6 +204,7 @@ class PassageRead(unittest.TestCase):
             },
             "extra opinion field": completed({**row, "opinion": {**self.opinion, "extra": SENTINEL}}),
             "caption type": completed({**row, "opinion": {**self.opinion, "caption": [SENTINEL]}}),
+            "cluster id type": completed({**row, "opinion": {**self.opinion, "cluster_id": True}}),
             "docket type": completed({**row, "opinion": {**self.opinion, "docket": True}}),
             "cites type": completed({**row, "opinion": {**self.opinion, "reporter_cites": SENTINEL}}),
             "cite type": completed({**row, "opinion": {**self.opinion, "reporter_cites": [None]}}),
@@ -186,6 +222,26 @@ class PassageRead(unittest.TestCase):
             with self.subTest(label=label), patch.object(self.host, "run", return_value=output) as run:
                 self.assert_problem(answer_record.read_passages((self.chunk_id,), self.context), "answer passage row is invalid")
                 run.assert_called_once()
+
+    def test_invalid_siblings_refuse_even_alongside_a_valid_candidate(self) -> None:
+        sibling = self.sibling
+        fields = {
+            "cluster_id": (None, True, 0, 2**63),
+            "reporter_cites": (None, [None], [" \t"], SENTINEL),
+            "caption": (False, [SENTINEL]),
+            "precedential": (None, " ", SENTINEL),
+        }
+        cases: tuple[object, ...] = (
+            None, {}, [sibling, None], [sibling, {**sibling, "extra": SENTINEL}],
+            *([sibling, {key: value for key, value in sibling.items() if key != field}] for field in fields),
+            *([sibling, {**sibling, field: value}] for field, invalid in fields.items() for value in invalid),
+        )
+        for siblings in cases:
+            with self.subTest(siblings=siblings):
+                opinion = {**self.opinion, "reporter_cites": [], "siblings": siblings}
+                output = completed({**self.chunk, "opinion": opinion})
+                with patch.object(self.host, "run", return_value=output):
+                    self.assert_problem(answer_record.read_passages((self.chunk_id,), self.context), "answer passage row is invalid")
 
     def test_failed_or_unavailable_command_returns_one_content_free_problem(self) -> None:
         exit_code = 23

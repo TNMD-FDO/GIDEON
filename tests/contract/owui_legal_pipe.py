@@ -60,7 +60,6 @@ _PASSAGES = (
     ("fictitious-chunk-b", "Fictitious Source [2]", f"{_BARE_CITATION_B} [2]",
      "The filing was delayed.", _BARE_CITATION_B, ("unpublished",)),
 )
-_PASSAGE_PAYLOAD = {"section_type": "opinion"}
 _PREVIEW = f"{_ANALYSIS} {notice.VERIFYING_PLACEHOLDER}\n\n"
 _SUPPORTED = "The log is quoted in"
 _REMOVAL_REASON = "source_not_found"
@@ -74,6 +73,11 @@ _MARKED_HISTORY = (
     f"{notice.ANALYSIS_LABEL} {_FACT}\n\n{_REACH}\n\n{_FOOTER}"
 )
 _MARKED_FINAL = _MARKED_HISTORY.replace(_DETAIL, f"<u>{_DETAIL}</u>")
+
+
+def _passage_payload(chunk: str) -> dict[str, str]:
+    doc_id = f"{chunk}-opinion"
+    return {"doc_id": doc_id, "section_type": "majority", "case": doc_id, "writing": "majority"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,7 +286,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
     def _research_groups() -> tuple[_Group, _Group, _Group]:
         passages = b"".join(
             events.passage(
-                number, chunk, number, name=name, citation=citation, document=document, payload=_PASSAGE_PAYLOAD,
+                number, chunk, number, name=name, citation=citation, document=document, payload=_passage_payload(chunk),
                 bare_citation=bare_citation, badges=badges,
                 risk_state="negative" if number == 1 else None, risk_parenthetical=_RISK_PARENTHETICAL if number == 1 else None,
             )
@@ -372,7 +376,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             {
                 "source": {"name": name},
                 "document": [f"**Citation**\n\n{bare_citation}\n\n*{notes}*", f"**Passage**\n\n{document}"],
-                "metadata": [{"source": chunk}, {**_PASSAGE_PAYLOAD, "source": chunk}],
+                "metadata": [{"source": chunk}, {**_passage_payload(chunk), "source": chunk}],
             }
             for (chunk, name, _, document, bare_citation, _), notes in zip(
                 _PASSAGES, (_TREATMENT_NOTES, "Unpublished"), strict=True,
@@ -388,7 +392,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             "paragraphs": ["Fictitious citing opinion count.", "Fictitious treatment finding."],
         }
         passage = events.passage(
-            1, chunk, 1, name=name, citation=citation, document=document, payload=_PASSAGE_PAYLOAD,
+            1, chunk, 1, name=name, citation=citation, document=document, payload=_passage_payload(chunk),
             bare_citation=bare_citation, badges=badges,
             risk_state="negative", risk_parenthetical=_RISK_PARENTHETICAL, treatment_panel=panel,
         )
@@ -415,7 +419,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 f"**Passage**\n\n{document}",
                 "**Fictitious treatment signals**\n\nFictitious citing opinion count.\n\nFictitious treatment finding.",
             ],
-            "metadata": [{"source": chunk}, {**_PASSAGE_PAYLOAD, "source": chunk}, {"source": chunk}],
+            "metadata": [{"source": chunk}, {**_passage_payload(chunk), "source": chunk}, {"source": chunk}],
         }]
         self.assertEqual(chips.get("sources"), expected_sources)
         self.assertEqual(turn.assistant.get("sources"), expected_sources)

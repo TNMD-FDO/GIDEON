@@ -1,5 +1,5 @@
 {
-  "citation_format": 11,
+  "citation_format": 13,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -100,6 +100,17 @@
       "mention": {"state": "unpinciteable", "cause": "uncovered", "basis": "quotation", "pages": null},
       "short": true,
       "expected": "Beacon, 999 F.3d 42 [1]"
+    },
+    "full borrowed reporter citation": {
+      "hit": {"number": 2, "doc_id": "fixture-beacon-slip", "case_key": "99001", "docket": "99-900"},
+      "mention": {"state": "unpinciteable", "cause": "no_anchor", "basis": "passage", "pages": null},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (pincite unavailable — no page data for this text) [2]"
+    },
+    "short borrowed reporter citation": {
+      "hit": {"number": 2, "doc_id": "fixture-beacon-slip", "case_key": "99001", "docket": "99-900"},
+      "mention": {"state": "unpinciteable", "cause": "no_anchor", "basis": "passage", "pages": null},
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 [2]"
     },
     "full reporter citation with a page range": {
       "hit": {},
@@ -368,6 +379,48 @@
       },
       "mention": {"state": "pinned", "cause": null, "basis": "quotation", "pages": "460"},
       "expected": "United States v. Bricker, 123 F.3d 456, 460 (6th Cir. 1999) (overruled in part — see Hall, 6th Cir. 2026) [3]"
+    },
+    "negative pattern in part with an actor": {
+      "hit": {
+        "number": 3, "doc_id": "bricker", "case_name": "United States v. Bricker",
+        "reporter_cites": ["123 F.3d 456"], "decided_date": "1999-01-01",
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "overruled", "qualifier": "in_part",
+          "name": "In re Fictitious Everglass", "court_form": "11th Cir.", "year": 2096, "actor": true
+        }
+      },
+      "mention": {"state": "pinned", "cause": null, "basis": "quotation", "pages": "460"},
+      "expected": "United States v. Bricker, 123 F.3d 456, 460 (6th Cir. 1999) (overruled in part by In re Fictitious Everglass, 11th Cir. 2096) [3]"
+    },
+    "negative pattern with a Supreme Court actor": {
+      "hit": {
+        "number": 7, "doc_id": "example-supreme-court-actor",
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "overruled", "qualifier": "none",
+          "name": "In re Fictitious Moonbell", "court_form": "", "year": 2098, "actor": true
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (overruled by In re Fictitious Moonbell, 2098) [7]"
+    },
+    "negative pattern with an actor and no year": {
+      "hit": {
+        "number": 8, "doc_id": "example-actor-without-year",
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "overruled", "qualifier": "none",
+          "name": "In re Fictitious Driftwood", "court_form": "1st Cir.", "year": null, "actor": true
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (overruled by In re Fictitious Driftwood, 1st Cir.) [8]"
+    },
+    "negative pattern on other grounds with an actor": {
+      "hit": {
+        "number": 9, "doc_id": "example-actor-on-other-grounds",
+        "risk": {
+          "state": "negative", "source": "pattern", "signal": "reversed", "qualifier": "on_other_grounds",
+          "name": "In re Fictitious Rainspoke", "court_form": "11th Cir.", "year": 2096, "actor": true
+        }
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (reversed on other grounds by In re Fictitious Rainspoke, 11th Cir. 2096) [9]"
     },
     "negative pattern on other grounds with en banc and attribution": {
       "hit": {

@@ -57,7 +57,7 @@ CARDS_PASSAGE: dict[str, Any] = {
     "number": 1, "chunk_id": "fictitious-chunk", "pool_rank": 2,
     "name": "Fictitious Quay [1]", "citation": "Fictitious Quay [1]",
     "document": "Fictitious court text.",
-    "payload": {"doc_id": "fictitious-document", "section_type": "majority"},
+    "payload": {"doc_id": "fictitious-document", "section_type": "majority", "case": "99001", "writing": "majority"},
     "badges": ["persuasive", "fictitious-future-badge"], "bare_citation": "",
     "risk_state": None, "risk_parenthetical": None,
 }
@@ -691,7 +691,9 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(self.stream.closed)
 
     async def test_cards_passage_ignores_unknown_badges_and_emits_the_same_source_as_inline(self) -> None:
-        _, passage = PIPE._read_passage(CARDS_PASSAGE, keep=True)
+        metadata = {field: CARDS_PASSAGE["payload"][field] for field in ("case", "writing")}
+        frame = events.encode("passage", CARDS_PASSAGE | {"payload": metadata})
+        _, passage = PIPE._read_passage(CARDS_PASSAGE | {"payload": metadata}, keep=True)
         self.assertEqual(passage.badges, ("persuasive",))
         self.assertEqual(passage.bare_citation, CARDS_PASSAGE["bare_citation"])
 
@@ -712,7 +714,6 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             ],
             "quotations": [], "reason": None,
         }
-        frame = events.encode("passage", CARDS_PASSAGE)
         answer = events.answer(text, "complete", {}, sentences=[span])
         await self.invoke(frame, answer)
         inline_source, = self.emitted
@@ -720,6 +721,60 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         result = await self.invoke(frame, answer, look="cards")
         self.assertIsInstance(result[0], str)
         self.assertEqual(self.emitted, [inline_source])
+
+    async def test_cards_group_by_case_and_writing_and_the_table_keeps_each_passage(self) -> None:
+        name = "Fictitious Quay (2099)"
+        reporter = "Fictitious Quay v. Lantern, 999 F.4th 41 (6th Cir. 2099)"
+        case = "99001"
+        opinions = (
+            ("fixture-slip", "majority", "majority", reporter),
+            ("fixture-combined", "majority", "majority", reporter),
+            ("fixture-typed-court", "per_curiam", "majority", f"{reporter} (per curiam)"),
+            ("fixture-combined", "dissent", "dissent:author:Quillwhistle", f"{reporter} (Quillwhistle, J., dissenting)"),
+            ("fixture-combined", "dissent", "dissent:author:Mosswicket", f"{reporter} (Mosswicket, J., dissenting)"),
+        )
+        frames = []
+        spans: list[events.SentencePayload] = []
+        sentences = []
+        start = 0
+        for number, (doc_id, section, writing, bare) in enumerate(opinions, 1):
+            text = f"The fictitious record states point {number}."
+            end = start + len(text)
+            short = number in (2, 3)
+            frames.append(events.passage(
+                number, f"fixture-chunk-{number}", number, name=f"{name} [{number}]", citation=f"{bare} [{number}]",
+                bare_citation=bare, document=text,
+                payload={"doc_id": doc_id, "section_type": section, "case": case, "writing": writing},
+            ))
+            shown_bare = "Fictitious Quay, 999 F.4th 41" if short else bare
+            spans.append({
+                "start": start, "end": end, "kind": "source_claim", "shown": "sentence", "details": (),
+                "citations": [{
+                    "offset": end - 1, "passage": number, "before": " ", "text": f"{shown_bare} [{number}]",
+                    "form": "short" if short else "full", "bare_text": shown_bare, "unpinciteable_line": None,
+                }],
+                "quotations": [], "reason": None,
+            })
+            sentences.append(text)
+            start = end + 1
+
+        text = " ".join(sentences)
+        stored, = await self.invoke(
+            *frames, events.phase("generate", 1, line="Writing a fictitious answer"),
+            events.text(text, spans), events.answer(text, "complete", {}, sentences=spans), look="cards",
+        )
+        cards = "\n\n".join((
+            f':::source{{subject="{name} [1]"}}\n{sentences[0]}[1] {sentences[1]}[2] {sentences[2]}[3]\n:::',
+            f':::source{{subject="{name} [4]"}}\n{sentences[3]}[4]\n:::',
+            f':::source{{subject="{name} [5]"}}\n{sentences[4]}[5]\n:::',
+        ))
+        self.assertEqual([item["data"]["content"] for item in self.emitted if item["type"] == "message"], [cards])
+        self.assertEqual(stored, "\n".join((
+            cards, "", "| Source | Citation | Notes |", "| --- | --- | --- |",
+            *(f"| [{number}] | {bare} | Published |" for number, (_, _, _, bare) in enumerate(opinions, 1)),
+        )))
+        sources = [item["data"]["metadata"][1] for item in self.emitted if item["type"] == "source"]
+        self.assertEqual([(entry["case"], entry["writing"]) for entry in sources], [(case, row[2]) for row in opinions])
 
     async def test_malformed_cards_passage_fields_fail_closed(self) -> None:
         shared = malformed_fields(CARDS_PASSAGE, {
@@ -731,7 +786,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             "risk_state": (), "risk_parenthetical": (),
         })
         bad_metadata = malformed_fields(CARDS_PASSAGE["payload"], {
-            "doc_id": (None, 42, ""), "section_type": (None, 42, ""),
+            "case": (None, 42, ""), "writing": (None, 42, ""),
         })
         metadata = ((label, CARDS_PASSAGE | {"payload": value}) for label, value in bad_metadata)
         answer = "Fictitious answer."

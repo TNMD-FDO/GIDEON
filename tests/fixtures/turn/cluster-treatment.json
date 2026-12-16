@@ -5,7 +5,10 @@
   "court_ids": ["ca1", "ca11"],
   "snapshot_dates": ["2098-12-31", "2099-06-30"],
   "clusters": {"pattern": 99001, "list": 99002, "caution": 99003, "unchecked": 99004, "uncited": 99005},
-  "citing_counts": [[99001, 1], [99002, 1], [99003, 1], [99004, 2]],
+  "citing_counts": [
+    [99001, 1], [99002, 1], [99003, 1], [99004, 2],
+    [99006, 1], [99007, 1], [99008, 2], [99009, 2], [99010, 1], [99011, 2], [99012, 1], [99013, 2]
+  ],
   "rows": [
     {
       "cluster_id": 99001,
@@ -54,6 +57,140 @@
       ]
     }
   ],
+  "current_rows": [
+    {
+      "cluster_id": 99006,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "overruled", "qualifier": "in_part", "state": "negative", "section": "majority",
+          "citation_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "citing_cluster": 99001, "court": "ca11", "year": 2097, "actor_cluster": 99106
+        }
+      ]
+    },
+    {
+      "cluster_id": 99007,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "overruled", "qualifier": "none", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-absent-actor",
+          "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "citing_cluster": 99001, "court": "ca11", "year": 2097, "actor_cluster": 99107
+        }
+      ]
+    },
+    {
+      "cluster_id": 99008,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "overruled", "qualifier": "none", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-older-act-reported-later",
+          "doc_id": "2222222222222222222222222222222222222222222222222222222222222222",
+          "citing_cluster": 99102, "court": "ca11", "year": 2099, "actor_cluster": 99106
+        },
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "abrogated", "qualifier": "none", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-newer-act",
+          "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "citing_cluster": 99001, "court": "ca11", "year": 2097, "actor_cluster": null
+        }
+      ]
+    },
+    {
+      "cluster_id": 99009,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "overruled", "qualifier": "in_part", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-a-tied-act",
+          "doc_id": "4444444444444444444444444444444444444444444444444444444444444444",
+          "citing_cluster": 99109, "court": "ca11", "year": 2096, "actor_cluster": null
+        },
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "overruled", "qualifier": "in_part", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-b-tied-report",
+          "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "citing_cluster": 99001, "court": "ca11", "year": 2097, "actor_cluster": 99109
+        }
+      ]
+    },
+    {
+      "cluster_id": 99010,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "reversed", "qualifier": "on_other_grounds", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-nameless-actor",
+          "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "citing_cluster": 99001, "court": "ca11", "year": 2097, "actor_cluster": 99110
+        }
+      ]
+    },
+    {
+      "cluster_id": 99011,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "overruled", "qualifier": "none", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-approximated-actor",
+          "doc_id": "2222222222222222222222222222222222222222222222222222222222222222",
+          "citing_cluster": 99102, "court": "ca11", "year": 2099, "actor_cluster": 99111
+        },
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "abrogated", "qualifier": "none", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-exact-competitor",
+          "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "citing_cluster": 99001, "court": "ca11", "year": 2097, "actor_cluster": null
+        }
+      ]
+    },
+    {
+      "cluster_id": 99012,
+      "state": "caution",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "vacated", "qualifier": "none", "state": "caution", "section": "per_curiam",
+          "citation_id": "fictitious-caution-actor",
+          "doc_id": "3333333333333333333333333333333333333333333333333333333333333333",
+          "citing_cluster": 99103, "court": "ca1", "year": 2095, "actor_cluster": 99112
+        }
+      ]
+    },
+    {
+      "cluster_id": 99013,
+      "state": "negative",
+      "signals": [
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "overruled", "qualifier": "none", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-contradicted-actor",
+          "doc_id": "2222222222222222222222222222222222222222222222222222222222222222",
+          "citing_cluster": 99102, "court": "ca11", "year": 2099, "actor_cluster": 99113
+        },
+        {
+          "source": "pattern", "pattern_set": "treatment/patterns@999",
+          "signal": "abrogated", "qualifier": "none", "state": "negative", "section": "majority",
+          "citation_id": "fictitious-exact-act-beside-contradicted-actor",
+          "doc_id": "1111111111111111111111111111111111111111111111111111111111111111",
+          "citing_cluster": 99001, "court": "ca11", "year": 2097, "actor_cluster": null
+        }
+      ]
+    }
+  ],
   "findings": [
     {
       "cluster_id": 99001, "reason": "non_holding", "signal": "overruled", "qualifier": "in_part",
@@ -91,6 +228,38 @@
       "doc_id": "4444444444444444444444444444444444444444444444444444444444444444",
       "case_name": "Fictitious Flare v. Bunting", "court": "ca11",
       "decided_date": "2096-08-09", "decided_date_is_approximate": false, "decided_date_contradicted": false
+    }
+  ],
+  "actor_opinions": [
+    {
+      "cluster_id": 99106,
+      "case_name": "In re Fictitious Everglass", "court": "ca11",
+      "decided_date": "2096-01-02", "decided_date_is_approximate": false, "decided_date_contradicted": null
+    },
+    {
+      "cluster_id": 99109,
+      "case_name": "Fictitious Flare v. Bunting", "court": "ca11",
+      "decided_date": "2096-08-09", "decided_date_is_approximate": false, "decided_date_contradicted": false
+    },
+    {
+      "cluster_id": 99110,
+      "case_name": null, "court": "ca11",
+      "decided_date": "2094-04-05", "decided_date_is_approximate": false, "decided_date_contradicted": null
+    },
+    {
+      "cluster_id": 99111,
+      "case_name": "In re Fictitious Driftwood", "court": "ca1",
+      "decided_date": "2095-01-01", "decided_date_is_approximate": true, "decided_date_contradicted": false
+    },
+    {
+      "cluster_id": 99112,
+      "case_name": "In re Fictitious Rainspoke", "court": "ca11",
+      "decided_date": "2096-01-03", "decided_date_is_approximate": false, "decided_date_contradicted": false
+    },
+    {
+      "cluster_id": 99113,
+      "case_name": "In re Fictitious Tern Harbor", "court": "ca11",
+      "decided_date": "2095-02-03", "decided_date_is_approximate": false, "decided_date_contradicted": true
     }
   ]
 }

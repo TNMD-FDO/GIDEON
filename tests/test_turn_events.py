@@ -40,7 +40,9 @@ class TurnEvents(unittest.TestCase):
                 risk_state="caution", risk_parenthetical="(negative cite — check)",
                 badges=("persuasive", "unpublished"), bare_citation="Fictitious case",
                 treatment_panel={"heading": "Fictitious signals", "paragraphs": ["Fictitious first.", "Fictitious second."]},
-                payload=MappingProxyType({"doc_id": "fixture-doc", "section_type": "majority"}),
+                payload=MappingProxyType({
+                    "doc_id": "fixture-doc", "section_type": "majority", "case": "99001", "writing": "majority",
+                }),
             ),
             b'event: passage\ndata: {"number":2,"chunk_id":"fixture-chunk","pool_rank":7,'
             b'"name":"Fictitious party [2]",'
@@ -51,7 +53,7 @@ class TurnEvents(unittest.TestCase):
             b'"risk_parenthetical":"(negative cite \\u2014 check)",'
             b'"badges":["persuasive","unpublished"],"bare_citation":"Fictitious case",'
             b'"treatment_panel":{"heading":"Fictitious signals","paragraphs":["Fictitious first.","Fictitious second."]},'
-            b'"payload":{"doc_id":"fixture-doc","section_type":"majority"}}\n\n',
+            b'"payload":{"doc_id":"fixture-doc","section_type":"majority","case":"99001","writing":"majority"}}\n\n',
         )
 
     def test_passage_encodes_missing_risk_citation_parts_and_panel(self) -> None:
@@ -304,7 +306,9 @@ class TurnEventsDocument(unittest.TestCase):
                 risk_state="caution", risk_parenthetical=parenthetical,
                 badges=badge_keys, bare_citation=bare_citation,
                 treatment_panel={"heading": "Fictitious signals", "paragraphs": ["Fictitious treatment."]},
-                document="Fictitious record.", payload={"section_type": "majority"},
+                document="Fictitious record.", payload={
+                    "doc_id": "fixture-doc", "section_type": "majority", "case": "99001", "writing": "majority",
+                },
             ),
             ("`phase`", "`retrieve`"): events.phase("retrieve", {"pool": []}, line="Fictitious retrieval status."),
             ("`phase`", "`generate`"): events.phase("generate", 1, line="Fictitious generation status."),
@@ -331,6 +335,10 @@ class TurnEventsDocument(unittest.TestCase):
                     _, field_type, meaning = next(row for row in self.tables[heading] if row[0] == "`treatment_panel`")
                     self.assertEqual(field_type, "Object or `null`")
                     self.assertEqual(set(re.findall(r"`([^`]+)`", meaning)), body["treatment_panel"].keys())
+                    _, field_type, meaning = next(row for row in self.tables[heading] if row[0] == "`payload`")
+                    self.assertEqual(field_type, "Object")
+                    self.assertEqual(set(re.findall(r"`([^`]+)`", meaning)), body["payload"].keys())
+                    self.assertIn("by `case` and `writing` together", meaning)
                 if kind == "phase":
                     self.assertEqual(body["stage"], heading[1][1:-1])
                 if kind in {"text", "answer"}:
@@ -360,6 +368,8 @@ class TurnEventsDocument(unittest.TestCase):
     def test_document_word_tables_match_the_wire_vocabularies(self) -> None:
         self.assertEqual(self.table_keys("Badges"), citation.BADGE_KEYS)
         self.assertEqual(self.table_keys("Citation entries", "Citation forms"), set(get_args(events.CitationForm)))
+        _, _, *forms = self.tables[("Citation entries", "Citation forms")]
+        self.assertEqual(dict(forms)["`short`"], "A later displayed citation to the same case.")
         self.assertEqual(get_args(events.CitationForm), get_args(citation.CitationForm))
         self.assertEqual(self.table_keys("Answer end words"), set(get_args(events.EndWord)))
         self.assertEqual(self.table_keys("Sentence spans", "Sentence kinds"), set(get_args(events.SentenceKind)))

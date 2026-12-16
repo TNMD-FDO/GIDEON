@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 11)
+        self.assertEqual(citation.CITATION_FORMAT, 13)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -76,6 +76,26 @@ class RenderedCitation(unittest.TestCase):
                 self.assert_inline_citation(hit, example["expected"], short=short, pincite=pincite)
                 if "shown_cite" in example:
                     self.assertEqual(citation.shown_cite(hit), example["shown_cite"])
+
+    def test_full_then_short_across_documents_of_one_case(self) -> None:
+        full_slip, short_slip = "full borrowed reporter citation", "short borrowed reporter citation"
+        slip = self.hit(full_slip)
+        reported = replace(slip, number=1, doc_id="fixture-beacon-reported", chunk_id="fixture-reported-chunk")
+        separate = replace(reported, number=3, doc_id="fixture-other-case", case_key=None)
+        self.assertEqual(separate.case, separate.doc_id)
+
+        for first, second, expected_slip in ((reported, slip, short_slip), (slip, reported, full_slip)):
+            with self.subTest(first=first.doc_id):
+                renderer = citation.CitationRenderer()
+                for hit, form in ((first, "full"), (second, "short"), (separate, "full")):
+                    reader = citation.TagReader((hit,))
+                    pieces = reader.feed(f"[SRC:{hit.number}]") + reader.finish()
+                    pincite = self.mention(expected_slip) if hit is slip else None
+                    sentence = renderer.render(pieces, pincites=(pincite,) if pincite is not None else None)
+                    placed, = sentence.placed
+                    self.assertEqual(placed.form, form)
+                    if hit is slip:
+                        self.assertEqual(sentence.inline(), self.fixture["examples"][expected_slip]["expected"])
 
     def test_recorded_citation_parts(self) -> None:
         expected_parts = json.loads(FIXTURE.with_name("citation-pieces.json").read_text(encoding="utf-8"))
@@ -314,6 +334,16 @@ class RenderedCitation(unittest.TestCase):
                 citation.render_citation(hit, short=short)
         with self.assertRaisesRegex(ValueError, "a list risk signal cannot be caution"):
             citation.TagReader((base, replace(hit, number=base.number + 1)))
+
+    def test_caution_and_list_signals_refuse_an_actor(self) -> None:
+        for form, message in (
+            ("caution pattern", "a caution risk signal cannot name an actor"),
+            ("negative list without a qualifier", "a list risk signal cannot name an actor"),
+        ):
+            risk = self.hit(form).risk
+            assert risk is not None
+            with self.subTest(form=form), self.assertRaisesRegex(ValueError, message):
+                citation.render_risk(replace(risk, actor=True))
 
     def test_risk_counts_and_entries_follow_rendered_mentions(self) -> None:
         forms = (

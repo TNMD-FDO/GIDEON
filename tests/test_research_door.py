@@ -631,7 +631,7 @@ def passage_frame(
         risk_state="negative" if risk_parenthetical is not None else None,
         payload={
             "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
-            "doc_id": doc_id, "section_type": "majority",
+            "doc_id": doc_id, "section_type": "majority", "case": doc_id, "writing": "majority",
         },
     )
 
@@ -1044,7 +1044,7 @@ class FullResearchTurn(unittest.TestCase):
         tail = (*remaining, self.retrieve, self.generate, events.answer(self.answer, "complete", self.timings))
         invalid = {
             "missing payload": {key: value for key, value in body.items() if key != "payload"},
-            "missing doc_id": {**body, "payload": {}},
+            "missing doc_id": {**body, "payload": {key: value for key, value in body["payload"].items() if key != "doc_id"}},
             "malformed payload": {**body, "payload": self.delta},
         }
         malformed: tuple[object, ...] = (None, "", True, {})

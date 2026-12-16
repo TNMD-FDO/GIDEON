@@ -1031,7 +1031,7 @@ class TurnEndpoint:
                 binding = risk.TreatmentBinding(generation.gen_id, frozenset(court_ids), frozenset(snapshot_dates))
                 treatment = await self._read_treatment(
                     settings.record, settings.corpus_record, binding,
-                    {header.cluster_id for header in evidence_record.headers.values()},
+                    {case.cluster_id for case in evidence_record.cases.values()},
                 )
                 signals = treatment.named_signals
             finally:
@@ -1057,30 +1057,32 @@ class TurnEndpoint:
         treatment_panels = []
         for hit, passage in zip(retrieval.final_set.hits, retrieval.selected, strict=True):
             header = evidence_record.headers[hit.doc_id]
-            treatment_panels.append(panels_by_cluster.get(header.cluster_id))
-            tier = authority_tier(TURN_COLLECTION, header.court_id, header.precedential, self._jurisdiction)
+            case = evidence_record.cases[hit.doc_id]
+            treatment_panels.append(panels_by_cluster.get(case.cluster_id))
+            tier = authority_tier(TURN_COLLECTION, header.court_id, case.precedential, self._jurisdiction)
             hits.append(replace(hit, authority_tier=tier))
             citation_risk = None
-            if (signal := signals.get(header.cluster_id)) is not None:
+            if (signal := signals.get(case.cluster_id)) is not None:
                 court_form = self._court_file.find_citation_form(signal.court_id) if signal.court_id is not None else None
                 citation_risk = RiskSignal(
                     signal.state, signal.source, signal.signal, signal.qualifier, signal.name, court_form, signal.year,
+                    actor=signal.actor,
                 )
             prompt_hits.append(prompt.EvidenceHit(
-                number=hit.number, case_name=header.case_name, court=self._court_file.find_court_name(header.court_id),
+                number=hit.number, case_name=case.case_name, court=self._court_file.find_court_name(header.court_id),
                 year=header.year, authority_tier=tier, section_type=passage.section_type, text=passage.text,
                 risk_state=citation_risk.state if citation_risk is not None else None,
                 risk_parenthetical=render_risk(citation_risk) if citation_risk is not None else None,
             ))
             citation_hits.append(CitationHit(
-                number=hit.number, chunk_id=hit.chunk_id, doc_id=hit.doc_id, case_name=header.case_name,
-                reporter_cites=header.reporter_cites, docket=header.docket,
+                number=hit.number, chunk_id=hit.chunk_id, doc_id=hit.doc_id, case_name=case.case_name,
+                reporter_cites=case.reporter_cites, docket=header.docket,
                 court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
                 section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
                 section_author=evidence_record.section_author(hit.doc_id, passage.section_id, passage.section_type),
                 en_banc=header.en_banc,
-                authority_tier=tier, precedential=header.precedential, risk=citation_risk,
-                span=canonical.spans[hit.chunk_id], page_facts=canonical.page_facts[hit.chunk_id],
+                authority_tier=tier, precedential=case.precedential, risk=citation_risk, case_key=case.case_key,
+                span=canonical.spans[hit.chunk_id], page_facts=None if case.borrowed else canonical.page_facts[hit.chunk_id],
             ))
         final_set = replace(retrieval.final_set, hits=tuple(hits))
         return final_set, _AnswerEvidence(tuple(prompt_hits), tuple(citation_hits), retrieval.selected, tuple(treatment_panels))

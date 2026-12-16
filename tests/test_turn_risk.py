@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import date
 from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import anyio
@@ -46,7 +47,8 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         self.pattern_set: str = fixture["pattern_set"]
         self.clusters: dict[str, int] = fixture["clusters"]
         self.rows = {row["cluster_id"]: (row["cluster_id"], row["state"], row["signals"]) for row in fixture["rows"]}
-        self.counts = dict(fixture["citing_counts"])
+        self.current_rows: list[dict[str, Any]] = fixture["current_rows"]
+        self.counts: dict[int, int] = dict(fixture["citing_counts"])
         self.findings = [
             (row["cluster_id"], row["reason"], row["signal"], row["qualifier"], row["section"],
              row["citation_id"], row["doc_id"])
@@ -57,12 +59,18 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
                             row["decided_date_is_approximate"], row["decided_date_contradicted"])
             for row in fixture["opinions"]
         }
+        self.actor_opinions = {
+            row["cluster_id"]: (row["cluster_id"], row["case_name"], row["court"], date.fromisoformat(row["decided_date"]),
+                                row["decided_date_is_approximate"], row["decided_date_contradicted"])
+            for row in fixture["actor_opinions"]
+        }
         self.generation_replies: dict[str, Sequence[object]] = {
             risk._PIPELINE_SQL: [(self.pipeline,)], risk._PATTERN_SET_SQL: [(True, self.pattern_set, True)],
             risk._TREATMENT_SQL: list(self.rows.values()),
         }
         self.corpus_replies: dict[str, Sequence[object]] = {
-            risk._COUNTS_SQL: list(self.counts.items()), risk._FINDINGS_SQL: self.findings,
+            risk._COUNTS_SQL: [(cluster, count) for cluster, count in self.counts.items() if cluster in self.clusters.values()],
+            risk._FINDINGS_SQL: self.findings,
             risk._SOURCES_SQL: list(self.opinions.values()),
         }
         for cursor, replies in ((self.cursor, self.generation_replies), (self.source_cursor, self.corpus_replies)):
@@ -70,6 +78,15 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
 
     async def reply(self, cursor: AsyncMock, replies: dict[str, Sequence[object]], query: str, _: object) -> None:
         cursor.fetchall.return_value = replies[query]
+
+    def use_current_rows(self, rows: Sequence[dict[str, Any]]) -> list[int]:
+        ids = [row["cluster_id"] for row in rows]
+        documents = {element["doc_id"] for row in rows for element in row["signals"] if element["source"] == "pattern"}
+        self.generation_replies[risk._TREATMENT_SQL] = [(row["cluster_id"], row["state"], row["signals"]) for row in rows]
+        self.corpus_replies[risk._COUNTS_SQL] = [(cluster, self.counts[cluster]) for cluster in ids]
+        self.corpus_replies[risk._FINDINGS_SQL] = [finding for finding in self.findings if finding[0] in ids]
+        self.corpus_replies[risk._SOURCES_SQL] = [self.opinions[doc_id] for doc_id in sorted(documents)]
+        return ids
 
     def connect_record(self, *, dbname: str, **_: object) -> MagicMock:
         if dbname == self.record.database_name:
@@ -85,9 +102,11 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
             connect=self.connect, timeout=timeout,
         )
 
-    async def assert_refused(self, state: State, *, timeout: float = risk.RISK_TIMEOUT_SECONDS) -> None:
+    async def assert_refused(
+        self, state: State, *, clusters: Iterable[int] | None = None, timeout: float = risk.RISK_TIMEOUT_SECONDS,
+    ) -> None:
         with self.assertRaises(TurnFailure) as caught:
-            await self.read(timeout=timeout)
+            await self.read(clusters, timeout=timeout)
         failure = caught.exception
         self.assertEqual((failure.state, failure.word), (state, "treatment"))
         self.assertEqual(failure.to_body()["error"]["param"], "treatment")
@@ -241,20 +260,32 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(condition, risk._FINDINGS_SQL)
         self.assertIn("WHERE gen_id = %s ORDER BY written_at DESC LIMIT 1", risk._PATTERN_SET_SQL)
+        for condition in (
+            "SELECT DISTINCT ON (o.cluster_id)", "JOIN public.documents AS d ON d.doc_id = o.doc_id",
+            "o.decided_date, o.decided_date_is_approximate, o.decided_date_contradicted",
+            "o.cluster_id = ANY(%s::bigint[])", "d.status = 'ready'", "d.source_snapshot = ANY(%s::date[])",
+            "o.court = ANY(%s)", "ORDER BY o.cluster_id, o.doc_id",
+        ):
+            self.assertIn(condition, risk._ACTORS_SQL)
 
     async def test_first_list_element_in_stored_order_wins_over_patterns_and_other_list_entries(self) -> None:
         cluster_id, state, (first, pattern) = self.rows[self.clusters["list"]]
         second = {**first, "row_id": "a" * 64, "overruling_name": "Fictitious Second v. Beacon",
                   "overruling_year": first["overruling_year"] + 1}
         self.assertLess(second["row_id"], first["row_id"])
+        actor_cluster = self.current_rows[0]["signals"][0]["actor_cluster"]
+        pattern = {**pattern, "actor_cluster": actor_cluster}
+        self.corpus_replies[risk._ACTORS_SQL] = [self.actor_opinions[actor_cluster]]
         self.generation_replies[risk._TREATMENT_SQL] = [
             (cluster_id, state, [pattern, first, second]) if row[0] == cluster_id else row for row in self.rows.values()
         ]
         result = await self.read()
         self.assertEqual(result.named_signals[cluster_id].name, first["overruling_name"])
+        self.assertFalse(result.named_signals[cluster_id].actor)
         self.assertEqual([item.overruling_name for item in result.facts[cluster_id].signals], [
             None, first["overruling_name"], second["overruling_name"],
         ])
+        self.assertNotIn(risk._ACTORS_SQL, [statement.args[0] for statement in self.source_cursor.execute.await_args_list])
 
     async def test_patterns_match_the_cluster_state_then_latest_year_and_citation_id(self) -> None:
         cluster_id, state, (chosen,) = self.rows[self.clusters["pattern"]]
@@ -276,6 +307,58 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([signal.citation_id for signal in result.facts[cluster_id].signals], [
             item["citation_id"] for item in (*others, chosen)
         ])
+
+    async def test_current_rows_name_the_latest_act_and_prefer_actors_on_ties(self) -> None:
+        single, absent, newer, tied, nameless, approximate, caution, contradicted = self.current_rows
+        ids = self.use_current_rows(self.current_rows[::-1])
+        actor_clusters = {
+            single["signals"][0]["actor_cluster"], absent["signals"][0]["actor_cluster"],
+            newer["signals"][0]["actor_cluster"], tied["signals"][1]["actor_cluster"],
+            nameless["signals"][0]["actor_cluster"], approximate["signals"][0]["actor_cluster"],
+            contradicted["signals"][0]["actor_cluster"],
+        }
+        actor_rows = [opinion for cluster, opinion in self.actor_opinions.items() if cluster in actor_clusters]
+        self.corpus_replies[risk._ACTORS_SQL] = actor_rows
+
+        result = await self.read(ids)
+
+        actor_calls = [statement for statement in self.source_cursor.execute.await_args_list
+                       if statement.args[0] == risk._ACTORS_SQL]
+        self.assertEqual(actor_calls, [call(risk._ACTORS_SQL, (
+            sorted(actor_clusters), sorted(self.binding.snapshot_dates), sorted(self.binding.court_ids),
+        ))])
+        self.assertEqual(result.named_signals.keys(), set(ids))
+        for row, winning_index, actor in (
+            (single, 0, True), (absent, 0, False), (newer, 1, False), (tied, 1, True),
+            (nameless, 0, False), (approximate, 0, True), (caution, 0, False), (contradicted, 0, True),
+        ):
+            with self.subTest(cluster=row["cluster_id"], actor=actor):
+                element = row["signals"][winning_index]
+                opinion = self.actor_opinions[element["actor_cluster"]] if actor else self.opinions[element["doc_id"]]
+                _, name, court, decided, approximate_date, contradicted_date = opinion
+                self.assertEqual(result.named_signals[row["cluster_id"]], risk.TreatmentSignal(
+                    row["state"], element["source"], element["signal"], element["qualifier"],
+                    name, court, None if approximate_date or contradicted_date else decided.year, actor=actor,
+                ))
+
+        read_actors = risk._actor_opinions(actor_rows, actor_clusters)
+        for _, name, *_ in actor_rows:
+            if name is not None:
+                self.assertNotIn(name, repr(read_actors))
+                self.assertNotIn(name, repr(result))
+
+    async def test_current_caution_with_an_actor_skips_the_actor_read(self) -> None:
+        row = next(row for row in self.current_rows if row["state"] == "caution")
+        ids = self.use_current_rows((row,))
+        element, = row["signals"]
+        self.corpus_replies[risk._ACTORS_SQL] = [self.actor_opinions[element["actor_cluster"]]]
+
+        result = await self.read(ids)
+
+        self.assertEqual([statement.args[0] for statement in self.source_cursor.execute.await_args_list], [
+            risk._COUNTS_SQL, risk._FINDINGS_SQL, risk._SOURCES_SQL,
+        ])
+        self.assertFalse(result.named_signals[row["cluster_id"]].actor)
 
     async def test_two_clusters_can_share_one_unnamed_source_opinion(self) -> None:
         cluster_id, state, (pattern,) = self.rows[self.clusters["pattern"]]
@@ -349,9 +432,16 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
         keys = {"pattern": treatment.PATTERN_ELEMENT_KEYS, "list": treatment.LIST_ELEMENT_KEYS}
         self.assertEqual(risk.PATTERN_ELEMENT_KEYS, keys["pattern"])
         self.assertEqual(risk.LIST_ELEMENT_KEYS, keys["list"])
-        for _, _, signals in self.rows.values():
-            for element in signals:
-                self.assertEqual(element.keys(), keys[element["source"]])
+        self.assertEqual(risk.EARLIER_PATTERN_ELEMENT_KEYS, keys["pattern"] - {"actor_cluster"})
+        fixture = turn_fixture("cluster-treatment.json")
+        shapes = (
+            (fixture["rows"], {"pattern": risk.EARLIER_PATTERN_ELEMENT_KEYS, "list": keys["list"]}),
+            (fixture["current_rows"], keys),
+        )
+        for rows, shape in shapes:
+            for row in rows:
+                for element in row["signals"]:
+                    self.assertEqual(element.keys(), shape[element["source"]])
 
     def test_worker_and_report_vocabularies(self) -> None:
         self.assertEqual(risk.NO_STATE_REASONS, tuple(reason for reason in worker_treatment.NO_STATE_REASONS
@@ -434,6 +524,7 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
             [listed, {**pattern, "pattern_set": "treatment/patterns@1000"}], [listed, {**pattern, "section": "dissent"}],
             [listed, {**pattern, "citing_cluster": True}], [listed, {**pattern, "court": []}],
             [listed, {**pattern, "year": True}], [listed, {**pattern, "year": str(pattern["year"])}],
+            [listed, {**pattern, "actor_cluster": True}], [listed, {**pattern, "actor_cluster": "fictitious cluster"}],
             [listed, {key: value for key, value in pattern.items() if key != "citation_id"}],
             [{key: value for key, value in listed.items() if key != "overruling_name"}],
             [{**listed, "overruling_year": None}], [{**listed, "overruling_name": 3}],
@@ -464,6 +555,22 @@ class TurnRisk(unittest.IsolatedAsyncioTestCase):
             with self.subTest(rows=rows):
                 self.corpus_replies[risk._SOURCES_SQL] = rows
                 await self.assert_refused(State.RECORD_REPLY_INVALID)
+
+    async def test_unexpected_duplicate_and_malformed_actor_opinions_refuse(self) -> None:
+        single = self.current_rows[0]
+        ids = self.use_current_rows((single,))
+        actor = self.actor_opinions[single["signals"][0]["actor_cluster"]]
+        unexpected = next(opinion for opinion in self.actor_opinions.values() if opinion[0] != actor[0])
+        malformed = (
+            (True, *actor[1:]), (actor[0], 1, *actor[2:]), (*actor[:2], " ", *actor[3:]),
+            (*actor[:3], actor[3].isoformat(), *actor[4:]), (*actor[:4], 1, actor[5]), (*actor[:-1], 1),
+        )
+        replies: list[Sequence[object]] = [[unexpected], [actor, actor], [actor[:-1]], [list(actor)]]
+        replies.extend([row] for row in malformed)
+        for rows in replies:
+            with self.subTest(rows=rows):
+                self.corpus_replies[risk._ACTORS_SQL] = rows
+                await self.assert_refused(State.RECORD_REPLY_INVALID, clusters=ids)
 
     async def test_record_failures_and_decoding_errors_map_on_both_connections(self) -> None:
         sentinel = next(iter(self.opinions.values()))[1]

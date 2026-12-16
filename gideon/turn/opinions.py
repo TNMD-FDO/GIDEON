@@ -1,6 +1,7 @@
-"""Read opinion headers, footnote labels, and section authors for a turn from the corpus record."""
+"""Read opinion headers, case facts, and section metadata for a turn from the corpus record."""
 
 import asyncio
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -11,7 +12,7 @@ import anyio
 from psycopg import AsyncConnection, AsyncCursor, DataError, Error
 
 from gideon.api.settings import RecordCoordinates
-from gideon.turn.citation import NAMED_SECTIONS
+from gideon.turn.citation import NAMED_SECTIONS, select_reporter_cite
 from gideon.turn.generation import Connect
 from gideon.turn.states import State, TurnFailure
 from gideon.turn.tier import PRECEDENTIAL_VALUES
@@ -25,6 +26,17 @@ _OPINIONS_SQL: Final = (
     "SELECT doc_id, case_name, court, decided_date, decided_date_is_approximate, docket, precedential, "
     "reporter_cites, cluster_id, author, en_banc, decided_date_contradicted "
     "FROM public.opinions WHERE doc_id = ANY(%s)"
+)
+_SIBLINGS_SQL: Final = (
+    "SELECT o.doc_id, s.cluster_id, s.case_name, s.precedential, s.reporter_cites "
+    "FROM public.opinions AS o "
+    "JOIN public.documents AS d ON d.doc_id = o.doc_id "
+    "JOIN public.opinions AS s ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date "
+    "JOIN public.documents AS sd ON sd.doc_id = s.doc_id "
+    "AND sd.source = d.source AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready' "
+    "WHERE o.doc_id = ANY(%s) "
+    "AND NOT o.decided_date_is_approximate AND o.decided_date_contradicted IS NOT TRUE "
+    "AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE"
 )
 _SECTIONS_SQL: Final = (
     "SELECT s.section_id, s.label, s.typed_by, sa.author FROM public.sections AS s "
@@ -50,13 +62,26 @@ class OpinionHeader:
 
 
 @dataclass(frozen=True, slots=True)
+class CaseFacts:
+    """The cluster and citation facts used for an opinion's case."""
+
+    case_key: str
+    cluster_id: int
+    case_name: str | None = field(repr=False)
+    precedential: str
+    reporter_cites: tuple[str, ...] = field(repr=False)
+    borrowed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceRecord:
-    """Opinion headers by document id and footnote labels, typing sources, and authors by section id."""
+    """Opinion headers and cases by document id, section metadata by section id."""
 
     headers: Mapping[str, OpinionHeader]
     footnote_labels: Mapping[str, str | None] = field(repr=False)
     typed_by: Mapping[str, str]
     section_authors: Mapping[str, str] = field(repr=False)
+    cases: Mapping[str, CaseFacts]
 
     def section_author(self, doc_id: str, section_id: str, section_type: str) -> str | None:
         """Return the author kept for a separate writing's section."""
@@ -104,6 +129,48 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
     return headers
 
 
+def _siblings(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, list[CaseFacts]]:
+    siblings: dict[str, list[CaseFacts]] = defaultdict(list)
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != 5:
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
+        doc_id, cluster_id, case_name, precedential, reporter_cites = row
+        if not (
+            isinstance(doc_id, str) and doc_id in requested
+            and type(cluster_id) is int
+            and (case_name is None or isinstance(case_name, str))
+            and isinstance(precedential, str) and precedential in PRECEDENTIAL_VALUES
+            and isinstance(reporter_cites, list)
+            and all(isinstance(cite, str) and cite.strip() for cite in reporter_cites)
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
+        siblings[doc_id].append(
+            CaseFacts(str(cluster_id), cluster_id, case_name or None, precedential, tuple(reporter_cites), True),
+        )
+    return siblings
+
+
+def _cases(headers: Mapping[str, OpinionHeader], siblings: Mapping[str, list[CaseFacts]]) -> dict[str, CaseFacts]:
+    cases = {
+        doc_id: CaseFacts(
+            str(header.cluster_id), header.cluster_id, header.case_name, header.precedential, header.reporter_cites, False,
+        )
+        for doc_id, header in headers.items()
+    }
+    for doc_id, candidates in siblings.items():
+        clusters: dict[int, set[CaseFacts]] = defaultdict(set)
+        for candidate in candidates:
+            if candidate.cluster_id != headers[doc_id].cluster_id:
+                clusters[candidate.cluster_id].add(candidate)
+        cited = [
+            facts for facts in clusters.values()
+            if any(select_reporter_cite(row.reporter_cites) is not None for row in facts)
+        ]
+        if len(cited) == 1 and len(cited[0]) == 1:
+            cases[doc_id] = next(iter(cited[0]))
+    return cases
+
+
 def _sections(
     rows: Sequence[tuple[object, ...]], requested: set[str],
 ) -> tuple[dict[str, str | None], dict[str, str], dict[str, str]]:
@@ -141,7 +208,7 @@ async def read_opinions(
     record: RecordCoordinates, doc_ids: Iterable[str], section_ids: Iterable[str],
     *, connect: Connect = AsyncConnection.connect, timeout: float = OPINIONS_TIMEOUT_SECONDS,
 ) -> EvidenceRecord:
-    """Read the distinct opinions and sections under one deadline for connect and read."""
+    """Read distinct opinions, their cases, and sections under one deadline."""
 
     ids = list(dict.fromkeys(doc_ids))
     distinct_section_ids = list(dict.fromkeys(section_ids))
@@ -159,14 +226,25 @@ async def read_opinions(
         labels: dict[str, str | None] = {}
         typed_by: dict[str, str] = {}
         authors: dict[str, str] = {}
+        siblings: dict[str, list[CaseFacts]] = {}
         async with connection.cursor() as cursor:
             await cursor.execute(_OPINIONS_SQL, (ids,))
             headers = _headers(await _fetch_rows(cursor), set(ids))
+            qualifying = [
+                doc_id for doc_id in ids
+                if (header := headers[doc_id]).decided_date is not None
+                and header.docket and header.docket.strip()
+                and select_reporter_cite(header.reporter_cites) is None
+            ]
+            if qualifying:
+                await cursor.execute(_SIBLINGS_SQL, (qualifying,))
+                siblings = _siblings(await _fetch_rows(cursor), set(qualifying))
             if distinct_section_ids:
                 await cursor.execute(_SECTIONS_SQL, (distinct_section_ids,))
                 labels, typed_by, authors = _sections(await _fetch_rows(cursor), set(distinct_section_ids))
         return EvidenceRecord(
             MappingProxyType(headers), MappingProxyType(labels), MappingProxyType(typed_by), MappingProxyType(authors),
+            MappingProxyType(_cases(headers, siblings)),
         )
 
     task = asyncio.create_task(read_rows())

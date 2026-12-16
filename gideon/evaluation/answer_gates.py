@@ -1,4 +1,4 @@
-"""The ``answer-gates@8`` definition for the three Research answer rows.
+"""The ``answer-gates@9`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
 record facts, and five counts from the gate report. It excludes the fixed
@@ -16,12 +16,18 @@ expanded to full page numbers.
 
 Citation precision requires each marker to name a passage of the turn
 (``marker-outside-evidence``) with its chunk and opinion in the record
-(``no-record``). A full own cite must be one of the opinion's non-vendor
-reporter cites. A short own cite matches its volume and reporter. If the
-opinion has no non-vendor reporter cite, its docket is the reference when
-present. A different reference is ``cite-not-of-record``. An absent own cite
-is ``reference-missing`` when the record requires one. More reported
-citations than markers found is ``citation-unseen``.
+(``no-record``). A full own cite must be one of the case's non-vendor
+reporter cites. A short own cite matches its volume and reporter. The case is
+the opinion's own cluster, unless the opinion holds a docket and no non-vendor
+cite. It then borrows the cites and caption of the one cited sibling cluster
+sharing its court, docket, decision date, source, and source snapshot. Both
+dates must be exact, neither approximate nor contradicted. The sibling's ready
+rows must agree on caption, publication status, and citations, with an empty
+caption read as absent. No such cluster, or several, lends nothing.
+When the case has no non-vendor reporter cite, the opinion's docket is the
+reference when present. A different reference is ``cite-not-of-record``. An
+absent own cite is ``reference-missing`` when the record requires one. More
+reported citations than markers found is ``citation-unseen``.
 
 Double quotations nest by balance. A quotation is verified when any passage
 sent to the turn holds it. Digits-only brackets and the spaces and tabs
@@ -50,7 +56,7 @@ quotation, or it is an exact object or other law citation held by a passage
 cited in the same paragraph. An alteration at a quotation's edge counts like
 any other, so a shape in an inner quotation that stands in an outer
 quotation's alteration is typed even when a passage holds the inner one. A shape
-wholly inside a located citation name is also allowed when the opinion's
+wholly inside a located citation name is also allowed when the case's
 recorded caption, read by the same shapes, holds a shape of the same folded
 spelling, so a longer number there never holds it. For keyed objects,
 sameness requires the same type and key, plus the same subsection designators
@@ -103,9 +109,11 @@ chunk candidate. A shown page absent from the numeric rows intersecting the
 chunk is immediately ``off-page``. A matching candidate explains the pages.
 An unexplained page set is ``unlocated`` when the hash differs, a quotation
 in the paragraph is unplaced in all turn passages, or the candidate bound
-is exceeded. Otherwise it is ``off-page``. Pages below the own cite's first
-page give ``before-first-page``. The displayed page-showing citations and
-un-pinciteable lines must agree with the report (``page-count-differs``).
+is exceeded. Otherwise it is ``off-page``. Any page shown beside a borrowed
+cite is ``off-page``, since the passage's rows number its own document and
+never the sibling's reporter. Pages below the own cite's first page give
+``before-first-page``. The displayed page-showing citations and un-pinciteable
+lines must agree with the report (``page-count-differs``).
 
 Citation precision counts cases with markers found or citations reported.
 Fabrication counts cases with generator text. Pincite precision counts cases
@@ -152,7 +160,7 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@8"
+DEFINITION_ID: Final[str] = "answer-gates@9"
 # exempt: a version of the independent shape rule.
 SHAPE_RULE: Final[str] = "citation-shapes@1"
 # exempt: a guard on the candidates for one passage within a paragraph.
@@ -305,11 +313,23 @@ class PlacedCitationInput(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class OpinionFacts:
-    """The references and caption stored for one opinion."""
+    """An opinion's recorded references and caption and any borrowed case facts."""
 
     reporter_cites: tuple[str, ...] = field(repr=False)
     docket: str | None = field(repr=False)
     caption: str | None = field(default=None, repr=False)
+    case_cites: tuple[str, ...] = field(default=(), repr=False)
+    case_caption: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CaseSibling:
+    """One eligible sibling opinion's cluster and recorded citation facts."""
+
+    cluster_id: int
+    reporter_cites: tuple[str, ...] = field(repr=False)
+    caption: str | None = field(repr=False)
+    precedential: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -770,11 +790,42 @@ def _shown_docket(opinion: OpinionFacts | None) -> str:
     return f"No. {docket}" if docket and not docket.startswith(("No.", "Nos.")) else docket
 
 
-def _reporter_cites(opinion: OpinionFacts) -> tuple[str, ...]:
+def _non_vendor_cites(cites: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(
-        cite for raw in opinion.reporter_cites
+        cite for raw in cites
         if (cite := " ".join(raw.split())) and not _vendor_reporter(cite.rsplit(" ", 1)[0])
     )
+
+
+def cited_sibling(opinion: OpinionFacts, cluster_id: int, siblings: Iterable[CaseSibling]) -> CaseSibling | None:
+    """Find the single cited sibling cluster with consistent citation facts."""
+
+    if not (opinion.docket or "").strip() or _non_vendor_cites(opinion.reporter_cites):
+        return None
+    clusters: dict[int, set[CaseSibling]] = {}
+    for sibling in siblings:
+        if sibling.cluster_id == cluster_id:
+            continue
+        if sibling.caption == "":
+            sibling = replace(sibling, caption=None)
+        clusters.setdefault(sibling.cluster_id, set()).add(sibling)
+    cited = [
+        rows for rows in clusters.values()
+        if any(_non_vendor_cites(row.reporter_cites) for row in rows)
+    ]
+    if len(cited) == 1 and len(cited[0]) == 1:
+        return next(iter(cited[0]))
+    return None
+
+
+def _borrows_citation(opinion: OpinionFacts) -> bool:
+    return not _non_vendor_cites(opinion.reporter_cites) and bool(_non_vendor_cites(opinion.case_cites))
+
+
+def _citation_facts(opinion: OpinionFacts) -> tuple[tuple[str, ...], str | None]:
+    if _borrows_citation(opinion):
+        return _non_vendor_cites(opinion.case_cites), opinion.case_caption
+    return _non_vendor_cites(opinion.reporter_cites), opinion.caption
 
 
 def _citation_code(
@@ -785,7 +836,7 @@ def _citation_code(
     if opinion is None:
         return "no-record"
 
-    reporters = _reporter_cites(opinion)
+    reporters, _ = _citation_facts(opinion)
     if own is None:
         return "reference-missing" if reporters or docket else None
     if reporters:
@@ -979,7 +1030,8 @@ def _first_page(own: _Reference, opinion: OpinionFacts | None) -> int | None:
     if own.form == "full":
         return _page_number(own.text.rpartition(" ")[2])
     if own.form == "short" and opinion is not None:
-        for cite in _reporter_cites(opinion):
+        reporters, _ = _citation_facts(opinion)
+        for cite in reporters:
             series, _, page = cite.rpartition(" ")
             if series == own.text:
                 return _page_number(page)
@@ -1091,14 +1143,17 @@ def _read_pincite(
     assert own.pages is not None
     ranges = _shown_ranges(own.pages)
     size = sum(end - start for start, end in ranges)
+    opinion = None if chunk is None else chunk.opinion
+    # A borrowed cite's pages are the sibling's, and the chunk's anchors number its own document.
+    borrowed = opinion is not None and _borrows_citation(opinion)
     location = (
-        "off-page" if passage is None or chunk is None
+        "off-page" if passage is None or chunk is None or borrowed
         else _pincite_location(ranges, size, passage, chunk, paragraph_quotes, verified, source)
     )
     codes: list[PinciteCode] = []
     if location == "off-page":
         codes.append("off-page")
-    first = _first_page(own, None if chunk is None else chunk.opinion)
+    first = _first_page(own, opinion)
     if ranges and first is not None and ranges[0][0] < first:
         codes.append("before-first-page")
     return _Pincite("pinned" if size == 1 else "ranged", tuple(codes), unlocated=location == "unlocated" and not codes)
@@ -1167,7 +1222,7 @@ def measure(
         if (candidates := unplaced.get(window.number)) and (span := _take_placed_citation(text, window.marker, candidates)):
             # An own cite typed outside the rendered string divides nothing inside it.
             inside = own_span is not None and _contains(span, own_span)
-            caption = None if opinion is None else opinion.caption
+            caption = None if opinion is None else _citation_facts(opinion)[1]
             located_citations.append(_LocatedCitation(span, own_span if inside else None, caption))
         if passage is not None:
             cited.setdefault(window.paragraph, set()).add(window.number)

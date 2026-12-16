@@ -105,6 +105,7 @@ MIGRATIONS = {
     ).read_text(),
     f"{ROOT}/migrations/0056_section_authors_cased.sql": (ROOT / "migrations/0056_section_authors_cased.sql").read_text(),
     f"{ROOT}/migrations/0057_dupe_later_copies.sql": (ROOT / "migrations/0057_dupe_later_copies.sql").read_text(),
+    f"{ROOT}/migrations/0058_opinions_case_index.sql": (ROOT / "migrations/0058_opinions_case_index.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -283,6 +284,7 @@ class Converge(unittest.TestCase):
                 "0055_opinions_date_contradicted",
                 "0056_section_authors_cased",
                 "0057_dupe_later_copies",
+                "0058_opinions_case_index",
             ),
         )
 
@@ -338,11 +340,11 @@ class Converge(unittest.TestCase):
         # the pg_monitor membership is the superuser's, re-granted every run.
         self.assertNotIn("GRANT pg_monitor", metrics_migration)
         self.assertTrue(metrics_migration.endswith("INSERT INTO schema_migrations (version) VALUES ('0002_metrics_reader');\n"))
-        later_copies = MIGRATIONS[f"{ROOT}/migrations/0057_dupe_later_copies.sql"]
-        self.assertEqual(
-            migration_runs[-1][1],
-            later_copies + "INSERT INTO schema_migrations (version) VALUES ('0057_dupe_later_copies');\n",
-        )
+        for (_, applied_sql), stem in zip(migration_runs[-2:], report.applied_migrations[-2:], strict=True):
+            self.assertEqual(
+                applied_sql,
+                MIGRATIONS[f"{ROOT}/migrations/{stem}.sql"] + f"INSERT INTO schema_migrations (version) VALUES ('{stem}');\n",
+            )
         self.assertLess(argvs.index(psql("gideon", "gideon", *STATEMENT)), argvs.index(psql("gideon", "gideon", *QUERY)))
 
     def test_second_pass_only_reasserts_roles_and_database_access(self) -> None:
@@ -566,6 +568,7 @@ class Converge(unittest.TestCase):
                 "0055_opinions_date_contradicted",
                 "0056_section_authors_cased",
                 "0057_dupe_later_copies",
+                "0058_opinions_case_index",
             ),
         )
 
@@ -1600,3 +1603,10 @@ class Migration0057(unittest.TestCase):
             "FROM eligible AS e LEFT JOIN inserted_counts AS n ON n.gen_id = e.gen_id WHERE g.gen_id = e.gen_id;",
             self.sql,
         )
+
+
+class Migration0058(unittest.TestCase):
+    def test_only_adds_a_rerunnable_case_index(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0058_opinions_case_index.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql, "CREATE INDEX IF NOT EXISTS opinions_case_idx ON public.opinions (court, docket, decided_date);")

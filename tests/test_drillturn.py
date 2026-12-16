@@ -114,7 +114,10 @@ class Door(unittest.TestCase):
 
     def test_answers_count_passages_and_preserve_the_end_word(self) -> None:
         passages = [
-            _event(events.passage(number, "fictitious-chunk", number, name=TEXT, citation=TEXT, document=TEXT, payload={}))
+            _event(events.passage(
+                number, "fictitious-chunk", number, name=TEXT, citation=TEXT, document=TEXT,
+                payload={"doc_id": "fictitious-opinion", "section_type": "majority", "case": "99001", "writing": "majority"},
+            ))
             for number in (1, 2)
         ]
         for end in get_args(events.EndWord):

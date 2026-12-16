@@ -3,7 +3,7 @@
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
 from typing import Final, TypeGuard, cast, get_args
@@ -11,7 +11,11 @@ from typing import Final, TypeGuard, cast, get_args
 from gideon.evaluation import answer_gates, pool_coordinates, record, report_readings
 from gideon.evaluation.results import RunContext
 from gideon.guardrail.writer import bounded_id
-from gideon.host.render.worker import GENERATION_PATTERN, SECTION_TYPES
+from gideon.host.render.worker import (
+    GENERATION_PATTERN,
+    PRECEDENTIAL_VALUES,
+    SECTION_TYPES,
+)
 from gideon.host.report import Problem
 from gideon.host.staging import DIGEST_PATTERN
 from gideon.host.sysio import Host, PathLike
@@ -27,7 +31,21 @@ _PIPELINE_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _END_WORDS: Final = get_args(EndWord)
 _PASSAGES_SQL: Final = """SELECT row_to_json(passage) FROM (
     SELECT c.chunk_id, c.doc_id, c.pipeline, c.char_start, c.char_end, c.content_hash,
-        (SELECT json_build_object('reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name)
+        (SELECT json_build_object(
+             'reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name,
+             'cluster_id', o.cluster_id, 'siblings', COALESCE(
+                 (SELECT json_agg(json_build_object(
+                      'cluster_id', s.cluster_id, 'reporter_cites', s.reporter_cites,
+                      'caption', s.case_name, 'precedential', s.precedential))
+                  FROM public.documents AS d
+                  JOIN public.opinions AS s
+                    ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date
+                  JOIN public.documents AS sd ON sd.doc_id = s.doc_id
+                    AND sd.source = d.source AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready'
+                  WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]' AND s.cluster_id <> o.cluster_id
+                    AND NOT o.decided_date_is_approximate AND o.decided_date_contradicted IS NOT TRUE
+                    AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE),
+                 '[]'::json))
          FROM public.opinions AS o WHERE o.doc_id = c.doc_id) AS opinion,
         COALESCE(
             (SELECT json_agg(
@@ -130,17 +148,44 @@ class DisplayedChunkRow:
     opinion: pool_coordinates.DecisionFacts | None
 
 
+def _sibling_rows(rows: object) -> list[answer_gates.CaseSibling] | None:
+    if not isinstance(rows, list):
+        return None
+    siblings: list[answer_gates.CaseSibling] = []
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != {"cluster_id", "reporter_cites", "caption", "precedential"}:
+            return None
+        cluster, cites, caption, status = row["cluster_id"], row["reporter_cites"], row["caption"], row["precedential"]
+        if (
+            not _is_cluster_id(cluster)
+            or not isinstance(cites, list) or not all(isinstance(cite, str) and cite.strip() for cite in cites)
+            or (caption is not None and not isinstance(caption, str))
+            or not isinstance(status, str) or status not in PRECEDENTIAL_VALUES
+        ):
+            return None
+        siblings.append(answer_gates.CaseSibling(cluster, tuple(cites), caption, status))
+    return siblings
+
+
 def _opinion_row(row: object) -> answer_gates.OpinionFacts | None:
-    if not isinstance(row, dict) or row.keys() != {"reporter_cites", "docket", "caption"}:
+    if not isinstance(row, dict) or row.keys() != {"reporter_cites", "docket", "caption", "cluster_id", "siblings"}:
         return None
     cites, docket, caption = row["reporter_cites"], row["docket"], row["caption"]
+    cluster = row["cluster_id"]
     if (
         not isinstance(cites, list) or not all(isinstance(cite, str) and cite.strip() for cite in cites)
         or (docket is not None and not isinstance(docket, str))
         or (caption is not None and not isinstance(caption, str))
+        or not _is_cluster_id(cluster)
     ):
         return None
-    return answer_gates.OpinionFacts(tuple(cites), docket, caption if caption and caption.strip() else None)
+    siblings = _sibling_rows(row["siblings"])
+    if siblings is None:
+        return None
+    opinion = answer_gates.OpinionFacts(tuple(cites), docket, caption if caption and caption.strip() else None)
+    if (case := answer_gates.cited_sibling(opinion, cluster, siblings)) is not None:
+        return replace(opinion, case_cites=case.reporter_cites, case_caption=case.caption)
+    return opinion
 
 
 def _page_rows(rows: object, chunk_start: int, chunk_end: int) -> tuple[answer_gates.PageRow, ...] | None:
