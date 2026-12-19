@@ -46,7 +46,7 @@ from gideon.host.render.opensearch import (
 )
 from gideon.host.render.qdrant import QDRANT_DATA_ROOT, QDRANT_SNAPSHOTS_ROOT
 from gideon.host.report import Problem
-from gideon.host.site import SiteConfig, load_site
+from gideon.host.site import SiteConfig, load_site, load_site_text
 from gideon.host.steps import (
     SITE_MISSING_FIX,
     STEPS,
@@ -4640,6 +4640,23 @@ UFW_AFTER_RULES = (
 class NetworkStepTests(unittest.TestCase):
     UFW_STATUS = ("ufw", "status", "numbered")
     UFW_VERBOSE = ("ufw", "status", "verbose")
+    LAN_ONLY_BLOCK = (
+        "# GIDEON BEGIN provision:firewall\n"
+        "*filter\n"
+        ":gideon-docker-user - [0:0]\n"
+        "-A gideon-docker-user -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment gideon-provision -j RETURN\n"
+        "-A gideon-docker-user -i docker0 -m comment --comment gideon-provision -j RETURN\n"
+        "-A gideon-docker-user -i br-+ -m comment --comment gideon-provision -j RETURN\n"
+        "-A gideon-docker-user -s 192.0.2.0/24 -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j RETURN\n"
+        "-A gideon-docker-user -s 192.168.122.0/24 -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j RETURN\n"
+        "-A gideon-docker-user -o docker0 -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
+        "-A gideon-docker-user -o br-+ -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
+        "-A gideon-docker-user -o docker0 -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
+        "-A gideon-docker-user -o br-+ -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
+        "-A gideon-docker-user -m comment --comment gideon-provision -j RETURN\n"
+        "COMMIT\n"
+        "# GIDEON END provision:firewall\n"
+    )
 
     def test_without_block_preserves_other_firewall_text(self) -> None:
         blocks = (
@@ -4742,26 +4759,9 @@ class NetworkStepTests(unittest.TestCase):
         self.assertIn("ufw is inactive, the installed default", reading.detail)
         step.apply(context(host))
         self.assertNotIn(("run", (self.UFW_VERBOSE, False)), host.calls)
-        expected_block = (
-            "# GIDEON BEGIN provision:firewall\n"
-            "*filter\n"
-            ":gideon-docker-user - [0:0]\n"
-            "-A gideon-docker-user -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment gideon-provision -j RETURN\n"
-            "-A gideon-docker-user -i docker0 -m comment --comment gideon-provision -j RETURN\n"
-            "-A gideon-docker-user -i br-+ -m comment --comment gideon-provision -j RETURN\n"
-            "-A gideon-docker-user -s 192.0.2.0/24 -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j RETURN\n"
-            "-A gideon-docker-user -s 192.168.122.0/24 -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j RETURN\n"
-            "-A gideon-docker-user -o docker0 -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
-            "-A gideon-docker-user -o br-+ -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
-            "-A gideon-docker-user -o docker0 -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
-            "-A gideon-docker-user -o br-+ -p tcp -m conntrack --ctorigdstport 5000 --ctdir ORIGINAL -m comment --comment gideon-provision -j DROP\n"
-            "-A gideon-docker-user -m comment --comment gideon-provision -j RETURN\n"
-            "COMMIT\n"
-            "# GIDEON END provision:firewall\n"
-        )
         self.assertEqual(
             host.files["/etc/ufw/after.rules"],
-            UFW_AFTER_RULES.rstrip("\n") + "\n\n" + expected_block,
+            UFW_AFTER_RULES.rstrip("\n") + "\n\n" + self.LAN_ONLY_BLOCK,
         )
         self.assertEqual(host.files[os.fspath(DOCKER_USER_UNIT)], _DOCKER_USER_UNIT_TEXT)
         self.assertIn((os.fspath(DOCKER_USER_UNIT), 0o644), host.write_modes)
@@ -4804,7 +4804,7 @@ class NetworkStepTests(unittest.TestCase):
             "[ 1] 22/tcp                    ALLOW IN    192.0.2.0/24 # gideon-provision\n"
             "[ 2] 443/tcp                   ALLOW IN    192.0.2.0/24 # gideon-provision\n"
         )
-        chain = "-N gideon-docker-user\n" + "\n".join(_docker_user_rules(["192.0.2.0/24"])) + "\n"
+        chain = "-N gideon-docker-user\n" + "\n".join(_docker_user_rules(["192.0.2.0/24"], [])) + "\n"
         owned_chain = ("iptables", "-w", "-S", "gideon-docker-user")
         shared_chain = ("iptables", "-w", "-S", "DOCKER-USER")
         return FakeHost(
@@ -4822,7 +4822,7 @@ class NetworkStepTests(unittest.TestCase):
                 DOCKER_PS_ARGV: completed(DOCKER_PS_ARGV),
             },
             files={
-                "/etc/ufw/after.rules": UFW_AFTER_RULES + "\n" + _docker_user_block(["192.0.2.0/24"]),
+                "/etc/ufw/after.rules": UFW_AFTER_RULES + "\n" + _docker_user_block(["192.0.2.0/24"], []),
                 os.fspath(DOCKER_USER_UNIT): _DOCKER_USER_UNIT_TEXT,
             },
         )
@@ -4830,6 +4830,222 @@ class NetworkStepTests(unittest.TestCase):
     def test_firewall_converges_with_the_docker_user_block_loaded(self) -> None:
         result = FirewallStep().check(context(self.firewall_converged_host()))
         self.assertEqual(result.disposition, Disposition.CONVERGED, result)
+
+    class FirewallHost(FakeHost):
+        """Read back the tagged rules and the chain loaded by a successful reload."""
+
+        def __init__(self, base: FakeHost) -> None:
+            super().__init__(commands=base.commands, files=base.files)
+            self.rules: list[tuple[str, int]] = []
+            self.files["/etc/ufw/after.rules"] = UFW_AFTER_RULES
+
+        def run(
+            self,
+            argv: Command,
+            *,
+            check: bool = False,
+            input: str | None = None,
+            cwd: PathLike | None = None,
+            env: Mapping[str, str] | None = None,
+            timeout: float | None = None,
+            passthrough: bool = False,
+        ) -> subprocess.CompletedProcess[str]:
+            command = tuple(argv)
+            if command == ("ufw", "status", "numbered"):
+                lines = ["Status: active"]
+                for number, (source, port) in enumerate(self.rules, start=1):
+                    marker = " (v6)" if ":" in source else ""
+                    lines.append(
+                        f"[{number:2}] {port}/tcp{marker} ALLOW IN "
+                        f"{source.removesuffix('/32') if not marker else source} # gideon-provision"
+                    )
+                self.commands[command] = completed(command, "\n".join(lines) + "\n")
+            elif command[:2] == ("ufw", "allow") or command[:3] == ("ufw", "--force", "delete"):
+                self.commands[command] = completed(command)
+            result = super().run(
+                argv, check=check, input=input, cwd=cwd, env=env,
+                timeout=timeout, passthrough=passthrough,
+            )
+            if result.returncode == 0:
+                if command[:2] == ("ufw", "allow"):
+                    self.rules.append((command[5], int(command[9])))
+                elif command[:3] == ("ufw", "--force", "delete"):
+                    self.rules.pop(int(command[3]) - 1)
+                elif command == ("ufw", "reload"):
+                    chain = ("iptables", "-w", "-S", "gideon-docker-user")
+                    lines = self.files["/etc/ufw/after.rules"].splitlines()
+                    self.commands[chain] = completed(
+                        chain, "\n".join(line for line in lines if line.startswith("-A gideon-docker-user ")) + "\n",
+                    )
+            return result
+
+    def ufw_mutations(self, host: FakeHost) -> list[str]:
+        return [
+            " ".join(argv)
+            for argv, _, _ in host.runs
+            if argv[:2] == ("ufw", "allow") or argv[:3] == ("ufw", "--force", "delete")
+        ]
+
+    def test_firewall_absent_and_empty_https_only_list_preserve_rules_and_block(self) -> None:
+        example = EXAMPLE.read_text(encoding="utf-8")
+        for suffix in ("", "\nhttps_only_cidrs: []\n"):
+            with self.subTest(suffix=suffix):
+                site = load_site_text(example + suffix).config
+                assert site is not None
+                host = self.FirewallHost(self.firewall_converged_host())
+                ctx = context(host, site=site)
+                step = FirewallStep()
+                self.assertEqual(step.check(ctx).disposition, Disposition.DRIFT)
+                step.apply(ctx)
+                self.assertEqual(self.ufw_mutations(host), [
+                    "ufw allow proto tcp from 192.0.2.0/24 to any port 22 comment gideon-provision",
+                    "ufw allow proto tcp from 192.0.2.0/24 to any port 443 comment gideon-provision",
+                ])
+                self.assertEqual(
+                    host.files["/etc/ufw/after.rules"],
+                    UFW_AFTER_RULES + "\n" + self.LAN_ONLY_BLOCK,
+                )
+                self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_both_lists_open_https_and_only_lan_opens_ssh(self) -> None:
+        site = load_site_text(
+            EXAMPLE.read_text(encoding="utf-8") + "\nhttps_only_cidrs: [198.51.100.0/24]\n"
+        ).config
+        assert site is not None
+        host = self.FirewallHost(self.firewall_converged_host())
+        ctx = context(host, site=site)
+        step = FirewallStep()
+        step.apply(ctx)
+        self.assertEqual(self.ufw_mutations(host), [
+            "ufw allow proto tcp from 192.0.2.0/24 to any port 22 comment gideon-provision",
+            "ufw allow proto tcp from 192.0.2.0/24 to any port 443 comment gideon-provision",
+            "ufw allow proto tcp from 198.51.100.0/24 to any port 443 comment gideon-provision",
+        ])
+        registry_rule = "-A gideon-docker-user -s 192.168.122.0/24"
+        expected_block = self.LAN_ONLY_BLOCK.replace(
+            registry_rule,
+            "-A gideon-docker-user -s 198.51.100.0/24 -p tcp -m conntrack --ctorigdstport 443 --ctdir ORIGINAL -m comment --comment gideon-provision -j RETURN\n"
+            + registry_rule,
+        )
+        self.assertEqual(host.files["/etc/ufw/after.rules"], UFW_AFTER_RULES + "\n" + expected_block)
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_moves_range_between_lists_in_one_apply_each_way(self) -> None:
+        host = self.FirewallHost(self.firewall_converged_host())
+        site = context(host).site
+        assert site is not None
+        lan = replace(site, lan_cidrs=["198.51.100.0/24", "192.0.2.0/24"])
+        https = replace(site, https_only_cidrs=["198.51.100.0/24"])
+        step = FirewallStep()
+        step.apply(context(host, site=lan))
+        self.assertEqual(step.check(context(host, site=lan)).disposition, Disposition.CONVERGED)
+        for target, expected in (
+            (https, ["ufw --force delete 3"]),
+            (lan, ["ufw allow proto tcp from 198.51.100.0/24 to any port 22 comment gideon-provision"]),
+        ):
+            with self.subTest(target=target.https_only_cidrs):
+                ctx = context(host, site=target)
+                self.assertEqual(step.check(ctx).disposition, Disposition.DRIFT)
+                host.runs.clear()
+                host.write_modes.clear()
+                step.apply(ctx)
+                self.assertEqual(self.ufw_mutations(host), expected)
+                self.assertEqual(host.write_modes, [("/etc/ufw/after.rules", 0o640)])
+                self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+                host.runs.clear()
+                host.write_modes.clear()
+                step.apply(ctx)
+                self.assertEqual(self.ufw_mutations(host), [])
+                self.assertEqual(host.write_modes, [])
+
+    def test_firewall_rule_drift_names_keys_and_rule_numbers_never_a_range(self) -> None:
+        host = self.FirewallHost(self.firewall_converged_host())
+        site = context(host).site
+        assert site is not None
+        host.rules = [("192.0.2.0/24", 22), ("203.0.113.0/24", 443), ("203.0.113.0/24", 22)]
+        result = FirewallStep().check(context(host, site=replace(
+            site, https_only_cidrs=["198.51.100.0/24"],
+        )))
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertEqual(
+            result.detail,
+            "tagged UFW rules differ from the site file: port 443 for lan_cidrs[0] is missing; "
+            "port 443 for https_only_cidrs[0] is missing; rule 2 on port 443 is stale; "
+            "rule 3 on port 22 is stale",
+        )
+
+    def test_firewall_single_hosts_converge_with_ufw_bare_addresses(self) -> None:
+        host = self.FirewallHost(self.firewall_converged_host())
+        site = context(host).site
+        assert site is not None
+        ctx = context(host, site=replace(
+            site, lan_cidrs=["192.0.2.7/32"], https_only_cidrs=["203.0.113.7/32"],
+        ))
+        step = FirewallStep()
+        step.apply(ctx)
+        self.assertEqual(self.ufw_mutations(host), [
+            "ufw allow proto tcp from 192.0.2.7/32 to any port 22 comment gideon-provision",
+            "ufw allow proto tcp from 192.0.2.7/32 to any port 443 comment gideon-provision",
+            "ufw allow proto tcp from 203.0.113.7/32 to any port 443 comment gideon-provision",
+        ])
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+        host.runs.clear()
+        step.apply(ctx)
+        self.assertEqual(self.ufw_mutations(host), [])
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_deletes_a_stale_tagged_anywhere_rule_by_number(self) -> None:
+        host = self.FirewallHost(self.firewall_converged_host())
+        host.rules = [("192.0.2.0/24", 22), ("Anywhere", 443), ("192.0.2.0/24", 443)]
+        ctx = context(host)
+        step = FirewallStep()
+        self.assertEqual(step.check(ctx).disposition, Disposition.DRIFT)
+        step.apply(ctx)
+        self.assertEqual(self.ufw_mutations(host), ["ufw --force delete 2"])
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_existing_lan_text_and_mixed_address_families(self) -> None:
+        host = self.FirewallHost(self.firewall_converged_host())
+        site = context(host).site
+        assert site is not None
+        ctx = context(host, site=replace(
+            site, lan_cidrs=["2001:db8::/32", "192.0.2.0/255.255.255.0"],
+        ))
+        step = FirewallStep()
+        self.assertEqual(step.check(ctx).disposition, Disposition.DRIFT)
+        step.apply(ctx)
+        self.assertEqual(self.ufw_mutations(host), [
+            "ufw allow proto tcp from 192.0.2.0/255.255.255.0 to any port 22 comment gideon-provision",
+            "ufw allow proto tcp from 192.0.2.0/255.255.255.0 to any port 443 comment gideon-provision",
+            "ufw allow proto tcp from 2001:db8::/32 to any port 22 comment gideon-provision",
+            "ufw allow proto tcp from 2001:db8::/32 to any port 443 comment gideon-provision",
+        ])
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+        self.assertEqual(reading.detail, "ufw status could not be parsed")
+        self.assertIn("site.https_only_cidrs", reading.fix)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(ctx)
+        self.assertEqual(raised.exception.detail, reading.detail)
+
+    def test_firewall_compares_noncanonical_lan_text_to_canonical_ufw_source(self) -> None:
+        host = self.FirewallHost(self.firewall_converged_host())
+        site = context(host).site
+        assert site is not None
+        ctx = context(host, site=replace(site, lan_cidrs=["192.0.2.0/255.255.255.0"]))
+        host.rules = [("192.0.2.0/24", 22), ("192.0.2.0/24", 443)]
+        step = FirewallStep()
+        step.apply(ctx)
+        self.assertEqual(self.ufw_mutations(host), [])
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_unrecognized_tagged_source_is_unparsed(self) -> None:
+        host = self.firewall_converged_host()
+        host.commands[self.UFW_STATUS] = completed(
+            self.UFW_STATUS,
+            "Status: active\n[ 1] 443/tcp ALLOW IN fictitious-source # gideon-provision\n",
+        )
+        self.assert_firewall_refusal(host, "ufw status could not be parsed")
 
     def test_active_deny_and_reject_are_met_without_resetting_policy(self) -> None:
         for policy in ("deny", "reject"):
@@ -4879,7 +5095,7 @@ class NetworkStepTests(unittest.TestCase):
         host.files["/etc/ufw/after.rules"] = host.files["/etc/ufw/after.rules"].replace("192.0.2.0/24 -p tcp", "198.51.100.0/24 -p tcp")
         result = FirewallStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertIn("differs from site.lan_cidrs", result.detail)
+        self.assertIn("differs from site.lan_cidrs and site.https_only_cidrs", result.detail)
 
     def test_firewall_previous_markers_are_replaced_by_one_current_block(self) -> None:
         host = self.firewall_converged_host()
@@ -4967,7 +5183,7 @@ class NetworkStepTests(unittest.TestCase):
         self.assertIn("Rewrite GIDEON's firewall block", reading.fix)
 
     def test_docker_user_rules_never_touch_container_egress_or_established_flows(self) -> None:
-        rules = _docker_user_rules(["192.0.2.0/24", "198.51.100.0/24"])
+        rules = _docker_user_rules(["192.0.2.0/24", "198.51.100.0/24"], [])
         self.assertTrue(rules[0].startswith("-A gideon-docker-user -m conntrack --ctstate RELATED,ESTABLISHED"))
         self.assertEqual(rules[1:3], [
             "-A gideon-docker-user -i docker0 -m comment --comment gideon-provision -j RETURN",
@@ -5046,7 +5262,7 @@ class NetworkStepTests(unittest.TestCase):
         command = ("iptables", "-w", "-S", "DOCKER-USER")
         previous = [
             rule.replace("-A gideon-docker-user", "-A DOCKER-USER", 1)
-            for rule in _docker_user_rules(["192.0.2.0/24"])
+            for rule in _docker_user_rules(["192.0.2.0/24"], [])
         ]
         self.assertEqual(len(previous), 10)
         host.commands[command] = completed(

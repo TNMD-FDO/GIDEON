@@ -80,6 +80,7 @@ SELECTED = (
 )
 
 EXCLUDED = {
+    "test_backup_progress": "The module names its fake host's host.locks and reads no pin file.",
     "test_corpus_cut": "The module reads a pin file as one input of a command test.",
     "test_corpus_install": "The module reads a pin file as one input of a command test.",
     "test_corpus_install_build": "The module reads a pin file as one input of a command test.",

@@ -99,6 +99,7 @@ class PassageRead(unittest.TestCase):
             self.assertNotIn(chunk_id, repr(argv))
             self.assertNotIn(chunk_id, sql)
         self.assertEqual(sql.count("SELECT row_to_json("), 1)
+        self.assertIn(answer_record._SIBLINGS_SQL, sql)
         query = " ".join(sql.split())
         for fragment in (
             "SELECT c.chunk_id, c.doc_id, c.pipeline, c.char_start, c.char_end, c.content_hash,",
@@ -421,7 +422,9 @@ class BatchedReportReads(unittest.TestCase):
             91, "fictitious1", "Fictitious docket 97-114", ("812 Fict. 51",),
         )
         self.opinion_row = asdict(self.opinion)
-        self.chunk = {"chunk_id": "a" * 64, "section_type": "dissent", "opinion": self.opinion_row}
+        self.chunk_id = "a" * 64
+        self.chunk = {"chunk_id": self.chunk_id, "section_type": "dissent", "opinion": self.opinion_row, "siblings": []}
+        self.sibling = answer_gates.CaseSibling(92, ("813 Fict. 73",), "Fictitious sibling caption", "published")
         self.cluster = {"cluster_id": 91}
 
     def assert_batches(self, sql: str, ids: list[str]) -> None:
@@ -437,7 +440,9 @@ class BatchedReportReads(unittest.TestCase):
         size = pool_coordinates.BATCH_SIZE
         ids = [f"{value:064x}" for value in range(size + 2)]
         null_docket = replace(self.opinion, docket=None)
-        no_opinion = {"chunk_id": ids[-1], "section_type": "majority", "opinion": None}
+        no_opinion: dict[str, object] = {
+            "chunk_id": ids[-1], "section_type": "majority", "opinion": None, "siblings": [],
+        }
         with patch.object(self.host, "run", return_value=completed(
             {**self.chunk, "chunk_id": ids[0]},
             {**self.chunk, "chunk_id": ids[-2], "opinion": asdict(null_docket)},
@@ -445,20 +450,21 @@ class BatchedReportReads(unittest.TestCase):
         )) as run:
             result = answer_record.read_displayed_chunks((*reversed(ids), ids[0]), self.context)
         self.assertEqual(result, {
-            ids[0]: answer_record.DisplayedChunkRow("dissent", self.opinion),
-            ids[-2]: answer_record.DisplayedChunkRow("dissent", null_docket),
-            ids[-1]: answer_record.DisplayedChunkRow("majority", None),
+            ids[0]: answer_record.DisplayedChunkRow("dissent", self.opinion, None),
+            ids[-2]: answer_record.DisplayedChunkRow("dissent", null_docket, None),
+            ids[-1]: answer_record.DisplayedChunkRow("majority", None, None),
         })
         run.assert_called_once()
         self.assertEqual(run.call_args.args[0], record.reader_argv(PRODUCTION))
         self.assertEqual(run.call_args.args[0][run.call_args.args[0].index("-U") + 1], record.METRICS_ROLE)
         sql = run.call_args.kwargs["input"]
-        statement = """SELECT row_to_json(chunk) FROM (
+        statement = f"""SELECT row_to_json(chunk) FROM (
     SELECT c.chunk_id, c.section_type,
         CASE WHEN o.doc_id IS NULL THEN NULL ELSE json_build_object(
             'cluster_id', o.cluster_id, 'court', o.court,
             'docket', o.docket, 'reporter_cites', o.reporter_cites
-        ) END AS opinion
+        ) END AS opinion,
+        COALESCE({answer_record._SIBLINGS_SQL}, '[]'::json) AS siblings
     FROM public.chunks AS c
     LEFT JOIN public.opinions AS o ON o.doc_id = c.doc_id
     WHERE c.chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
@@ -470,6 +476,45 @@ class BatchedReportReads(unittest.TestCase):
             for batch in (ids[:size], ids[size:])
         ))
         self.assertNotIn(ids[-1], repr(run.call_args.args[0]))
+
+    def test_displayed_chunks_keep_only_the_cited_siblings_cluster_id(self) -> None:
+        slip = replace(self.opinion, reporter_cites=())
+        second_sibling = replace(self.sibling, cluster_id=93, reporter_cites=("814 Fict. 12",))
+        vendor_only = replace(self.sibling, reporter_cites=("2099 WL 37",))
+        cases = (
+            ("one cited sibling", slip, (self.sibling,), self.sibling.cluster_id),
+            ("no sibling", slip, (), None),
+            ("no cited sibling", slip, (vendor_only,), None),
+            ("several cited siblings", slip, (self.sibling, second_sibling), None),
+            ("empty docket", replace(slip, docket=""), (self.sibling,), None),
+            ("own reporter cite", self.opinion, (self.sibling,), None),
+        )
+        for name, opinion, siblings, expected in cases:
+            row = {**self.chunk, "opinion": asdict(opinion), "siblings": [asdict(sibling) for sibling in siblings]}
+            with self.subTest(name=name), patch.object(self.host, "run", return_value=completed(row)):
+                actual = answer_record.read_displayed_chunks((self.chunk_id,), self.context)
+                self.assertEqual(actual, {self.chunk_id: answer_record.DisplayedChunkRow("dissent", opinion, expected)})
+                for private in (self.sibling.caption, *self.sibling.reporter_cites):
+                    assert private is not None
+                    self.assertNotIn(private, repr(actual))
+
+    def test_displayed_chunks_refuse_invalid_siblings_and_siblings_without_an_opinion(self) -> None:
+        slip = {**self.chunk, "opinion": {**self.opinion_row, "reporter_cites": []}}
+        sibling = asdict(self.sibling)
+        for row in (
+            {key: value for key, value in slip.items() if key != "siblings"},
+            {**slip, "siblings": None},
+            {**slip, "siblings": sibling},
+            {**slip, "siblings": [sibling, {**sibling, "cluster_id": True}]},
+            {**slip, "siblings": [{**sibling, "reporter_cites": [" "]}]},
+            {**slip, "siblings": [{**sibling, "precedential": SENTINEL}]},
+            {**slip, "opinion": None, "siblings": [sibling]},
+        ):
+            with self.subTest(row=row), patch.object(self.host, "run", return_value=completed(row)):
+                self.assert_problem(
+                    answer_record.read_displayed_chunks((self.chunk_id,), self.context),
+                    "displayed chunk row is invalid", PRODUCTION,
+                )
 
     def test_listed_clusters_scope_the_query_to_the_generation_and_list_source(self) -> None:
         ids = set(range(1, pool_coordinates.BATCH_SIZE + 3))

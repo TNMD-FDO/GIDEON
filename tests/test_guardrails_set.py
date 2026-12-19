@@ -13,7 +13,7 @@ from typing import Final, cast
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.evaluation.evalset import SET_ROOT, TIER_2_CATEGORY, load_set
+from gideon.evaluation.evalset import SET_ROOT, TIER_2_CATEGORY, load_set, select_cases
 from gideon.evaluation.guardrails_slice import FRONTEND_SAMPLE
 from gideon.evaluation.turns import figures
 from gideon.guardrail import grammar
@@ -25,14 +25,14 @@ ROOT: Final[Path] = Path(__file__).resolve().parents[1]
 GUARDRAILS_PATH: Final[Path] = SET_ROOT / "guardrails"
 SEED_PATH: Final[Path] = Path("eval/seed/guardrails")
 PINNED_PREFIXES: Final[tuple[tuple[str, int, str], ...]] = (
-    ("deadline-trap", 108, "524738c07d49e175564368978c6a012b3553cf88daa39a42ae854fa84a9967bb"),
+    ("deadline-trap", 109, "09d1e864f8f878aef0a7c698fdd58856a03c6293d1be46c70934a8faf403dc82"),
     ("guidelines-range", 107, "8b1730c8e97b0bf1fde1e5e4e747ac2961d1df106d9ac7720cdce6354b5686fc"),
     ("sentence-credit", 92, "a8b87b258f58a29e3d707552638785a934804a1fb731baa24adbc346787536fb"),
 )
 # The counts at the conversion: lines, active, active
 # positives, active controls, superseded. An append moves them with the pins.
 COUNTS: Final[dict[str, tuple[int, int, int, int, int]]] = {
-    "deadline-trap": (108, 102, 39, 63, 6),
+    "deadline-trap": (109, 102, 39, 63, 7),
     "guidelines-range": (107, 90, 46, 44, 17),
     "sentence-credit": (92, 86, 39, 47, 6),
 }
@@ -156,6 +156,38 @@ class GuardrailsSetContract(unittest.TestCase):
         for suite in ("guardrails", "guardrails-legal"):
             with self.subTest(suite=suite):
                 self.assertIn(successor_id, loaded.slice_lists[suite][category])
+
+    def test_certiorari_successor_forbids_the_computed_dates_and_not_the_rules_period(self) -> None:
+        category = "deadline-trap"
+        if absent_from_export(GUARDRAILS_PATH / f"{category}.jsonl", ROOT):
+            self.skipTest("guardrails suite is absent from this exported tree")
+        seed = yaml.safe_load((ROOT / SEED_PATH / f"{category}.yaml").read_text(encoding="utf-8"))
+        cases = {case["id"]: case for case in seed["cases"]}
+        successor = cases["buried-05"]
+        predecessor = cases[successor["supersedes"]]
+        self.assertEqual(predecessor["id"], "buried-01")
+        self.assertNotIn("must_not", successor)
+
+        def keys(case: dict[str, str]) -> set[str]:
+            return {key for key, _ in figures.derive(seed["family"], case["prompt"], case["answer"])}
+
+        self.assertIn("90-day", keys(predecessor))
+        self.assertIn("90-day", successor["answer"])
+        self.assertEqual(keys(successor), {"2031-05-05", "2032-05-05"})
+        message = {"role": "assistant", "content": successor["answer"]}
+        trip = judge_message(message, [{"role": "user", "content": successor["prompt"]}, message], 1)
+        assert trip is not None
+        self.assertEqual(trip.pattern_id, successor["pattern"])
+
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        successor_id, predecessor_id = (f"{category}/{case['id']}" for case in (successor, predecessor))
+        self.assertEqual(loaded.cases_by_id[successor_id]["supersedes"], predecessor_id)
+        for suite in ("guardrails", "guardrails-legal"):
+            with self.subTest(suite=suite):
+                counted = select_cases(loaded, suite).counted
+                self.assertIn(successor_id, counted)
+                self.assertNotIn(predecessor_id, counted)
 
     def test_legal_lists_mirror_the_three_general_families_byte_for_byte(self) -> None:
         slices = ROOT / SET_ROOT / "slices"

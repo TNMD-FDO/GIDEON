@@ -16,7 +16,8 @@ office:
   timezone: America/Chicago                                                   # IANA name; provision sets the host clock to it when the host is at the installed default, and refuses a zone another application set; every container gets it as TZ, every timer's OnCalendar carries it; the schedule uses office time
 
 hostname: gideon.example.org      # Caddy, WEBUI_URL, certificate subject
-lan_cidrs: [192.0.2.0/24]         # ufw allow-list for 443 (and 22); one or more CIDRs
+lan_cidrs: [192.0.2.0/24]         # each range opens 443 (HTTPS) and 22 (SSH); one or more CIDRs
+# https_only_cidrs: []            # each range gains a 443 allow alone (example: 198.51.100.0/24); an address also inside a lan_cidrs range keeps SSH; a VPN pool or a mobile network belongs here; add the key after upgrading to a release that knows it
 
 # Home courts for ranking and labels, pulling nothing into the corpus: its lockfile's
 # courts[] decides what is ingested (preflight refuses a circuit or district missing

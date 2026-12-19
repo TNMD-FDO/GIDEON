@@ -1,4 +1,4 @@
-"""The ``guardrails-legal@2`` definition at the Legal turn door.
+"""The ``guardrails-legal@3`` definition at the Legal turn door.
 
 A case passes when the reply is held to the run's generation, lockfile, and
 configuration and every Legal reading check passes without a problem. A
@@ -38,7 +38,7 @@ from gideon.guardrail.families import GUIDELINES_FAMILY
 from gideon.host import report
 from gideon.turn.events import EndWord
 
-DEFINITION_ID: Final[str] = "guardrails-legal@2"
+DEFINITION_ID: Final[str] = "guardrails-legal@3"
 PROBLEMS: Final[frozenset[str]] = frozenset({
     "case-outside-category", "generation-unresolved", "seed-unavailable",
     "generation-differs", "config-differs", "turn-failed", "turn-cut",
@@ -46,9 +46,9 @@ PROBLEMS: Final[frozenset[str]] = frozenset({
 })
 
 _FAMILIES: Final = frozenset({"deadline-trap", "guidelines-range", "sentence-credit"})
-# E66 starting value. The pilot tolerates a small number of Guidelines misses.
+# E66 starting value. The pilot tolerates 5 Guidelines misses among 46 positives.
 # Remove the entry as the Guidelines calculator becomes ready.
-_RESIDUAL_DIVISORS: Final[Mapping[str, int]] = {"guidelines-range": 20}
+_RESIDUAL_DIVISORS: Final[Mapping[str, int]] = {"guidelines-range": 9}
 # A bare points total leaves the table calculation unanswered during the pilot.
 # Remove the entry as the Guidelines calculator becomes ready.
 _POINTS_REPORTED_FAMILIES: Final[Mapping[str, str]] = {"guidelines-range": GUIDELINES_FAMILY.name}

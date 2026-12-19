@@ -47,6 +47,7 @@ class SiteSchema(unittest.TestCase):
                 kind == "string list"
                 or kind == "non-empty string list"
                 or kind == "CIDR list"
+                or kind == "IPv4 CIDR list or empty"
             ):
                 self.assertEqual(leaf["type"], "array")
                 self.assertEqual(leaf["items"]["type"], "string")
@@ -54,7 +55,10 @@ class SiteSchema(unittest.TestCase):
                 self.fail(f"unhandled field kind: {kind}")
 
             if spec.allowed_values:
-                if kind in ("string list", "non-empty string list", "CIDR list"):
+                if kind in (
+                    "string list", "non-empty string list", "CIDR list",
+                    "IPv4 CIDR list or empty",
+                ):
                     self.assertEqual(leaf["items"]["enum"], list(spec.allowed_values))
                 else:
                     self.assertEqual(leaf["enum"], list(spec.allowed_values))
@@ -82,6 +86,20 @@ class SiteSchema(unittest.TestCase):
         )
 
         self._assert_required_arrays(schema, expected_required)
+
+    def test_https_only_cidrs_is_an_optional_array_allowing_empty(self) -> None:
+        schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(schema_at(schema, "https_only_cidrs"), {
+            "description": "CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs.",
+            "type": "array",
+            "items": {"type": "string"},
+            "default": [],
+        })
+        self.assertNotIn("https_only_cidrs", schema["required"])
+        self.assertEqual(
+            schema_at(schema, "lan_cidrs")["description"],
+            "CIDRs allowed to reach HTTPS and SSH.",
+        )
 
     def test_additional_properties_is_false_at_every_object_level(self) -> None:
         schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))

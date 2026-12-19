@@ -1,4 +1,4 @@
-"""The ``research-qa@15`` definition over a Research turn.
+"""The ``research-qa@16`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -47,9 +47,10 @@ A document without a key matches by source id or cluster alone, and one
 without a recorded cluster by source id or key. The row records tagging by
 the cluster alone and by the key alone, and the report lists passing cases
 tagged each way by id.
-Treatment reads the cited cluster's displayed risk forms and unquoted
-"good law" under the rules in ``report_readings.py``. Treatment is unproven
-when no case is reached.
+Treatment reads displayed risk forms from passages of the cited cluster and
+passages joined to it by ``answer_gates.cited_sibling``. The rules for reach,
+risk forms, and unquoted "good law" live in ``report_readings.py``. Treatment
+is unproven when no case is reached.
 
 Existence reads the route from retrieval provenance. It checks complete
 answers routed ``existence`` for the scope sentence in the terminal answer's
@@ -130,7 +131,7 @@ from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@15"
+DEFINITION_ID: Final[str] = "research-qa@16"
 RUN_KEY: Final[str] = "research-qa"
 # The unanswerable templates whose support level is reported by id and never gated.
 REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
@@ -509,21 +510,23 @@ def _treatment_slice_rule(results: tuple[CaseResult, ...]) -> tuple[bool, int]:
 def _treatment_lines(
     results: tuple[CaseResult, ...], turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
 ) -> tuple[str, ...]:
-    cases: list[tuple[str, bool, bool, list[str], int | None]] = []
+    cases: list[tuple[str, bool, bool, list[str], int | None, bool]] = []
     for result in results:
         text = turns[result.case_id].text_facts
         count = None if text is None else text.good_law_count
         problem = result.metrics.get("problem")
         if isinstance(problem, str):
             reached = False
+            through_another_cluster = False
             codes = [problem]
             if count:
                 codes.append("good-law-unquoted")
         else:
             facts = cast(Mapping[str, JSONValue], result.metrics[_TREATMENT])
             reached = facts["reached"] is True
+            through_another_cluster = facts["through_another_cluster"] is True
             codes = cast(list[str], facts["codes"])
-        cases.append((result.case_id, reached, result.verdict == "pass", codes, count))
+        cases.append((result.case_id, reached, result.verdict == "pass", codes, count, through_another_cluster))
     return report_readings.treatment_lines(cases, bound_text=bound.bound_text)
 
 
@@ -921,6 +924,7 @@ def _measure(
                     by_chunk_id[chunk_id][0] if chunk_id in by_chunk_id else None, chunk.section_type,
                     chunk.opinion.cluster_id if chunk.opinion is not None else None,
                     _decision_key(chunk.opinion),
+                    cited_sibling_cluster_id=chunk.cited_sibling_cluster_id,
                 )
                 for chunk_id in displayed_by_case.get(case_id, ())
                 if (chunk := displayed.get(chunk_id)) is not None

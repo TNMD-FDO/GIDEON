@@ -1,5 +1,6 @@
 """Scheduled command matching and failed-state recovery over a fake host."""
 
+import os
 import shlex
 import unittest
 from collections.abc import Mapping, Sequence
@@ -11,10 +12,11 @@ from unittest.mock import patch
 
 from test_host_steps import FakeHost
 from test_render import FIXTURE_CASES, FIXTURES
-from test_style import FakeTerminal, sgr_codes, strip_sgr
+from test_style import FakeTerminal, Screen, sgr_codes, strip_sgr
 
 from gideon.cli import build_parser, main
-from gideon.host import unitstate
+from gideon.host import report, unitstate
+from gideon.host.backup import RUN_STAGES
 from gideon.host.report import Problem
 
 UNIT_DIR = Path("/etc/gideon/rendered/systemd")
@@ -200,6 +202,77 @@ class ScheduledClear(unittest.TestCase):
                     self.assertEqual(main((*flags, *PUSH), host=self.host), 0)
                 self.assertEqual(bool(sgr_codes(out.getvalue())), drawn)
                 self.assertIn(UNIT, " ".join(strip_sgr(out.getvalue()).split()))
+
+
+class BackupRunClear(unittest.TestCase):
+    applied = report.StageResult(RUN_STAGES[-1], True, "Fictitious backup set recorded.", "")
+    reset_error = "Fictitious permission error."
+
+    def setUp(self) -> None:
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        self.enterContext(patch.dict(os.environ, {"TERM": "xterm", "NO_COLOR": "1"}, clear=True))
+        self.enterContext(patch("os.get_terminal_size", return_value=os.terminal_size((100, 24))))
+
+    def backup_with_clear(self, out: StringIO, reset_exit: int) -> None:
+        def backup_run(_args: object) -> int:
+            report.start_stage(self.applied.name)
+            report.print_stage(self.applied)
+            return 0
+
+        commands = failed_unit(UNIT)
+        if reset_exit:
+            commands[reset(UNIT)] = CompletedProcess(reset(UNIT), reset_exit, "", self.reset_error)
+        host = FakeHost(commands=commands, files={
+            str(UNIT_DIR / UNIT): "[Service]\nExecStart=/usr/bin/python3 -m gideon backup run\n",
+            str(UNIT_DIR / Path(UNIT).with_suffix(".timer")): "[Timer]\nOnCalendar=daily\n",
+        })
+        err = StringIO()
+        with (
+            patch("gideon.host.backup.run_backup_run", side_effect=backup_run),
+            redirect_stdout(out), redirect_stderr(err),
+        ):
+            code = main(("backup", "run"), host=host)
+        self.assertEqual((code, err.getvalue()), (reset_exit, ""))
+        self.assertEqual([argv for argv, _, _ in host.runs], [show(UNIT), reset(UNIT)])
+
+    def test_backup_clear_row_precedes_the_final_verdict_on_success_and_failure(self) -> None:
+        for reset_exit, symbol, state, title in (
+            (0, "√", "ok", "√ backup taken in"),
+            (1, "×", "refuse", "× backup run stopped at unit"),
+        ):
+            with self.subTest(reset_exit=reset_exit):
+                out = FakeTerminal()
+                self.backup_with_clear(out, reset_exit)
+                screen = Screen(out.getvalue())
+                self.assertEqual(screen.partial, "")
+                unit_index, = [
+                    i for i, line in enumerate(screen.lines) if line.startswith(f"  {symbol} {unitstate.STAGE} ")
+                ]
+                panel_index, = [i for i, line in enumerate(screen.lines) if line.startswith("┌")]
+                self.assertTrue(screen.lines[0].startswith(f"  √ {self.applied.name} "))
+                self.assertGreater(unit_index, 0)
+                self.assertLess(unit_index, panel_index)
+                self.assertEqual(screen.lines[unit_index].split()[:3], [symbol, unitstate.STAGE, state])
+                self.assertNotRegex(screen.lines[unit_index], r"  \d+s$")
+                self.assertFalse(any(f" {unitstate.STAGE} " in frame for frame in screen.frames))
+                unit_text = " ".join(" ".join(screen.lines[unit_index:panel_index]).split())
+                self.assertIn(UNIT, unit_text)
+                if reset_exit:
+                    self.assertIn(f"Fix: Run sudo systemctl reset-failed {UNIT}.", unit_text)
+                self.assertIn(title, screen.lines[panel_index])
+                self.assertIn(f"exit {reset_exit}", screen.lines[panel_index])
+                self.assertTrue(screen.lines[-1].startswith("└") and screen.lines[-1].endswith("┘"))
+
+    def test_backup_clear_keeps_the_plain_rows_on_a_pipe(self) -> None:
+        for reset_exit, unit_row in (
+            (0, f"unit: ok — cleared an earlier run's failed state for {UNIT}"),
+            (1, f"unit: refuse — could not clear the failed state of {UNIT}: {self.reset_error} "
+                f"Fix: Run sudo systemctl reset-failed {UNIT}."),
+        ):
+            with self.subTest(reset_exit=reset_exit):
+                out = StringIO()
+                self.backup_with_clear(out, reset_exit)
+                self.assertEqual(out.getvalue(), f"{report.stage_line(self.applied)}\n{unit_row}\n")
 
 
 class Activity(unittest.TestCase):

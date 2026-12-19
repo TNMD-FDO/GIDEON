@@ -979,7 +979,11 @@ triggers:
         help_text = output.getvalue()
         self.assertIn("proposals", help_text)
         self.assertIn("read the improvement proposals", help_text)
-        self.assertIn("read-only report", help_text)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as ctx:
+            cli.main(["proposals", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("read-only report", " ".join(output.getvalue().split()))
 
 
 class RecordCase(unittest.TestCase):

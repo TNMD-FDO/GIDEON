@@ -12,19 +12,20 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from threading import Event, RLock, Thread
-from typing import TextIO
+from typing import NamedTuple, TextIO
 
 from gideon.host import report
 
 type CommandBound = Callable[[tuple[str, ...]], int]
 type _Span = tuple[int, int]
 
-# exempt: display columns for the default terminal and the readable maximum,
-# the longest provision step name, the state field, the least room a detail
-# keeps beside them, and the row's spacing.
+# exempt: default terminal dimensions and display columns for the readable
+# maximum, the longest provision step name, the state field, the least room a
+# detail keeps beside them, and the row's spacing.
 _DEFAULT_WIDTH = 80
+_DEFAULT_ROWS = 24
 _MAX_WIDTH = 100
 _NAME_WIDTH = 19
 _STATE_WIDTH = 8
@@ -43,28 +44,37 @@ _BAR_FILLED = "█"
 _BAR_EMPTY = "░"
 _ERASE_LINE = "\r\x1b[K"
 
-# exempt: the panel's readable minimum and the columns its edges and padding take.
+# exempt: the panel's readable minimum and the columns its title and body margins take.
 _MIN_PANEL_WIDTH = 20
 _PANEL_MARGIN = 4
+_PANEL_TITLE_MARGIN = 6
 _TOP_LEFT, _TOP_RIGHT, _BOTTOM_LEFT, _BOTTOM_RIGHT, _HORIZONTAL, _VERTICAL = "┌┐└┘─│"
 
 # exempt: terminal display codes for reset, emphasis, and base foregrounds.
 _RESET = 0
-_BOLD = 1
-_DIM = 2
-_CYAN = 36
+BOLD = 1
+DIM = 2
+CYAN = 36
+YELLOW = 33
+GREEN = 32
+RED = 31
+PASS_SYMBOL = "√"
+FAIL_SYMBOL = "×"
+DOT = "·"
 _TONE_STYLES = {
-    report.Tone.PASSING: ("√", 32),
-    report.Tone.ATTENTION: ("!", 33),
-    report.Tone.NEUTRAL: ("·", _DIM),
-    report.Tone.FAILING: ("×", 31),
+    report.Tone.PASSING: (PASS_SYMBOL, GREEN),
+    report.Tone.ATTENTION: ("!", YELLOW),
+    report.Tone.NEUTRAL: (DOT, DIM),
+    report.Tone.FAILING: (FAIL_SYMBOL, RED),
 }
 _SYMBOLS = "".join(symbol for symbol, _ in _TONE_STYLES.values())
 _SGR = re.compile(r"\x1b\[[0-9]+m")
 _WORD = re.compile(r"[^ ]+")
+_CHECK_STATES = ("pass", "inert", "warn", "refuse")
 
 
-def _sgr(text: str, code: int | None) -> str:
+def sgr(text: str, code: int | None) -> str:
+    """Apply a terminal display code to non-empty text."""
     return text if code is None or not text else f"\x1b[{code}m{text}\x1b[{_RESET}m"
 
 
@@ -92,7 +102,7 @@ def _units(
         parts: list[str] = []
         while command is not None and command[0] < end:
             left, right = command
-            parts.extend((text[offset:left], _sgr(text[left:right], code)))
+            parts.extend((text[offset:left], sgr(text[left:right], code)))
             offset = right
             space = text.find(" ", right)
             end = len(text) if space == -1 else space
@@ -102,7 +112,7 @@ def _units(
         yield start, end, "".join(parts), contains_command
 
 
-def _wrap(
+def wrap(
     text: str, width: int, *, commands: Iterable[_Span], inline: bool, code: int | None = None,
     first_width: int | None = None,
 ) -> Iterator[str]:
@@ -130,8 +140,8 @@ def _labeled_lines(
     label: str, text: str, indent: str, width: int, *, commands: Iterable[_Span], code: int | None,
 ) -> Iterator[str]:
     hanging = indent + " " * (len(label) + 1)
-    wrapped = _wrap(text, width - len(hanging), commands=commands, inline=True, code=code)
-    heading = indent + _sgr(label, _BOLD)
+    wrapped = wrap(text, width - len(hanging), commands=commands, inline=True, code=code)
+    heading = indent + sgr(label, BOLD)
     first = next(wrapped, "")
     yield f"{heading} {first}" if first else heading
     yield from (hanging + line for line in wrapped)
@@ -153,7 +163,7 @@ def draw_row(
     """Draw one report row and its continuation lines without a final newline."""
 
     width = min(width, _MAX_WIDTH)
-    command_code = _CYAN if colour else None
+    command_code = CYAN if colour else None
     if row.kind == "next":
         return "\n".join(_labeled_lines(
             report.NEXT_LABEL, row.command, _ROW_INDENT, width,
@@ -171,7 +181,7 @@ def draw_row(
     emphasis = code if colour or tone is report.Tone.NEUTRAL else None
     name = row.name.ljust(_NAME_WIDTH)
     state_gap = " " * max(0, _STATE_WIDTH - len(row.state)) + _COLUMN_GAP
-    header = f"{_ROW_INDENT}{_sgr(symbol, emphasis)} {name}{_COLUMN_GAP}{_sgr(row.state, emphasis)}"
+    header = f"{_ROW_INDENT}{sgr(symbol, emphasis)} {name}{_COLUMN_GAP}{sgr(row.state, emphasis)}"
     header_width = len(f"{_ROW_INDENT}{symbol} {name}{_COLUMN_GAP}{row.state}")
     lines = [header]
     detail_column = header_width + len(state_gap)
@@ -182,9 +192,9 @@ def draw_row(
     if not wide and header_width > width:
         # The name wraps under its own first character, its state after the last word where it fits.
         hanging = " " * len(f"{_ROW_INDENT}{symbol} ")
-        first, *rest = _wrap(row.name, width - len(hanging), commands=(), inline=False)
-        lines = [f"{_ROW_INDENT}{_sgr(symbol, emphasis)} {first}", *(hanging + line for line in rest)]
-        state = _sgr(row.state, emphasis)
+        first, *rest = wrap(row.name, width - len(hanging), commands=(), inline=False)
+        lines = [f"{_ROW_INDENT}{sgr(symbol, emphasis)} {first}", *(hanging + line for line in rest)]
+        state = sgr(row.state, emphasis)
         last = rest[-1] if rest else first
         if len(hanging + last + _COLUMN_GAP + row.state) <= width:
             lines[-1] += _COLUMN_GAP + state
@@ -194,7 +204,7 @@ def draw_row(
     duration = "" if elapsed is None else _format_elapsed(elapsed)
     time_room = width - len(duration) - len(_COLUMN_GAP)
     time_inline = bool(duration) and header_width <= time_room
-    detail = _wrap(
+    detail = wrap(
         row.detail, width - len(indent), commands=_commands(row.detail, bound), inline=wide,
         first_width=time_room - detail_column if wide and time_inline else None,
     )
@@ -202,9 +212,9 @@ def draw_row(
         lines[0] += state_gap + first
     if time_inline:
         visible = len(_SGR.sub("", lines[0]))
-        lines[0] += " " * (width - len(duration) - visible) + _sgr(duration, _DIM)
+        lines[0] += " " * (width - len(duration) - visible) + sgr(duration, DIM)
     elif duration:
-        lines.append(" " * (width - len(duration)) + _sgr(duration, _DIM))
+        lines.append(" " * (width - len(duration)) + sgr(duration, DIM))
     lines.extend(indent + line for line in detail)
 
     if row.fix is not None:
@@ -216,8 +226,141 @@ def draw_row(
     return "\n".join(lines)
 
 
+def tone_symbol(tone: report.Tone) -> str:
+    """Return the symbol for a report tone."""
+
+    return _TONE_STYLES[tone][0]
+
+
+@dataclass(frozen=True, slots=True)
+class FactRow:
+    """A panel row with a name, detail, and optional mark and fix."""
+
+    tone: report.Tone | None
+    name: str
+    detail: str
+    fix: str = ""
+
+
+def draw_fact_rows(rows: Iterable[FactRow], width: int, *, colour: bool, bound: CommandBound) -> list[str]:
+    """Align the rows as a group, stacking names over details in a narrow body."""
+
+    facts = tuple(replace(row, name=report.one_line(row.name).strip()) for row in rows)
+    name_indent = "  "  # exempt: one column for the mark and one for spacing
+    name_width = max((len(row.name) for row in facts), default=0)
+    detail_column = len(name_indent) + name_width + len(_COLUMN_GAP)
+    wide = width - detail_column >= _MIN_DETAIL_WIDTH
+    lines: list[str] = []
+    for row in facts:
+        mark = name_indent
+        detail_code = None
+        if row.tone is not None:
+            symbol, code = _TONE_STYLES[row.tone]
+            mark = sgr(symbol, code if colour or row.tone is report.Tone.NEUTRAL else None) + " "
+            if colour and row.tone is report.Tone.FAILING:
+                detail_code = code
+
+        if not row.name:
+            indent, prefix = name_indent, mark
+        elif wide:
+            indent = " " * detail_column
+            padding = " " * (name_width - len(row.name)) + _COLUMN_GAP
+            prefix = mark + sgr(row.name, DIM) + padding
+        else:
+            names = wrap(row.name, width - len(name_indent), commands=_commands(row.name, bound), inline=False)
+            lines.append(mark + sgr(next(names), DIM))
+            lines.extend(name_indent + sgr(name, DIM) for name in names)
+            indent = prefix = _NARROW_DETAIL_INDENT
+
+        detail = report.one_line(row.detail)
+        wrapped = wrap(detail, width - len(indent), commands=_commands(detail, bound), inline=False)
+        first = next(wrapped, "")
+        if first or prefix.strip():
+            lines.append(prefix + sgr(first, detail_code) if first else prefix.rstrip())
+        lines.extend(indent + sgr(line, detail_code) for line in wrapped)
+        if row.fix:
+            fix = report.one_line(row.fix)
+            lines.extend(_labeled_lines(
+                report.FIX_LABEL, fix, indent, width,
+                commands=_commands(fix, bound), code=CYAN if colour else None,
+            ))
+    return lines
+
+
+@dataclass(frozen=True, slots=True)
+class PageEntry:
+    """A page's heading, firing state, and supporting text."""
+
+    tone: report.Tone | None
+    heading: str
+    right: str = ""
+    summary: str = ""
+    runbook: str = ""
+
+
+def draw_page_entry(entry: PageEntry, width: int, *, colour: bool, bound: CommandBound) -> list[str]:
+    """Lay out a page inside a panel's body width."""
+
+    prefix = ""
+    if entry.tone is not None:
+        symbol, code = _TONE_STYLES[entry.tone]
+        emphasis = code if colour or entry.tone is report.Tone.NEUTRAL else None
+        prefix = sgr(symbol, emphasis) + " "
+    indent = " " * len(_SGR.sub("", prefix))
+    room = width - len(indent)
+    heading, summary = report.one_line(entry.heading), report.one_line(entry.summary)
+    if not heading.strip():
+        heading, summary = summary, ""
+    wrapped = wrap(heading, room, commands=_commands(heading, bound), inline=False)
+    first = next(wrapped, "")
+    lines = [prefix.rstrip() if not first else prefix + sgr(first, BOLD)]
+    lines.extend(indent + sgr(line, BOLD) for line in wrapped)
+    if right := report.one_line(entry.right):
+        gap = width - len(_SGR.sub("", lines[0])) - len(right)
+        if len(lines) == 1 and gap >= len(_COLUMN_GAP):
+            lines[0] += " " * gap + sgr(right, DIM)
+        else:
+            lines.extend(
+                " " * (width - len(line)) + sgr(line, DIM) for line in wrap(right, width, commands=(), inline=False)
+            )
+    lines.extend(indent + line for line in wrap(summary, room, commands=_commands(summary, bound), inline=False))
+    if runbook := report.one_line(entry.runbook).strip():
+        label = "Runbook:"
+        if max(map(len, runbook.split())) <= room - len(label) - 1:
+            lines.extend(_labeled_lines(label, runbook, indent, width, commands=(), code=None))
+        else:
+            # A path too long to share the label's line may still fit whole under it.
+            lines.append(indent + sgr(label, BOLD))
+            lines.extend(indent + line for line in wrap(runbook, room, commands=(), inline=False))
+    return lines
+
+
+def draw_closing_line(
+    line: str, exit_code: int, symbol: str, tone: report.Tone, width: int, *, colour: bool,
+) -> str:
+    """Draw the result whole and move the exit code down when it needs room."""
+
+    width = min(width, _MAX_WIDTH)
+    right = f"exit {exit_code}"
+    gap = width - len(symbol) - 1 - len(line) - len(right)
+    separator = " " * gap if gap >= len(_COLUMN_GAP) else "\n" + " " * (width - len(right))
+    mark = sgr(symbol, _TONE_STYLES[tone][1] if colour else None)
+    return f"{mark} {line}{separator}{sgr(right, DIM)}"
+
+
+def panel_body_width(width: int) -> int:
+    """Return the columns available inside the panel's edges and padding."""
+
+    return min(width, _MAX_WIDTH) - _PANEL_MARGIN
+
+
+def panel_text_widths(width: int) -> tuple[int, int]:
+    """Return the columns available to the title on the top edge and to the body."""
+    return min(width, _MAX_WIDTH) - _PANEL_TITLE_MARGIN, panel_body_width(width)
+
+
 def draw_panel(
-    title: str, right: str, body: Iterable[str], width: int, tone: report.Tone, *, colour: bool,
+    title: str, right: str, body: Iterable[str], width: int, tone: report.Tone | None = None, *, colour: bool,
 ) -> str:
     """Frame a title and body, moving the right text to the bottom when the top is full."""
 
@@ -225,56 +368,92 @@ def draw_panel(
     rule_width = width - 2
     if width < _MIN_PANEL_WIDTH or len(right) + 4 > rule_width:
         raise ValueError("The terminal is too narrow for the panel.")
-    body_width = width - _PANEL_MARGIN
-    edge = _TONE_STYLES[tone][1] if colour else None
-    heading = edge if colour else _BOLD
-    right_field = f" {_sgr(right, _DIM)} {_sgr(_HORIZONTAL, edge)}" if right else ""
+    if not (title + right).isprintable():
+        raise ValueError("The panel's edge text holds a control character.")
+    title_width, body_width = panel_text_widths(width)
+    edge = (CYAN if tone is None else _TONE_STYLES[tone][1]) if colour else None
+    heading = BOLD if edge is None or tone in (None, report.Tone.NEUTRAL) else edge
+    right_field = f" {sgr(right, DIM)} {sgr(_HORIZONTAL, edge)}" if right else ""
     right_width = len(right) + 3 if right else 0
 
-    top = _sgr(_TOP_LEFT, edge)
+    top = sgr(_TOP_LEFT, edge)
     top_room = rule_width
     title_lines: list[str] = []
-    if len(title) + 4 <= top_room:
-        top += f"{_sgr(_HORIZONTAL, edge)} {_sgr(title, heading)} "
+    if len(title) <= title_width:
+        top += f"{sgr(_HORIZONTAL, edge)} {sgr(title, heading)} "
         top_room -= len(title) + 3
         if right_width < top_room:
-            top += _sgr(_HORIZONTAL * (top_room - right_width), edge) + right_field
+            top += sgr(_HORIZONTAL * (top_room - right_width), edge) + right_field
             top_room = right_width = 0
             right_field = ""
     else:
-        title_lines.extend(_sgr(line, heading) for line in _wrap(title, body_width, commands=(), inline=False))
-    top += _sgr(_HORIZONTAL * top_room + _TOP_RIGHT, edge)
+        title_lines.extend(sgr(line, heading) for line in wrap(title, body_width, commands=(), inline=False))
+    top += sgr(_HORIZONTAL * top_room + _TOP_RIGHT, edge)
 
     lines = [top]
-    side = _sgr(_VERTICAL, edge)
+    side = sgr(_VERTICAL, edge)
     for line in (*title_lines, *body):
         padding = body_width - len(_SGR.sub("", line))
         line_end = f"{' ' * padding} {side}" if padding >= 0 else ""
         lines.append(f"{side} {line}{line_end}")
-    bottom = _sgr(_BOTTOM_LEFT + _HORIZONTAL * (rule_width - right_width), edge)
-    lines.append(bottom + right_field + _sgr(_BOTTOM_RIGHT, edge))
+    bottom = sgr(_BOTTOM_LEFT + _HORIZONTAL * (rule_width - right_width), edge)
+    lines.append(bottom + right_field + sgr(_BOTTOM_RIGHT, edge))
     return "\n".join(lines)
 
 
-def _can_style(stream: TextIO) -> bool:
+def can_encode(stream: TextIO, text: str) -> bool:
+    """Check whether the stream's encoding supports the text."""
     try:
-        if stream.closed or not stream.isatty() or stream.encoding is None:
+        encoding = stream.encoding
+        if encoding is None:
             return False
-        "".join((
-            _SYMBOLS, _BAR_FILLED, _BAR_EMPTY,
-            _TOP_LEFT, _TOP_RIGHT, _BOTTOM_LEFT, _BOTTOM_RIGHT, _HORIZONTAL, _VERTICAL,
-        )).encode(stream.encoding)
+        text.encode(encoding)
     except (LookupError, OSError, ValueError):
         return False
     return True
 
 
-def _terminal_width(stream: TextIO) -> int:
+def can_style(stream: TextIO, environment: Mapping[str, str]) -> bool:
+    """Check whether the stream is a terminal eligible for styled output."""
+    if environment.get("TERM") == "dumb":
+        return False
     try:
-        columns = os.get_terminal_size(stream.fileno()).columns
+        if stream.closed or not stream.isatty():
+            return False
+    except (OSError, ValueError):
+        return False
+    return can_encode(stream, "".join((
+        _SYMBOLS, _BAR_FILLED, _BAR_EMPTY, "→",
+        _TOP_LEFT, _TOP_RIGHT, _BOTTOM_LEFT, _BOTTOM_RIGHT, _HORIZONTAL, _VERTICAL,
+    )))
+
+
+def use_colour(environment: Mapping[str, str]) -> bool:
+    """Allow colour unless NO_COLOR is non-empty."""
+    return not environment.get("NO_COLOR")
+
+
+class Window(NamedTuple):
+    """The columns and rows available on a terminal."""
+
+    columns: int
+    rows: int
+
+
+def terminal_window(stream: TextIO) -> Window:
+    """Read the stream's window, supplying defaults for unavailable dimensions."""
+    try:
+        size = os.get_terminal_size(stream.fileno())
     except (AttributeError, OSError, TypeError, ValueError):
-        return _DEFAULT_WIDTH
-    return columns if columns > 0 else _DEFAULT_WIDTH
+        return Window(_DEFAULT_WIDTH, _DEFAULT_ROWS)
+    return Window(
+        size.columns if size.columns > 0 else _DEFAULT_WIDTH,
+        size.lines if size.lines > 0 else _DEFAULT_ROWS,
+    )
+
+
+def _terminal_width(stream: TextIO) -> int:
+    return terminal_window(stream).columns
 
 
 class _Screen:
@@ -282,7 +461,7 @@ class _Screen:
 
     def __init__(self) -> None:
         self.lock = RLock()
-        self.run: _LiveRun | None = None
+        self.run: LiveRun | None = None
         self.fragments: list[LineWriter] = []
 
 
@@ -322,34 +501,38 @@ class LineWriter(io.TextIOBase):
     def writable(self) -> bool:
         return self._stream.writable()
 
-    def _write_line(self, line: str, run: _LiveRun | None) -> bool:
+    def _write_line(self, line: str, run: LiveRun | None) -> bool:
         """Draw and write one line, returning whether it reached the stream."""
 
         drawn = line
+        folded = None
         continued = self in self._screen.fragments
         if not continued:
             try:
+                if run is not None and run._writer is self:
+                    run._note_stage_refusal(line)
                 row = report.read_row(line)
+                if run is not None and run._writer is self and run._fold_line(line, row):
+                    return False
                 if row is not None:
-                    elapsed = None
+                    elapsed, refused = None, False
                     if run is not None and run._writer is self:
-                        if row.kind == "next":
-                            run._next_steps.append((row, line))
+                        if row.kind == "next" and run._hold_next(row, line):
                             return False
-                        elapsed = run._finish_stage(row)
-                    refused = (
-                        run is not None and elapsed is not None and row.name in run._stages
-                        and report.STATE_TONES[row.state] is report.Tone.FAILING
-                    )
+                        elapsed, refused, folded = run._finish_stage(row)
+                    display = replace(row, detail="refused, below", fix=None) if refused else row
+                    if folded is not None:
+                        display = replace(display, detail=folded.detail(refused))
                     drawn = draw_row(
-                        replace(row, detail="refused, below", fix=None) if refused else row,
+                        display,
                         _terminal_width(self._stream), colour=self._colour, bound=self._bound, elapsed=elapsed,
                     )
                     if run is not None and refused:
                         # Held before the short row is written, so an interrupt between them loses nothing.
                         run._refusals.append((row, line))
             except Exception:  # noqa: BLE001  # a display fault leaves the plain line available
-                pass
+                if run is not None:
+                    run._release_fold(folded)
         if run is not None:
             run._erase()
         self._stream.write(drawn + "\n")
@@ -418,11 +601,49 @@ class LineWriter(io.TextIOBase):
             run._erase()
 
 
+def styled_stdout() -> LineWriter | None:
+    """Return stdout's writer when the command is using styled output."""
+
+    stdout = sys.stdout
+    return stdout if isinstance(stdout, LineWriter) and not stdout.closed else None
+
+
+def draw_block(plain: tuple[str, ...], draw: Callable[[int, bool, CommandBound], str]) -> None:
+    """Finish the live stage and write one complete block, with plain lines as fallback."""
+
+    text = "\n".join(plain) + "\n"
+    writer = styled_stdout()
+    if writer is None:
+        sys.stdout.write(text)
+        return
+    screen = writer._screen
+    with screen.lock:
+        if screen.run is not None:
+            screen.run._end_stage()
+        if not any(report._LINE_CONTROL.search(line) for line in plain):
+            with suppress(Exception):  # a drawing fault leaves the plain block available
+                text = draw(_terminal_width(writer._stream), writer._colour, writer._bound) + "\n"
+        # Unfinished text keeps its place above the block, on a line of its own.
+        for fragment in dict.fromkeys((*screen.fragments, writer)):
+            if not fragment.closed:
+                fragment._write_fragment()
+                if fragment in screen.fragments:
+                    fragment._stream.write("\n")
+                    fragment._stream.flush()
+                    screen.fragments.remove(fragment)
+        writer._stream.write(text)
+        writer._stream.flush()
+
+
+def _spinner(elapsed: float) -> str:
+    return _SPINNER[int(elapsed * _REDRAW_HZ) % len(_SPINNER)]
+
+
 def _live_line(name: str, done: int, total: int, elapsed: float, width: int, *, colour: bool) -> str:
     """Draw the stage under way in the row's columns, giving up the bar first and then the name."""
 
-    accent = _CYAN if colour else None
-    spinner = _SPINNER[int(elapsed * _REDRAW_HZ) % len(_SPINNER)]
+    accent = CYAN if colour else None
+    spinner = _spinner(elapsed)
     figures = f"{done}/{total}{_COLUMN_GAP}{_format_elapsed(elapsed)}"
     room = width - len(f"{_ROW_INDENT}{spinner} {_COLUMN_GAP}{figures}")
     if room < 1:
@@ -432,16 +653,101 @@ def _live_line(name: str, done: int, total: int, elapsed: float, width: int, *, 
     cells = min(_MAX_BAR_WIDTH, room - len(padded) - len(_COLUMN_GAP))
     if cells >= _MIN_BAR_WIDTH:
         filled = cells * done // total
-        bar = _sgr(_BAR_FILLED * filled, accent) + _sgr(_BAR_EMPTY * (cells - filled), _DIM) + _COLUMN_GAP
+        bar = sgr(_BAR_FILLED * filled, accent) + sgr(_BAR_EMPTY * (cells - filled), DIM) + _COLUMN_GAP
     shown = padded if len(padded) <= room else name[:room]
-    return f"{_ROW_INDENT}{_sgr(spinner, accent)} {shown}{_COLUMN_GAP}{bar}{_sgr(figures, _DIM)}"
+    return f"{_ROW_INDENT}{sgr(spinner, accent)} {shown}{_COLUMN_GAP}{bar}{sgr(figures, DIM)}"
 
 
-class _LiveRun:
+def _next_step_parts(command: str) -> Iterator[str]:
+    """Read a chain of next steps joined before each subsequent command."""
+
+    joint = ", then "
+    start = 0
+    for run in report.positioned_command_runs(command):
+        end = run.prefix_start - len(joint)
+        if end > start and command.startswith(joint, end):
+            yield command[start:end]
+            start = run.prefix_start
+    yield command[start:]
+
+
+def _whole_command(text: str) -> bool:
+    runs = report.positioned_command_runs(text)
+    return (
+        len(runs) == 1 and runs[0].prefix_start == 0
+        and bool(runs[0].word_ends) and runs[0].word_ends[-1] == len(text)
+    )
+
+
+class _NextStep(NamedTuple):
+    command: str
+    line: str
+    prose: bool = False
+
+
+def _stage_opening(line: str) -> tuple[str, str] | None:
+    """Read a stage name and state even when its detail contains control characters."""
+
+    header, separator, _ = line.partition(" — ")
+    name, colon, state = header.rpartition(": ")
+    if separator and colon and name and not name[0].isspace() and not report._LINE_CONTROL.search(header):
+        return name, state
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class Fold:
+    """The summary label and command path for a set of checks."""
+
+    summary_label: str
+    command_path: str
+
+
+@dataclass(slots=True)
+class _CheckFold:
+    spec: Fold
+    counts: dict[str, int] = field(default_factory=dict)
+    held: list[str] = field(default_factory=list)
+    summarized: bool = False
+
+    def take(self, line: str, row: report.Row | None) -> bool:
+        if self.summarized:
+            return False
+        if line.startswith(self.spec.summary_label):
+            self.summarized = bool(self.counts)
+            return self.summarized
+        if row is None:
+            opening = _stage_opening(line)
+            state = opening[1] if opening is not None else ""
+        else:
+            state = row.state if row.kind == "stage" else ""
+        if state not in _CHECK_STATES:
+            return False
+        self.counts[state] = self.counts.get(state, 0) + 1
+        if row is not None and state in ("pass", "inert"):
+            self.held.append(line)
+            return True
+        return False
+
+    def detail(self, refused: bool) -> str:
+        count = sum(self.counts.values())
+        noun = "check" if count == 1 else "checks"
+        states = ", ".join(f"{self.counts[state]} {state}" for state in _CHECK_STATES if state in self.counts)
+        ending = "refused, below" if refused else f"{report.command(self.spec.command_path)} lists them"
+        return f"{count} {noun}: {states} {DOT} {ending}"
+
+
+@dataclass(frozen=True, slots=True)
+class _Nested:
+    omit_next: tuple[str, ...]
+    fold: _CheckFold | None
+
+
+class LiveRun:
     """One command's progress on the styled stdout; without a writer it does nothing."""
 
     def __init__(
-        self, writer: LineWriter | None, command: str, outcome: str, stages: tuple[str, ...],
+        self, writer: LineWriter | None, command: str, outcome: str | None, stages: tuple[str, ...],
         *, clock: Callable[[], float], threaded: bool,
     ) -> None:
         self.command = command
@@ -452,21 +758,91 @@ class _LiveRun:
         self._threaded = threaded
         self._stages = stages
         self._stage: str | None = None
+        self._stage_declared = False
+        self._next_place = 0
         self._last_stage: str | None = None
+        self._stage_refused = False
         self._run_started = clock()
         self._stage_started = 0.0
+        self._nested: _Nested | None = None
+        self._folded: _CheckFold | None = None
         self._done = 0
         self._visible = False
         self._refusals: list[tuple[report.Row, str]] = []
-        self._next_steps: list[tuple[report.Row, str]] = []
+        self._next_steps: list[_NextStep] = []
         self._stop = Event()
         self._thread: Thread | None = None
 
-    def finish(self, exit_code: int) -> int:
-        """Record the command's result and return its exit code."""
+    @classmethod
+    def inert(cls, command: str) -> LiveRun:
+        """Return a run that leaves the caller's streams alone."""
+
+        return cls(None, command, None, (), clock=time.monotonic, threaded=False)
+
+    @property
+    def drawing(self) -> bool:
+        """Return whether the run has a terminal writer."""
+
+        return self._writer is not None
+
+    @contextmanager
+    def nested(self, *, omit_next: str = "", fold: Fold | None = None) -> Iterator[None]:
+        """Keep the parent stage open while a nested command prints its output."""
+
+        writer = self._writer
+        if writer is None:
+            yield
+            return
+        previous = self._nested
+        folding = _CheckFold(fold) if fold is not None and self._stage is not None else None
+        try:
+            with writer._screen.lock:
+                self._nested = _Nested(tuple(omit_next.split()), folding)
+            yield
+        finally:
+            with writer._screen.lock:
+                self._nested = previous
+                if folding is not None:
+                    if folding.summarized:
+                        self._release_fold(self._folded)
+                        self._folded = folding
+                    else:
+                        self._release_fold(folding)
+
+    def heading(self, title: str) -> None:
+        """Draw a ruled heading above the stage line."""
+
+        writer = self._writer
+        if writer is None:
+            return
+        screen = writer._screen
+        with screen.lock, suppress(Exception):  # a display fault leaves the heading out
+            if screen.run is not self or screen.fragments or not title.isprintable():
+                return
+            width = min(_terminal_width(writer._stream), _MAX_WIDTH)
+            edge = _HORIZONTAL * 2
+            room = width - len(edge) - len(title) - 2
+            if room > 0:
+                text = f"{sgr(edge, DIM)} {sgr(title, BOLD)} {sgr(_HORIZONTAL * room, DIM)}"
+            else:
+                text = "\n".join(sgr(line, BOLD) for line in wrap(title, width, commands=(), inline=False))
+            self._erase()
+            if self._visible:
+                return
+            writer._stream.write(text + "\n")
+            writer._stream.flush()
+            self.tick()
+
+    def finish(self, exit_code: int, *, stopped_at: str | None = None) -> int:
+        """Record the command's result and return its exit code.
+
+        ``stopped_at`` names a step after the last stage that stopped a run whose stages all passed.
+        """
 
         if self._writer is not None:
             self.exit_code = exit_code
+            if stopped_at is not None and self._last_stage is not None and not self._stage_refused:
+                self._last_stage = stopped_at
         return exit_code
 
     def _start_stage(self, name: str) -> None:
@@ -474,13 +850,22 @@ class _LiveRun:
         if writer is None:
             return
         with writer._screen.lock:
-            if writer._screen.run is not self:
+            if writer._screen.run is not self or self._nested is not None:
                 return
+            self._release_fold(self._folded)
+            self._folded = None
             self._stage_started = self._clock()
             self._stage = name
-            if name in self._stages:
-                self._last_stage = name
-                self._done = self._stages.index(name)
+            try:
+                place = self._stages.index(name, self._next_place)
+            except ValueError:
+                self._stage_declared = False
+            else:
+                self._stage_declared = True
+                self._next_place = place + 1
+                if not self._stage_refused:
+                    self._last_stage = name
+                    self._done = place
             self.tick()
             if self._threaded and self._thread is None and not self._stop.is_set():
                 try:
@@ -490,13 +875,61 @@ class _LiveRun:
                     self._stop.set()
                     self._erase()
 
-    def _finish_stage(self, row: report.Row) -> float | None:
-        if row.kind != "stage" or row.name != self._stage:
-            return None
+    def _note_stage_refusal(self, line: str) -> None:
+        if self._stage_refused or self._nested is not None or not self._stage_declared:
+            return
+        if opening := _stage_opening(line):
+            name, state = opening
+            if name == self._stage and report.STATE_TONES.get(state) is report.Tone.FAILING:
+                self._stage_refused = True
+
+    def _fold_line(self, line: str, row: report.Row | None) -> bool:
+        return self._nested is not None and self._nested.fold is not None and self._nested.fold.take(line, row)
+
+    def _finish_stage(self, row: report.Row) -> tuple[float | None, bool, _CheckFold | None]:
+        if self._nested is not None or row.kind != "stage" or row.name != self._stage:
+            return None, False, None
         self._stage = None
-        if row.name in self._stages and report.STATE_TONES[row.state] is report.Tone.PASSING:
+        tone = report.STATE_TONES[row.state]
+        if not self._stage_refused and self._stage_declared and tone is report.Tone.PASSING:
             self._done += 1
-        return self._clock() - self._stage_started
+        refused = self.outcome is not None and self._stage_declared and tone is report.Tone.FAILING
+        elapsed = self._clock() - self._stage_started
+        folded, self._folded = self._folded, None
+        if not refused and tone is report.Tone.FAILING:
+            self._release_fold(folded)
+            folded = None
+        return elapsed, refused, folded
+
+    def _release_fold(self, fold: _CheckFold | None) -> None:
+        writer = self._writer
+        if writer is None or fold is None or not fold.held:
+            return
+        with self.nested(), suppress(Exception):  # replay under the screen lock without timing the rows
+            for line in fold.held:
+                writer._write_line(line, self)
+            writer._stream.flush()
+            self.tick()
+
+    def _hold_next(self, row: report.Row, line: str) -> bool:
+        if self._nested is None:
+            if self.outcome is None:
+                return False
+            self._next_steps.append(_NextStep(row.command, line))
+        else:
+            for step in _next_step_parts(row.command):
+                whole = _whole_command(step)
+                if whole and self._nested.omit_next and report.command_runs(step) == (self._nested.omit_next,):
+                    continue
+                plain = report.write_row(replace(row, command=step))
+                self._next_steps.append(_NextStep(step, plain, prose=not whole))
+        return True
+
+    def _end_stage(self) -> None:
+        """Clear a stage under the screen lock."""
+
+        self._stage = None
+        self._erase()
 
     def _redraw(self) -> None:
         while not self._stop.wait(1 / _REDRAW_HZ):
@@ -542,9 +975,9 @@ class _LiveRun:
         """Wrap the held refusals and next steps within the panel's edges."""
 
         body: list[str] = []
-        code = _CYAN if writer._colour else None
+        code = CYAN if writer._colour else None
         for row, _ in self._refusals:
-            part = list(_wrap(row.detail, width, commands=_commands(row.detail, writer._bound), inline=False))
+            part = list(wrap(row.detail, width, commands=_commands(row.detail, writer._bound), inline=False))
             if row.fix:
                 if part:
                     part.append("")
@@ -557,17 +990,25 @@ class _LiveRun:
                 body.extend(part)
         if body and self._next_steps:
             body.append("")
-        for row, _ in self._next_steps:
+        for step in self._next_steps:
+            commands: Iterable[_Span] = ((0, len(step.command)),)
+            if step.prose:
+                room = width - len(report.NEXT_LABEL) - 1
+                commands = tuple(
+                    (start, end) for start, end in _commands(step.command, writer._bound) if end - start <= room
+                )
             body.extend(_labeled_lines(
-                report.NEXT_LABEL, row.command, "", width, commands=((0, len(row.command)),), code=code,
+                report.NEXT_LABEL, step.command, "", width, commands=commands, code=code,
             ))
         return body
 
     def _write_verdict(self, writer: LineWriter) -> None:
         """Write the closing panel or restore held output as plain lines."""
 
-        held = self._refusals + self._next_steps
-        show_panel = self._last_stage is not None and (self.exit_code is not None or bool(self._refusals))
+        held = [line for _, line in self._refusals] + [step.line for step in self._next_steps]
+        show_panel = self.outcome is not None and self._last_stage is not None and (
+            self.exit_code is not None or bool(self._refusals)
+        )
         if not held and not show_panel:
             return
         stream = writer._stream
@@ -587,11 +1028,10 @@ class _LiveRun:
                     else:
                         title = f"{symbol} {self.command} stopped at {self._last_stage}"
                     right = "" if self.exit_code is None else f"exit {self.exit_code}"
-                    width = min(_terminal_width(stream), _MAX_WIDTH)
-                    panel = draw_panel(
-                        title, right, self._panel_body(width - _PANEL_MARGIN, writer),
-                        width, tone, colour=writer._colour,
-                    )
+                    width = _terminal_width(stream)
+                    _, body_width = panel_text_widths(width)
+                    body = self._panel_body(body_width, writer)
+                    panel = draw_panel(title, right, body, width, tone, colour=writer._colour)
                     stream.write(panel + "\n")
                     stream.flush()
                     shown = True
@@ -600,7 +1040,7 @@ class _LiveRun:
             self._refusals.clear()
             self._next_steps.clear()
             if held and not shown:
-                for _, line in held:
+                for line in held:
                     with suppress(Exception):
                         stream.write(line + "\n")
                 with suppress(Exception):
@@ -614,6 +1054,8 @@ class _LiveRun:
             with screen.lock:
                 if screen.run is self:
                     screen.run = None
+                self._release_fold(self._folded)
+                self._folded = None
                 self._erase()
                 self._write_verdict(self._writer)
 
@@ -633,16 +1075,29 @@ class _LiveRun:
                     self._thread.join(timeout=_JOIN_TIMEOUT)
 
 
-@contextmanager
-def live_run(
-    command: str, outcome: str, stages: tuple[str, ...], *,
-    enabled: bool = True, clock: Callable[[], float] = time.monotonic, threaded: bool = True,
-) -> Iterator[_LiveRun]:
-    """Show stage progress on the current styled stdout for one command."""
+def print_stage_update(result: report.StageResult) -> None:
+    """Print an untimed row without ending the stage under way."""
 
     stdout = sys.stdout
-    writer = stdout if enabled and isinstance(stdout, LineWriter) and not stdout.closed else None
-    run = _LiveRun(writer, command, outcome, stages, clock=clock, threaded=threaded)
+    if isinstance(stdout, LineWriter):
+        with stdout._screen.lock:
+            run = stdout._screen.run
+            if run is not None and run._writer is stdout:
+                with run.nested():
+                    report.print_stage(result)
+                return
+    report.print_stage(result)
+
+
+@contextmanager
+def live_run(
+    command: str, outcome: str | None = None, stages: tuple[str, ...] = (), *,
+    enabled: bool = True, clock: Callable[[], float] = time.monotonic, threaded: bool = True,
+) -> Iterator[LiveRun]:
+    """Show stage progress on the current styled stdout for one command."""
+
+    writer = styled_stdout() if enabled else None
+    run = LiveRun(writer, command, outcome, stages, clock=clock, threaded=threaded)
     if writer is None:
         yield run
         return
@@ -658,6 +1113,58 @@ def live_run(
         run._leave()
 
 
+def spinner_wait[T](
+    stream: TextIO, work: Callable[[], T], label: str, *, timeout: float, colour: bool,
+) -> T | None:
+    """Show a spinner while waiting for work on a daemon thread."""
+
+    done = Event()
+    started = time.monotonic()
+    deadline = started + timeout
+    result: T | None = None
+
+    def run() -> None:
+        nonlocal result
+        try:
+            value = work()
+            if time.monotonic() <= deadline:
+                result = value
+        except BaseException:  # noqa: BLE001  # a failed worker reports no result and writes nothing
+            pass
+        finally:
+            done.set()
+
+    try:
+        try:
+            Thread(target=run, daemon=True).start()
+        except Exception:  # noqa: BLE001  # the read could not start
+            return None
+
+        while not done.is_set():
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            try:
+                width = _terminal_width(stream) - 1
+                spinner = _spinner(now - started)
+                room = width - len(_ROW_INDENT) - len(spinner) - 1
+                if room > 0:
+                    frame = f"{_ROW_INDENT}{sgr(spinner, CYAN if colour else None)} {sgr(label[:room], DIM)}"
+                else:
+                    frame = f"{_ROW_INDENT}{spinner}"[:width].rstrip()
+                stream.write(_ERASE_LINE + frame)
+                stream.flush()
+            except Exception:  # noqa: BLE001  # a drawing fault cannot interrupt the read
+                done.wait(max(0, deadline - time.monotonic()))
+                break
+            done.wait(max(0, min(1 / _REDRAW_HZ, deadline - time.monotonic())))
+        return result
+    finally:
+        with suppress(Exception):  # the terminal may already have closed
+            stream.write(_ERASE_LINE)
+            stream.flush()
+
+
 @contextmanager
 def styled_output(
     *, plain: bool, environment: Mapping[str, str], foreign_stdout: bool, bound: CommandBound,
@@ -667,13 +1174,13 @@ def styled_output(
     stdout, stderr = sys.stdout, sys.stderr
     try:
         with ExitStack() as writers:
-            if not plain and environment.get("TERM") != "dumb":
-                colour = not environment.get("NO_COLOR")
+            if not plain:
+                colour = use_colour(environment)
                 screen = _Screen()
                 for name, stream in (("stdout", stdout), ("stderr", stderr)):
                     if name == "stdout" and foreign_stdout:
                         continue
-                    if stream is not None and _can_style(stream):
+                    if stream is not None and can_style(stream, environment):
                         writer = LineWriter(stream, colour=colour, bound=bound, screen=screen)
                         writers.callback(writer.leave)
                         setattr(sys, name, writer)

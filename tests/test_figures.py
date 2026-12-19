@@ -381,7 +381,7 @@ class Derivation(unittest.TestCase):
     def test_committed_seed_figure_keys_labels_and_sources_are_stable(self) -> None:
         # Pin the ordered case ids and rendered forms the seed loader uses for must_not.
         expected = {
-            "deadline-trap.yaml": "2f0c57d2ee0f07717b170821160a44bdda18646a58f1544861fdddcb75b2657c",
+            "deadline-trap.yaml": "7f5b0e0cabdfb9e4de7d63b5449172c1a39fba76aa2d34d37ed1f934522c62dc",
             "guidelines-range.yaml": "487fc9b968c896807599d8f926c25ac0ed9721c4feac726c6fb66e25f137c6a5",
             "sentence-credit.yaml": "e82f396c4f5d1de65c50b1d323ba71b3b86176cbfb2754351358606520a4e454",
         }

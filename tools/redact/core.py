@@ -22,7 +22,7 @@ _AGE_SECRET_KEY: Final = re.compile(
 )
 _PLACEHOLDER: Final[re.Pattern[str]] = re.compile(
     r"<(?:[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*(?:\[[0-9]+\])?"
-    r"|address in lan_cidrs\[[0-9]+\]|redacted)>"
+    r"|address in (?:lan_cidrs|https_only_cidrs)\[[0-9]+\]|redacted)>"
 )
 _IPV4: Final[re.Pattern[str]] = re.compile(
     r"(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,2})?(?![0-9])"
@@ -192,18 +192,22 @@ def _redact_office_values(text: str, site: SiteConfig) -> str:
     )
 
 
-def _lan_networks(site: SiteConfig) -> Iterator[tuple[int, ipaddress.IPv4Network]]:
-    for index, value in enumerate(site.lan_cidrs):
-        try:
-            network = ipaddress.ip_network(value)
-        except ValueError:
-            continue
-        if isinstance(network, ipaddress.IPv4Network):
-            yield index, network
+def _allowed_networks(site: SiteConfig) -> Iterator[tuple[str, int, ipaddress.IPv4Network]]:
+    for key, cidrs in (
+        ("lan_cidrs", site.lan_cidrs),
+        ("https_only_cidrs", site.https_only_cidrs),
+    ):
+        for index, value in enumerate(cidrs):
+            try:
+                network = ipaddress.ip_network(value)
+            except ValueError:
+                continue
+            if isinstance(network, ipaddress.IPv4Network):
+                yield key, index, network
 
 
 def _redact_in_range_addresses(text: str, site: SiteConfig) -> str:
-    networks = tuple(_lan_networks(site))
+    networks = tuple(_allowed_networks(site))
     if not networks:
         return text
 
@@ -216,10 +220,10 @@ def _redact_in_range_addresses(text: str, site: SiteConfig) -> str:
                 return match.group(0)
             if not isinstance(address, ipaddress.IPv4Address):
                 return match.group(0)
-            for index, network in networks:
+            for key, index, network in networks:
                 if address in network:
                     # An address inside an office range gets its range placeholder.
-                    return f"<address in lan_cidrs[{index}]>"
+                    return f"<address in {key}[{index}]>"
             return match.group(0)
 
         return _IPV4.sub(replace_address, segment)

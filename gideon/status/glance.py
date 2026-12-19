@@ -1,7 +1,7 @@
 """Read and format the independent facts in the at-a-glance block."""
 
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Final
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -45,6 +45,7 @@ class Fact:
     name: str
     detail: str
     fix: str
+    failed: bool = field(default=False, compare=False)
 
 
 def age_text(now: datetime, then: datetime) -> str:
@@ -62,7 +63,7 @@ def age_text(now: datetime, then: datetime) -> str:
 def failure(name: str, problem: str, fix: str) -> Fact:
     """Render a reader's failure as one could-not-read fact with its fix."""
 
-    return Fact(name, f"could not read — {one_line(problem)}", fix)
+    return Fact(name, f"could not read — {one_line(problem)}", fix, failed=True)
 
 
 def version_fact() -> Fact:
@@ -122,7 +123,7 @@ def services_fact(host: Host, rendered_dir: PathLike) -> Fact:
     detail = f"{count} of {len(declared)} up"
     if missing:
         detail += f"; not running: {', '.join(missing)}"
-    return Fact("services", detail, "")
+    return Fact("services", detail, "", failed=bool(missing))
 
 
 def backup_set_fact(host: Host, staging: PathLike, now: datetime) -> Fact:
@@ -170,7 +171,7 @@ def _record_fact(
         return Fact(name, age, "")
     if kind == "backup_push":
         return Fact(name, f"{detail} pushed {age}", "")
-    return Fact(name, f"{detail}, {age}", "")
+    return Fact(name, f"{detail}, {age}", "", failed=detail == "failed")
 
 
 def record_facts(

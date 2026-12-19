@@ -39,11 +39,12 @@ def sibling_fact(host: Host, ci_root: PathLike) -> glance.Fact:
     if not missing:
         return glance.Fact(name, f"up, {count} of {len(declared)} services", "")
     if count == 0:
-        return glance.Fact(name, f"down, 0 of {len(declared)} services", _UP_FIX)
+        return glance.Fact(name, f"down, 0 of {len(declared)} services", _UP_FIX, failed=True)
     return glance.Fact(
         name,
         f"{count} of {len(declared)} services up; not running: {', '.join(missing)}",
         _STATUS_FIX,
+        failed=True,
     )
 
 
@@ -64,12 +65,12 @@ def eval_run_fact(host: Host, rendered_dir: PathLike, now: datetime) -> glance.F
         partial=" (partial)" if newest.partial else "",
         age=glance.age_text(now, newest.finished_at),
     )
-    return glance.Fact(name, detail, "")
+    return glance.Fact(name, detail, "", failed=newest.verdict == "fail")
 
 
 def proposal_lines(
     context: sections.Context, registered: Sequence[sections.Section]
-) -> tuple[str, ...]:
+) -> tuple[fired.Line, ...]:
     """Render fired product rows and report any section read failures."""
 
     return fired.lines(

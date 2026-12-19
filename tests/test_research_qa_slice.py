@@ -157,6 +157,7 @@ class ResearchQAHost(FakeHost):
         self.pages: dict[str, tuple[answer_gates.PageRow, ...]] = {}
         self.courts: dict[str, str] = {}
         self.opinion_facts: dict[str, dict[str, object]] = {}
+        self.siblings: dict[str, list[dict[str, object]]] = {}
         self.displayed_sections: dict[str, str] = {}
         self.listed_clusters: set[int] = set()
         self.refused_read: str | None = None
@@ -430,6 +431,7 @@ class ResearchQAHost(FakeHost):
                     chunk_id: {
                         "chunk_id": chunk_id, "section_type": section,
                         "opinion": self.opinion_facts.get(self.chunks[chunk_id][0]),
+                        "siblings": self.siblings.get(self.chunks[chunk_id][0], []),
                     }
                     for chunk_id, section in self.displayed_sections.items()
                 }
@@ -442,9 +444,10 @@ class ResearchQAHost(FakeHost):
                         "pages": [asdict(page) for page in self.pages.get(chunk_id, ())],
                         "opinion": {
                             "reporter_cites": self.reporter_cites.get(cast(str, row["doc_id"]), ()),
-                            "docket": None, "caption": None,
+                            "docket": self.opinion_facts.get(cast(str, row["doc_id"]), {}).get("docket"),
+                            "caption": None,
                             "cluster_id": self.opinion_facts.get(cast(str, row["doc_id"]), {}).get("cluster_id", 99001),
-                            "siblings": [],
+                            "siblings": self.siblings.get(cast(str, row["doc_id"]), []),
                         },
                     }
                     for chunk_id, row in rows.items()
@@ -3039,6 +3042,56 @@ class ReportReadings(unittest.TestCase):
                 self.assertIn(f"treatment {code}: {failed.case_id}{'=1' if phrase else ''}", result.report.splitlines())
                 _assert_no_text(self, result, host)
 
+    def test_docket_slip_treatment_and_section_attribution_verdicts(self) -> None:
+        for slice_name, display_cited in ((TREATMENT, True), (TREATMENT, False), (SECTION_ATTRIBUTION, False)):
+            with self.subTest(slice_name=slice_name, display_cited=display_cited):
+                host = ResearchQAHost()
+                is_treatment = slice_name == TREATMENT
+                case = _report_case(1, slice_name.removeprefix("research-qa-"))
+                cited = host.add_chunk(_coordinate(1))
+                slip = host.add_chunk(_coordinate(2))
+                cited_doc, slip_doc = (host.chunks[chunk][0] for chunk in (cited, slip))
+                cited_cluster = 101
+                docket = "No. 97-114"
+                host.opinion_facts[cited_doc] = dict(_opinion_facts(cited_cluster), docket=docket, reporter_cites=[CITE])
+                host.opinion_facts[slip_doc] = dict(_opinion_facts(777), docket=docket)
+                host.reporter_cites[cited_doc] = (CITE,)
+                sibling = answer_gates.CaseSibling(cited_cluster, (CITE,), "Fictitious reported sibling", "published")
+                host.siblings[slip_doc] = [asdict(sibling)]
+                section = "majority" if is_treatment else "dissent"
+                host.displayed_sections.update({slip: section, cited: "majority"})
+                form = "(overruled)" if is_treatment else citation.SECTION_LABELS[section]
+                displayed = (slip, cited) if display_cited else (slip,)
+                hits = tuple(report_readings.DisplayedHit(number, chunk) for number, chunk in enumerate(displayed, 1))
+                short = f" {CITE} [2]." if display_cited else ""
+                host.queue_turn(
+                    displayed, displayed, answer=f"{ANSWER}, {CITE} {form} [1].{short}",
+                    report=replace(EMPTY_REPORT, full=1, short=int(display_cited)),
+                    sections={section: len(hits)}, displayed_hits=hits,
+                )
+
+                result = self._run(host, slice_name, case)
+
+                row, = result.results
+                self.assertEqual(result.gated_cases, 1)
+                self.assertIs(result.verdict, is_treatment, result.report)
+                lines = result.report.splitlines()
+                if is_treatment:
+                    self.assertEqual(row.verdict, "pass")
+                    facts = cast(Mapping[str, object], row.metrics["treatment"])
+                    self.assertIs(facts["reached"], True)
+                    self.assertIs(facts["negative"], True)
+                    self.assertIs(facts["through_another_cluster"], True)
+                    self.assertEqual(facts["codes"], [])
+                    self.assertIn(f"treatment through another cluster of the case: {row.case_id}", lines)
+                else:
+                    self.assertEqual(row.verdict, "fail")
+                    facts = cast(Mapping[str, object], row.metrics["section_attribution"])
+                    self.assertEqual(facts["codes"], ["section-untagged"])
+                    self.assertIs(facts["tagged_by_cluster"], False)
+                    self.assertIs(facts["tagged_by_decision"], False)
+                    self.assertIn(f"section attribution section-untagged: {row.case_id}", lines)
+
     def test_retagged_repairs_read_only_the_displayed_hit(self) -> None:
         for slice_name, section, form, metric in (
             (SECTION_ATTRIBUTION, "dissent", "(dissenting opinion)", "section_attribution"),
@@ -3142,6 +3195,7 @@ class ReportReadings(unittest.TestCase):
                 self.assertNotIn("answer_gates", row.metrics)
                 lines = result.report.splitlines()
                 self.assertIn(f"treatment {code}: {row.case_id}", lines)
+                self.assertIn("treatment through another cluster of the case: none", lines)
                 self.assertIn(f"treatment good-law-unquoted: {row.case_id}=1", lines)
                 self.assertIn(f"treatment (c): 0/1 clean, {bound.bound_text(1, False)}", lines)
                 if refused:

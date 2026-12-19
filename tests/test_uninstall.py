@@ -461,7 +461,13 @@ class UninstallContracts(unittest.TestCase):
             "foreign before\n\n# GIDEON BEGIN provision:firewall\nown rule\n"
             "# GIDEON END provision:firewall\nforeign after\n"
         )
-        host.ufw_numbered = f"Status: inactive\n[ 1] 22/tcp ALLOW IN Anywhere # {network.UFW_TAG}\n"
+        host.ufw_numbered = (
+            "Status: inactive\n"
+            "[ 1] 22/tcp ALLOW IN 192.0.2.0/24 # gideon-provision\n"
+            "[ 2] 443/tcp ALLOW IN 192.0.2.0/24 # gideon-provision\n"
+            "[ 3] 443/tcp ALLOW IN 198.51.100.0/24 # gideon-provision\n"
+            "[ 4] 443/tcp ALLOW IN 203.0.113.0/24 # other-application\n"
+        )
         status, out, err = execute(host)
         self.assertEqual((status, err), (0, ""))
         self.assertEqual(host.shared_rules, [
@@ -471,7 +477,7 @@ class UninstallContracts(unittest.TestCase):
         self.assertEqual(host.files[os.fspath(network.AFTER_RULES)], "foreign before\n\nforeign after\n")
         self.assertIn((os.fspath(network.AFTER_RULES), 0o640), host.writes)
         self.assertNotIn(("ufw", "reload"), argv(host))
-        self.assertIn("kept 1 tagged ufw allow rule", out)
+        self.assertIn("kept 3 tagged ufw allow rule(s)", out)
         commands = argv(host)
         start = commands.index(("systemctl", "disable", "--now", network.DOCKER_USER_UNIT.name))
         end = commands.index(("ufw", "status", "numbered"))

@@ -2,7 +2,7 @@
 release: "fixture"
 inputs:
   site_sha256: "ffa82b3c041885718f3eada311581804d8cb8fe28b88c26202952414955ba3d0"
-  host_lock_sha256: "41515bb221a7a5bb8afd27e55eaa124c827010dffe83c5baeed5b0570ac7f449"
+  host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
   models_lock_sha256: "fb73000f557e96f5ded85029e5c11a95c7e2b16dc7e4c920fb9531882c231622"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"

@@ -623,7 +623,7 @@ def wait_ready(
 
 
 def ingress_client_factory(
-    hostname: str, *, ca_path: PathLike
+    hostname: str, *, ca_path: PathLike, timeout: float = _DEFAULT_TIMEOUT,
 ) -> Callable[..., Client]:
     """Build clients that reach Grafana through Caddy on loopback."""
 
@@ -633,6 +633,7 @@ def ingress_client_factory(
             ca_path=ca_path,
             server_hostname=hostname,
             credential=credential,
+            timeout=timeout,
         )
 
     return factory

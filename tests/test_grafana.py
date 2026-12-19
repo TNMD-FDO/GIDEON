@@ -34,6 +34,17 @@ def canned_grafana_connection(status: int, body: object) -> Mock:
     return connection
 
 
+class IngressClientFactory(unittest.TestCase):
+    def test_client_timeout_default_and_override(self) -> None:
+        hostname = "fictitious-grafana.example.org"
+        ca_path = "/fictitious/ca.pem"
+        with patch.object(grafana.ssl, "create_default_context"):
+            default = Client(f"https://{hostname}")._timeout
+            self.assertEqual(grafana.ingress_client_factory(hostname, ca_path=ca_path)()._timeout, default)
+            timeout = default / 2
+            self.assertEqual(grafana.ingress_client_factory(hostname, ca_path=ca_path, timeout=timeout)()._timeout, timeout)
+
+
 class _SecretHost:
     """A dict-backed read seam for the administrator's secret alone."""
 

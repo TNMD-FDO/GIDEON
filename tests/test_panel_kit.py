@@ -416,6 +416,22 @@ class DrawAndBlindness(KitTestCase):
         self.assertEqual(legacy_second["items"], second["items"])
         self.assertEqual(legacy_second["first_digest"], legacy["digest"])
 
+    def test_manifests_and_digests_hold_whatever_the_page_looks_like(self) -> None:
+        fixture = self.fixture
+        first = self.build()
+        second = self.build_second()
+        for path, packet, file_hash, digest in (
+            (fixture.manifest_path, first,
+             "c0ff859dcb4d41504eb95a46059bb3f3ac470ea7fc7ccf103d604dcd1a5c6e41",
+             "fda6c06447e7d1829b01d1f345cd7f943125e5159fc6a69f4b23e32aecb0247b"),
+            (fixture.second_output / "manifest.json", second,
+             "a17ce35df41477f5f4bafe314c57e1e9890042cfa7cc1d486a43ab2952948c51",
+             "f37d32c31b780896db1017d4f4453d53581e0778b2aad5099212572161281f2b"),
+        ):
+            with self.subTest(manifest=path.parent.name):
+                self.assertEqual(sha256(path.read_bytes()).hexdigest(), file_hash)
+                self.assertEqual(packet["digest"], digest)
+
     def test_builds_are_byte_identical_and_draw_and_display_use_separate_orders(self) -> None:
         fixture = self.fixture
         manifest = self.build()
@@ -587,7 +603,7 @@ class SecondDraw(KitTestCase):
 
         def page_items(out: Path) -> tuple[list[str], list[Any], dict[str, Any]]:
             page = (out / "packet.html").read_text(encoding="utf-8")
-            sections = re.findall(r'(<section class="item" .*?)(?=<section class="item" |</main>)', page, re.S)
+            sections = re.findall(r'<section class="item" .*?(?=<section class="(?:item|return)")', page, re.S)
             blocks = dict(re.findall(r'<script type="application/json" id="([^"]+)">(.*?)</script>', page, re.S))
             return sections, json.loads(blocks["judge-readings"]), json.loads(blocks["blind-references"])
 
@@ -616,8 +632,11 @@ class SecondDraw(KitTestCase):
                     self.assertEqual({key: item[key] for key in stable_keys}, {key: original[key] for key in stable_keys})
                     old = original["ordinal"]
                     self.assertEqual(item["content_hash"] == original["content_hash"], ordinal == old)
-                    ordinal_markup = rf'(data-ordinal="|Item |name="(?:check|grade)-){old}\b'
+                    ordinal_markup = rf'(data-ordinal="|name="(?:check|grade)-){old}\b'
                     renumbered = re.sub(ordinal_markup, rf"\g<1>{ordinal}", first_sections[old - 1])
+                    renumbered = renumbered.replace(
+                        f"Answer {old} of {len(first['items'])}</p>", f"Answer {ordinal} of {len(packet['items'])}</p>",
+                    )
                     self.assertEqual(sections[ordinal - 1].strip(), renumbered.strip())
                     self.assertEqual(readings[ordinal - 1], first_judge[old - 1])
                     self.assertEqual(blind.get(str(ordinal)), first_blind.get(str(old)))
@@ -647,6 +666,59 @@ class Page(KitTestCase):
         self.assertIsNotNone(match, name)
         assert match is not None
         return match[1]
+
+    def test_facts_show_the_reader_item_count_and_time_estimate(self) -> None:
+        fixture = self.fixture
+        for random, enriched, time in ((1, 0, "about 3 to 4 minutes"), (3, 2, "about 15 to 20 minutes")):
+            with self.subTest(random=random, enriched=enriched):
+                out = fixture.directory / f"packet-{random}"
+                self.assert_success(fixture.build(out=out, random=random, enriched=enriched))
+                manifest = fixture.manifest(out)
+                source = (out / "packet.html").read_text(encoding="utf-8")
+                [facts] = re.findall(r'<dl class="facts">(.*?)</dl>', source, re.S)
+                self.assertEqual(re.findall(r"<dt>([^<]+)</dt><dd>([^<]+)</dd>", facts), [
+                    ("Reader", manifest["reader"]), ("Answers", str(len(manifest["items"]))), ("Time", time),
+                ])
+
+    def test_page_takes_its_title_groups_instructions_and_has_a_save_and_return_section(self) -> None:
+        source, _ = self.page()
+        self.assertEqual(re.findall(r"<(title|h1)>([^<]+)</\1>", source),
+                         [("title", "Research Answer Grading"), ("h1", "Research Answer Grading")])
+        [instructions] = re.findall(r'<section class="instructions"[^>]*>(.*?)</section>', source, re.S)
+        self.assertEqual(re.findall(r"<h2>([^<]+)</h2>", instructions), [
+            "For each answer", "How to grade", "After the last grade", "Saving and returning",
+        ])
+        self.assertRegex(source, r'<section class="return">\s*<h2>Save and return</h2>')
+
+    def test_items_show_steps_answer_cards_and_folded_passages_without_point_marks(self) -> None:
+        source, _ = self.page()
+        items = self.fixture.manifest()["items"]
+        answers = {(answer.case_id, answer.repeat): answer for answer in self.fixture.answers}
+        self.assertEqual(re.findall(r'<p class="label">([^<]+)</p>\s*<h2 class="question">([^<]+)</h2>', source), [
+            (f"Answer {item['ordinal']} of {len(items)}", answers[item["case_id"], item["repeat"]].question)
+            for item in items
+        ])
+        cards = re.findall(r'<div class="point">(.*?)</div>\s*<aside class="comparison" hidden>', source, re.S)
+        self.assertEqual(len(cards), len(items))
+        shown, blind = panel_record.ARMS
+        sections = re.findall(r'<section class="item" .*?(?=<section class="(?:item|return)")', source, re.S)
+        self.assertEqual({item["arm"] for item in items}, {shown, blind})
+        for item, card, section in zip(items, cards, sections, strict=True):
+            answer = answers[item["case_id"], item["repeat"]]
+            self.assertIn(answer.answer, card)
+            self.assertIn(answer.passages[0].text, card)
+            self.assertIn('<fieldset data-input="grades" disabled>', card)
+            is_blind = item["arm"] == blind
+            with self.subTest(ordinal=item["ordinal"], arm=item["arm"]):
+                self.assertEqual(re.findall(r'<p class="step">([^<]+)</p>', section), [
+                    "After freezing · Check the reference", "Step 1 · Grade the answer",
+                ] if is_blind else ["Step 1 · Check the reference", "Step 2 · Grade the answer"])
+                # Evidence passages fold to their captions, except where they stand in for a hidden reference.
+                self.assertEqual(re.findall(r'<details class="passage"( open)?>', card),
+                                 [" open" if is_blind else ""] * len(answer.passages))
+                self.assertEqual(is_blind, 'class="note" data-blind-instructions' in section)
+                self.assertIn("<h3>The AI judge’s reading</h3>", section)
+        self.assertNotRegex(source, r">\s*(?:Right|Wrong|Not sure)\s*<")
 
     def test_page_exposes_only_reader_material_and_holds_the_judge_data_in_json(self) -> None:
         manifest = self.build()
@@ -690,7 +762,7 @@ class Page(KitTestCase):
                     for text in gold_passage.values():
                         self.assertNotIn(text, outside)
                 expected_blind[str(item["ordinal"])] = {"reference": answer.reference, "gold_passage": gold_passage}
-            self.assertIn(f"<h2>Item {item['ordinal']}</h2>", visible)
+            self.assertIn(f'<p class="label">Answer {item["ordinal"]} of {len(manifest["items"])}</p>', visible)
             self.assertNotIn(answer.case_id, visible)
             self.assertNotIn(str(answer.judge["reason"]).split()[0], outside)
             expected_judge.append({"grade": answer.judge["score"], "failure_modes": answer.judge["failure_modes"],
@@ -958,7 +1030,8 @@ class BuilderRefusals(KitTestCase):
         self.assert_success(result)
         self.assertIn("unpinned rehearsal", result.stdout)
         self.assertIsNone(fixture.manifest()["kept_pin"])
-        self.assertIn("<h1>Synthesis panel rehearsal</h1>", (fixture.output / "packet.html").read_text(encoding="utf-8"))
+        self.assertIn("<h1>Research Answer Grading — Rehearsal</h1>",
+                      (fixture.output / "packet.html").read_text(encoding="utf-8"))
 
     def test_build_refusals_stop_at_the_first_bad_input_and_leave_outputs_alone(self) -> None:
         fixture = self.fixture

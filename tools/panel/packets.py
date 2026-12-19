@@ -38,6 +38,8 @@ _FIRST_KEPT_FIX: Final = "Use the kept answers file the first packet was built f
 _FIRST_RECORD_FIX: Final = "Use the first packet's original manifest and kept answers file, then retry."
 # exempt: a starting share from the grading research, one item in three of each part blind.
 _BLIND_SHARE: Final[int] = 3
+# exempt: a starting estimate from the panel's order of steps, corrected by the first sitting's time.
+_MINUTES_PER_ITEM: Final = (3, 4)
 _REASON_SENTENCES: Final = (
     "The reference is wrong or incomplete.",
     "The judge misjudged the answer itself.",
@@ -392,6 +394,8 @@ def _item(ordinal: int, pick: _Pick, rubric: _Rubric, gold_passage: _GoldPassage
 
 def _render_page(items: Sequence[_Item], *, reader: str, rehearsal: bool, digest: str) -> bytes:
     body, rows = _packet.load_template(TEMPLATE_PATH)
+    item_count = len(items)
+    low, high = _MINUTES_PER_ITEM
     shown, blind = panel_record.ARMS
     holds, wrong = panel_record.REFERENCE_CHECKS
     no_gold = rows["no_gold"].substitute()
@@ -404,12 +408,18 @@ def _render_page(items: Sequence[_Item], *, reader: str, rehearsal: bool, digest
     blind_references: dict[int, dict[str, object]] = {}
     for item in items:
         ordinal = str(item.ordinal)
+        # A blind item is graded from its passages in the reference's place, so they open unfolded there.
+        is_blind = item.arm == blind
         passages = "".join(rows["passage"].substitute(
             NUMBER=str(passage["number"]), CAPTION=escape(passage["caption"]), TEXT=escape(passage["text"]),
+            OPEN=" open" if is_blind else "",
         ) for passage in item.passages)
         grades = "".join(rows["grade"].substitute(ORDINAL=ordinal, GRADE=str(grade), WORDS=escape(words))
                          for grade, words in item.rubric.choices)
-        content = rows["item_content"].substitute(ANSWER=escape(item.answer), PASSAGES=passages, GRADES=grades)
+        content = rows["item_content"].substitute(
+            STEP="Step 1 · Grade the answer" if is_blind else "Step 2 · Grade the answer",
+            ANSWER=escape(item.answer), PASSAGES=passages, GRADES=grades,
+        )
         check = rows["check"].substitute(ORDINAL=ordinal, HOLDS=escape(holds), WRONG=escape(wrong))
         if item.arm == shown:
             gold_passage = item.gold_passage
@@ -417,18 +427,19 @@ def _render_page(items: Sequence[_Item], *, reader: str, rehearsal: bool, digest
                 CAPTION=escape(gold_passage["caption"]), TEXT=escape(gold_passage["text"]),
             )
             rendered_items.append(rows["shown_item"].substitute(
-                ORDINAL=ordinal, ARM=escape(shown), QUESTION=escape(item.question), REFERENCE=escape(item.reference),
-                BASIS=basis, CHECK=check, CONTENT=content,
+                ORDINAL=ordinal, ITEM_COUNT=item_count, ARM=escape(shown), QUESTION=escape(item.question),
+                REFERENCE=escape(item.reference), BASIS=basis, CHECK=check, CONTENT=content,
             ))
         else:
             blind_references[item.ordinal] = {"reference": item.reference, "gold_passage": item.gold_passage}
             rendered_items.append(rows["blind_item"].substitute(
-                ORDINAL=ordinal, ARM=escape(blind), QUESTION=escape(item.question), CHECK=check, CONTENT=content,
+                ORDINAL=ordinal, ITEM_COUNT=item_count, ARM=escape(blind), QUESTION=escape(item.question),
+                CHECK=check, CONTENT=content,
             ))
     return body.substitute(
-        TITLE="Synthesis panel rehearsal" if rehearsal else "Synthesis panel",
+        TITLE="Research Answer Grading — Rehearsal" if rehearsal else "Research Answer Grading",
         READER=escape(reader), DIGEST=digest, PREFIX=digest[:DIGEST_PREFIX_LENGTH], GUIDANCE=escape(items[0].rubric.guidance),
-        ITEM_COUNT=str(len(items)), ITEMS="".join(rendered_items),
+        ITEM_COUNT=item_count, MINUTES=f"{low * item_count} to {high * item_count}", ITEMS="".join(rendered_items),
         JUDGE_JSON=_packet.page_json([item.judge for item in items]), BLIND_JSON=_packet.page_json(blind_references),
         ARMS_JSON=_packet.page_json(panel_record.ARMS), CHECKS_JSON=_packet.page_json(panel_record.REFERENCE_CHECKS),
         CODES_JSON=_packet.page_json(panel_record.REASON_CODES), RIGHT_FLOOR=str(panel_record.RIGHT_FLOOR),

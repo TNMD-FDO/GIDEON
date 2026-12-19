@@ -392,7 +392,7 @@ class PortsCheck(PreflightCheck):
 
 
 class DockerNetworksCheck(PreflightCheck):
-    """Find Docker subnets that cover a site host or LAN range."""
+    """Find Docker subnets that cover a site host or allowed range."""
 
     name = "docker-networks"
     summary = "check no Docker network's subnet covers a site host or LAN range"
@@ -440,7 +440,14 @@ class DockerNetworksCheck(PreflightCheck):
             rows = parsed
 
         hosts = _resolved_hosts(context)
-        lan_ranges = tuple(ipaddress.ip_network(cidr) for cidr in context.site.lan_cidrs)
+        ranges = [
+            (f"{key}[{index}]", ipaddress.ip_network(cidr))
+            for key, cidrs in (
+                ("lan_cidrs", context.site.lan_cidrs),
+                ("https_only_cidrs", context.site.https_only_cidrs),
+            )
+            for index, cidr in enumerate(cidrs)
+        ]
         covering: list[str] = []
         for row in rows:
             keys = [
@@ -449,10 +456,10 @@ class DockerNetworksCheck(PreflightCheck):
                 if any(address in subnet for address in addresses for subnet in row.subnets)
             ]
             keys.extend(
-                f"lan_cidrs[{index}]"
-                for index, lan_range in enumerate(lan_ranges)
+                key
+                for key, network in ranges
                 if any(
-                    lan_range.version == subnet.version and lan_range.overlaps(subnet)
+                    network.version == subnet.version and network.overlaps(subnet)
                     for subnet in row.subnets
                 )
             )
@@ -469,11 +476,13 @@ class DockerNetworksCheck(PreflightCheck):
             return CheckReport(
                 Severity.REFUSE, "; ".join(covering), _NETWORK_COVER_FIX
             )
-        return CheckReport(
-            Severity.PASS,
+        detail = (
             f"judged {len(rows)} Docker networks, {len(hosts)} site hosts, "
-            f"and {len(lan_ranges)} LAN ranges",
+            f"and {len(context.site.lan_cidrs)} LAN ranges"
         )
+        if context.site.https_only_cidrs:
+            detail += f" and {len(context.site.https_only_cidrs)} HTTPS-only ranges"
+        return CheckReport(Severity.PASS, detail)
 
 
 class HostnameCheck(PreflightCheck):

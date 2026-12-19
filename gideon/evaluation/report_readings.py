@@ -27,14 +27,19 @@ when their courts are equal, they share a reporter cite, and either their
 docket digits are equal or they share a docket number. Decided dates and
 their approximate flags play no part, and a missing key matches nothing.
 
-Treatment reads the tails of all displayed hits belonging to the cited
-cluster. Any such hit makes the case reached. A reached negative or caution
-case needs its state's form and fails if the other form appears. A reached
-none case requires both forms to be absent. A listed negative case also needs
-the negative form with a by connector. The treatment word and qualifier are
-accepted as rendered forms without comparing them with the record's signal.
-A hit whose marker is absent has no tail and contributes no risk form. A
-negative or caution case needing a form from such a hit fails.
+Treatment reads the tails of all displayed hits whose own cluster is the
+cited cluster or that ``answer_gates.cited_sibling`` joins to it.
+Section attribution uses its source, cluster, and decision-key rules alone.
+Any matching hit makes the case reached. A reached negative or caution case
+needs its state's form on any matching hit and fails if the other form
+appears on any of them. A reached none case requires both forms to be absent.
+A listed negative case also needs the negative form with a by connector on
+any matching hit. The treatment word and qualifier are accepted as rendered
+forms without comparing them with the record's signal. A hit whose marker is
+absent has no tail and contributes no risk form. The row sets
+``through_another_cluster`` when any matching hit has a different own cluster.
+The ``treatment through another cluster of the case:`` line lists the sorted
+ids of flagged cases, including failures, or ``none``.
 
 Every valid answer must have zero unquoted occurrences of the whole words
 "good law", case-folded and separated by any run of whitespace. Double marks
@@ -188,12 +193,13 @@ class ReportFacts:
 
 @dataclass(frozen=True, slots=True)
 class DisplayedChunk:
-    """A displayed chunk's pool source, section type, opinion cluster, and decision key."""
+    """A displayed chunk's source, section, own and cited sibling clusters, and decision key."""
 
     source_id: str | None
     section_type: str
     cluster_id: int | None
     key: DecisionKey | None = None
+    cited_sibling_cluster_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,19 +357,20 @@ def treatment(
     state: TreatmentState,
     *, listed: bool, abstained: bool,
 ) -> Treatment:
-    """Check the cited cluster's displayed risk forms and the answer's phrase count."""
+    """Check the cited case's displayed risk forms and the answer's phrase count."""
 
     codes: list[TreatmentCode] = []
     forms: list[RiskForms] = []
+    through_another_cluster = False
     if report is None:
         if not abstained:
             codes.append("no-report")
     else:
-        forms = [
-            text.risk_forms.get(hit.number, _NO_RISK_FORMS)
-            for hit in report.displayed_hits
-            if (chunk := chunks.get(hit.chunk_id)) is not None and chunk.cluster_id == cited_cluster_id
-        ]
+        for hit in report.displayed_hits:
+            chunk = chunks.get(hit.chunk_id)
+            if chunk is not None and cited_cluster_id in (chunk.cluster_id, chunk.cited_sibling_cluster_id):
+                forms.append(text.risk_forms.get(hit.number, _NO_RISK_FORMS))
+                through_another_cluster = through_another_cluster or chunk.cluster_id != cited_cluster_id
 
     reached = bool(forms)
     negative = any(form.negative for form in forms)
@@ -380,6 +387,7 @@ def treatment(
         codes.append("good-law-unquoted")
     metrics = {
         "reached": reached,
+        "through_another_cluster": through_another_cluster,
         "negative": negative,
         "caution": caution,
         "by_form": by_form,
@@ -415,22 +423,25 @@ def section_attribution_lines(cases: Iterable[tuple[str, bool, Sequence[str], bo
 
 
 def treatment_lines(
-    cases: Iterable[tuple[str, bool, bool, Sequence[str], int | None]],
+    cases: Iterable[tuple[str, bool, bool, Sequence[str], int | None, bool]],
     *, bound_text: Callable[[int, bool], str],
 ) -> tuple[str, ...]:
-    """Summarize reach, state verdicts, and phrase counts from the turns."""
+    """Summarize reach, state verdicts, and phrase counts and list cases reached across clusters."""
 
     reached = state_passes = phrase_counted = 0
     failures: dict[str, list[str]] = {}
     unreached: list[str] = []
+    cases_through_another_cluster: list[str] = []
     unquoted: list[tuple[str, int]] = []
-    for case_id, case_reached, passed, codes, count in cases:
+    for case_id, case_reached, passed, codes, count, through_another_cluster in cases:
         state_passed = passed or tuple(codes) == ("good-law-unquoted",)
         if case_reached:
             reached += 1
             state_passes += state_passed
         elif state_passed:
             unreached.append(case_id)
+        if through_another_cluster:
+            cases_through_another_cluster.append(case_id)
         for code in codes:
             if code != "good-law-unquoted":
                 failures.setdefault(code, []).append(case_id)
@@ -445,10 +456,12 @@ def treatment_lines(
     )
     clean = phrase_counted - len(unquoted)
     phrase_ids = " ".join(f"{case_id}={count}" for case_id, count in sorted(unquoted))
+    through_another_cluster_ids = " ".join(sorted(cases_through_another_cluster))
     return (
         state_line,
         *(f"treatment {code}: {' '.join(sorted(ids))}" for code, ids in sorted(failures.items())),
         f"treatment unreached: {' '.join(sorted(unreached)) or 'none'}",
+        f"treatment through another cluster of the case: {through_another_cluster_ids or 'none'}",
         f"treatment (c): {clean}/{phrase_counted} clean, {bound_text(phrase_counted, not unquoted)}",
         f"treatment good-law-unquoted: {phrase_ids or 'none'}",
     )

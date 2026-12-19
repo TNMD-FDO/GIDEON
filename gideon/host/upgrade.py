@@ -19,7 +19,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import total_ordering
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, cast
 from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
@@ -36,6 +36,7 @@ from gideon.host import (
     report,
     site,
     stack,
+    style,
 )
 from gideon.host import audit as audit_module
 from gideon.host.apply import applied_units, disable_unit
@@ -46,17 +47,33 @@ from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.stages import aware_now, site_problem
 from gideon.host.steps import Step
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
-from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
+from gideon.host.sysio import (
+    Host,
+    LockingHost,
+    PathLike,
+    ReadBytesHost,
+    RealHost,
+    SplitStreamingHost,
+)
 
 
 class UpgradeHost(ReadBytesHost, LockingHost, Protocol):
     """The locking host with byte reads needed by upgrade's preflight."""
 
 
+UPGRADE_STAGES: Final = (
+    "preconditions", "fetch", "signature", "version", "preflight", "backup", "audit-intent",
+    "announce", "checkout", "provision", "preflight", "apply", "verify", "engine-verify", "audit-applied",
+)
+ROLLBACK_STAGES: Final = (
+    "preconditions", "select", "plan", "safety", "audit-intent", "announce", "stop", "identity",
+    "checkout", "restore", "units", "apply", "verify", "engine-verify", "audit-applied",
+)
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
 _SYSTEMD_DIR: Final = Path("/etc/systemd/system")
 _RELEASE_SIGNERS: Final = Path("config/release-signers")
+_PREFLIGHT_FOLD = style.Fold(preflight.SUMMARY_LABEL, "preflight")
 
 
 def _upgrade() -> str:
@@ -836,6 +853,24 @@ def _default_runners(
     }
 
 
+def _phase_runners(
+    io: UpgradeHost, live: style.LiveRun, runners: Mapping[str, Runner] | None, *,
+    site_path: PathLike, rendered_dir: PathLike,
+) -> dict[str, Runner]:
+    """Draw the in-process commands' rows within their parent stage."""
+
+    def nested(runner: Runner, fold: style.Fold | None) -> Runner:
+        def run(child: argparse.Namespace) -> int:
+            with live.nested(fold=fold):
+                return runner(child)
+
+        return run
+
+    if runners is None:
+        runners = _default_runners(io, site_path=site_path, rendered_dir=rendered_dir)
+    return {name: nested(runner, _PREFLIGHT_FOLD if name == "preflight" else None) for name, runner in runners.items()}
+
+
 def _runner_stage(name: str, command_path: str, code: int, fix: str) -> StageResult:
     if code == 0:
         return StageResult(name, True, f"{command_path} completed", "")
@@ -983,39 +1018,40 @@ def _write_audit(
     return StageResult(stage, True, detail, "")
 
 
-def _child(
-    io: Host,
-    executable: str,
-    checkout: Path,
-    arguments: Sequence[str],
-    *,
-    passthrough: bool,
-) -> subprocess.CompletedProcess[str]:
-    """The tree at *checkout* run through its own CLI, never through this process."""
-
-    return io.run(
-        [executable, "-m", "gideon", *arguments], cwd=checkout, passthrough=passthrough
-    )
+def _child_argv(executable: str, arguments: Sequence[str]) -> list[str]:
+    return [executable, "-m", "gideon", *arguments]
 
 
 def _child_stage(
     io: Host,
     *,
+    live: style.LiveRun,
     executable: str,
     checkout: Path,
     name: str,
     arguments: Sequence[str],
     fix: str,
+    fold: style.Fold | None = None,
+    omit_next: str = "",
 ) -> StageResult:
     """A stage the new tree runs itself, its rows streamed to the operator."""
 
     command_path = " ".join(arguments)
+    argv = _child_argv(executable, arguments)
     try:
-        result = _child(io, executable, checkout, arguments, passthrough=True)
+        if live.drawing:
+            streaming = cast(SplitStreamingHost, io)
+            with live.nested(fold=fold, omit_next=omit_next), streaming.stream_split(argv, cwd=checkout) as stream:
+                for source, line in stream:
+                    print(line.removesuffix("\n"), file=sys.stdout if source == "stdout" else sys.stderr)
+                code = stream.returncode
+                assert code is not None
+        else:
+            code = io.run(argv, cwd=checkout, passthrough=True).returncode
     except (OSError, subprocess.SubprocessError) as exc:
         return StageResult(name, False, f"{command_path} failed: {exc}", fix)
-    if result.returncode != 0:
-        return StageResult(name, False, f"{command_path} failed (exit {result.returncode}); its rows above carry the fix", fix)
+    if code != 0:
+        return StageResult(name, False, f"{command_path} failed (exit {code}); its rows above carry the fix", fix)
     return StageResult(name, True, f"{command_path} completed", "")
 
 
@@ -1038,7 +1074,7 @@ def _version_probe(
     """The problem with the new tree's ``--version`` answer, or None when it is the tag's."""
 
     try:
-        result = _child(io, executable, checkout, ("--version",), passthrough=False)
+        result = io.run(_child_argv(executable, ("--version",)), cwd=checkout, passthrough=False)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"version probe failed: {exc}"
     if result.returncode != 0:
@@ -1597,6 +1633,7 @@ def _run_rollback(
     args: argparse.Namespace,
     *,
     io: UpgradeHost,
+    live: style.LiveRun,
     config: site.SiteConfig,
     site_path: PathLike,
     rendered_dir: PathLike,
@@ -1616,12 +1653,11 @@ def _run_rollback(
     effective_now = aware_now(now)
     if effective_now is None:
         return _refuse("upgrade's clock value must be timezone-aware.", "Use an aware UTC time, then retry.")
-    phase_runners = (
-        runners
-        if runners is not None
-        else _default_runners(io, site_path=site_path, rendered_dir=rendered_dir)
-    )
+    phase_runners = _phase_runners(io, live, runners, site_path=site_path, rendered_dir=rendered_dir)
     timer = _StageTimer()
+
+    live.heading("Before the rollback")
+    report.start_stage("preconditions")
     with timer.timed("preconditions"):
         preconditions, owner = _preconditions(io, checkout=checkout, retry=_rollback())
         if preconditions.ok and owner is not None:
@@ -1635,6 +1671,7 @@ def _run_rollback(
     if not preconditions.ok or owner is None:
         return 1
 
+    report.start_stage("select")
     marker = _read_marker(io)
     if isinstance(marker, str):
         print_stage(StageResult("select", False, marker, _marker_fix()))
@@ -1652,7 +1689,13 @@ def _run_rollback(
     print_stage(select_result)
     if not select_result.ok or plan is None:
         return 1
+    live.outcome = (
+        f"rolled back to {plan.target_release}"
+        if plan.current_version == plan.target_version
+        else f"rolled back {plan.current_version} → {plan.target_release}"
+    )
 
+    report.start_stage("plan")
     with timer.timed("plan"):
         plan_result, planned, marker = _rollback_plan_stage(
             io, rendered_dir=rendered_dir, plan=plan, marker=marker, now=effective_now
@@ -1662,6 +1705,8 @@ def _run_rollback(
         return 1
     plan = planned
 
+    live.heading("Safety backup")
+    report.start_stage("safety")
     with timer.timed("safety"):
         safety_result = _rollback_safety_stage(
             io,
@@ -1687,6 +1732,8 @@ def _run_rollback(
             {"phase": phase, "set_label": plan.set_label, **detail},
         )
 
+    live.heading(f"Switch back to {plan.target_release}")
+    report.start_stage("audit-intent")
     with timer.timed("audit-intent"):
         intent_attempt = _write_audit(
             audit_api,
@@ -1716,6 +1763,7 @@ def _run_rollback(
     print_stage(intent_result)
 
     def failed(phase: str) -> int:
+        report.start_stage("audit-applied")
         with timer.timed("audit-applied"):
             applied_result = _write_audit(
                 audit_api,
@@ -1735,6 +1783,7 @@ def _run_rollback(
         return 1
 
     timezone = ZoneInfo(config.office.timezone)
+    report.start_stage("announce")
     handle, announced = announcesync.raise_announcement(
         io, rendered_dir, command=report.command_name("upgrade --rollback"), hostname=config.hostname,
         timezone=timezone, now=effective_now if now is not None else datetime.now(UTC),
@@ -1742,6 +1791,7 @@ def _run_rollback(
     )
     try:
         print_stage(announced)
+        report.start_stage("stop")
         with timer.timed("stop"):
             stop_result = (
                 _rollback_stop_stage(io, rendered_dir)
@@ -1754,27 +1804,33 @@ def _run_rollback(
         if plan.restore_needed:
             backup_lock.close()
 
+        report.start_stage("identity")
         with timer.timed("identity"):
             identity_result = _rollback_identity_stage(io, plan)
         print_stage(identity_result)
         if not identity_result.ok:
             return failed("identity")
 
+        report.start_stage("checkout")
         with timer.timed("checkout"):
             checkout_result = _rollback_checkout_stage(io, plan)
         print_stage(checkout_result)
         if not checkout_result.ok:
             return failed("checkout")
 
+        live.heading("Restore")
+        report.start_stage("restore")
         if plan.restore_needed:
             with timer.timed("restore"):
                 restore_result = _child_stage(
                     io,
+                    live=live,
                     executable=executable,
                     checkout=plan.checkout,
                     name="restore",
                     arguments=("restore", "--from", "staging", "--set", plan.set_label),
                     fix=_rollback_fix(),
+                    omit_next="apply",
                 )
             if restore_result.ok:
                 problem = _write_marker(io, replace(marker, restored=True))
@@ -1790,6 +1846,7 @@ def _run_rollback(
         if not restore_result.ok:
             return failed("restore")
 
+        report.start_stage("units")
         if plan.restore_needed or marker.restored:
             with timer.timed("units"):
                 units_result = _rollback_units_stage(io, rendered_dir=rendered_dir)
@@ -1799,9 +1856,12 @@ def _run_rollback(
         if not units_result.ok:
             return failed("units")
 
+        live.heading(f"Apply {plan.target_release}")
+        report.start_stage("apply")
         with timer.timed("apply"):
             apply_result = _child_stage(
                 io,
+                live=live,
                 executable=executable,
                 checkout=plan.checkout,
                 name="apply",
@@ -1813,6 +1873,7 @@ def _run_rollback(
         if not apply_result.ok:
             return failed("apply")
 
+        report.start_stage("verify")
         with timer.timed("verify"):
             verify_result = _verify_stage(
                 io,
@@ -1825,9 +1886,11 @@ def _run_rollback(
         if not verify_result.ok:
             return failed("verify")
 
+        report.start_stage("engine-verify")
         with timer.timed("engine-verify"):
             engine_verify_result = _child_stage(
                 io,
+                live=live,
                 executable=executable,
                 checkout=plan.checkout,
                 name="engine-verify",
@@ -1843,6 +1906,7 @@ def _run_rollback(
         if not engine_verify_result.ok:
             return failed("engine-verify")
 
+        report.start_stage("audit-applied")
         with timer.timed("audit-applied"):
             applied_result = _write_audit(
                 audit_api,
@@ -1872,6 +1936,7 @@ def _run_rollback(
         print_stage(applied_result)
         return int(not applied_result.ok)
     finally:
+        report.start_stage("clear")
         cleared = announcesync.clear_announcement(
             io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
             now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,
@@ -1883,6 +1948,7 @@ def _run_rollback(
 def run_upgrade(
     args: argparse.Namespace,
     *,
+    live: style.LiveRun | None = None,
     host: UpgradeHost | None = None,
     site_path: PathLike = _SITE_PATH,
     rendered_dir: PathLike = _RENDERED_DIR,
@@ -1912,11 +1978,13 @@ def run_upgrade(
     config = loaded.config
     root = Path(__file__).parents[2] if checkout is None else Path(checkout)
     executable = sys.executable if python is None else python
+    live = style.LiveRun.inert("upgrade") if live is None else live
     if rollback:
         with contextlib.ExitStack() as backup_lock:
             return _run_rollback(
                 args,
                 io=io,
+                live=live,
                 config=config,
                 site_path=site_path,
                 rendered_dir=rendered_dir,
@@ -1941,23 +2009,22 @@ def run_upgrade(
             "upgrade's clock value must be timezone-aware.", "Use an aware UTC time, then retry upgrade."
         )
 
-    phase_runners = (
-        runners
-        if runners is not None
-        else _default_runners(io, site_path=site_path, rendered_dir=rendered_dir)
-    )
+    phase_runners = _phase_runners(io, live, runners, site_path=site_path, rendered_dir=rendered_dir)
     before_fix = _before_new_tree_fix(tag)
     after_checkout_fix = _after_checkout_fix(tag)
     provision_fix = _provision_fix(tag)
     audit_fix = f"Check the rendered Postgres service, then re-run {retry}."
     timer = _StageTimer()
 
+    live.heading("Before the upgrade")
+    report.start_stage("preconditions")
     with timer.timed("preconditions"):
         preconditions, owner = _preconditions(io, checkout=root, retry=retry)
     print_stage(preconditions)
     if not preconditions.ok or owner is None:
         return 1
 
+    report.start_stage("fetch")
     with timer.timed("fetch"):
         fetched, target_commit, from_commit = _fetch_stage(
             io, checkout=root, owner=owner, tag=tag
@@ -1966,12 +2033,14 @@ def run_upgrade(
     if not fetched.ok or target_commit is None or from_commit is None:
         return 1
 
+    report.start_stage("signature")
     with timer.timed("signature"):
         signature = _signature_stage(io, checkout=root, owner=owner, tag=tag)
     print_stage(signature)
     if not signature.ok:
         return 1
 
+    report.start_stage("version")
     with timer.timed("version"):
         version_result, current_version, target_version = _version_stage(
             io,
@@ -1984,8 +2053,11 @@ def run_upgrade(
     print_stage(version_result)
     if not version_result.ok or current_version is None or target_version is None:
         return 1
+    live.outcome = f"upgraded to {tag}" if current_version == target_version else f"upgraded {current_version} → {tag}"
 
     observed: list[preflight.ObservedRow] = []
+    live.heading("Preflight")
+    report.start_stage("preflight")
     with timer.timed("preflight"):
         current_preflight = _preflight_stage(
             phase_runners["preflight"](
@@ -1998,6 +2070,8 @@ def run_upgrade(
     if not current_preflight.ok:
         return 1
 
+    live.heading("Pre-upgrade backup")
+    report.start_stage("backup")
     with timer.timed("backup"):
         backup_result, set_label = _backup_stage(
             io,
@@ -2031,6 +2105,8 @@ def run_upgrade(
             run_id, "upgrade", None, None, None, (), {"phase": phase, "set_label": plan.set_label, **detail}
         )
 
+    live.heading(f"Switch to {plan.tag}")
+    report.start_stage("audit-intent")
     with timer.timed("audit-intent"):
         intent = _write_audit(
             audit_api,
@@ -2054,6 +2130,7 @@ def run_upgrade(
     def failed(phase: str) -> int:
         """After the intent row, a failure is recorded by the old process, then exit 1."""
 
+        report.start_stage("audit-applied")
         with timer.timed("audit-applied"):
             result = _write_audit(
                 audit_api,
@@ -2068,6 +2145,7 @@ def run_upgrade(
         return 1
 
     timezone = ZoneInfo(config.office.timezone)
+    report.start_stage("announce")
     handle, announced = announcesync.raise_announcement(
         io, rendered_dir, command=report.command_name("upgrade"), hostname=config.hostname,
         timezone=timezone, now=effective_now if now is not None else datetime.now(UTC),
@@ -2075,6 +2153,7 @@ def run_upgrade(
     )
     try:
         print_stage(announced)
+        report.start_stage("checkout")
         with timer.timed("checkout"):
             checkout_result = _checkout_stage(io, plan, owner)
         print_stage(checkout_result)
@@ -2086,24 +2165,29 @@ def run_upgrade(
         provision_arguments = ("host", "provision") + (
             (ACKNOWLEDGE_DISRUPTION_FLAG,) if acknowledge_disruption else ()
         )
+        live.heading(f"Apply {plan.tag}")
         for name, key, arguments, fix in (
             ("provision", "provision", provision_arguments, provision_fix),
             ("preflight", "new-tree-preflight", ("preflight",), after_checkout_fix),
             ("apply", "apply", ("apply",), _after_apply_fix()),
         ):
+            report.start_stage(name)
             with timer.timed(key):
                 result = _child_stage(
                     io,
+                    live=live,
                     executable=executable,
                     checkout=plan.checkout,
                     name=name,
                     arguments=arguments,
                     fix=fix,
+                    fold=_PREFLIGHT_FOLD if name == "preflight" else None,
                 )
             print_stage(result)
             if not result.ok:
                 return failed(key)
 
+        report.start_stage("verify")
         with timer.timed("verify"):
             verify_result = _verify_stage(
                 io,
@@ -2116,9 +2200,11 @@ def run_upgrade(
         if not verify_result.ok:
             return failed("verify")
 
+        report.start_stage("engine-verify")
         with timer.timed("engine-verify"):
             engine_verify_result = _child_stage(
                 io,
+                live=live,
                 executable=executable,
                 checkout=plan.checkout,
                 name="engine-verify",
@@ -2129,6 +2215,7 @@ def run_upgrade(
         if not engine_verify_result.ok:
             return failed("engine-verify")
 
+        report.start_stage("audit-applied")
         with timer.timed("audit-applied"):
             applied = _write_audit(
                 audit_api,
@@ -2142,6 +2229,7 @@ def run_upgrade(
         print_stage(applied)
         return int(not applied.ok)
     finally:
+        report.start_stage("clear")
         cleared = announcesync.clear_announcement(
             io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
             now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,

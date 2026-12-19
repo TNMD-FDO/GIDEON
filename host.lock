@@ -41,8 +41,8 @@ acceptance_vm_image:
   # Dated build, never the moving current/ alias — the sha256 must stay true of
   # the URL (the build directory's SHA256SUMS under
   # https://cloud-images.ubuntu.com/<series>/); the pin watch proposes the next.
-  url: https://cloud-images.ubuntu.com/resolute/20261129/resolute-server-cloudimg-amd64.img
-  sha256: 28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d
+  url: https://cloud-images.ubuntu.com/resolute/20261212/resolute-server-cloudimg-amd64.img
+  sha256: 3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0
 
 reference_host:
   controller:

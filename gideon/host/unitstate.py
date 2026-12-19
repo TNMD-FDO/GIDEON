@@ -17,8 +17,10 @@ _ACTIVE_STATES = frozenset({
     "active", "reloading", "inactive", "failed", "activating", "deactivating",
     "maintenance", "refreshing",
 })
-# The handler is no argument, and the plain flag changes how a run prints, not what it does.
-_UNCOMPARED: Final = frozenset({"handler", "plain"})
+# Dispatch callbacks and output style do not affect which command the unit runs.
+_UNCOMPARED: Final = frozenset({"handler", "plain", "clear_unit"})
+# The row a clear prints, after the command's own last stage.
+STAGE: Final = "unit"
 
 
 def own_unit(host: Host) -> str | None:
@@ -140,7 +142,7 @@ def clear_failed(host: Host, args: argparse.Namespace, parse: Parse) -> int:
     else:
         return 0
     if problem is None:
-        print_stage(StageResult("unit", True, f"cleared an earlier run's failed state for {unit}", ""))
+        print_stage(StageResult(STAGE, True, f"cleared an earlier run's failed state for {unit}", ""))
         return 0
-    print_stage(StageResult("unit", False, problem.problem, problem.fix))
+    print_stage(StageResult(STAGE, False, problem.problem, problem.fix))
     return 1

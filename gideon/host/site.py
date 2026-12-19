@@ -28,6 +28,7 @@ Kind = Literal[
     "non-empty string list",
     "CIDR",
     "CIDR list",
+    "IPv4 CIDR list or empty",
     "timezone",
 ]
 
@@ -167,6 +168,13 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         kind="CIDR list",
         required=True,
         description="CIDRs allowed to reach HTTPS and SSH.",
+        office_value=True,
+    ),
+    _field(
+        "https_only_cidrs",
+        kind="IPv4 CIDR list or empty",
+        default=[],
+        description="CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs.",
         office_value=True,
     ),
     _field(
@@ -580,6 +588,9 @@ class SiteConfig:
     prompt_logging: str = field(
         default_factory=lambda: _default_string("prompt_logging")
     )
+    https_only_cidrs: list[str] = field(
+        default_factory=lambda: _default_strings("https_only_cidrs")
+    )
 
     @classmethod
     def from_mapping(cls, document: Mapping[str, object]) -> "SiteConfig":
@@ -622,6 +633,9 @@ class SiteConfig:
             ),
             hostname=cast(str, document["hostname"]),
             lan_cidrs=_strings(document["lan_cidrs"]),
+            https_only_cidrs=_strings(
+                document.get("https_only_cidrs", _default("https_only_cidrs"))
+            ),
             jurisdiction=Jurisdiction(
                 circuit=jurisdiction["circuit"],
                 districts=_strings(jurisdiction["districts"]),
@@ -787,15 +801,16 @@ _EXAMPLE_LINES: Final[dict[str, int]] = {
     "office.timezone": 16,
     "hostname": 18,
     "lan_cidrs": 19,
-    "jurisdiction.circuit": 25,
-    "jurisdiction.districts": 25,
-    "jurisdiction.states": 25,
-    "auth.ldap.host": 29,
-    "backup.target.host": 40,
-    "backup.target.path": 41,
-    "alerts.smtp.host": 49,
-    "alerts.smtp.from": 50,
-    "alerts.recipients": 53,
+    "https_only_cidrs": 20,
+    "jurisdiction.circuit": 26,
+    "jurisdiction.districts": 26,
+    "jurisdiction.states": 26,
+    "auth.ldap.host": 30,
+    "backup.target.host": 41,
+    "backup.target.path": 42,
+    "alerts.smtp.host": 50,
+    "alerts.smtp.from": 51,
+    "alerts.recipients": 54,
 }
 
 
@@ -1045,6 +1060,44 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
             return None
         return _invalid_value_error(spec, value, "expected a non-empty list of CIDRs")
 
+    if kind == "IPv4 CIDR list or empty":
+        if not isinstance(value, list):
+            return SiteError(
+                key_path=spec.path,
+                problem=f"Invalid value for '{spec.path}': expected a list of IPv4 CIDRs.",
+                fix=_GENERAL_FIX,
+            )
+        seen: dict[str, int] = {}
+        for index, item in enumerate(value):
+            path = f"{spec.path}[{index}]"
+            try:
+                ipv4_network = ipaddress.IPv4Network(item) if isinstance(item, str) else None
+            except ValueError:
+                ipv4_network = None
+            if ipv4_network is not None and ipv4_network.prefixlen == 0:
+                return SiteError(
+                    key_path=spec.path,
+                    problem=f"{path} has a prefix length of 0.",
+                    fix=f"Name the networks allowed HTTPS access in {spec.path} in /etc/gideon/site.yaml.",
+                )
+            if ipv4_network is None or item != str(ipv4_network):
+                return SiteError(
+                    key_path=spec.path,
+                    problem=(
+                        f"Invalid value for '{path}': expected a canonical IPv4 network "
+                        "in address/prefix-length form."
+                    ),
+                    fix=_GENERAL_FIX,
+                )
+            if item in seen:
+                return SiteError(
+                    key_path=spec.path,
+                    problem=f"{path} repeats {spec.path}[{seen[item]}].",
+                    fix=_GENERAL_FIX,
+                )
+            seen[item] = index
+        return None
+
     if kind == "timezone":
         if isinstance(value, str) and value in zoneinfo.available_timezones():
             return None
@@ -1107,34 +1160,50 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
             )
         )
 
+    networks: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
+    for key in ("lan_cidrs", "https_only_cidrs"):
+        present, value = _lookup(document, key)
+        if present and _validate_leaf(_spec(key), value) is None:
+            networks[key] = [ipaddress.ip_network(cidr) for cidr in cast(list[str], value)]
+
     pool_present, pool = _lookup(document, "docker_address_pool")
-    lan_present, lan_cidrs = _lookup(document, "lan_cidrs")
     if (
         pool_present
         and isinstance(pool, str)
         and pool
         and _validate_leaf(_spec("docker_address_pool"), pool) is None
-        and lan_present
-        and _validate_leaf(_spec("lan_cidrs"), lan_cidrs) is None
     ):
         pool_network = ipaddress.ip_network(pool)
-        for index, cidr in enumerate(cast(list[str], lan_cidrs)):
-            lan_network = ipaddress.ip_network(cidr)
-            if (
-                isinstance(lan_network, ipaddress.IPv4Network)
-                and pool_network.overlaps(lan_network)
-            ):
-                errors.append(
-                    SiteError(
-                        key_path="docker_address_pool",
-                        problem=f"docker_address_pool overlaps lan_cidrs[{index}].",
-                        fix=(
-                            "State a Docker address pool outside the office's "
-                            "networks in /etc/gideon/site.yaml; consult "
-                            "config/site.example.yaml."
-                        ),
+        for key, ranges in networks.items():
+            for index, network in enumerate(ranges):
+                if isinstance(network, ipaddress.IPv4Network) and pool_network.overlaps(network):
+                    errors.append(
+                        SiteError(
+                            key_path="docker_address_pool",
+                            problem=f"docker_address_pool overlaps {key}[{index}].",
+                            fix=(
+                                "State a Docker address pool outside the office's "
+                                "networks in /etc/gideon/site.yaml; consult "
+                                "config/site.example.yaml."
+                            ),
+                        )
                     )
-                )
+
+    if "lan_cidrs" in networks and "https_only_cidrs" in networks:
+        for index, https_network in enumerate(networks["https_only_cidrs"]):
+            for lan_index, lan_network in enumerate(networks["lan_cidrs"]):
+                if https_network == lan_network:
+                    errors.append(
+                        SiteError(
+                            key_path="https_only_cidrs",
+                            problem=f"https_only_cidrs[{index}] repeats lan_cidrs[{lan_index}].",
+                            fix=(
+                                "Keep the range in lan_cidrs to open HTTPS and SSH or "
+                                "in https_only_cidrs to open HTTPS alone in "
+                                "/etc/gideon/site.yaml."
+                            ),
+                        )
+                    )
     return errors
 
 

@@ -11,22 +11,29 @@ content-addressed store is built on.
 import contextlib
 import fcntl
 import os
+import selectors
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from gideon.host.report import GIDEON_PASSTHROUGH_CHILD
 
 type PathLike = str | os.PathLike[str]
 type Command = Sequence[str]
 type CompletedText = subprocess.CompletedProcess[str]
+type _StreamName = Literal["stdout", "stderr"]
+type StreamLine = tuple[_StreamName, str]
 
 _STREAM_STDERR_LIMIT = 4096
 _STREAM_TERMINATE_TIMEOUT = 1.0
+# exempt: match subprocess's grace period for a child that also received SIGINT.
+_STREAM_INTERRUPT_GRACE = 0.25
+# exempt: one read from a child's pipe.
+_STREAM_READ_SIZE = 64 * 1024
 
 
 class Host(Protocol):
@@ -118,18 +125,18 @@ class WritableBytesHost(BytesHost, Protocol):
     def write_bytes(self, path: PathLike, data: bytes, *, mode: int = 0o644) -> None: ...
 
 
-class CommandStream(Iterator[str]):
-    """A child's stdout lines, with returncode and stderr set at exhaustion."""
+class CommandStream[Line](Iterator[Line]):
+    """A child's lines, with returncode and any separately captured stderr set at exhaustion."""
 
     def __init__(
-        self, lines: Iterator[str], finish: Callable[[], tuple[int, str]]
+        self, lines: Iterator[Line], finish: Callable[[], tuple[int, str]]
     ) -> None:
         self._lines = lines
         self._finish = finish
         self.returncode: int | None = None
         self.stderr = ""
 
-    def __next__(self) -> str:
+    def __next__(self) -> Line:
         if self.returncode is not None:
             raise StopIteration
         try:
@@ -142,7 +149,7 @@ class CommandStream(Iterator[str]):
 class StreamingHost(Host, Protocol):
     """The host operations plus a context-managed read of a child's stdout."""
 
-    def stream(self, argv: Command) -> contextlib.AbstractContextManager[CommandStream]: ...
+    def stream(self, argv: Command) -> contextlib.AbstractContextManager[CommandStream[str]]: ...
 
 
 class MergedStreamingHost(Host, Protocol):
@@ -150,7 +157,15 @@ class MergedStreamingHost(Host, Protocol):
 
     def stream_merged(
         self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None,
-    ) -> contextlib.AbstractContextManager[CommandStream]: ...
+    ) -> contextlib.AbstractContextManager[CommandStream[str]]: ...
+
+
+class SplitStreamingHost(Host, Protocol):
+    """The host operations plus a context-managed read of separate child streams."""
+
+    def stream_split(
+        self, argv: Command, *, cwd: PathLike,
+    ) -> contextlib.AbstractContextManager[CommandStream[StreamLine]]: ...
 
 
 class TerminalHost(Host, Protocol):
@@ -241,7 +256,7 @@ class RealHost:
                 continue
 
     @contextlib.contextmanager
-    def stream(self, argv: Command) -> Iterator[CommandStream]:
+    def stream(self, argv: Command) -> Iterator[CommandStream[str]]:
         args = list(argv)
         with tempfile.TemporaryFile() as stderr:
             try:
@@ -269,20 +284,12 @@ class RealHost:
                 try:
                     yield CommandStream(process.stdout, finish)
                 finally:
-                    if process.poll() is None:
-                        try:
-                            process.terminate()
-                            with contextlib.suppress(subprocess.TimeoutExpired):
-                                process.wait(timeout=_STREAM_TERMINATE_TIMEOUT)
-                        finally:
-                            if process.poll() is None:
-                                process.kill()
-                                process.wait()
+                    _end_stream_process(process)
 
     @contextlib.contextmanager
     def stream_merged(
         self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None,
-    ) -> Iterator[CommandStream]:
+    ) -> Iterator[CommandStream[str]]:
         """Read a child's stdout and stderr from one pipe in the order written."""
 
         args = list(argv)
@@ -310,15 +317,48 @@ class RealHost:
             try:
                 yield CommandStream(process.stdout, lambda: (process.wait(), ""))
             finally:
-                if process.poll() is None:
-                    try:
-                        process.terminate()
-                        with contextlib.suppress(subprocess.TimeoutExpired):
-                            process.wait(timeout=_STREAM_TERMINATE_TIMEOUT)
-                    finally:
-                        if process.poll() is None:
-                            process.kill()
-                            process.wait()
+                _end_stream_process(process)
+
+    @contextlib.contextmanager
+    def stream_split(self, argv: Command, *, cwd: PathLike) -> Iterator[CommandStream[StreamLine]]:
+        """Read a child's lines with their stream names, giving stdout priority."""
+
+        sys.stdout.flush()
+        sys.stderr.flush()
+        args = list(argv)
+        try:
+            process = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
+                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+            )
+        except FileNotFoundError as exc:
+            if exc.filename != args[0]:
+                raise
+            returncode, message = _command_not_found(args)
+            missing: StreamLine = ("stderr", f"{message}\n")
+            yield CommandStream(iter((missing,)), lambda: (returncode, ""))
+            return
+
+        waiting_for_exit = False
+
+        def finish() -> tuple[int, str]:
+            nonlocal waiting_for_exit
+            waiting_for_exit = True
+            return process.wait(), ""
+
+        with process:
+            try:
+                assert process.stdout is not None and process.stderr is not None
+                with contextlib.closing(_split_lines(process.stdout.fileno(), process.stderr.fileno())) as lines:
+                    yield CommandStream(lines, finish)
+            except KeyboardInterrupt:
+                # Popen.wait has already given the child its grace period if it was interrupted there.
+                if not waiting_for_exit:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        process.wait(timeout=_STREAM_INTERRUPT_GRACE)
+                raise
+            finally:
+                _end_stream_process(process)
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         return Path(path).read_text(encoding=encoding)
@@ -486,6 +526,57 @@ class RealHost:
 
 def _command_not_found(argv: Command) -> tuple[int, str]:
     return 127, f"{argv[0]}: command not found"
+
+
+def _end_stream_process(process: subprocess.Popen[str] | subprocess.Popen[bytes]) -> None:
+    """Terminate a live child, escalating to kill if it does not exit."""
+
+    if process.poll() is None:
+        try:
+            process.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=_STREAM_TERMINATE_TIMEOUT)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def _split_lines(stdout: int, stderr: int) -> Generator[StreamLine, None, None]:
+    """Wait for either pipe, then read stdout again before taking anything from stderr."""
+
+    pending = {stdout: bytearray(), stderr: bytearray()}
+    with selectors.DefaultSelector() as selector:
+        for descriptor in pending:
+            os.set_blocking(descriptor, False)
+            selector.register(descriptor, selectors.EVENT_READ)
+        while pending:
+            if not selector.select():
+                continue
+            # Read stdout even if the scan saw only stderr. Stdout may have become ready during it.
+            for descriptor in (stdout, stderr):
+                if descriptor not in pending:
+                    continue
+                try:
+                    chunk = os.read(descriptor, _STREAM_READ_SIZE)
+                except BlockingIOError:
+                    continue
+                stream: _StreamName = "stdout" if descriptor == stdout else "stderr"
+                buffer = pending[descriptor]
+                if chunk:
+                    start = 0
+                    while (newline := chunk.find(b"\n", start)) != -1:
+                        buffer.extend(chunk[start:newline + 1])
+                        yield stream, buffer.decode("utf-8", errors="replace")
+                        buffer.clear()
+                        start = newline + 1
+                    buffer.extend(chunk[start:])
+                else:
+                    selector.unregister(descriptor)
+                    del pending[descriptor]
+                    if buffer:
+                        yield stream, buffer.decode("utf-8", errors="replace")
+                break
 
 
 def _read_descriptor(descriptor: int) -> str:

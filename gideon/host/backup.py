@@ -33,6 +33,7 @@ from gideon.host import (
     site,
     sshtarget,
     stack,
+    style,
     unitstate,
 )
 from gideon.host.render.systemd import BACKUP_TIMEOUT_START_SECONDS
@@ -53,6 +54,11 @@ from gideon.host.steps.site_dirs import (
     age_identity_fix,
 )
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+
+RUN_STAGES: Final = (
+    "intent", "indexes", "files", "secrets", "postgres", "complete", "counts", "manifest", "prune", "applied",
+)
+PUSH_STAGES: Final = ("record", "list", "push", "check", "finalize", "audit", "prune")
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -1075,6 +1081,7 @@ def _backup_run_body(
     if chosen is None:
         return 1
     label, kind = chosen
+    report.start_stage("intent")
     words = ["backup", "run"]
     full = bool(getattr(args, "full", False))
     requested_label = getattr(args, "label", None)
@@ -1106,6 +1113,7 @@ def _backup_run_body(
     if not intent.ok:
         return 1
 
+    report.start_stage("indexes")
     with _timed(stage_seconds, "indexes", measured=measured, clock=clock):
         indexes, snapshots = _indexes_stage(
             io, rendered_dir, backup_type=backup_type, pre_restore=pre_restore, now=started,
@@ -1115,6 +1123,7 @@ def _backup_run_body(
     if not indexes.ok:
         return 1
 
+    report.start_stage("files")
     roots = backuproots.taking(io, backupset.inventory_roots(checkout_text), partial, previous)
     with _timed(stage_seconds, "files", measured=measured, clock=clock):
         files, links = _files_stage(
@@ -1124,6 +1133,7 @@ def _backup_run_body(
     if not files.ok:
         return 1
 
+    report.start_stage("secrets")
     with _timed(stage_seconds, "secrets", measured=measured, clock=clock):
         secrets_result, secrets_stage = _secrets_stage(
             io, recipients=recipients, partial=partial
@@ -1132,6 +1142,7 @@ def _backup_run_body(
     if not secrets_result.ok or secrets_stage is None:
         return 1
 
+    report.start_stage("postgres")
     with _timed(stage_seconds, "postgres", measured=measured, clock=clock):
         postgres_result, pg = _postgres_stage(
             io,
@@ -1143,18 +1154,21 @@ def _backup_run_body(
     if not postgres_result.ok or pg is None:
         return 1
 
+    report.start_stage("complete")
     with _timed(stage_seconds, "complete", measured=measured, clock=clock):
         complete = _complete_stage(roots)
     print_stage(complete)
     if not complete.ok:
         return 1
 
+    report.start_stage("counts")
     with _timed(stage_seconds, "counts", measured=measured, clock=clock):
         counts_result, row_counts = _counts_stage(io, rendered_dir)
     print_stage(counts_result)
     if not counts_result.ok or row_counts is None:
         return 1
 
+    report.start_stage("manifest")
     finished = datetime.now(UTC)
     with _timed(stage_seconds, "manifest", measured=measured, clock=clock):
         manifest_result, manifest, set_bytes = _manifest_stage(
@@ -1181,6 +1195,7 @@ def _backup_run_body(
     if not manifest_result.ok or manifest is None:
         return 1
 
+    report.start_stage("prune")
     with _timed(stage_seconds, "prune", measured=measured, clock=clock):
         prune_result, pruned = _prune_stage(
             io,
@@ -1193,6 +1208,7 @@ def _backup_run_body(
     if not prune_result.ok:
         return 1
 
+    report.start_stage("applied")
     duration_s = max(0.0, clock() - started_tick) if measured else 0.0
     applied = _applied_stage(
         io,
@@ -1764,7 +1780,7 @@ def _push_prune_stage(
             )
         if result.returncode in {124, 137}:
             deadline_reached = True
-            print_stage(StageResult(
+            style.print_stage_update(StageResult(
                 "prune", True, f"left remote snapshot {name} at the deadline", ""
             ))
             break
@@ -1773,7 +1789,7 @@ def _push_prune_stage(
                 "prune", f"remote snapshot removal failed for {name}", result, _push_stage_fix()
             )
         seconds = max(0.0, clock() - removal_started) if not now_was_supplied else 0.0
-        print_stage(StageResult(
+        style.print_stage_update(StageResult(
             "prune", True, f"removed remote snapshot {name} in {seconds:.1f} s", ""
         ))
         removed += 1
@@ -2078,6 +2094,7 @@ def _backup_push_body(
     if prerequisites is None:
         return 1
     config, local_set, local_sets = prerequisites
+    report.start_stage("record")
     label = backupset.nightly_label(started)
     run_id = str(uuid.uuid4())
     verify_all = bool(getattr(args, "verify_all", False))
@@ -2092,11 +2109,13 @@ def _backup_push_body(
     if not record_result.ok or record is None or record_text is None:
         return 1
 
+    report.start_stage("list")
     list_result, snapshots, previous = _push_list_stage(io, config)
     print_stage(list_result)
     if not list_result.ok:
         return 1
 
+    report.start_stage("push")
     arrived = (
         _arrived_bytes(io, config, previous=previous, local_set=local_set, local_sets=local_sets)
         if previous is not None
@@ -2109,6 +2128,7 @@ def _backup_push_body(
     if not push_result.ok or stats is None:
         return 1
 
+    report.start_stage("check")
     check_result, checked = _push_check_stage(
         io,
         config,
@@ -2121,6 +2141,7 @@ def _backup_push_body(
     if not check_result.ok:
         return 1
 
+    report.start_stage("finalize")
     remote_partial = _push_remote_path(
         config, f"{label}{backupset.PARTIAL_SUFFIX}"
     )
@@ -2136,6 +2157,7 @@ def _backup_push_body(
     if not finalize.ok:
         return 1
 
+    report.start_stage("audit")
     finished = started if now_was_supplied else datetime.now(UTC)
     audit_result = _push_audit_stage(
         io,
@@ -2153,6 +2175,7 @@ def _backup_push_body(
     if not audit_result.ok:
         return 1
 
+    report.start_stage("prune")
     deadline = _prune_deadline(
         io, started_monotonic=started_monotonic, environ=environ
     )

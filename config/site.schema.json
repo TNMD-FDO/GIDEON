@@ -196,6 +196,14 @@
       "minLength": 1,
       "type": "string"
     },
+    "https_only_cidrs": {
+      "default": [],
+      "description": "CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "jurisdiction": {
       "additionalProperties": false,
       "properties": {

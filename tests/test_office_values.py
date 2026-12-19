@@ -53,16 +53,19 @@ _ACTIONS_EVENT_CONTEXT = "github.event."
 # logger's among them: a host under a new final label is cited by an address
 # under a curated domain where one serves the same page.
 _CURATED_ALLOWLIST: tuple[str, ...] = (
+    "7-zip.org",
     "aclanthology.org",
     "age-encryption.org",
     "agendasuite.org",
     "aliyuncs.com",
     "amd.com",
     "anthropic.com",
+    "apache.org",
     "apple.com",
     "archives.gov",
     "artificiallawyer.com",
     "arxiv.org",
+    "belkasoft.com",
     "berkeley.edu",
     "bing.com",
     "bixense.com",
@@ -71,6 +74,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "buildkite.com",
     "caddyserver.com",
     "casebriefly.com",
+    "cellebrite.com",
     "census.gov",
     "ceros.com",
     "chatgpt.com",
@@ -89,15 +93,26 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "crates.io",
     "curl.se",
     "damiencharlotin.com",
+    "data.gov",
+    "dfir.science",
+    "dhs.gov",
+    "digitalcorpora.org",
     "dingduff.com",
     "doi.org",
     "ecma-international.org",
+    "ediscovery.co",
+    "edrm.net",
+    "everlaw.com",
+    "everycrsreport.com",
     "fd.org",
     "federalregister.gov",
     "fedramp.gov",
     "fedscoop.com",
+    "five-ten-sg.com",
+    "fjc.gov",
     "floridabar.org",
     "force-color.org",
+    "forensicfocus.com",
     "free.law",
     "freedesktop.org",
     "gcr.io",
@@ -105,6 +120,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "github.blog",
     "globenewswire.com",
     "gnu.org",
+    "go.dev",
     "golang.org",
     "google.com",
     "google.dev",
@@ -121,10 +137,14 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "harvey.ai",
     "hashicorp.com",
     "healthchecks.io",
+    "ibm.com",
     "idaho.gov",
     "intel.com",
+    "ipro.com",
     "json-schema.org",
     "jsdelivr.net",
+    "justice.gov",
+    "kalink0.github.io",
     "kernel.org",
     "launchpad.net",
     "legalbenchmarks.ai",
@@ -132,16 +152,25 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "legaltechnology.com",
     "lexisnexis.co.uk",
     "lexisnexis.com",
+    "libarchive.org",
     "linkedin.com",
+    "loc.gov",
     "louisville.edu",
+    "magnetforensics.com",
+    "manualslib.com",
+    "manualzz.com",
     "medium.com",
     "microsoft.com",
+    "mobiledfir.com",
     "mojeek.com",
+    "msab.com",
     "nacdl.org",
     "nature.com",
+    "nist.gov",
     "nlada.org",
     "no-color.org",
     "northwestern.edu",
+    "nuix.com",
     "nvidia.github.io",
     "ontariocourts.ca",
     "openai.com",
@@ -149,8 +178,10 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "opensearch.org",
     "openssh.com",
     "openwebui.com",
+    "oxygenforensics.com",
     "perplexity.ai",
     "pkg.dev",
+    "pkware.cachefly.net",
     "playwright.dev",
     "prnewswire.com",
     "prometheus.io",
@@ -168,25 +199,33 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "readthedocs.io",
     "reason.com",
     "redhat.com",
+    "relativity.com",
     "relx.com",
     "rensselaercounty.org",
     "resource.org",
+    "revealdata.com",
+    "rfc-editor.org",
     "sam.gov",
     "sched.com",
     "searxng.org",
+    "sec.gov",
     "sil.org",
     "socket.io",
     "spellbook.com",
+    "sqlite.org",
     "ssa.gov",
     "stanford.edu",
     "startpage.com",
     "textualize.io",
+    "thebinaryhick.blog",
     "therecord.media",
     "thomsonreuters.ca",
     "thomsonreuters.co.uk",
     "thomsonreuters.com",
     "thomsonreuters.com.au",
+    "unicode.org",
     "vals.ai",
+    "veritas.com",
     "visualstudio.com",
     "vlex.com",
     "vllm.ai",
@@ -229,7 +268,7 @@ _DN = re.compile(
 _HTTP_ACCESS_LOG = re.compile(r'"[A-Z]+ [^"]+ HTTP/[0-9]\.[0-9]"')
 _PLACEHOLDER = re.compile(
     r"<(?:[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*(?:\[[0-9]+\])?"
-    r"|address in lan_cidrs\[[0-9]+\]|redacted)>"
+    r"|address in (?:lan_cidrs|https_only_cidrs)\[[0-9]+\]|redacted)>"
 )
 _SSH_TARGET = re.compile(r"(?:^|\s)ssh(?:\s+-\S+(?:\s+\S+)?)*\s+$", re.IGNORECASE)
 # The token kinds that carry a Python source's text: plain strings, comments,
@@ -421,7 +460,7 @@ def _range_definition_allowed(
     return (
         path.suffix.lower() in {".md", ".markdown"}
         and markdown_prose
-        and re.search(r"\blan_cidrs\s*:", line, re.IGNORECASE) is None
+        and re.search(r"\b(?:lan_cidrs|https_only_cidrs)\s*:", line, re.IGNORECASE) is None
     )
 
 
@@ -924,6 +963,30 @@ class OfficeValueTripwireTests(unittest.TestCase):
         self.assertIn("RFC 1918 address", text)
         self.assertIn("distinguished name", text)
         self.assertIn("example site twin differs", text)
+
+    def test_https_only_ranges_in_site_definitions_and_placeholders(self) -> None:
+        private_range = _seed_range((10, 0, 0, 0), 8)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            note = root / "example.md"
+            note.write_text(
+                f"Private network range {private_range}\n"
+                f"https_only_cidrs: [{private_range}]\n"
+                "https_only_cidrs: [<https_only_cidrs[0]>]\n"
+                "address <address in https_only_cidrs[1]>\n",
+                encoding="utf-8",
+            )
+            site = root / "site.yaml"
+            site.write_text(
+                f"https_only_cidrs: [{private_range}]\n"
+                "https_only_cidrs: [<https_only_cidrs[0]>]\n",
+                encoding="utf-8",
+            )
+            self.assertCountEqual(findings(root), [
+                f"{note}:2: RFC 1918 address {private_range}. Fix: replace it with an RFC 5737 network or the site key's placeholder",
+                f"{site}:1: RFC 1918 address {private_range}. Fix: replace it with an RFC 5737 network or the site key's placeholder",
+            ])
+        self.assertIsNotNone(_PLACEHOLDER.fullmatch("<address in https_only_cidrs[1]>"))
 
 
 if __name__ == "__main__":

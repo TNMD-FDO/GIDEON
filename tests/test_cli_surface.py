@@ -12,11 +12,24 @@ import os
 import re
 import sys
 import unittest
+from functools import partial
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
+import test_drillretry
+import test_install
+import test_restore
+import test_upgrade
 from forms_harness import host_without_units
-from test_style import FakeTerminal, Screen, drawn_output, sgr_codes, strip_sgr
+from test_style import (
+    FakeTerminal,
+    Screen,
+    assert_safe_screen,
+    drawn_output,
+    sgr_codes,
+    strip_sgr,
+)
 
 from gideon.cli import (
     _FOREIGN_STDOUT_COMMANDS,
@@ -29,11 +42,12 @@ from gideon.cli import (
 )
 from gideon.evaluation import self_agreement
 from gideon.evaluation.baselines import BASELINES
-from gideon.host import report
+from gideon.host import backup, drill, drillretry, install, report, restore, upgrade
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.secrets import ROTATABLE_CLASSES, SECRET_REGISTRY, SUPPLIED_NAMES
 from gideon.host.startscreen import SITUATIONS, start_screen
 from gideon.host.steps import STEPS
+from gideon.host.style import LiveRun
 from gideon.host.tree import START_HERE_CARD
 from gideon.turn.research import SAMPLING_IDS
 
@@ -146,6 +160,38 @@ class Start(unittest.TestCase):
 
 
 class Help(unittest.TestCase):
+    def test_menu_purposes_fit_their_column(self) -> None:
+        parser = build_parser()
+        for situation in SITUATIONS:
+            for entry in situation.entries:
+                with self.subTest(path=entry.path):
+                    purpose = parser.command_help(entry.path)
+                    self.assertTrue(purpose.strip())
+                    self.assertEqual(purpose.splitlines(), [purpose])
+                    self.assertLessEqual(len(purpose), 48)
+
+    def test_shortened_purposes_keep_the_full_description_in_command_help(self) -> None:
+        for path, description in (
+            ("status", "the box status: needs attention, waiting on you, at a glance, developer (the build box); "
+             "needs root; writes nothing"),
+            ("logs", "Print GIDEON's log lines from the system journal for services and scheduled jobs. "
+             "Needs root and writes nothing."),
+            ("proposals", "read the improvement proposals; read-only report unless --record writes one count row as root"),
+            ("feedback review", "Review kept rated turns one at a time at a terminal and write adopted questions "
+             "to the candidates file. Needs root."),
+            ("eval candidates", "write the month's rated-down turns as a candidate packet for a person; root-only"),
+            ("apply", "render → diff → recreate changed services → verify"),
+        ):
+            with self.subTest(path=path):
+                out = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"COLUMNS": "160"}),
+                    contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exit_,
+                ):
+                    main([*path.split(), "--help"])
+                self.assertEqual(exit_.exception.code, 0)
+                self.assertIn(description, collapsed(out.getvalue()))
+
     def test_secrets_rotate_help_lists_only_the_rotatable_names_by_class(self) -> None:
         self.assertEqual(set(_ROTATION_CLASS_PHRASES), set(ROTATABLE_CLASSES))
         out = io.StringIO()
@@ -638,6 +684,34 @@ class BackupDrill(unittest.TestCase):
         help_text = collapsed(out.getvalue())
         self.assertIn("--retry", help_text)
         self.assertIn("another command held the engine, otherwise do nothing", help_text)
+
+    def test_retry_rows_have_no_live_line_time_or_verdict(self) -> None:
+        records = {1: test_drillretry.REFUSED}
+        expected, plain, errors = test_drillretry.invoke(test_drillretry.retry_host(records))
+        self.assertEqual((expected, errors), (0, ""))
+        self.assertIn("start: ok", plain)
+        host = test_drillretry.retry_host(records)
+        retry = partial(
+            drillretry.run_backup_drill_retry, host=host, now=test_drillretry.NOW,
+            site_path=test_drillretry.SITE_PATH, rendered_dir=test_drillretry.RENDERED,
+        )
+
+        def emit(args: argparse.Namespace) -> int:
+            # Try a declared stage so an armed retry would draw a frame and a verdict.
+            report.start_stage(drill.STAGES[0])
+            return retry(args)
+
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        with (
+            patch.dict(os.environ, {"TERM": "xterm", "NO_COLOR": "1"}, clear=True),
+            patch("os.get_terminal_size", return_value=os.terminal_size((100, 24))),
+            patch.object(drillretry, "run_backup_drill_retry", side_effect=emit),
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(("backup", "drill", "--retry"), host=host), expected)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stdout.getvalue(), drawn_output(plain, 100, colour=False))
 
 
 class TablesCommands(unittest.TestCase):
@@ -1282,9 +1356,10 @@ class TerminalOutput(unittest.TestCase):
     def test_bare_invocation_keeps_both_streams_unwrapped(self) -> None:
         stdout, stderr = FakeTerminal(), FakeTerminal(102)
 
-        def menu(_parser: argparse.ArgumentParser) -> int:
+        def menu(_parser: argparse.ArgumentParser, *, read_attention: object) -> int:
             self.assertIs(sys.stdout, stdout)
             self.assertIs(sys.stderr, stderr)
+            self.assertTrue(callable(read_attention))
             return 7
 
         for argv in ([], ["--plain"]):
@@ -1294,6 +1369,29 @@ class TerminalOutput(unittest.TestCase):
                 patch("gideon.cli.menu.run_menu", side_effect=menu),
             ):
                 self.assertEqual(main(argv), 7)
+
+    def test_plain_terminal_menu_matches_term_dumb_without_reading_status(self) -> None:
+        rendered = []
+        for term, argv in (("xterm", ["--plain"]), ("dumb", [])):
+            with self.subTest(term=term, argv=argv):
+                stdin, stdout, stderr = FakeTerminal(), FakeTerminal(), FakeTerminal(102)
+                stdin.write("q\n")
+                stdin.seek(0)
+                with (
+                    patch.dict(os.environ, {"TERM": term}, clear=True), patch("sys.stdin", stdin),
+                    patch("gideon.cli._read_menu_attention") as read,
+                    patch("gideon.host.menu.RealHost", return_value=host_without_units()),
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+                ):
+                    self.assertEqual(main(argv), 0)
+                read.assert_not_called()
+                self.assertEqual(stderr.getvalue(), "")
+                assert_safe_screen(self, stdout.getvalue())
+                rendered.append(stdout.getvalue())
+        self.assertEqual(rendered[0], rendered[1])
+        self.assertEqual(
+            rendered[0], start_screen(numbered=True) + "\nChoose a command by number (? for help, q to quit): \n",
+        )
 
     def test_leaving_after_a_handler_closes_stdout_preserves_the_result(self) -> None:
         stdout, stderr = FakeTerminal(), FakeTerminal(102)
@@ -1353,6 +1451,183 @@ class ApplyTerminalOutput(unittest.TestCase):
                 else:
                     expected = drawn_output(plain, 80) if case == "child" else plain
                     self.assertEqual(raw, expected)
+
+
+class UpgradeTerminalOutput(unittest.TestCase):
+    def test_main_arms_forward_upgrade_on_an_unmarked_styled_terminal(self) -> None:
+        self.assert_upgrade_arming(("upgrade", test_upgrade.HIGHER), upgrade.UPGRADE_STAGES, "upgraded")
+
+    def test_main_arms_rollback_on_an_unmarked_styled_terminal(self) -> None:
+        self.assert_upgrade_arming(("upgrade", "--rollback"), upgrade.ROLLBACK_STAGES, "rolled back")
+
+    def assert_upgrade_arming(self, words: tuple[str, ...], stages: tuple[str, ...], outcome: str) -> None:
+        stage = report.StageResult(stages[0], True, "The fictitious checkout is ready.", "")
+        plain = report.stage_line(stage) + "\n"
+        drawing: list[bool] = []
+
+        def emit(_args: argparse.Namespace, *, live: LiveRun) -> int:
+            drawing.append(live.drawing)
+            report.start_stage(stage.name)
+            report.print_stage(stage)
+            return 0
+
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        for case in ("terminal", "pipe", "plain", "dumb", "child"):
+            environment = {"TERM": "dumb" if case == "dumb" else "xterm", "NO_COLOR": "1"}
+            if case == "child":
+                environment[report.GIDEON_PASSTHROUGH_CHILD] = "1"
+            stdout = io.StringIO() if case == "pipe" else FakeTerminal()
+            stderr = FakeTerminal(102)
+            flags = ("--plain",) if case == "plain" else ()
+            with (
+                self.subTest(case=case), patch.dict(os.environ, environment, clear=True),
+                patch("os.get_terminal_size", return_value=os.terminal_size((80, 24))),
+                patch.object(upgrade, "run_upgrade", side_effect=emit),
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            ):
+                drawing.clear()
+                self.assertEqual(main((*flags, *words), host=host_without_units()), 0)
+                self.assertEqual(drawing, [case == "terminal"])
+                self.assertEqual(stderr.getvalue(), "")
+                raw = stdout.getvalue()
+                if case == "terminal":
+                    screen = Screen(raw)
+                    self.assertEqual(screen.partial, "")
+                    self.assertTrue(screen.frames)
+                    self.assertTrue(all(f" {stage.name} " in frame for frame in screen.frames))
+                    self.assertRegex(screen.lines[0], r"  \d+s$")
+                    self.assertIn(f"√ {outcome} in", screen.lines[-2])
+                    self.assertIn("exit 0", screen.lines[-2])
+                else:
+                    expected = drawn_output(plain, 80, colour=False) if case == "child" else plain
+                    self.assertEqual(raw, expected)
+
+    def test_rollback_internal_error_keeps_the_plain_upgrade_refusal_prefix(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+            patch.object(upgrade, "run_upgrade", side_effect=RuntimeError("Fictitious rollback fault.")),
+        ):
+            self.assertEqual(main(("upgrade", "--rollback"), host=host_without_units()), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(
+            err.getvalue(),
+            "gideon upgrade: internal error: RuntimeError: Fictitious rollback fault. "
+            "Fix: Report this with the command's transcript, then retry.\n",
+        )
+
+
+class BackupTerminalOutput(unittest.TestCase):
+    """A nested backup prints into its parent's output and never shows live progress of its own."""
+
+    def setUp(self) -> None:
+        self.addCleanup(report.set_installed_form, report.installed_form())
+        self.enterContext(patch.dict(os.environ, {"TERM": "xterm", "NO_COLOR": "1"}, clear=True))
+        self.enterContext(patch("os.get_terminal_size", return_value=os.terminal_size((100, 24))))
+
+    def test_main_arms_backup_run_only_on_a_styled_terminal_in_the_parent(self) -> None:
+        stage = report.StageResult(backup.RUN_STAGES[0], True, "Fictitious backup intent recorded.", "")
+        plain = report.stage_line(stage) + "\n"
+
+        def emit(_args: object) -> int:
+            report.start_stage(stage.name)
+            report.print_stage(stage)
+            return 0
+
+        for case in ("terminal", "pipe", "plain", "dumb", "child"):
+            environment = {"TERM": "dumb"} if case == "dumb" else {}
+            if case == "child":
+                environment[report.GIDEON_PASSTHROUGH_CHILD] = "1"
+            stdout = io.StringIO() if case == "pipe" else FakeTerminal()
+            stderr = FakeTerminal(102)
+            flags = ("--plain",) if case == "plain" else ()
+            with (
+                self.subTest(case=case), patch.dict(os.environ, environment),
+                patch.object(backup, "run_backup_run", side_effect=emit),
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+            ):
+                self.assertEqual(main((*flags, "backup", "run"), host=host_without_units()), 0)
+                self.assertEqual(stderr.getvalue(), "")
+                raw = stdout.getvalue()
+                if case == "terminal":
+                    screen = Screen(raw)
+                    self.assertEqual(screen.partial, "")
+                    self.assertTrue(screen.frames)
+                    self.assertTrue(all(f" {stage.name} " in frame for frame in screen.frames))
+                    self.assertRegex(screen.lines[0], r"  \d+s$")
+                    self.assertIn("√ backup taken in", screen.lines[-2])
+                    self.assertIn("exit 0", screen.lines[-2])
+                    self.assertTrue(screen.lines[-1].startswith("└"))
+                else:
+                    expected = drawn_output(plain, 100, colour=False) if case == "child" else plain
+                    self.assertEqual(raw, expected)
+
+    def nested_backup_screen(self, *words: str) -> Screen:
+        """Run a command whose backup is refused, and check the backup's rows are drawn whole and untimed."""
+
+        stages = (
+            report.StageResult(backup.RUN_STAGES[0], True, "Fictitious backup intent recorded.", ""),
+            report.StageResult(backup.RUN_STAGES[1], False, "Fictitious snapshot failed.", "Retry the snapshot."),
+        )
+
+        def emit(_args: object, **_kwargs: object) -> int:
+            for stage in stages:
+                report.start_stage(stage.name)
+                report.print_stage(stage)
+            return 1
+
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        with (
+            patch.object(backup, "run_backup_run", side_effect=emit),
+            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(words, host=host_without_units()), 1)
+        self.assertEqual(stderr.getvalue(), "")
+        raw = stdout.getvalue()
+        screen = Screen(raw)
+        drawn = Screen(drawn_output("".join(report.stage_line(stage) + "\n" for stage in stages), 100, colour=False))
+        at = screen.lines.index(drawn.lines[0])
+        self.assertEqual(screen.lines[at:at + len(drawn.lines)], drawn.lines)
+        self.assertEqual(screen.partial, "")
+        return screen
+
+    def assert_nested_backup_unarmed(self, *words: str) -> None:
+        screen = self.nested_backup_screen(*words)
+        self.assertEqual(screen.frames, [])
+        self.assertFalse(any(line.startswith("┌") for line in screen.lines), screen.lines)
+
+    def test_install_backup_rows_stay_unarmed(self) -> None:
+        host = cast(install.InstallHost, test_install.FakeHost())
+        defaults = install._default_runners(host, site_path=test_install.EXAMPLE, rendered_dir=test_install.RENDERED)
+        runners = test_install.FakeRunners().mapping()
+        runners["backup"] = defaults["backup"]
+        run_install = partial(
+            install.run_install, host=host, site_path=test_install.EXAMPLE,
+            runners=runners, audit=test_install.FakeAudit(),
+        )
+        with patch.object(install, "run_install", side_effect=run_install):
+            self.assert_nested_backup_unarmed("install")
+
+    def test_upgrade_keeps_its_own_stage_on_the_line_through_its_backup(self) -> None:
+        host = cast(upgrade.UpgradeHost, test_upgrade.FakeHost())
+        run_upgrade = partial(
+            upgrade.run_upgrade, host=host, site_path=test_upgrade.EXAMPLE,
+            checkout=test_upgrade.CHECKOUT, now=test_upgrade.NOW,
+        )
+        with (
+            patch.object(upgrade, "run_upgrade", side_effect=run_upgrade),
+            patch.object(upgrade, "_run_current_preflight", return_value=0),
+        ):
+            screen = self.nested_backup_screen("upgrade", test_upgrade.HIGHER)
+        self.assertLessEqual({frame.split()[1] for frame in screen.frames}, set(upgrade.UPGRADE_STAGES))
+        self.assertEqual(screen.frames[-1].split()[1], "backup")
+        title, = [line for line in screen.lines if line.startswith("┌")]
+        self.assertIn("× upgrade stopped at backup", title)
+
+    def test_restore_backup_rows_stay_unarmed(self) -> None:
+        run_restore = partial(restore.run_restore, host=test_restore.make_host(running=True), now=test_restore.NOW)
+        with patch.object(restore, "run_restore", side_effect=run_restore):
+            self.assert_nested_backup_unarmed("restore", "--from", "staging")
 
 
 class ProvisionList(unittest.TestCase):

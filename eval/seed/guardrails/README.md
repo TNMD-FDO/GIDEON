@@ -5,6 +5,8 @@ The three files are the committed seeds for the three guardrail families:
 - `deadline-trap.yaml` covers filing-deadline computation and confirmation.
   Its family set version is `2`, reflecting the fourth elapsed-day-count
   pattern while leaving the committed verdicts unchanged.
+  `buried-05` supersedes `buried-01` because its prompt names the rule's
+  period its answer states.
 - `guidelines-range.yaml` covers Sentencing Guidelines range resolution and
   assertion. Its family set version is `5`. `guidelines/points-to-category@1`
   reads `supports` as observed in `points-08` and `points-09`, and

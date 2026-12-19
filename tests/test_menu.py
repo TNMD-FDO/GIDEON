@@ -4,14 +4,18 @@ import argparse
 import contextlib
 import io
 import os
+import pty
 import re
 import shlex
 import sys
+import termios
 import unittest
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from typing import TextIO
+from unittest.mock import Mock, patch
 
 import test_index_level
 import test_index_record
@@ -20,17 +24,28 @@ import test_restore
 from forms_harness import COMMAND_PREFIXES
 from test_host_steps import FakeHost
 from test_index_record import RENDERED
+from test_style import (
+    BlockedRead,
+    FakeTerminal,
+    Screen,
+    assert_safe_screen,
+    sgr_codes,
+    strip_sgr,
+)
 
+import gideon
 from gideon.cli import build_parser
 from gideon.host import (
     agentsession,
     backupset,
     logs,
     menu,
+    menuscreen,
     models,
     report,
     restore,
     startscreen,
+    style,
 )
 from gideon.host.index import level, record
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
@@ -839,3 +854,279 @@ class Menu(unittest.TestCase):
         self.assertEqual(interrupted, ["Fixture interrupted while printed.\n"])
         self.assertIn("Fixture after interrupt.\n\nexit code 23\nWhere to start:", transcript)
         self.assertEqual(host.closed_streams, [23])
+
+
+class StyledMenu(unittest.TestCase):
+    hostname = "fictitious-host"
+
+    def session(
+        self, keys: str = "q\n", *, windows: tuple[tuple[int, int], ...] = ((80, 24),),
+        read: menu.AttentionRead | None = None, stdin: TextIO | None = None, stdout: io.StringIO | None = None,
+        term: str = "xterm", colour: bool = True, hostname_readable: bool = True,
+    ) -> tuple[str, ScriptedHost]:
+        host = ScriptedHost((), 0, None, ancestor="fictitious-shell", attached_lines=())
+        if hostname_readable:
+            host.files["/proc/sys/kernel/hostname"] = self.hostname + "\n"
+        if stdout is None:
+            stdout = FakeTerminal()
+        environment = {"TERM": term, report.GIDEON_INSTALLED_COMMAND: "/fictitious/bin/gideon"}
+        if not colour:
+            environment["NO_COLOR"] = "1"
+        sizes = chain((style.Window(*size) for size in windows), repeat(style.Window(*windows[-1])))
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(report, "_installed_form", True),
+            patch.object(style, "terminal_window", side_effect=sizes),
+        ):
+            code = menu.run_menu(
+                build_parser(), stdin=io.StringIO(keys) if stdin is None else stdin, stdout=stdout, host=host, tree_root=ROOT, uid=0,
+                read_attention=read,
+            )
+        self.assertEqual(code, 0)
+        return stdout.getvalue(), host
+
+    def test_verdicts_and_failed_read_reach_the_prompt(self) -> None:
+        status = entry_number("status")
+        for read, verdict in (
+            (None, f"? box status: could not check · choose {status} to see why"),
+            (Mock(side_effect=OSError("fictitious failure")), f"? box status: could not check · choose {status} to see why"),
+            (Mock(return_value=0), "√ nothing needs attention"),
+            (Mock(return_value=1), f"× 1 needs attention · choose {status} to read it"),
+            (Mock(return_value=2), f"× 2 need attention · choose {status} to read them"),
+        ):
+            with self.subTest(verdict=verdict, supplied=read is not None):
+                raw, _ = self.session(read=read)
+                self.assertEqual(Screen(raw).lines[-2:], [verdict, menuscreen.PROMPT])
+                assert_safe_screen(self, raw, live=True)
+                if read is not None:
+                    read.assert_called_once_with()
+                else:
+                    self.assertFalse(Screen(raw).frames)
+
+    def test_a_read_past_the_limit_reaches_the_prompt(self) -> None:
+        read = BlockedRead()
+        self.addCleanup(read.finish)
+        with patch.object(menu, "_STATUS_WAIT_LIMIT", 0.02):
+            raw, _ = self.session(read=read)
+        self.assertTrue(read.started.wait(2))
+        self.assertFalse(read.release.is_set())
+        screen = Screen(raw)
+        self.assertIn("could not check", screen.lines[-2])
+        self.assertEqual(screen.lines[-1], menuscreen.PROMPT)
+        assert_safe_screen(self, raw, live=True)
+
+    def test_interrupt_while_waiting_erases_the_spinner_and_ends_the_session(self) -> None:
+        read = BlockedRead()
+        self.addCleanup(read.finish)
+        stdout = FakeTerminal()
+        write = stdout.write
+
+        def interrupt(text: str) -> int:
+            count = write(text)
+            if menu._STATUS_WAIT_LABEL in text:
+                raise KeyboardInterrupt
+            return count
+
+        with patch.object(stdout, "write", side_effect=interrupt):
+            raw, host = self.session(read=read, stdout=stdout)
+        self.assertEqual(host.launches, [])
+        self.assertNotIn(menuscreen.PROMPT, raw)
+        screen = Screen(raw)
+        self.assertTrue(any(menu._STATUS_WAIT_LABEL in frame for frame in screen.frames))
+        self.assertEqual((screen.lines[-1], screen.partial), ("", ""))
+        self.assertTrue(raw.endswith("\r\x1b[K\n"))
+        assert_safe_screen(self, raw, live=True)
+
+    def test_keys_typed_during_the_wait_are_neither_shown_nor_answered(self) -> None:
+        number = entry_number("status")
+        for typed in (f"{number}", f"{number}\n", f"{number}\n\n{number}"):
+            with self.subTest(typed=typed):
+                controller, terminal = pty.openpty()
+                self.addCleanup(os.close, controller)
+                before = termios.tcgetattr(terminal)
+                stdout = FakeTerminal()
+                write = stdout.write
+
+                def type_early(controller: int = controller, typed: str = typed) -> int:
+                    os.write(controller, typed.encode())
+                    return 0
+
+                def answer(
+                    text: str, controller: int = controller, write: Callable[[str], int] = write,
+                ) -> int:
+                    if text == menuscreen.PROMPT:
+                        os.write(controller, b"q\n")
+                    return write(text)
+
+                with (
+                    os.fdopen(terminal, encoding="utf-8") as stdin,
+                    patch.object(stdout, "write", side_effect=answer),
+                ):
+                    raw, host = self.session(read=type_early, stdin=stdin, stdout=stdout)
+                    self.assertEqual(termios.tcgetattr(terminal), before)
+                    self.assertEqual(os.read(controller, 64), b"q\r\n")
+                self.assertEqual(host.launches, [])
+                self.assertEqual(Screen(raw).lines[-1], menuscreen.PROMPT)
+                self.assertEqual(raw.count(menuscreen.PROMPT), 1)
+                assert_safe_screen(self, raw, live=True)
+
+    def test_read_runs_again_each_time_the_menu_opens(self) -> None:
+        read = Mock(side_effect=[0, 2])
+        raw, host = self.session(f"{entry_number('status')}\nb\nq\n", read=read)
+        visible = "\n".join(Screen(raw).lines)
+        self.assertEqual(read.call_count, 2)
+        self.assertLess(visible.index("nothing needs attention"), visible.index("2 need attention"))
+        self.assertEqual(visible.count(menuscreen.PROMPT), 2)
+        self.assertEqual(host.launches, [])
+        assert_safe_screen(self, raw, live=True)
+
+    def test_resize_between_openings_switches_from_two_columns_to_purposes(self) -> None:
+        raw, _ = self.session(f"{entry_number('status')}\nb\nq\n", windows=((120, 30), (120, 30), (120, 45)))
+        first, second, _ = strip_sgr(raw).split(menuscreen.PROMPT)
+        top_left, top_right = startscreen.SITUATIONS[0].heading, startscreen.SITUATIONS[3].heading
+        self.assertTrue(any(line.startswith(top_left) and line.endswith(top_right) for line in first.splitlines()))
+        self.assertIn(build_parser().command_help("status"), second)
+        self.assertIn(top_right, second.splitlines())
+        assert_safe_screen(self, raw)
+
+    def test_no_color_keeps_emphasis_and_removes_foreground_codes(self) -> None:
+        raw, _ = self.session(
+            f"{entry_number('status')}\nb\nq\n", windows=((120, 45),), colour=False, read=lambda: 1,
+        )
+        self.assertIn(style.BOLD, sgr_codes(raw))
+        self.assertTrue(set(sgr_codes(raw)) <= {0, style.BOLD, style.DIM})
+        assert_safe_screen(self, raw, live=True)
+
+    def test_ineligible_terminal_or_composing_fault_uses_the_plain_opening(self) -> None:
+        expected, _ = self.session(stdout=io.StringIO())
+        read = Mock()
+        original = style.can_encode
+
+        def without_prompt(stream: io.StringIO, text: str) -> bool:
+            return "›" not in text and original(stream, text)
+
+        raw, _ = self.session(term="dumb", read=read)
+        self.assertEqual(raw, expected)
+        with patch.object(style, "can_encode", side_effect=without_prompt):
+            self.assertTrue(style.can_style(FakeTerminal(), {"TERM": "xterm"}))
+            raw, _ = self.session(read=read)
+        self.assertEqual(raw, expected)
+        with patch.object(menuscreen, "compose", side_effect=RuntimeError("fictitious composing fault")):
+            raw, _ = self.session(read=read)
+        self.assertEqual(raw, expected)
+        read.assert_not_called()
+        assert_safe_screen(self, raw)
+
+    def test_one_line_header_omits_an_unreadable_hostname(self) -> None:
+        for readable in (True, False):
+            with self.subTest(readable=readable):
+                raw, _ = self.session(hostname_readable=readable)
+                suffix = f" · {self.hostname}" if readable else ""
+                self.assertEqual(strip_sgr(raw).splitlines()[1], f"GIDEON {gideon.__version__}{suffix}")
+                assert_safe_screen(self, raw)
+
+    def test_confirmation_panels_keep_the_run_form_and_guard_details(self) -> None:
+        for args, prefix, guard in self.confirm_commands():
+            with self.subTest(args=args):
+                raw, host = self.session(prefix + "b\nq\n", windows=((80, 24),))
+                panel = re.search(r"┌[^┐]*┐\n(?:│[^\n]*\n)+└[^┘]*┘\n› ", strip_sgr(raw))
+                self.assertIsNotNone(panel)
+                assert panel is not None
+                self.assertIn(f"$ gideon {shlex.join(args)}", panel[0].splitlines()[0])
+                self.assertEqual(host.launches, [])
+                if guard is None:
+                    self.assertIn("Enter run · o options · b back · q quit", panel[0])
+                    self.assertIn(style.CYAN, sgr_codes(raw))
+                else:
+                    body = " ".join(line.strip(" │") for line in panel[0].splitlines()[1:-2])
+                    self.assertIn(guard.sentence, body)
+                    self.assertIn(guard.runbook, panel[0])
+                    self.assertIn(f"type {guard.word} to run · o options · b back", panel[0])
+                    self.assertNotIn("q quit", panel[0])
+                    self.assertIn(style.YELLOW, sgr_codes(raw))
+                assert_safe_screen(self, raw, plain="" if guard is None else guard.runbook)
+
+    def confirm_commands(self) -> Iterator[tuple[list[str], str, startscreen.Guard | None]]:
+        for number, entry in enumerate(ENTRIES, 1):
+            if entry.path not in {"status", "restore", "upgrade"}:
+                continue
+            args = [*entry.path.split(), *entry.fixed_args]
+            prefix = f"{number}\n"
+            if entry.path == "restore":
+                assert entry.value is not None and isinstance(entry.value.choices, tuple)
+                args.extend(("--from", entry.value.choices[0]))
+                prefix += "1\n"
+            if entry.path == "upgrade" and not entry.fixed_args:
+                args.append("v9999.0.0-fixture")
+                prefix += args[-1] + "\n"
+            yield args, prefix, entry.guard
+
+    def test_confirmation_keys_have_the_same_effect_in_both_forms(self) -> None:
+        for args, prefix, guard in self.confirm_commands():
+            word = "" if guard is None else guard.word
+            for keys, launches, message in (
+                (f"{word}\n", 1, ""),
+                ("b\n", 0, ""),
+                (f"o\nb\n{word}\n", 1, "Enter options"),
+                ("q\n", 0, "" if guard is None else "Nothing ran."),
+                (f"fictitious-retry\n{word}\n" if guard is None else "fictitious-retry\n",
+                 1 if guard is None else 0,
+                 "Press Enter to run, o for options, b to go back, or q to quit." if guard is None else "Nothing ran."),
+            ):
+                with self.subTest(args=args, keys=keys):
+                    answers = prefix + keys + "q\n"
+                    plain, plain_host = self.session(answers, stdout=io.StringIO())
+                    styled, styled_host = self.session(answers)
+                    self.assertEqual(styled_host.launches, plain_host.launches)
+                    self.assertEqual(len(styled_host.launches), launches)
+                    if launches:
+                        self.assertEqual(styled_host.launches[0][0][-len(args):], tuple(args))
+                    if message:
+                        self.assertIn(message, plain)
+                        self.assertIn(message, styled)
+                    assert_safe_screen(self, styled, plain=plain)
+
+    def test_title_fits_at_the_boundary_and_falls_back_one_column_below(self) -> None:
+        columns = 60
+        title_width, _ = style.panel_text_widths(columns)
+        source = logs.source_names()[0][0]
+        base = f"$ gideon logs {shlex.quote(source)}"
+        for extra in (0, 1):
+            pattern = "x" * (title_width - len(base + " --grep ") + extra)
+            title = f"{base} --grep {pattern}"
+            keys = f"{entry_number('logs')}\n1\no\n--grep {pattern}\nb\nq\n"
+            with self.subTest(extra=extra):
+                plain, _ = self.session(keys, stdout=io.StringIO())
+                raw, _ = self.session(keys, windows=((columns, 24),))
+                visible = strip_sgr(raw)
+                if extra:
+                    self.assertIn(plain[plain.index(title):].split("Where to start:", 1)[0], visible)
+                else:
+                    self.assertIn(f" {title} ", visible)
+                    self.assertTrue(any(title in line for line in visible.splitlines() if line.startswith("┌") or "┌" in line))
+                assert_safe_screen(self, raw)
+
+    def test_confirmation_fallback_keeps_the_plain_lines(self) -> None:
+        status = f"{entry_number('status')}\nb\nq\n"
+        logs_input = f"{entry_number('logs')}\n1\no\n--grep "
+        rollback_args, rollback_prefix, guard = next(row for row in self.confirm_commands() if "--rollback" in row[0])
+        rollback_title = f"$ gideon {shlex.join(rollback_args)}"
+        rollback_width = next(width for width in range(20, 100) if style.panel_text_widths(width)[0] == len(rollback_title))
+        assert guard is not None
+        self.assertGreater(len(guard.runbook.split()[0]), style.panel_text_widths(rollback_width)[1])
+        for keys, width, pattern, drawing_fault in (
+            (status, 19, "$ gideon status", False),
+            (status, 80, "$ gideon status", True),
+            (rollback_prefix + "b\nq\n", rollback_width, guard.sentence, False),
+            (logs_input + "x" * 160 + "\nb\nq\n", 120, "--grep " + "x" * 160, False),
+            (logs_input + "×\nb\nq\n", 80, "--grep '×'", False),
+        ):
+            with self.subTest(width=width, pattern=pattern, drawing_fault=drawing_fault):
+                plain, _ = self.session(keys, stdout=io.StringIO())
+                draw = patch.object(style, "draw_panel", side_effect=RuntimeError("fixture drawing fault"))
+                with draw if drawing_fault else contextlib.nullcontext():
+                    raw, host = self.session(keys, windows=((width, 24),))
+                self.assertEqual(host.launches, [])
+                end = plain[plain.index(pattern):].split("Where to start:", 1)[0]
+                self.assertIn(end, strip_sgr(raw))
+                assert_safe_screen(self, raw, plain=plain)

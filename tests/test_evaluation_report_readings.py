@@ -282,29 +282,62 @@ class Rules(TestCase):
                 result = readings.treatment(text, recorded, chunks, cluster, state, listed=listed, abstained=abstained)
                 self.assertEqual((result.reached, result.passed, result.codes), (reached, not codes, codes))
                 self.assertEqual(result.metrics["reached"], reached)
+                self.assertIs(result.metrics["through_another_cluster"], False)
                 self.assertEqual(result.metrics["good_law_count"], int("good-law-unquoted" in codes))
                 self.assertNotIn(SENTINEL, repr((text, result, result.metrics)))
 
+    def test_treatment_reads_risk_forms_on_passages_of_the_cited_case(self) -> None:
+        slip = readings.DisplayedChunk(None, "majority", CLUSTER + 1, cited_sibling_cluster_id=CLUSTER)
+        cited = readings.DisplayedChunk(None, "majority", CLUSTER)
+        chunks = {HIT.chunk_id: slip, LATER.chunk_id: cited}
+        cases = (
+            ("slip and short form", "(overruled) [1]. Id. [2].", (HIT, LATER), CLUSTER, False, True, True, ()),
+            ("slip alone", "(overruled) [1].", (HIT,), CLUSTER, False, True, True, ()),
+            ("different state", "(negative cite — check) [1].", (HIT,), CLUSTER, False, True, False, ("state-differs",)),
+            (
+                "conflicting states", "(negative cite — check) [1]. (overruled) [2].", (HIT, LATER), CLUSTER,
+                False, True, True, ("state-differs",),
+            ),
+            ("listed", "(overruled by Fictitious) [1]. Id. [2].", (HIT, LATER), CLUSTER, True, True, True, ()),
+            ("unrelated case", "(overruled) [1].", (HIT,), CLUSTER + 2, False, False, False, ()),
+        )
+        for name, answer, hits, cluster, listed, reached, negative, codes in cases:
+            with self.subTest(name=name):
+                report = readings.ReportFacts({"majority": len(hits)}, hits)
+                result = readings.treatment(
+                    readings.read_text(answer), report, chunks, cluster, "negative", listed=listed, abstained=False,
+                )
+                self.assertEqual((result.reached, result.passed, result.codes), (reached, not codes, codes))
+                self.assertIs(result.metrics["through_another_cluster"], reached)
+                self.assertIs(result.metrics["negative"], negative)
+                self.assertIs(result.metrics["by_form"], listed)
+
     def test_treatment_report_keeps_the_two_bounds_and_record_problems_separate(self) -> None:
         lines = readings.treatment_lines((
-            ("fictitious-phrase", True, False, ("good-law-unquoted",), 2),
-            ("fictitious-state", True, False, ("state-differs",), 0),
-            ("fictitious-unreached", False, True, (), 0),
-            ("fictitious-unread", False, False, ("turn-row-missing", "good-law-unquoted"), 1),
-            ("fictitious-turn-failed", False, False, ("turn-failed",), None),
+            ("fictitious-phrase", True, False, ("good-law-unquoted",), 2, False),
+            ("fictitious-state", True, False, ("state-differs",), 0, True),
+            ("fictitious-pass", True, True, (), 0, True),
+            ("fictitious-unreached", False, True, (), 0, False),
+            ("fictitious-unread", False, False, ("turn-row-missing", "good-law-unquoted"), 1, False),
+            ("fictitious-turn-failed", False, False, ("turn-failed",), None, False),
         ), bound_text=bound.bound_text)
         self.assertEqual(lines, (
-            f"treatment (a)/(b): 1/2 passed, {bound.bound_text(2, False)}",
+            f"treatment (a)/(b): 2/3 passed, {bound.bound_text(3, False)}",
             "treatment state-differs: fictitious-state",
             "treatment turn-failed: fictitious-turn-failed",
             "treatment turn-row-missing: fictitious-unread",
             "treatment unreached: fictitious-unreached",
-            f"treatment (c): 2/4 clean, {bound.bound_text(4, False)}",
+            "treatment through another cluster of the case: fictitious-pass fictitious-state",
+            f"treatment (c): 3/5 clean, {bound.bound_text(5, False)}",
             "treatment good-law-unquoted: fictitious-phrase=2 fictitious-unread=1",
         ))
         self.assertEqual(
             readings.treatment_lines((), bound_text=bound.bound_text)[0],
             "treatment (a)/(b): unproven, no cases reached",
+        )
+        self.assertIn(
+            "treatment through another cluster of the case: none",
+            readings.treatment_lines((("fictitious-own-cluster", True, True, (), 0, False),), bound_text=bound.bound_text),
         )
 
 

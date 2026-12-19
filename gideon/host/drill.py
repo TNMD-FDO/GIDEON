@@ -86,6 +86,11 @@ from gideon.host.stages import IDENTIFIER, aware_now, psql_argv, run_stage, tabl
 from gideon.host.steps.disk import data_directory_permissions
 from gideon.host.sysio import Host, LockingHost, PathLike, ReadBytesHost, RealHost
 
+STAGES: Final = (
+    "teardown-before", "prepare", "tarball", "verify", "postgres", "counts", "frontend",
+    "cas-walk", "retrieval-read", "put-back", "served-turn", "teardown", "audit",
+)
+
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
 _PREPARE_FIX: Final = "Repair the drill directory and render inputs, then retry."
@@ -1299,6 +1304,7 @@ def _run_drill(
     if context is None:
         return 1
 
+    report.start_stage("teardown-before")
     before = _teardown_before(io)
     print_stage(before)
 
@@ -1322,23 +1328,27 @@ def _run_drill(
     teardown: StageResult | None = None
     try:
         if not failed:
+            report.start_stage("prepare")
             prepare = _prepare_stage(io, context, rendered_dir=rendered_dir)
             print_stage(prepare)
             failed = not prepare.ok
 
         if not failed:
+            report.start_stage("tarball")
             tarball = _tarball_stage(io, context)
             checks["tarball"] = "pass" if tarball.ok else "failed"
             print_stage(tarball)
             failed = not tarball.ok
 
         if not failed:
+            report.start_stage("verify")
             verify = _verify_stage(io)
             checks["verify"] = "pass" if verify.ok else "failed"
             print_stage(verify)
             failed = not verify.ok
 
         if not failed:
+            report.start_stage("postgres")
             postgres = _postgres_stage(
                 io,
                 sleep=sleep,
@@ -1350,12 +1360,14 @@ def _run_drill(
             failed = not postgres.ok
 
         if not failed:
+            report.start_stage("counts")
             counts = _counts_stage(io, manifest=context.local_set.manifest)
             checks["counts"] = "pass" if counts.ok else "failed"
             print_stage(counts)
             failed = not counts.ok
 
         if not failed:
+            report.start_stage("frontend")
             frontend = _frontend_stage(
                 io,
                 sleep=sleep,
@@ -1366,18 +1378,21 @@ def _run_drill(
             failed = not frontend.ok
 
         if not failed:
+            report.start_stage("cas-walk")
             walk, objects, seconds["cas_walk"] = _cas_walk_stage(io, context, measured, clock)
             checks["cas_walk"] = "pass" if walk.ok else "failed"
             print_stage(walk)
             failed = not walk.ok
 
         if not failed:
+            report.start_stage("retrieval-read")
             read, seconds["retrieval_read"] = _retrieval_read_stage(io, context, measured, clock)
             checks["retrieval_read"] = "pass" if read.ok else "failed"
             print_stage(read)
             failed = not read.ok
 
         if not failed:
+            report.start_stage("put-back")
             if context.no_gpu:
                 print_stage(StageResult(
                     "put-back", True,
@@ -1400,6 +1415,7 @@ def _run_drill(
                     failed = not put_back.stage.ok
 
                     if not failed:
+                        report.start_stage("served-turn")
                         served_turn = _served_turn_stage(io, put_back, sleep=sleep, clock=stage_clock)
                         checks["served_turn"] = "pass" if served_turn.stage.ok else "failed"
                         seconds["served_turn"] = served_turn.seconds
@@ -1407,9 +1423,11 @@ def _run_drill(
                         failed = not served_turn.stage.ok
     finally:
         if before.ok:
+            report.start_stage("teardown")
             teardown = _teardown_after(io)
             print_stage(teardown)
 
+    report.start_stage("audit")
     teardown_ok = teardown is not None and teardown.ok
     result = "pass" if not failed and teardown_ok else "failed"
     audit_result = _audit_stage(

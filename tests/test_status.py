@@ -1666,5 +1666,87 @@ class Status(unittest.TestCase):
                         self.assertIn(root, allowed)
 
 
+class MenuAttention(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(patch.object(grafana.ssl, "create_default_context"))
+
+    def read_count(
+        self, host: ReadOnlyHost, *, client_factory: Callable[..., grafana.Client] | None = None,
+    ) -> int | None:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = attention.read_menu_count(host=host, site_path=SITE_PATH, client_factory=client_factory)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
+        self.assertFalse(host.write_attempted)
+        return result
+
+    def test_only_unsilenced_pages_count(self) -> None:
+        active = _alert("Fictitious firing page", NOW.isoformat())
+        silenced = _alert("Fictitious silenced page", NOW.isoformat(), state="suppressed", silenced=True)
+        dashboard = _alert("Fictitious dashboard alert", NOW.isoformat(), alert_class="dashboard")
+        for alerts, expected in (((active, silenced, dashboard), 1), ((silenced,), 0)):
+            with self.subTest(expected=expected):
+                client = FakeGrafana(alerts)
+                factory = Mock(return_value=client)
+                self.assertEqual(self.read_count(_host(), client_factory=factory), expected)
+                self.assertEqual(client.reads, 1)
+                factory.assert_called_once()
+
+    def test_missing_or_invalid_site_file_and_unreadable_secret(self) -> None:
+        for site_text in (None, "not: [valid YAML"):
+            with self.subTest(site_text=site_text):
+                host = _host()
+                if site_text is None:
+                    del host.files[os.fspath(SITE_PATH)]
+                else:
+                    host.files[os.fspath(SITE_PATH)] = site_text
+                factory = Mock()
+                self.assertIsNone(self.read_count(host, client_factory=factory))
+                factory.assert_not_called()
+
+        host = _host()
+        read_text = host.read_text
+
+        def unreadable(path: PathLike, *, encoding: str = "utf-8") -> str:
+            if Path(path) == secrets.secret_path("grafana_admin_password"):
+                raise PermissionError("fictitious unreadable secret")
+            return read_text(path, encoding=encoding)
+
+        factory = Mock()
+        with patch.object(host, "read_text", side_effect=unreadable):
+            self.assertIsNone(self.read_count(host, client_factory=factory))
+        factory.assert_not_called()
+
+    def test_refused_sign_in_and_failed_requests_return_none(self) -> None:
+        for status in (401, 403):
+            with (
+                self.subTest(status=status),
+                patch.object(grafana.Client, "_connection", return_value=canned_grafana_connection(status, {})) as connect,
+            ):
+                self.assertIsNone(self.read_count(_host()))
+                connect.assert_called_once_with()
+        for failure in (grafana.GrafanaError("fictitious API failure"), OSError("fictitious transport failure")):
+            with self.subTest(failure=failure):
+                client = FakeGrafana(error=failure)
+                self.assertIsNone(self.read_count(_host(), client_factory=Mock(return_value=client)))
+                self.assertEqual(client.reads, 1)
+
+    def test_menu_and_status_open_clients_with_their_own_timeouts(self) -> None:
+        with patch.object(
+            grafana.Client, "_connection", autospec=True, return_value=canned_grafana_connection(200, []),
+        ) as connection:
+            self.assertEqual(self.read_count(_host()), 0)
+            with contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as stderr:
+                code = command.run_status(
+                    argparse.Namespace(), host=_host(), site_path=SITE_PATH, rendered_dir=RENDERED,
+                    staging=STAGING, checkout_root=CHECKOUT, triggers_path=TRIGGERS_PATH, now=NOW, sections=(),
+                )
+            self.assertEqual((code, stderr.getvalue()), (0, ""))
+            self.assertTrue(stdout.getvalue().rstrip().endswith("status: nothing needs attention"))
+        menu_client, status_client = (call.args[0] for call in connection.call_args_list)
+        self.assertEqual(menu_client._timeout, attention._MENU_REQUEST_TIMEOUT)
+        self.assertEqual(status_client._timeout, grafana.Client("https://fictitious-grafana.example.org")._timeout)
+
+
 if __name__ == "__main__":
     unittest.main()

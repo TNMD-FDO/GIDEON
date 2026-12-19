@@ -29,12 +29,7 @@ POLL_SECONDS: Final = 0.25
 
 _PIPELINE_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _END_WORDS: Final = get_args(EndWord)
-_PASSAGES_SQL: Final = """SELECT row_to_json(passage) FROM (
-    SELECT c.chunk_id, c.doc_id, c.pipeline, c.char_start, c.char_end, c.content_hash,
-        (SELECT json_build_object(
-             'reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name,
-             'cluster_id', o.cluster_id, 'siblings', COALESCE(
-                 (SELECT json_agg(json_build_object(
+_SIBLINGS_SQL: Final = """(SELECT json_agg(json_build_object(
                       'cluster_id', s.cluster_id, 'reporter_cites', s.reporter_cites,
                       'caption', s.case_name, 'precedential', s.precedential))
                   FROM public.documents AS d
@@ -44,7 +39,13 @@ _PASSAGES_SQL: Final = """SELECT row_to_json(passage) FROM (
                     AND sd.source = d.source AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready'
                   WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]' AND s.cluster_id <> o.cluster_id
                     AND NOT o.decided_date_is_approximate AND o.decided_date_contradicted IS NOT TRUE
-                    AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE),
+                    AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE)"""
+_PASSAGES_SQL: Final = f"""SELECT row_to_json(passage) FROM (
+    SELECT c.chunk_id, c.doc_id, c.pipeline, c.char_start, c.char_end, c.content_hash,
+        (SELECT json_build_object(
+             'reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name,
+             'cluster_id', o.cluster_id, 'siblings', COALESCE(
+                 {_SIBLINGS_SQL},
                  '[]'::json))
          FROM public.opinions AS o WHERE o.doc_id = c.doc_id) AS opinion,
         COALESCE(
@@ -61,12 +62,13 @@ _PASSAGES_SQL: Final = """SELECT row_to_json(passage) FROM (
     WHERE c.chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
     ORDER BY c.chunk_id
 ) AS passage;"""
-_DISPLAYED_CHUNKS_SQL: Final = """SELECT row_to_json(chunk) FROM (
+_DISPLAYED_CHUNKS_SQL: Final = f"""SELECT row_to_json(chunk) FROM (
     SELECT c.chunk_id, c.section_type,
         CASE WHEN o.doc_id IS NULL THEN NULL ELSE json_build_object(
             'cluster_id', o.cluster_id, 'court', o.court,
             'docket', o.docket, 'reporter_cites', o.reporter_cites
-        ) END AS opinion
+        ) END AS opinion,
+        COALESCE({_SIBLINGS_SQL}, '[]'::json) AS siblings
     FROM public.chunks AS c
     LEFT JOIN public.opinions AS o ON o.doc_id = c.doc_id
     WHERE c.chunk_id IN (SELECT jsonb_array_elements_text(:'v_ids'::jsonb))
@@ -142,10 +144,11 @@ class TurnRow:
 
 @dataclass(frozen=True, slots=True)
 class DisplayedChunkRow:
-    """A displayed chunk's section type and optional opinion facts."""
+    """A displayed chunk's section type, opinion facts, and cited sibling cluster."""
 
     section_type: str
     opinion: pool_coordinates.DecisionFacts | None
+    cited_sibling_cluster_id: int | None
 
 
 def _sibling_rows(rows: object) -> list[answer_gates.CaseSibling] | None:
@@ -242,7 +245,7 @@ def read_passages(chunk_ids: Iterable[str], context: RunContext) -> dict[str, an
 
 
 def _displayed_chunk_row(row: dict[str, object]) -> tuple[str, DisplayedChunkRow] | None:
-    if row.keys() != {"chunk_id", "section_type", "opinion"}:
+    if row.keys() != {"chunk_id", "section_type", "opinion", "siblings"}:
         return None
     chunk_id, section_type, opinion_row = row["chunk_id"], row["section_type"], row["opinion"]
     if (
@@ -250,12 +253,22 @@ def _displayed_chunk_row(row: dict[str, object]) -> tuple[str, DisplayedChunkRow
         or not isinstance(section_type, str) or section_type not in SECTION_TYPES
     ):
         return None
+    siblings = _sibling_rows(row["siblings"])
+    if siblings is None:
+        return None
     opinion = None
+    cited_sibling_cluster_id = None
     if opinion_row is not None:
         opinion = pool_coordinates.decision_facts(opinion_row)
         if opinion is None:
             return None
-    return chunk_id, DisplayedChunkRow(section_type, opinion)
+        facts = answer_gates.OpinionFacts(opinion.reporter_cites, opinion.docket)
+        sibling = answer_gates.cited_sibling(facts, opinion.cluster_id, siblings)
+        if sibling is not None:
+            cited_sibling_cluster_id = sibling.cluster_id
+    elif siblings:
+        return None
+    return chunk_id, DisplayedChunkRow(section_type, opinion, cited_sibling_cluster_id)
 
 
 def read_displayed_chunks(chunk_ids: Iterable[str], context: RunContext) -> dict[str, DisplayedChunkRow] | Problem:

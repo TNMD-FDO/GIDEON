@@ -27,6 +27,7 @@ from gideon.host import (
     tablesread,
     tls,
     uninstall,
+    unitstate,
     upgrade,
     users,
     weights,
@@ -68,7 +69,13 @@ def run_install(args: argparse.Namespace) -> int:
 
 
 def run_upgrade(args: argparse.Namespace) -> int:
-    return _guarded("upgrade", upgrade.run_upgrade, args)
+    if args.rollback:
+        command, outcome, stages = "upgrade --rollback", "rolled back", upgrade.ROLLBACK_STAGES
+    else:
+        command, outcome, stages = "upgrade", "upgraded", upgrade.UPGRADE_STAGES
+    return _guarded_live_run(
+        command, outcome, stages, upgrade.run_upgrade, args, pass_live=True,
+    )
 
 
 def run_uninstall(args: argparse.Namespace) -> int:
@@ -140,12 +147,36 @@ def _guarded(command: str, run: Callable[[argparse.Namespace], int], args: argpa
         return 1
 
 
+def _guarded_live_run(
+    command: str,
+    outcome: str,
+    stages: tuple[str, ...],
+    runner: Callable[..., int],
+    args: argparse.Namespace,
+    *,
+    pass_live: bool = False,
+) -> int:
+    def armed(args: argparse.Namespace) -> int:
+        with style.live_run(
+            command, outcome, stages, enabled=GIDEON_PASSTHROUGH_CHILD not in os.environ,
+        ) as live:
+            result = runner(args, live=live) if pass_live else runner(args)
+            clear_unit = getattr(args, "clear_unit", None)
+            if result != 0 or clear_unit is None:
+                return live.finish(result)
+            cleared: int = clear_unit()
+            return live.finish(cleared, stopped_at=None if cleared == 0 else unitstate.STAGE)
+
+    # The verdict includes the mode flag, while the command boundary names the command path.
+    return _guarded(command.partition(" --")[0], armed, args)
+
+
 def run_backup_run(args: argparse.Namespace) -> int:
-    return _guarded("backup run", backup.run_backup_run, args)
+    return _guarded_live_run("backup run", "backup taken", backup.RUN_STAGES, backup.run_backup_run, args)
 
 
 def run_backup_push(args: argparse.Namespace) -> int:
-    return _guarded("backup push", backup.run_backup_push, args)
+    return _guarded_live_run("backup push", "backup pushed", backup.PUSH_STAGES, backup.run_backup_push, args)
 
 
 def run_archive_push(args: argparse.Namespace) -> int:
@@ -157,8 +188,10 @@ def run_restore(args: argparse.Namespace) -> int:
 
 
 def run_backup_drill(args: argparse.Namespace) -> int:
-    run = drillretry.run_backup_drill_retry if args.retry else drill.run_backup_drill
-    return _guarded("backup drill", run, args)
+    command = "backup drill"
+    if args.retry:
+        return _guarded(command, drillretry.run_backup_drill_retry, args)
+    return _guarded_live_run(command, "drill passed", drill.STAGES, drill.run_backup_drill, args)
 
 
 def run_alerts_test(args: argparse.Namespace) -> int:

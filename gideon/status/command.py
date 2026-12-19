@@ -1,21 +1,23 @@
 """Assemble and print the read-only box status report."""
 
 import argparse
+import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import UTC, datetime
+from functools import partial
+from itertools import chain
 from pathlib import Path
 from typing import Final
 
-from gideon.host import backupset, grafana, nogpu, owui, report, site, tree
+from gideon.host import backupset, grafana, nogpu, owui, report, site, style, tree
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.report import Problem, one_line, refusal
 from gideon.host.sysio import Host, PathLike, RealHost
 from gideon.improvement import proposals, ratings, triggers
 from gideon.improvement import sections as improvement_sections
-from gideon.status import attention, developer, fired, glance
+from gideon.status import attention, developer, fired, glance, panels
 
-_SITE_PATH: Final[Path] = Path("/etc/gideon/site.yaml")
 _RENDERED_DIR: Final[Path] = Path("/etc/gideon/rendered")
 _STAGING: Final[str] = backupset.STAGING
 _HEADERS: Final[tuple[str, str, str, str]] = (
@@ -30,8 +32,34 @@ _UNKNOWN_LINE: Final[str] = "status: could not check"
 _REGISTRY_PROBLEM: Final[str] = "trigger registry could not be loaded"
 
 
-def _print_line(value: object) -> None:
-    print(one_line(value))
+def _print_block[T](
+    heading: str,
+    groups: Iterable[Iterable[T]],
+    plain_line: Callable[[T], str],
+    draw: Callable[[tuple[T, ...], int, bool, style.CommandBound], str],
+) -> None:
+    readings = chain.from_iterable(groups)
+    if style.styled_stdout() is None:
+        print(heading)
+        for reading in readings:
+            print(one_line(plain_line(reading)))
+        return
+
+    collected = tuple(readings)
+    plain = (heading, *(one_line(plain_line(reading)) for reading in collected))
+    style.draw_block(plain, lambda width, colour, bound: draw(collected, width, colour, bound))
+
+
+def _problem_line(problem: Problem) -> str:
+    return f"{attention.problem_text(problem)} {report.FIX_LABEL} {problem.fix}"
+
+
+def _reading_line(reading: glance.Fact | fired.Line | Problem) -> str:
+    if isinstance(reading, Problem):
+        return _problem_line(reading)
+    if isinstance(reading, glance.Fact):
+        return glance.fact_line(reading)
+    return reading.plain
 
 
 def _status_context(
@@ -44,7 +72,7 @@ def _status_context(
     owui_client_factory: Callable[..., owui.Client] | None,
     now: Callable[[], float],
     build_box: bool,
-) -> improvement_sections.Context | str:
+) -> improvement_sections.Context | Problem:
     registry_path = (
         checkout_root / "config/triggers.yaml"
         if triggers_path is None
@@ -52,7 +80,7 @@ def _status_context(
     )
     loaded = triggers.load_trigger_registry(registry_path, host=host)
     if loaded.errors or loaded.registry is None:
-        return f"could not check — {_REGISTRY_PROBLEM} Fix: {triggers.REGISTRY_FIX}"
+        return Problem(_REGISTRY_PROBLEM, triggers.REGISTRY_FIX)
 
     def query(sql: str) -> tuple[str, ...] | Problem:
         return improvement_sections.read_rows(host, rendered_dir, sql)
@@ -71,22 +99,11 @@ def _status_context(
     )
 
 
-def _attention_result(
-    host: Host,
-    hostname: str,
-    client_factory: Callable[..., grafana.Client] | None,
-) -> tuple[attention.Page, ...] | Problem:
-    admin = grafana.administrator(host, hostname, client_factory=client_factory)
-    if isinstance(admin, Problem):
-        return admin
-    return attention.read_pages(admin.client)
-
-
 def run_status(
     args: argparse.Namespace,
     *,
     host: Host | None = None,
-    site_path: PathLike = _SITE_PATH,
+    site_path: PathLike = attention.SITE_PATH,
     rendered_dir: PathLike = _RENDERED_DIR,
     ci_root: PathLike = CI_ROOT,
     staging: PathLike = _STAGING,
@@ -115,74 +132,94 @@ def run_status(
     checkout = tree.tree_root() if checkout_root is None else Path(checkout_root)
     current = datetime.now(UTC) if now is None else now
 
-    _print_line(_HEADERS[0])
-    alert_result = _attention_result(io, config.hostname, client_factory)
-    attention_failed = isinstance(alert_result, Problem)
-    if isinstance(alert_result, Problem):
-        _print_line(f"could not check — {alert_result.problem} Fix: {alert_result.fix}")
-        firing = 0
-    elif alert_result:
-        for page in alert_result:
-            _print_line(attention.page_line(page, current, checkout))
-        firing = sum(not page.suppressed for page in alert_result)
-    else:
-        _print_line("none")
-        firing = 0
-
     build_box = nogpu.is_build_box(io)
-    registered = proposals.SECTIONS if sections is None else tuple(sections)
-    context = _status_context(
-        io,
-        checkout_root=checkout,
-        rendered_dir=rendered,
-        triggers_path=triggers_path,
-        site_path=site_path,
-        owui_client_factory=owui_client_factory,
-        now=lambda: current.timestamp(),
-        build_box=build_box,
-    )
-    _print_line(_HEADERS[1])
-    waiting = (
-        (context,)
-        if isinstance(context, str)
-        else fired.lines(
-            context,
-            registered,
-            scope="office",
-            failure="{section}: {problem} Fix: {fix}",
-            row="{name}: {detail}",
-            empty="none",
+    firing: int | None = None
+
+    def attention_groups() -> Iterator[tuple[attention.Page | Problem | None, ...]]:
+        nonlocal firing
+        result = attention.attention_result(io, config.hostname, client_factory=client_factory)
+        if isinstance(result, Problem):
+            yield (result,)
+        else:
+            firing = attention.firing_count(result)
+            yield result or (None,)
+
+    def attention_line(reading: attention.Page | Problem | None) -> str:
+        if isinstance(reading, Problem):
+            return _problem_line(reading)
+        return "none" if reading is None else attention.page_line(reading, current, checkout)
+
+    with style.live_run(
+        "status", stages=_HEADERS if build_box else _HEADERS[:-1],
+        enabled=report.GIDEON_PASSTHROUGH_CHILD not in os.environ,
+    ):
+        report.start_stage(_HEADERS[0])
+        _print_block(
+            _HEADERS[0], attention_groups(), attention_line,
+            lambda readings, width, colour, bound: panels.needs_attention(
+                readings, width, colour, bound, firing=firing or 0, now=current, root=checkout,
+            ),
         )
-    )
-    for line in waiting:
-        _print_line(line)
 
-    _print_line(_HEADERS[2])
-    facts = (
-        glance.version_fact(),
-        glance.window_fact(io, rendered, config.office.timezone, current),
-        glance.services_fact(io, rendered),
-        glance.backup_set_fact(io, staging, current),
-        *glance.record_facts(io, rendered, current),
-        glance.tls_fact(io, config.hostname, current),
-        glance.data_fact(io),
-    )
-    for fact in facts:
-        _print_line(glance.fact_line(fact))
+        # The registry read belongs to this block, though a pipe prints the heading after it.
+        report.start_stage(_HEADERS[1])
+        registered = proposals.SECTIONS if sections is None else tuple(sections)
+        context = _status_context(
+            io,
+            checkout_root=checkout,
+            rendered_dir=rendered,
+            triggers_path=triggers_path,
+            site_path=site_path,
+            owui_client_factory=owui_client_factory,
+            now=lambda: current.timestamp(),
+            build_box=build_box,
+        )
 
-    if build_box:
-        _print_line(_HEADERS[3])
-        _print_line(glance.fact_line(developer.sibling_fact(io, ci_root)))
-        _print_line(glance.fact_line(developer.eval_run_fact(io, rendered, current)))
-        lines = (context,) if isinstance(context, str) else developer.proposal_lines(context, registered)
-        for line in lines:
-            _print_line(line)
+        def waiting_groups() -> Iterator[tuple[fired.Line | Problem, ...]]:
+            if isinstance(context, Problem):
+                yield (context,)
+                return
+            yield fired.lines(
+                context,
+                registered,
+                scope="office",
+                failure="{section}: {problem} Fix: {fix}",
+                row="{name}: {detail}",
+                empty="none",
+            )
 
-    if attention_failed:
-        _print_line(_UNKNOWN_LINE)
-        return 2
-    if firing:
-        _print_line(_ATTENTION_LINE.format(count=firing))
-        return 1
-    _print_line(_CLEAR_LINE)
-    return 0
+        _print_block(_HEADERS[1], waiting_groups(), _reading_line, panels.waiting_on_you)
+
+        def glance_groups() -> Iterator[tuple[glance.Fact, ...]]:
+            yield (
+                glance.version_fact(),
+                glance.window_fact(io, rendered, config.office.timezone, current),
+                glance.services_fact(io, rendered),
+                glance.backup_set_fact(io, staging, current),
+                *glance.record_facts(io, rendered, current),
+                glance.tls_fact(io, config.hostname, current),
+                glance.data_fact(io),
+            )
+
+        report.start_stage(_HEADERS[2])
+        _print_block(
+            _HEADERS[2], glance_groups(), glance.fact_line, partial(panels.at_a_glance, hostname=config.hostname),
+        )
+
+        if build_box:
+            def developer_groups() -> Iterator[tuple[glance.Fact | fired.Line | Problem, ...]]:
+                yield (developer.sibling_fact(io, ci_root),)
+                yield (developer.eval_run_fact(io, rendered, current),)
+                yield (context,) if isinstance(context, Problem) else developer.proposal_lines(context, registered)
+
+            report.start_stage(_HEADERS[3])
+            _print_block(_HEADERS[3], developer_groups(), _reading_line, panels.developer)
+
+        if firing is None:
+            closing, exit_code = _UNKNOWN_LINE, 2
+        elif firing:
+            closing, exit_code = _ATTENTION_LINE.format(count=firing), 1
+        else:
+            closing, exit_code = _CLEAR_LINE, 0
+        panels.closing_line(closing, exit_code)
+        return exit_code

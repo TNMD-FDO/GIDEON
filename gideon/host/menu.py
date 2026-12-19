@@ -4,20 +4,47 @@ import argparse
 import os
 import shlex
 import sys
-from collections.abc import Sequence
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import termios
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import (
+    ExitStack,
+    contextmanager,
+    redirect_stderr,
+    redirect_stdout,
+    suppress,
+)
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Protocol, TextIO
 
-from gideon.host import agentsession, logs, models, report, startscreen, tree
+import gideon
+from gideon.host import (
+    agentsession,
+    logs,
+    menuscreen,
+    models,
+    report,
+    startscreen,
+    style,
+    tree,
+)
 from gideon.host.index.generations import valid_generation_name
 from gideon.host.sysio import MergedStreamingHost, RealHost, TerminalHost
 from gideon.host.upgrade import Version
 
 type _Command = tuple[list[str], argparse.Namespace]
+type AttentionRead = Callable[[], int | None]
 _QUIET_PARSE = ContextVar("quiet_parse", default=False)
+
+# exempt: maximum wait and label shown while loading the menu verdict.
+_STATUS_WAIT_LIMIT = 3.0
+_STATUS_WAIT_LABEL = "reading the box status"
+
+# exempt: the styled confirmation's prompt and shared key labels.
+_CONFIRM_PROMPT = "› "
+_CONFIRM_OPTIONS = f"o options {style.DOT} b back"
 
 
 class _MessageStream(Protocol):
@@ -42,6 +69,19 @@ class CommandParser(argparse.ArgumentParser):
         finally:
             _QUIET_PARSE.reset(token)
 
+    def command_help(self, path: str) -> str:
+        """Read the summary for a command path from its parent's help entries."""
+        current: argparse.ArgumentParser = self
+        *groups, name = path.split()
+        for group in groups:
+            current = _subparsers(current).choices[group]
+        help_action = next(action for action in _subparsers(current)._choices_actions if action.dest == name)
+        return help_action.help or ""
+
+
+def _subparsers(parser: argparse.ArgumentParser) -> argparse._SubParsersAction[argparse.ArgumentParser]:
+    return next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
+
 
 class MenuHost(MergedStreamingHost, TerminalHost, Protocol):
     """The host operations for streamed and terminal-attached menu commands."""
@@ -61,6 +101,30 @@ class _StepText:
 
 class _EndSession(Exception):
     """The menu session has ended."""
+
+
+@contextmanager
+def _keys_ignored(stdin: TextIO) -> Iterator[None]:
+    """Keep typed keys off a terminal's screen, and discard them at the end.
+
+    The terminal cannot show an unfinished line again, so a key kept from before the prompt
+    would join the answer unseen.
+    """
+
+    try:
+        descriptor = stdin.fileno()
+        saved = termios.tcgetattr(descriptor)
+        quiet = saved.copy()
+        quiet[3] &= ~termios.ECHO
+        termios.tcsetattr(descriptor, termios.TCSANOW, quiet)
+    except (OSError, ValueError, termios.error):
+        yield
+        return
+    try:
+        yield
+    finally:
+        with suppress(termios.error):  # the terminal may already have closed
+            termios.tcsetattr(descriptor, termios.TCSAFLUSH, saved)
 
 
 def _prompt(stdin: TextIO, stdout: TextIO, message: str, *, quit_on_q: bool = True) -> str:
@@ -237,18 +301,53 @@ def _entry_command(
             return None
 
 
-def _confirm(command: _Command, parser: CommandParser, stdin: TextIO, stdout: TextIO) -> _Command | None:
+def _confirm_panel(title: str, guard: startscreen.Guard | None, stdout: TextIO, *, colour: bool) -> str | None:
+    try:
+        columns = style.terminal_window(stdout).columns
+        title_width, body_width = style.panel_text_widths(columns)
+        # The top edge counts one column per character, which printable ASCII alone is sure to take.
+        if len(title) > title_width or not (title.isascii() and title.isprintable()):
+            return None
+
+        paragraphs: tuple[str, ...]
+        if guard is None:
+            tone = None
+            paragraphs = (f"Enter run {style.DOT} {_CONFIRM_OPTIONS} {style.DOT} q quit",)
+        else:
+            tone = report.Tone.ATTENTION
+            paragraphs = (guard.sentence, guard.runbook, f"type {guard.word} to run {style.DOT} {_CONFIRM_OPTIONS}")
+        body = [
+            line for paragraph in paragraphs
+            for line in style.wrap(paragraph, body_width, commands=(), inline=False)
+        ]
+        if any(len(line) > body_width for line in body):
+            return None
+
+        panel = style.draw_panel(title, "", body, columns, tone, colour=colour)
+        return panel if style.can_encode(stdout, f"{panel}\n{_CONFIRM_PROMPT}") else None
+    except Exception:  # noqa: BLE001  # a drawing fault leaves the plain confirmation available
+        return None
+
+
+def _confirm(
+    command: _Command, parser: CommandParser, stdin: TextIO, stdout: TextIO, *, styled: bool, colour: bool,
+) -> _Command | None:
     argv, parsed = command
     while True:
         guard = _guard(parsed)
-        if guard is None:
-            confirmation = ""
-            prompt = "Enter to run · o for options · b to go back: "
+        confirmation = "" if guard is None else guard.word
+        title = f"$ {report.command(shlex.join(argv))}"
+        panel = _confirm_panel(title, guard, stdout, colour=colour) if styled else None
+        if panel is not None:
+            print(panel, file=stdout)
+            prompt = _CONFIRM_PROMPT
         else:
-            print(guard.sentence, guard.runbook, sep="\n", file=stdout)
-            confirmation = guard.word
-            prompt = f"Type {guard.word} to run · o for options · b to go back: "
-        print(f"$ {report.command(shlex.join(argv))}", file=stdout)
+            if guard is None:
+                prompt = "Enter to run · o for options · b to go back: "
+            else:
+                print(guard.sentence, guard.runbook, sep="\n", file=stdout)
+                prompt = f"Type {guard.word} to run · o for options · b to go back: "
+            print(title, file=stdout)
         answer = _prompt(stdin, stdout, prompt, quit_on_q=guard is None)
         if answer == "b":
             return None
@@ -432,11 +531,11 @@ def _choose_step(
 
 def _open_entry(
     entry: startscreen.Entry, entries: Sequence[startscreen.Entry], parser: CommandParser, *,
-    stdin: TextIO, stdout: TextIO, host: MenuHost, root: Path, sudo: bool,
+    stdin: TextIO, stdout: TextIO, host: MenuHost, root: Path, sudo: bool, styled: bool, colour: bool,
 ) -> None:
     command = _entry_command(entry, parser, stdin, stdout)
     while command is not None:
-        confirmed = _confirm(command, parser, stdin, stdout)
+        confirmed = _confirm(command, parser, stdin, stdout, styled=styled, colour=colour)
         if confirmed is None:
             return
         argv, parsed = confirmed
@@ -449,9 +548,46 @@ def _open_entry(
         command = _choose_step(suggestions, parser, entries, stdin, stdout)
 
 
+def _styled_opening(
+    parser: CommandParser, entries: Sequence[startscreen.Entry], stdin: TextIO, stdout: TextIO, *,
+    host: MenuHost, root: Path, colour: bool, read_attention: AttentionRead | None,
+) -> bool:
+    try:
+        window = style.terminal_window(stdout)
+        can_encode = partial(style.can_encode, stdout)
+        hostname = None
+        with suppress(OSError, UnicodeError):
+            hostname = host.read_text("/proc/sys/kernel/hostname").strip()
+        purposes = {entry.path: parser.command_help(entry.path) for entry in entries}
+        opening = menuscreen.compose(
+            startscreen.SITUATIONS, purposes, window,
+            root=root, version=gideon.__version__, hostname=hostname, can_encode=can_encode, colour=colour,
+        )
+        screen = "\n".join(opening.lines)
+        if not can_encode(screen):
+            return False
+    except Exception:  # noqa: BLE001  # a drawing fault leaves the plain opening available
+        return False
+
+    print(screen, file=stdout, flush=True)
+    count = None
+    if read_attention is not None:
+        try:
+            with _keys_ignored(stdin):
+                count = style.spinner_wait(
+                    stdout, read_attention, _STATUS_WAIT_LABEL, timeout=_STATUS_WAIT_LIMIT, colour=colour,
+                )
+        except KeyboardInterrupt:
+            print(file=stdout)
+            raise _EndSession from None
+    print(*menuscreen.verdict(count, opening.status_number, window.columns, colour=colour), sep="\n", file=stdout)
+    return True
+
+
 def run_menu(
     parser: CommandParser, *, stdin: TextIO | None = None, stdout: TextIO | None = None,
     host: MenuHost | None = None, tree_root: Path | None = None, uid: int | None = None,
+    read_attention: AttentionRead | None = None,
 ) -> int:
     """Offer the start-screen commands and run them after confirmation."""
 
@@ -461,18 +597,29 @@ def run_menu(
     root = tree.tree_root() if tree_root is None else tree_root
     sudo = (io.geteuid() if uid is None else uid) != 0 and not report.installed_form()
     entries = tuple(entry for situation in startscreen.SITUATIONS for entry in situation.entries)
+    styled = style.can_style(stdout, os.environ) and style.can_encode(stdout, menuscreen.PROMPT)
+    colour = styled and style.use_colour(os.environ)
 
     try:
         while True:
-            print(startscreen.start_screen(root, numbered=True), file=stdout)
+            if styled and _styled_opening(
+                parser, entries, stdin, stdout, host=io, root=root, colour=colour, read_attention=read_attention,
+            ):
+                prompt = menuscreen.PROMPT
+            else:
+                print(startscreen.start_screen(root, numbered=True), file=stdout)
+                prompt = "Choose a command by number (? for help, q to quit): "
             while True:
-                answer = _prompt(stdin, stdout, "Choose a command by number (? for help, q to quit): ")
+                answer = _prompt(stdin, stdout, prompt)
                 if answer == "?":
                     parser.print_help(file=stdout)
                     break
                 index = _number(answer, len(entries))
                 if index is not None:
-                    _open_entry(entries[index], entries, parser, stdin=stdin, stdout=stdout, host=io, root=root, sudo=sudo)
+                    _open_entry(
+                        entries[index], entries, parser, stdin=stdin, stdout=stdout, host=io, root=root, sudo=sudo,
+                        styled=styled, colour=colour,
+                    )
                     break
                 print("Enter a number from the list, ? for help, or q to quit.", file=stdout)
     except _EndSession:

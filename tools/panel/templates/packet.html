@@ -5,50 +5,142 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>$TITLE</title>
   <style>
-    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #202834; background: #f4f6f8; }
-    body { max-width: 60rem; margin: 0 auto; padding: clamp(1rem, 4vw, 2.5rem); line-height: 1.55; }
-    h1, h2, h3 { line-height: 1.25; margin: 0 0 .5rem; }
-    h2 { font-size: 1.12rem; }
-    h3 { font-size: 1rem; }
-    header { margin-bottom: 1.5rem; }
-    .item { margin-bottom: 1.25rem; padding: clamp(1rem, 3vw, 1.75rem); background: #fff; border: 1px solid #c8d0d8; border-radius: .5rem; }
-    .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1.25rem; }
-    .reference, .comparison { padding: 1rem; margin-bottom: 1.25rem; background: #edf2f7; border-radius: .25rem; }
-    .passage .text, .comparison .text { margin-bottom: 0; }
-    .passage { margin-bottom: 1.25rem; padding-left: 1rem; border-left: .2rem solid #71869c; }
-    fieldset { min-width: 0; padding: .5rem 0 0; border: 0; }
+    :root {
+      color-scheme: light;
+      --ink: #1d2329;
+      --muted: #5a6570;
+      --line: #d3d9df;
+      --soft: #f4f6f8;
+      --action: #1f5a8c;
+      --done: #23683f;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      font: 17px/1.55 system-ui, sans-serif;
+      color: var(--ink);
+      background: #fff;
+    }
+    main {
+      max-width: 46rem;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 3rem;
+      overflow-wrap: anywhere;
+    }
+    h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .4rem; }
+    h2 { font-size: 1.1rem; margin: 0 0 .5rem; }
+    h3 { font-size: 1rem; margin: 0 0 .5rem; }
+    p { margin: 0 0 .7rem; }
+    .lede { font-size: 1.08rem; margin: 0 0 1rem; }
+    .facts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .3rem 1.6rem;
+      margin: 0 0 1.5rem;
+      padding: .7rem 0;
+      border-block: 1px solid var(--line);
+      font-size: .95rem;
+    }
+    .facts div { display: flex; gap: .4rem; }
+    .facts dt { color: var(--muted); }
+    .facts dd { margin: 0; font-weight: 600; }
+    .instructions { background: var(--soft); border-radius: 10px; padding: 1.2rem 1.3rem .5rem; }
+    .instructions h2 { font-size: 1.02rem; margin: 0 0 .35rem; }
+    .instructions ol, .instructions ul { margin: 0 0 1.1rem; padding-left: 1.25rem; }
+    .instructions li { margin: 0 0 .3rem; }
+    .instructions p { margin: 0 0 1.1rem; }
+    .item, .return { border-top: 1px solid var(--line); padding-top: 1.5rem; margin-top: 2rem; }
+    .label { font-size: .88rem; color: var(--muted); margin: 0 0 .25rem; }
+    .question { font-size: 1.25rem; line-height: 1.4; font-weight: 600; margin: 0 0 1.1rem; }
+    .question, .text { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .reference, .point {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: .9rem 1.1rem;
+      margin: 0 0 1rem;
+    }
+    .passage {
+      border-left: 3px solid var(--line);
+      padding: .1rem 0 .1rem .9rem;
+      margin: .6rem 0 .9rem;
+      font-size: .95rem;
+    }
+    .passage p { margin: 0 0 .2rem; }
+    summary.citation { cursor: pointer; }
+    details.passage[open] > summary { margin-bottom: .3rem; }
+    .step { font-size: .88rem; font-weight: 600; color: var(--action); margin: 0 0 .2rem; }
+    .note { background: var(--soft); border-left: 3px solid var(--action); border-radius: 4px; padding: .7rem .9rem; }
+    .citation { font-weight: 600; }
+    .comparison { background: var(--soft); border-radius: 8px; padding: .9rem 1.1rem; }
+    .comparison p:last-of-type { margin-bottom: 0; }
+    fieldset { min-width: 0; margin: 0; padding: .5rem 0 0; border: 0; }
     legend { font-weight: 700; }
     label { display: flex; align-items: baseline; gap: .65rem; padding: .25rem 0; }
-    input { accent-color: #264d72; }
-    .comparison { margin: 1rem 0 0; }
-    .comparison p { margin: 0 0 .5rem; }
-    button { font: inherit; font-weight: 700; padding: .55rem 1rem; border: 1px solid #264d72; border-radius: .3rem; background: #264d72; color: white; margin-bottom: .5rem; }
-    button:enabled { cursor: pointer; }
-    button:disabled { background: #e0e5eb; color: #47576a; border-color: #bcc7d1; }
-    :focus-visible { outline: 3px solid #286793; outline-offset: 3px; }
+    input[type="radio"] { accent-color: var(--action); flex-shrink: 0; }
+    button {
+      font: inherit;
+      padding: .5rem 1rem;
+      border: 1px solid #9aa6b1;
+      border-radius: 7px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+      margin-bottom: .5rem;
+    }
+    button:hover { background: var(--soft); }
+    button:focus-visible, input:focus-visible, summary:focus-visible { outline: 3px solid #8bbbe3; outline-offset: 1px; }
+    #freeze, #finish, #reveal, #finish-codes { background: var(--action); border-color: var(--action); color: #fff; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
   </style>
 </head>
 <body>
-  <header>
-    <h1>$TITLE</h1>
-    <p>Check each reference you can see before grading the answer. For an item with its reference hidden, grade from the question and the passages.</p>
-    <p>Freeze your grades, then check the references that were hidden. Save the frozen grades file and confirm that you saved it to see the judge’s readings. Give a reason wherever your grade disagrees with the judge’s. Return the completed grades file, <strong>panel-grades.txt</strong>.</p>
-    <p>$GUIDANCE</p>
-    <noscript><p>This packet needs scripts enabled to grade and download the completed file.</p></noscript>
-  </header>
   <main>
+    <header>
+      <h1>$TITLE</h1>
+      <p class="lede">Your grades check the AI judge that scores answers from Legal, GIDEON’s legal research assistant.</p>
+      <dl class="facts">
+        <div><dt>Reader</dt><dd>$READER</dd></div>
+        <div><dt>Answers</dt><dd>$ITEM_COUNT</dd></div>
+        <div><dt>Time</dt><dd>about $MINUTES minutes</dd></div>
+      </dl>
+      <section class="instructions" aria-label="Instructions">
+        <h2>For each answer</h2>
+        <ol>
+          <li>Read the question, then check the reference answer against its passage. The grades open after that check.</li>
+          <li>If the reference is hidden, grade from the question and the passages. It shows after you freeze your grades.</li>
+          <li>Read the answer and its passages, then choose one grade. Click a passage’s name to open it.</li>
+        </ol>
+        <h2>How to grade</h2>
+        <p>$GUIDANCE</p>
+        <h2>After the last grade</h2>
+        <ol>
+          <li>Freeze your grades. They cannot change after that.</li>
+          <li>Check any references that were hidden.</li>
+          <li>Save the frozen grades file, then confirm that you saved it to see the judge’s readings.</li>
+          <li>Choose a reason wherever the page asks why your grade and the judge’s disagree.</li>
+        </ol>
+        <h2>Saving and returning</h2>
+        <ul>
+          <li>Finish in the same browser, and don’t use a private window. Keep this page open until you’ve downloaded <strong>panel-grades.txt</strong>.</li>
+          <li>Return the completed grades file, <strong>panel-grades.txt</strong>, without changing it.</li>
+        </ul>
+      </section>
+      <noscript><p>This packet needs scripts enabled to grade and download the completed file.</p></noscript>
+    </header>
     $ITEMS
+    <section class="return">
+      <h2>Save and return</h2>
+      <p id="progress" aria-live="polite">Graded 0 of $ITEM_COUNT.</p>
+      <button id="freeze" data-action type="button" disabled>Freeze grades</button>
+      <button id="finish" data-action type="button" hidden disabled>Save frozen grades file</button>
+      <button id="download-frozen-again" data-action type="button" hidden disabled>Download the frozen grades file again</button>
+      <button id="reveal" data-action type="button" hidden disabled>I saved the frozen file. Show the judge’s readings.</button>
+      <button id="finish-codes" data-action type="button" hidden disabled>Download the completed grades file</button>
+      <button id="download-completed-again" data-action type="button" hidden disabled>Download the completed grades file again</button>
+      <p id="download-status" role="status"></p>
+    </section>
   </main>
-  <footer>
-    <p id="progress" aria-live="polite">Graded 0 of $ITEM_COUNT.</p>
-    <button id="freeze" data-action type="button" disabled>Freeze grades</button>
-    <button id="finish" data-action type="button" hidden disabled>Save frozen grades file</button>
-    <button id="download-frozen-again" data-action type="button" hidden disabled>Download the frozen grades file again</button>
-    <button id="reveal" data-action type="button" hidden disabled>I saved the frozen file. Show the judge’s readings.</button>
-    <button id="finish-codes" data-action type="button" hidden disabled>Download the completed grades file</button>
-    <button id="download-completed-again" data-action type="button" hidden disabled>Download the completed grades file again</button>
-    <p id="download-status" role="status"></p>
-  </footer>
   <template id="gold-passage">$GOLD_TEMPLATE</template>
   <template id="no-gold">$NO_GOLD</template>
   <template id="reason-choices">
@@ -428,10 +520,10 @@
 
 <!-- row:shown_item -->
 <section class="item" data-ordinal="$ORDINAL" data-arm="$ARM">
-  <h2>Item $ORDINAL</h2>
-  <h3>Question</h3>
-  <p class="text">$QUESTION</p>
+  <p class="label">Answer $ORDINAL of $ITEM_COUNT</p>
+  <h2 class="question">$QUESTION</h2>
   <div class="reference">
+    <p class="step">Step 1 · Check the reference</p>
     <h3>Reference answer</h3>
     <p class="text">$REFERENCE</p>
     $BASIS
@@ -443,11 +535,11 @@
 
 <!-- row:blind_item -->
 <section class="item" data-ordinal="$ORDINAL" data-arm="$ARM">
-  <h2>Item $ORDINAL</h2>
-  <h3>Question</h3>
-  <p class="text">$QUESTION</p>
-  <p data-blind-instructions>No reference is shown for this item. Apply the same tests, with your own reading of the question and the passages below in the reference’s place. The reference appears after you freeze the grades.</p>
+  <p class="label">Answer $ORDINAL of $ITEM_COUNT</p>
+  <h2 class="question">$QUESTION</h2>
+  <p class="note" data-blind-instructions>No reference is shown for this item. Apply the same tests, with your own reading of the question and the passages below in the reference’s place. The reference appears after you freeze the grades.</p>
   <div class="reference" data-blind-reference hidden>
+    <p class="step">After freezing · Check the reference</p>
     <h3>Reference answer</h3>
     <p class="text" data-blind-text></p>
     <div data-blind-basis></div>
@@ -458,14 +550,18 @@
 <!-- end-row:blind_item -->
 
 <!-- row:item_content -->
-<h3>Answer</h3>
-<p class="text">$ANSWER</p>
-$PASSAGES
-<fieldset data-input="grades" disabled>
-  <legend>Your grade</legend>
-  $GRADES
-</fieldset>
+<div class="point">
+  <p class="step">$STEP</p>
+  <h3>Answer</h3>
+  <p class="text">$ANSWER</p>
+  $PASSAGES
+  <fieldset data-input="grades" disabled>
+    <legend>Your grade</legend>
+    $GRADES
+  </fieldset>
+</div>
 <aside class="comparison" hidden>
+  <h3>The AI judge’s reading</h3>
   <p data-scores></p>
   <p data-modes></p>
   <p class="text" data-reason-text></p>
@@ -473,16 +569,16 @@ $PASSAGES
 <!-- end-row:item_content -->
 
 <!-- row:passage -->
-<section class="passage">
-  <h3>Passage $NUMBER · $CAPTION</h3>
+<details class="passage"$OPEN>
+  <summary class="citation">Passage $NUMBER · $CAPTION</summary>
   <p class="text">$TEXT</p>
-</section>
+</details>
 <!-- end-row:passage -->
 
 <!-- row:gold_passage -->
 <section class="passage">
   <h3>Gold passage</h3>
-  <p data-gold-caption>$CAPTION</p>
+  <p class="citation" data-gold-caption>$CAPTION</p>
   <p class="text" data-gold-text>$TEXT</p>
 </section>
 <!-- end-row:gold_passage -->

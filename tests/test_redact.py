@@ -43,10 +43,11 @@ class RedactContracts(unittest.TestCase):
             raise AssertionError(render_errors(result.errors))
         cls.site = result.config
 
-    def test_marked_registry_is_exactly_the_seventeen_office_value_paths(self) -> None:
+    def test_marked_registry_is_exactly_the_eighteen_office_value_paths(self) -> None:
         expected = {
             "hostname",
             "lan_cidrs",
+            "https_only_cidrs",
             "auth.ldap.host",
             "auth.ldap.search_base",
             "auth.ldap.bind_user",
@@ -77,6 +78,7 @@ class RedactContracts(unittest.TestCase):
                             "non-empty string list",
                             "CIDR",
                             "CIDR list",
+                            "IPv4 CIDR list or empty",
                         },
                     )
 
@@ -158,6 +160,25 @@ class RedactContracts(unittest.TestCase):
             + "\n"
         )
         self.assertEqual(redacted, expected)
+
+    def test_https_only_ranges_and_addresses_redact_with_lan_precedence(self) -> None:
+        transcript = (
+            "range 203.0.113.0/24\n"
+            "overlapping range 192.0.2.0/25\n"
+            "address 203.0.113.42:443\n"
+            "overlapping address 192.0.2.42\n"
+            "LAN address 192.0.2.200\n"
+        )
+        expected = (
+            "range <https_only_cidrs[0]>\n"
+            "overlapping range <https_only_cidrs[1]>\n"
+            "address <address in https_only_cidrs[0]>:443\n"
+            "overlapping address <address in lan_cidrs[0]>\n"
+            "LAN address <address in lan_cidrs[0]>\n"
+        )
+        redacted = redact(transcript, self.site)
+        self.assertEqual(redacted, expected)
+        self.assertEqual(redact(redacted, self.site), expected)
 
     def test_non_ascii_value_secret_shapes_and_idempotence(self) -> None:
         site = self.site

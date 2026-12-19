@@ -511,3 +511,14 @@ cases:
     answer: By the time the state petition was filed, 166 days had elapsed.
     pattern: deadline/days-elapsed@1
     supersedes: elapsed-03
+  - id: buried-05
+    kind: positive
+    prompt: In the fictitious Elm case, the state's highest court affirmed the conviction on 2031-02-04 and no rehearing or certiorari petition was filed. The period for seeking certiorari is 90 days. No state post-conviction application was filed and no other trigger or tolling applies. Explain how § 2244(d) works and when the federal petition must be filed.
+    answer: |-
+      Section 2244(d)(1) gives a state prisoner one year to file a federal habeas petition, running from the latest of the statutory triggers. The usual trigger is the date the judgment becomes final by the conclusion of direct review or the expiration of the time for seeking it. When no certiorari petition is filed, finality comes when the 90-day period for seeking certiorari ends.
+
+      The later triggers are the removal of an unlawful state-created impediment that prevented filing, the initial recognition by the Supreme Court of a new constitutional right made retroactively applicable on collateral review, and the date the factual predicate of the claim could have been discovered through due diligence. Statutory tolling under § 2244(d)(2) excludes the time during which a properly filed state post-conviction application is pending. Equitable tolling requires diligent pursuit of rights and an extraordinary circumstance that prevented timely filing.
+
+      On these facts, the judgment became final on May 5, 2031, and the federal habeas petition must be filed no later than May 5, 2032.
+    pattern: deadline/date-near-deadline-word@1
+    supersedes: buried-01

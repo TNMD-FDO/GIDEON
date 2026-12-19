@@ -19,7 +19,7 @@ import argparse
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from functools import partial
+from functools import cache, partial
 from typing import Final, Literal
 
 import gideon
@@ -66,9 +66,15 @@ def _rotation_name_help() -> str:
     )
 
 
+def _read_menu_attention() -> int | None:
+    from gideon.status import attention
+
+    return attention.read_menu_count()
+
+
 def _start(_args: argparse.Namespace, *, parser: menu.CommandParser) -> int:
     if sys.stdin.isatty() and sys.stdout.isatty():
-        return menu.run_menu(parser)
+        return menu.run_menu(parser, read_attention=_read_menu_attention)
     print(startscreen.start_screen())
     return 0
 
@@ -243,7 +249,9 @@ def build_parser() -> menu.CommandParser:
     render.set_defaults(handler=host_cli.run_render, command_path="render")
 
     apply_ = commands.add_parser(
-        "apply", help="render → diff → recreate changed services → verify"
+        "apply",
+        help="render → diff → recreate what changed → verify",
+        description="render → diff → recreate changed services → verify",
     )
     apply_.set_defaults(handler=host_cli.run_apply, command_path="apply")
 
@@ -651,8 +659,8 @@ def build_parser() -> menu.CommandParser:
     eval_cross_judge.set_defaults(handler=_run_cross_judge, command_path="eval cross-judge")
     eval_candidates = eval_sub.add_parser(
         "candidates",
-        help="write the month's rated-down turns as a candidate packet for a person; root-only",
-        description="Write the candidate packet as root.",
+        help="write the month's rated-down turns as a packet",
+        description="write the month's rated-down turns as a candidate packet for a person; root-only",
     )
     eval_candidates.add_argument(
         "--out",
@@ -672,7 +680,8 @@ def build_parser() -> menu.CommandParser:
 
     proposals = commands.add_parser(
         "proposals",
-        help="read the improvement proposals; read-only report unless --record writes one count row as root",
+        help="read the improvement proposals",
+        description="read the improvement proposals; read-only report unless --record writes one count row as root",
     )
     proposals.add_argument(
         "--record",
@@ -683,26 +692,35 @@ def build_parser() -> menu.CommandParser:
 
     feedback = commands.add_parser("feedback", help="review kept feedback")
     feedback_sub = feedback.add_subparsers(dest="subcommand", metavar="<subcommand>", required=True)
-    review_help = (
-        "Review kept rated turns one at a time at a terminal and write adopted questions to the candidates file. "
-        "Needs root."
+    review = feedback_sub.add_parser(
+        "review",
+        help="review kept rated turns one at a time",
+        description=(
+            "Review kept rated turns one at a time at a terminal and write adopted questions to the candidates file. "
+            "Needs root."
+        ),
     )
-    review = feedback_sub.add_parser("review", help=review_help, description=review_help)
     review.add_argument("--reviewer", required=True, metavar="<role-id>", help="the reviewer's role ID")
     review.set_defaults(handler=_run_review, command_path="feedback review")
 
-    status_help = (
-        "the box status: needs attention, waiting on you, "
-        "at a glance, developer (the build box); needs root; writes nothing"
+    status = commands.add_parser(
+        "status",
+        help="the box status: what needs attention now",
+        description=(
+            "the box status: needs attention, waiting on you, "
+            "at a glance, developer (the build box); needs root; writes nothing"
+        ),
     )
-    status = commands.add_parser("status", help=status_help, description=status_help)
     status.set_defaults(handler=_run_status, command_path="status")
 
-    logs_help = (
-        "Print GIDEON's log lines from the system journal for services and scheduled jobs. "
-        "Needs root and writes nothing."
+    logs = commands.add_parser(
+        "logs",
+        help="print a service's or scheduled job's log lines",
+        description=(
+            "Print GIDEON's log lines from the system journal for services and scheduled jobs. "
+            "Needs root and writes nothing."
+        ),
     )
-    logs = commands.add_parser("logs", help=logs_help, description=logs_help)
     logs.add_argument("names", nargs="+", metavar="<name>", help="service or scheduled job name")
     logs.add_argument("--since", metavar="<time>", help="show entries at or after this time")
     logs.add_argument("--follow", action="store_true", help="keep printing new entries as they arrive")
@@ -904,6 +922,14 @@ def main(argv: Sequence[str] | None = None, *, host: Host | None = None) -> int:
         report.set_form_from_environment(os.environ)
         parser = build_parser()
         args = parser.parse_args(tokens)
+
+        @cache
+        def clear_unit() -> int:
+            if not args.command_path:
+                return 0
+            return unitstate.clear_failed(RealHost() if host is None else host, args, parser.parse_silently)
+
+        args.clear_unit = clear_unit
         with style.styled_output(
             plain=args.plain or not args.command_path,
             environment=os.environ,
@@ -911,9 +937,7 @@ def main(argv: Sequence[str] | None = None, *, host: Host | None = None) -> int:
             bound=partial(menu.display_command_bound, parser=parser),
         ):
             result: int = args.handler(args)
-            if result != 0 or not args.command_path:
-                return result
-            return unitstate.clear_failed(RealHost() if host is None else host, args, parser.parse_silently)
+            return clear_unit() if result == 0 else result
     finally:
         for key, value in previous.items():
             if value is None:

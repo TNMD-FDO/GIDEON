@@ -44,6 +44,7 @@ from gideon.host.steps import (
 )
 from gideon.host.sysio import PathLike, ReadBytesHost, RealHost
 
+SUMMARY_LABEL: Final = "Summary:"
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 
 
@@ -81,7 +82,7 @@ def _render_summary(reports: Sequence[CheckReport]) -> None:
         for severity in Severity
         if counts[severity]
     ]
-    print(f"Summary: {len(reports)} check(s); {', '.join(parts) or 'no checks'}.")
+    print(f"{SUMMARY_LABEL} {len(reports)} check(s); {', '.join(parts) or 'no checks'}.")
 
 
 def _exception_report(name: str, exc: Exception) -> CheckReport:

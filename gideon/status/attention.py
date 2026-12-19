@@ -7,11 +7,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-from gideon.host import grafana, stack
+from gideon.host import grafana, site, stack, tls
 from gideon.host.report import Problem, one_line
+from gideon.host.sysio import Host, PathLike, RealHost
 from gideon.status.glance import age_text
 
 PAGE_CLASS: Final[str] = "page"
+SITE_PATH: Final = Path("/etc/gideon/site.yaml")
+# exempt: socket timeout for the page read shown in the command menu.
+_MENU_REQUEST_TIMEOUT: Final = 3.0
 _LONG_FRACTION: Final[re.Pattern[str]] = re.compile(r"(\.\d{6})\d+(?=Z|[+-]\d{2}:\d{2}$)")
 
 
@@ -69,19 +73,43 @@ def pages(alerts: Iterable[grafana.Alert]) -> tuple[Page, ...]:
     )
 
 
+def runbook_path(page: Page, root: Path) -> str:
+    """Resolve a relative runbook path under the running tree."""
+
+    runbook = page.runbook
+    if runbook and not runbook.startswith("/") and "://" not in runbook:
+        return str(root / runbook)
+    return runbook
+
+
+def _firing_parts(page: Page, now: datetime) -> tuple[str, str]:
+    age = "unknown" if page.started_at is None else age_text(now, page.started_at)
+    marker = "silenced, " if page.suppressed else ""
+    return marker, age
+
+
+def firing_text(page: Page, now: datetime) -> str:
+    """Describe a page's firing age and whether it is silenced."""
+
+    marker, age = _firing_parts(page, now)
+    return f"{marker}firing {age}"
+
+
 def page_line(page: Page, now: datetime, root: Path) -> str:
     """Render a page with its summary, runbook, and firing age."""
 
     parts = [part for part in (page.title, page.summary) if part]
     detail = ": ".join(parts)
-    if page.runbook:
-        runbook = page.runbook
-        if not runbook.startswith("/") and "://" not in runbook:
-            runbook = str(root / runbook)
+    if runbook := runbook_path(page, root):
         detail += f" — {runbook}"
-    age = "unknown" if page.started_at is None else age_text(now, page.started_at)
-    marker = "silenced, " if page.suppressed else ""
+    marker, age = _firing_parts(page, now)
     return one_line(f"{detail} ({marker}firing {age})")
+
+
+def problem_text(problem: Problem) -> str:
+    """Describe a status check that could not be completed."""
+
+    return f"could not check — {problem.problem}"
 
 
 def read_pages(connect: Callable[[], grafana.Client]) -> tuple[Page, ...] | Problem:
@@ -94,3 +122,39 @@ def read_pages(connect: Callable[[], grafana.Client]) -> tuple[Page, ...] | Prob
     except OSError:
         return Problem("Grafana request failed.", _grafana_fix())
     return pages(alerts)
+
+
+def attention_result(
+    host: Host, hostname: str, *, client_factory: Callable[..., grafana.Client] | None = None,
+    timeout: float | None = None,
+) -> tuple[Page, ...] | Problem:
+    """Read pages through Grafana's administrator access."""
+    if client_factory is None and timeout is not None:
+        client_factory = grafana.ingress_client_factory(hostname, ca_path=tls.CA_PATH, timeout=timeout)
+    admin = grafana.administrator(host, hostname, client_factory=client_factory)
+    if isinstance(admin, Problem):
+        return admin
+    return read_pages(admin.client)
+
+
+def firing_count(pages: Iterable[Page]) -> int:
+    """Count the firing pages that are not silenced."""
+    return sum(not page.suppressed for page in pages)
+
+
+def read_menu_count(
+    *, host: Host | None = None, site_path: PathLike = SITE_PATH,
+    client_factory: Callable[..., grafana.Client] | None = None,
+) -> int | None:
+    """Read the menu's firing-page count, or signal that the box could not be checked."""
+    try:
+        io = RealHost() if host is None else host
+        loaded_site = site.load_site(Path(site_path), host=io)
+        if loaded_site.errors or loaded_site.config is None:
+            return None
+        result = attention_result(
+            io, loaded_site.config.hostname, client_factory=client_factory, timeout=_MENU_REQUEST_TIMEOUT,
+        )
+        return None if isinstance(result, Problem) else firing_count(result)
+    except Exception:  # noqa: BLE001  # the menu reports a failed read without exposing its details
+        return None

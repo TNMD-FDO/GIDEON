@@ -985,6 +985,35 @@ class DockerNetworks(unittest.TestCase):
         self.assertEqual(report.severity, Severity.REFUSE)
         self.assertIn("lan_cidrs[0]", report.detail)
 
+    def test_https_only_range_overlap_names_both_lists_without_addresses(self) -> None:
+        host, site = self.network_host((
+            "https-bridge\tother\t203.0.113.128/25",
+            "both-bridge\tother\t192.0.2.128/25 203.0.113.0/24",
+        ))
+        site = dataclasses.replace(
+            site, https_only_cidrs=["198.51.100.128/25", "203.0.113.0/24"],
+        )
+        report = DockerNetworksCheck().run(context(host, site=site))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(
+            report.detail,
+            "network https-bridge (project other) covers https_only_cidrs[1]; "
+            "network both-bridge (project other) covers lan_cidrs[0], https_only_cidrs[1]",
+        )
+        self.assertEqual(
+            report.fix,
+            "Wait for the named project to end, set docker_address_pool clear of the "
+            "office's networks per docs/runbooks/install-upgrade.md §1 and re-run "
+            "provision, or agree another subnet with the network's owner per "
+            "docs/runbooks/install-upgrade.md §10; then re-run preflight.",
+        )
+        for address in (
+            "192.0.2.0", "192.0.2.128", "198.51.100.128", "203.0.113.0", "203.0.113.128",
+            *(item for values in self.ADDRESSES.values() for item in values),
+        ):
+            self.assertNotIn(address, report.detail)
+            self.assertNotIn(address, report.fix)
+
     def test_unresolved_host_keeps_pass_text(self) -> None:
         rows = ("clear\tother\t203.0.113.0/24",)
         resolved, _ = self.report(rows)
@@ -1066,11 +1095,25 @@ class DockerNetworks(unittest.TestCase):
         )
 
     def test_clear_network_reports_judged_counts(self) -> None:
-        report, _ = self.report(("clear\tother\t203.0.113.0/24",))
+        host, site = self.network_host(("clear\tother\t203.0.113.0/24",))
+        explicit_empty = make_site(extra="registry: registry.test/example\nhttps_only_cidrs: []\n")
+        for config in (site, explicit_empty):
+            with self.subTest(config=config):
+                report = DockerNetworksCheck().run(context(host, site=config))
+                self.assertEqual(report.severity, Severity.PASS)
+                self.assertEqual(report.detail, "judged 1 Docker networks, 5 site hosts, and 1 LAN ranges")
+
+    def test_clear_network_reports_https_only_count_when_set(self) -> None:
+        host, site = self.network_host(("clear\tother\t203.0.113.0/24",))
+        site = dataclasses.replace(
+            site, https_only_cidrs=["198.51.100.128/25", "192.0.2.0/25"],
+        )
+        report = DockerNetworksCheck().run(context(host, site=site))
         self.assertEqual(report.severity, Severity.PASS)
-        self.assertIn("1 Docker networks", report.detail)
-        self.assertIn("5 site hosts", report.detail)
-        self.assertIn("1 LAN ranges", report.detail)
+        self.assertEqual(
+            report.detail,
+            "judged 1 Docker networks, 5 site hosts, and 1 LAN ranges and 2 HTTPS-only ranges",
+        )
 
     def test_expired_listing_refuses_with_bound_and_read_fix(self) -> None:
         base, site = self.network_host(("clear\tother\t203.0.113.0/24",))

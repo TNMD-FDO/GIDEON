@@ -42,6 +42,7 @@ REQUIRED_PATHS = {
 }
 
 DEFAULTS = {
+    "https_only_cidrs": [],
     "auth.ldap.port": 636,
     "auth.ldap.search_base": "DC=example,DC=org",
     "auth.ldap.bind_user": "svc-gideon-ldap",
@@ -117,7 +118,7 @@ class SiteValidation(unittest.TestCase):
         self.assertIsNotNone(result.config)
         assert result.config is not None
 
-        self.assertEqual(len(DEFAULTS), 21)
+        self.assertEqual(len(DEFAULTS), 22)
         for path, expected in DEFAULTS.items():
             with self.subTest(path=path):
                 self.assertEqual(config_value(result.config, path), expected)
@@ -136,6 +137,18 @@ class SiteValidation(unittest.TestCase):
             rendered,
             f"Missing required key 'office.name'; see "
             f"config/site.example.yaml:14. {GENERAL_FIX}",
+        )
+
+    def test_missing_required_key_after_allow_lists_points_to_example(self) -> None:
+        document = self._example_document()
+        auth = cast(dict[str, object], document["auth"])
+        ldap = cast(dict[str, object], auth["ldap"])
+        del ldap["host"]
+        result = self._load_document(document)
+        self.assertEqual(
+            render_errors(result.errors),
+            "Missing required key 'auth.ldap.host'; see "
+            f"config/site.example.yaml:30. {GENERAL_FIX}",
         )
 
     def test_bad_enum_fixtures_list_all_allowed_values(self) -> None:
@@ -254,6 +267,112 @@ class SiteValidation(unittest.TestCase):
                 result = self._load_document(document)
                 self.assertIn(path, {error.key_path for error in result.errors})
 
+    def test_https_only_cidrs_loads_empty_and_canonical_ipv4_networks(self) -> None:
+        for ranges in ([], ["198.51.100.0/24", "203.0.113.7/32"]):
+            with self.subTest(ranges=ranges):
+                document = self._example_document()
+                document["https_only_cidrs"] = ranges
+                result = self._load_document(document)
+                self.assertTrue(result.ok, render_errors(result.errors))
+                assert result.config is not None
+                self.assertEqual(result.config.https_only_cidrs, ranges)
+        spec = next(spec for spec in FIELD_REGISTRY if spec.path == "https_only_cidrs")
+        self.assertTrue(spec.office_value)
+
+    def test_https_only_cidrs_refusals_do_not_echo_office_values(self) -> None:
+        first = "198.51.100.0/24"
+        cases = (
+            ("malformed", "not-a-cidr"),
+            ("non-string", 98765),
+            ("IPv6", "2001:db8::/32"),
+            ("host bits", "203.0.113.7/24"),
+            ("bare host", "203.0.113.7"),
+            ("dotted netmask", "203.0.113.0/255.255.255.0"),
+            ("zero prefix", "0.0.0.0/0"),
+            ("repeat", first),
+        )
+        for label, item in cases:
+            with self.subTest(case=label):
+                document = self._example_document()
+                document["https_only_cidrs"] = [first, item]
+                result = self._load_document(document)
+                self.assertFalse(result.ok)
+                self.assertEqual([error.key_path for error in result.errors], ["https_only_cidrs"])
+                error = result.errors[0]
+                self.assertIn("https_only_cidrs[1]", error.problem)
+                rendered = render_errors(result.errors)
+                self.assertNotIn(first, rendered)
+                self.assertNotIn(str(item), rendered)
+                if label == "repeat":
+                    self.assertIn("https_only_cidrs[0]", error.problem)
+                if label == "zero prefix":
+                    self.assertIn("prefix length of 0", error.problem)
+                    self.assertIn("Name the networks", error.fix)
+                else:
+                    self.assertEqual(error.fix, GENERAL_FIX.removeprefix("Fix: "))
+
+    def test_https_only_cidrs_requires_a_list(self) -> None:
+        document = self._example_document()
+        document["https_only_cidrs"] = "198.51.100.0/24"
+        result = self._load_document(document)
+        self.assertEqual([error.key_path for error in result.errors], ["https_only_cidrs"])
+        self.assertIn("expected a list", result.errors[0].problem)
+        self.assertNotIn("198.51.100.0/24", render_errors(result.errors))
+        self.assertEqual(result.errors[0].fix, GENERAL_FIX.removeprefix("Fix: "))
+
+    def test_https_only_cidrs_refuses_every_pair_of_equal_networks(self) -> None:
+        document = self._example_document()
+        document["lan_cidrs"] = [
+            "192.0.2.0/24", "2001:db8::/32", "192.0.2.0/255.255.255.0", "203.0.113.7",
+        ]
+        document["https_only_cidrs"] = ["203.0.113.7/32", "192.0.2.0/24"]
+        result = self._load_document(document)
+        self.assertFalse(result.ok)
+        self.assertEqual([error.key_path for error in result.errors], ["https_only_cidrs"] * 3)
+        self.assertEqual([error.problem for error in result.errors], [
+            "https_only_cidrs[0] repeats lan_cidrs[3].",
+            "https_only_cidrs[1] repeats lan_cidrs[0].",
+            "https_only_cidrs[1] repeats lan_cidrs[2].",
+        ])
+        for error in result.errors:
+            self.assertEqual(
+                error.fix,
+                "Keep the range in lan_cidrs to open HTTPS and SSH or "
+                "in https_only_cidrs to open HTTPS alone in /etc/gideon/site.yaml.",
+            )
+        rendered = render_errors(result.errors)
+        for address in ("192.0.2.0", "2001:db8::", "203.0.113.7"):
+            self.assertNotIn(address, rendered)
+
+    def test_https_only_cidrs_allows_overlapping_unequal_networks(self) -> None:
+        document = self._example_document()
+        document["lan_cidrs"] = ["192.0.2.0/24", "198.51.100.0/25"]
+        document["https_only_cidrs"] = ["192.0.2.0/25", "198.51.100.0/24"]
+        result = self._load_document(document)
+        self.assertTrue(result.ok, render_errors(result.errors))
+        assert result.config is not None
+        self.assertEqual(result.config.https_only_cidrs, ["192.0.2.0/25", "198.51.100.0/24"])
+
+    def test_identical_entry_rule_requires_two_valid_lists(self) -> None:
+        for invalid_key in ("lan_cidrs", "https_only_cidrs"):
+            with self.subTest(key=invalid_key):
+                document = self._example_document()
+                document["lan_cidrs"] = ["192.0.2.0/24"]
+                document["https_only_cidrs"] = ["192.0.2.0/24"]
+                document[invalid_key] = ["192.0.2.0/24", "not-a-cidr"]
+                result = self._load_document(document)
+                self.assertEqual([error.key_path for error in result.errors], [invalid_key])
+                self.assertNotIn("repeats", render_errors(result.errors))
+        document = self._example_document()
+        del document["lan_cidrs"]
+        document["https_only_cidrs"] = ["192.0.2.0/24"]
+        result = self._load_document(document)
+        self.assertEqual([error.key_path for error in result.errors], ["lan_cidrs"])
+        self.assertEqual(
+            result.errors[0].problem,
+            "Missing required key 'lan_cidrs'; see config/site.example.yaml:19.",
+        )
+
     def test_docker_address_pool_refuses_invalid_cidrs_with_fixes(self) -> None:
         """The address pool must be a canonical, sufficiently wide IPv4 network."""
 
@@ -290,6 +409,47 @@ class SiteValidation(unittest.TestCase):
         self.assertEqual(result.errors[0].problem, "docker_address_pool overlaps lan_cidrs[1].")
         self.assertIn("outside the office's networks", result.errors[0].fix)
         self.assertIn("config/site.example.yaml", result.errors[0].fix)
+
+    def test_docker_address_pool_refuses_overlaps_in_both_lists_without_addresses(self) -> None:
+        document = self._example_document()
+        document["docker_address_pool"] = "198.18.0.0/16"
+        document["lan_cidrs"] = ["192.0.2.0/24", "198.18.0.0/24", "2001:db8::/32"]
+        document["https_only_cidrs"] = ["203.0.113.0/24", "198.18.1.0/24", "198.18.2.0/24"]
+        result = self._load_document(document)
+        self.assertFalse(result.ok)
+        self.assertEqual([error.key_path for error in result.errors], ["docker_address_pool"] * 3)
+        self.assertEqual([error.problem for error in result.errors], [
+            "docker_address_pool overlaps lan_cidrs[1].",
+            "docker_address_pool overlaps https_only_cidrs[1].",
+            "docker_address_pool overlaps https_only_cidrs[2].",
+        ])
+        for error in result.errors:
+            self.assertEqual(
+                error.fix,
+                "State a Docker address pool outside the office's networks in "
+                "/etc/gideon/site.yaml; consult config/site.example.yaml.",
+            )
+        rendered = render_errors(result.errors)
+        for address in ("198.18.0.0", "198.18.1.0", "198.18.2.0", "192.0.2.0", "2001:db8::", "203.0.113.0"):
+            self.assertNotIn(address, rendered)
+
+    def test_pool_still_judges_a_valid_list_when_the_other_is_invalid(self) -> None:
+        for valid_key, invalid_key in (
+            ("lan_cidrs", "https_only_cidrs"),
+            ("https_only_cidrs", "lan_cidrs"),
+        ):
+            with self.subTest(valid_key=valid_key):
+                document = self._example_document()
+                document["docker_address_pool"] = "198.18.0.0/16"
+                document[valid_key] = ["198.18.0.0/24"]
+                document[invalid_key] = ["not-a-cidr"]
+                result = self._load_document(document)
+                self.assertEqual(
+                    [error.key_path for error in result.errors],
+                    [invalid_key, "docker_address_pool"],
+                )
+                self.assertEqual(result.errors[1].problem, f"docker_address_pool overlaps {valid_key}[0].")
+                self.assertNotIn("198.18.0.0", render_errors(result.errors))
 
     def test_docker_address_pool_loads_empty_and_wide_networks(self) -> None:
         """An unset pool and pools with at least sixteen /24s reach SiteConfig."""
@@ -417,6 +577,8 @@ class SiteValidation(unittest.TestCase):
 
     def test_example_line_table_points_at_each_key(self) -> None:
         lines = EXAMPLE.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(_EXAMPLE_LINES["https_only_cidrs"], 20)
+        self.assertTrue(lines[19].startswith("# https_only_cidrs: []"))
         for path, line_number in _EXAMPLE_LINES.items():
             with self.subTest(path=path):
                 key = path.rsplit(".", 1)[-1]

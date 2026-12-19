@@ -1,7 +1,9 @@
 """Network and time-synchronization provisioning steps."""
 
+import ipaddress
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 from gideon.host.cotenants import guard
 from gideon.host.steps import (
@@ -62,11 +64,12 @@ _DOCKER_USER_UNIT_TEXT = (
 # inter-container) and must never meet the published-port rules; the default
 # bridge is docker0 and every user-defined network is a br-<id> bridge.
 _DOCKER_BRIDGES = ("docker0", "br-+")
-# Docker-published ports and who may reach them: Caddy's 443 from the office
-# LANs, and the registry's 5000 from the acceptance VM's bridge only.
+# Docker-published ports and who may reach them: Caddy's 443 from both site
+# allow-lists, and the registry's 5000 from the acceptance VM's bridge only.
 _PUBLISHED_PORTS = (443, 5000)
 _DOCKER_FIX = (
-    "Rewrite GIDEON's firewall block in /etc/ufw/after.rules from site.lan_cidrs, "
+    "Rewrite GIDEON's firewall block in /etc/ufw/after.rules from "
+    "site.lan_cidrs and site.https_only_cidrs, "
     "reload ufw, and start gideon-docker-user.service, then re-run provision."
 )
 _UFW_RULE = re.compile(
@@ -85,7 +88,10 @@ _WAIT_ONLINE_TEXT = (
 _WAIT_ONLINE_FIX = (
     f"Create {WAIT_ONLINE_DROPIN} with the any-link wait command, then re-run provision."
 )
-_UFW_FIX = "Configure the tagged firewall rules from site.lan_cidrs, then re-run provision."
+_UFW_FIX = (
+    "Configure the tagged firewall rules from site.lan_cidrs and "
+    "site.https_only_cidrs, then re-run provision."
+)
 _INCOMING_POLICY = re.compile(r"Default:\s*(\w+)\s*\(incoming\)")
 _UFW_READ_FIX = "Repair ufw so its status can be read, then re-run provision."
 
@@ -152,7 +158,12 @@ def _ufw_rules(
         match = _UFW_RULE.match(line.strip())
         if match is None:
             return None
-        rules.append((int(match.group(1)), match.group(3), int(match.group(2))))
+        source = match.group(3)
+        try:
+            cidr = str(ipaddress.ip_network("0.0.0.0/0" if source == "Anywhere" else source))
+        except ValueError:
+            return None
+        rules.append((int(match.group(1)), cidr, int(match.group(2))))
     return active, rules
 
 
@@ -161,7 +172,7 @@ def _docker_user_rule(chain: str, match: str, target: str) -> str:
     return f"-A {chain}{matched} -m comment --comment {UFW_TAG} -j {target}"
 
 
-def _docker_user_rules(lan_cidrs: list[str]) -> list[str]:
+def _docker_user_rules(lan_cidrs: list[str], https_only_cidrs: list[str]) -> list[str]:
     """Rules reached through DOCKER-USER that protect Docker-published ports.
 
     Docker's own chains run before ufw's INPUT rules, so a port Compose
@@ -178,7 +189,10 @@ def _docker_user_rules(lan_cidrs: list[str]) -> list[str]:
     port = "-p tcp -m conntrack --ctorigdstport {port} --ctdir ORIGINAL"
     rules = [_docker_user_rule(CHAIN, "-m conntrack --ctstate RELATED,ESTABLISHED", "RETURN")]
     rules += [_docker_user_rule(CHAIN, f"-i {bridge}", "RETURN") for bridge in _DOCKER_BRIDGES]
-    rules += [_docker_user_rule(CHAIN, f"-s {cidr} {port.format(port=443)}", "RETURN") for cidr in lan_cidrs]
+    rules += [
+        _docker_user_rule(CHAIN, f"-s {cidr} {port.format(port=443)}", "RETURN")
+        for cidr in lan_cidrs + https_only_cidrs
+    ]
     rules.append(_docker_user_rule(CHAIN, f"-s {LIBVIRT_BRIDGE_CIDR} {port.format(port=5000)}", "RETURN"))
     rules += [
         _docker_user_rule(CHAIN, f"-o {bridge} {port.format(port=published)}", "DROP")
@@ -189,7 +203,7 @@ def _docker_user_rules(lan_cidrs: list[str]) -> list[str]:
     return rules
 
 
-def _docker_user_block(lan_cidrs: list[str]) -> str:
+def _docker_user_block(lan_cidrs: list[str], https_only_cidrs: list[str]) -> str:
     """GIDEON's marked block, declaring its own chain and never the shared one.
 
     ufw loads after.rules with iptables-restore --noflush, under which a chain
@@ -202,7 +216,7 @@ def _docker_user_block(lan_cidrs: list[str]) -> str:
         _FIREWALL_BEGIN,
         "*filter",
         f":{CHAIN} - [0:0]",
-        *_docker_user_rules(lan_cidrs),
+        *_docker_user_rules(lan_cidrs, https_only_cidrs),
         "COMMIT",
         _FIREWALL_END,
     ]
@@ -248,13 +262,50 @@ def tagged(line: str) -> bool:
     )
 
 
-def _desired_rules(context: ProvisionContext) -> list[tuple[str, int]]:
+class _DesiredRule(NamedTuple):
+    """One wanted allow: its canonical network, the entry's own text, and its site key."""
+
+    network: str
+    port: int
+    source: str
+    key: str
+
+
+def _desired_rules(context: ProvisionContext) -> list[_DesiredRule]:
     assert context.site is not None
     return sorted(
-        (cidr, port)
-        for cidr in context.site.lan_cidrs
-        for port in (22, 443)
+        _DesiredRule(str(ipaddress.ip_network(cidr)), port, cidr, f"{key}[{index}]")
+        for key, cidrs, ports in (
+            ("lan_cidrs", context.site.lan_cidrs, (22, 443)),
+            ("https_only_cidrs", context.site.https_only_cidrs, (443,)),
+        )
+        for index, cidr in enumerate(cidrs)
+        for port in ports
     )
+
+
+def _rule_changes(
+    context: ProvisionContext, current: list[tuple[int, str, int]]
+) -> tuple[list[_DesiredRule], list[tuple[int, int]]]:
+    """Return the rules to add and the (number, port) of each to delete, highest first."""
+
+    missing = _desired_rules(context)
+    stale: list[tuple[int, int]] = []
+    for number, network, port in sorted(current, reverse=True):
+        rule = next((rule for rule in missing if rule[:2] == (network, port)), None)
+        if rule is None:
+            stale.append((number, port))
+        else:
+            missing.remove(rule)
+    return missing, stale
+
+
+def _changes_detail(missing: list[_DesiredRule], stale: list[tuple[int, int]]) -> str:
+    # A range removed from the site file has no placeholder left to redact it
+    # with, so a stale rule is named by its ufw number and never by its source.
+    parts = [f"port {rule.port} for {rule.key} is missing" for rule in missing]
+    parts += [f"rule {number} on port {port} is stale" for number, port in reversed(stale)]
+    return f"tagged UFW rules differ from the site file: {'; '.join(parts)}"
 
 
 class FirewallStep(Step):
@@ -286,15 +337,10 @@ class FirewallStep(Step):
                 "ufw is inactive, the installed default; GIDEON enables it with deny incoming and its tagged rules",
                 _UFW_FIX,
             )
-        actual = sorted((cidr, port) for _, cidr, port in rules)
-        desired = _desired_rules(context)
-        if actual != desired:
-            return CheckResult(
-                Disposition.DRIFT,
-                f"tagged UFW rules are {actual!r}; desired {desired!r}",
-                _UFW_FIX,
-            )
-        block = _docker_user_block(context.site.lan_cidrs)
+        missing, stale = _rule_changes(context, rules)
+        if missing or stale:
+            return CheckResult(Disposition.DRIFT, _changes_detail(missing, stale), _UFW_FIX)
+        block = _docker_user_block(context.site.lan_cidrs, context.site.https_only_cidrs)
         try:
             after_rules = context.host.read_text(AFTER_RULES)
         except FileNotFoundError:
@@ -321,7 +367,7 @@ class FirewallStep(Step):
         if current_block[0] != block:
             return CheckResult(
                 Disposition.DRIFT,
-                f"GIDEON's firewall block in {AFTER_RULES} differs from site.lan_cidrs",
+                f"GIDEON's firewall block in {AFTER_RULES} differs from site.lan_cidrs and site.https_only_cidrs",
                 _DOCKER_FIX,
             )
         chain_rules = _iptables_rules(context, CHAIN)
@@ -331,7 +377,7 @@ class FirewallStep(Step):
                 f"cannot read GIDEON's firewall chain {CHAIN}",
                 _DOCKER_FIX,
             )
-        if chain_rules != _docker_user_rules(context.site.lan_cidrs):
+        if chain_rules != _docker_user_rules(context.site.lan_cidrs, context.site.https_only_cidrs):
             return CheckResult(
                 Disposition.DRIFT,
                 f"GIDEON's firewall chain {CHAIN} does not carry its rules",
@@ -416,18 +462,10 @@ class FirewallStep(Step):
                 raise StepFailure(refusal.detail, refusal.fix)
         else:
             guard(context, "enabling ufw")
-        desired = _desired_rules(context)
-        needed = list(desired)
-        stale_numbers: list[int] = []
-        for number, cidr, port in sorted(current, reverse=True):
-            rule = (cidr, port)
-            if rule in needed:
-                needed.remove(rule)
-            else:
-                stale_numbers.append(number)
-        for number in sorted(stale_numbers, reverse=True):
+        missing, stale = _rule_changes(context, current)
+        for number, _ in stale:
             context.host.run(["ufw", "--force", "delete", str(number)], check=True)
-        for cidr, port in needed:
+        for rule in missing:
             context.host.run(
                 [
                     "ufw",
@@ -435,17 +473,17 @@ class FirewallStep(Step):
                     "proto",
                     "tcp",
                     "from",
-                    cidr,
+                    rule.source,
                     "to",
                     "any",
                     "port",
-                    str(port),
+                    str(rule.port),
                     "comment",
                     UFW_TAG,
                 ],
                 check=True,
             )
-        block = _docker_user_block(context.site.lan_cidrs)
+        block = _docker_user_block(context.site.lan_cidrs, context.site.https_only_cidrs)
         try:
             after_rules = context.host.read_text(AFTER_RULES)
         except FileNotFoundError:

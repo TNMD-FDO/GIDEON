@@ -44,12 +44,19 @@ PRACTICE_RULE = (
     "Nothing from General goes into a court filing unchecked, and until go-live "
     "there is no Legal chat to check it in."
 )
+# From go-live a note's Rules of use carries this rule and never the pre-launch one.
+GO_LIVE_PRACTICE_RULE = (
+    "GIDEON does not draft filings, and nothing from General belongs in one. Use Legal for "
+    "research, write the filing yourself from authorities you've read, and validate every "
+    "authority in Westlaw or Lexis before filing."
+)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _HEADING_RE = re.compile(r"^#{1,6}\s+.+$", re.MULTILINE)
 _H2_RE = re.compile(r"^##\s+.+$", re.MULTILINE)
 _TEMPLATE_RE = re.compile(r"^Template:\s*(\d+)\s*$", re.MULTILINE)
 _PLACEHOLDER_RE = re.compile(r"<[^>\n]+>")
 _MINIMUM_NOTE_VERSION = Version.parse("0.2.0")
+_GO_LIVE_VERSION = Version.parse("0.5.0")
 _OFFICE_TIME_PATTERN = (
     rf"(?:{'|'.join(map(re.escape, announcements.WEEKDAYS))}), "
     rf"(?:{'|'.join(map(re.escape, announcements.MONTHS))}) "
@@ -148,12 +155,16 @@ def template_findings(path: Path = TEMPLATE) -> list[str]:
             )
         )
 
-    if not any(PRACTICE_RULE in comment for comment in _COMMENT_RE.findall(text)):
+    comments = _COMMENT_RE.findall(text)
+    if not all(
+        any(rule in comment for comment in comments)
+        for rule in (PRACTICE_RULE, GO_LIVE_PRACTICE_RULE)
+    ):
         findings.append(
             _finding(
                 path,
-                "the optional Rules of use comment is missing the practice rule",
-                f"restore the verbatim practice rule in {TEMPLATE}",
+                "the optional Rules of use comment is missing a practice rule",
+                f"restore both verbatim practice rules in {TEMPLATE}",
             )
         )
     return findings
@@ -311,14 +322,19 @@ def note_findings(
         )
 
     rules_heading = "## Rules of use"
-    if rules_heading in _headings(text) and PRACTICE_RULE not in _section_text(
-        text, rules_heading
-    ):
+    rules_text = " ".join(_section_text(text, rules_heading).split())
+    go_live = version is not None and version >= _GO_LIVE_VERSION
+    rule, other = (
+        (GO_LIVE_PRACTICE_RULE, PRACTICE_RULE)
+        if go_live
+        else (PRACTICE_RULE, GO_LIVE_PRACTICE_RULE)
+    )
+    if rules_heading in _headings(text) and (rule not in rules_text or other in rules_text):
         findings.append(
             _finding(
                 path,
                 "Rules of use does not carry the verbatim practice rule",
-                f"copy the practice rule from {TEMPLATE} into {path}",
+                f"copy the practice rule for the note's version from {TEMPLATE} into {path}",
             )
         )
     return findings
@@ -538,6 +554,27 @@ class ReleaseNoteTests(unittest.TestCase):
                     self.assertTrue(any(problem in finding for finding in findings), findings)
                     for finding in findings:
                         self.assertIn(". Fix: ", finding)
+
+    def test_rules_of_use_follows_the_note_version(self) -> None:
+        """A pre-launch note and a go-live note each carry their own practice rule alone."""
+
+        wrapped = GO_LIVE_PRACTICE_RULE.replace("Use Legal for research", "Use\nLegal for research")
+        cases = (
+            ("v0.4.99", PRACTICE_RULE, True),
+            ("v0.4.99", GO_LIVE_PRACTICE_RULE, False),
+            ("v0.5.0", GO_LIVE_PRACTICE_RULE, True),
+            ("v0.5.0", wrapped, True),
+            ("v0.5.0", PRACTICE_RULE, False),
+            ("v0.5.0", f"{GO_LIVE_PRACTICE_RULE}\n\n{PRACTICE_RULE}", False),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for tag, rules, accepted in cases:
+                with self.subTest(tag=tag, rules=rules):
+                    path = Path(directory) / f"{tag}.md"
+                    note = _good_note().replace("# GIDEON v0.2.0", f"# GIDEON {tag}")
+                    path.write_text(f"{note}\n## Rules of use\n\n{rules}\n", encoding="utf-8")
+                    findings = note_findings(path)
+                    self.assertEqual(findings == [], accepted, findings)
 
     def test_template_five_requires_the_generated_maintenance_window_sentence(self) -> None:
         start = datetime(2099, 9, 7, 0, 5, tzinfo=UTC)
