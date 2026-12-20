@@ -18,6 +18,7 @@ from gideon.host.render.grafana import (
     INCIDENT_REPEAT,
     INCIDENT_WINDOW_DAYS,
     TURN_SLO_MEASURES,
+    GrafanaCorpusArtifact,
     GrafanaGenerationArtifact,
     GrafanaOverviewArtifact,
     GrafanaRetrievalArtifact,
@@ -618,6 +619,24 @@ class RuleTable(unittest.TestCase):
                     [int(seconds) for seconds in re.findall(r"\b(\d+)-second\b", bullet[1])],
                     [entry.bound_seconds for entry in TURN_SLO_MEASURES if entry.series in chart_series],
                 )
+
+    def test_turn_slo_breach_action_names_the_corpus_board_and_m21_panel(self) -> None:
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        rows, findings = markdown_table(text, SECTION_FOUR_HEADING)
+        self.assertEqual(findings, ())
+        _, _, action = next(row.cells for row in rows if row.cells[0] == "`Turn SLO breach`")
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panel, = (panel for panel in board["panels"] if re.search(r"\bM21\b", panel["description"]))
+        self.assertIn(f"*{panel['title']}*", action)
+        self.assertIn(f"{board['title'].removeprefix('GIDEON ')} board", action)
+
+        section_three = text.split("## 3. ", 1)[1].split(SECTION_FOUR_HEADING, 1)[0]
+        corpus = re.search(r"(?ms)^- \*\*Corpus\.\*\*.*?(?=^\S|\Z)", section_three)
+        assert corpus is not None, "Missing Corpus bullet in section 3"
+        closing = corpus[0].strip().rsplit("\n\n", 1)[-1]
+        self.assertIn("M20", closing)
+        self.assertIn("M23", closing)
+        self.assertNotIn("M21", closing)
 
     def test_each_seeded_variant_names_its_title(self) -> None:
         rows, renders = self.rows, self.renders

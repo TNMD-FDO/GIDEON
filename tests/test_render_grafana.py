@@ -89,6 +89,8 @@ from gideon.host.render.grafana import (
     UPSTREAM_NOTICE_DAYS,
     UPSTREAM_REPEAT,
     UPSTREAM_RULE_UID,
+    WORKER_DOING_STATUS,
+    WORKER_QUEUE_JOBS_METRIC,
     GrafanaContactPointsArtifact,
     GrafanaDashboardsProviderArtifact,
     GrafanaDatasourcesArtifact,
@@ -102,6 +104,7 @@ from gideon.host.render.grafana import (
     GrafanaRulesArtifact,
     GrafanaTimeIntervalsArtifact,
     export_tree_url,
+    turn_slo_build_mark,
     turn_slo_share_expression,
 )
 from gideon.host.render.prometheus import DCGM_JOB_NAME, PrometheusConfigArtifact
@@ -112,7 +115,7 @@ from gideon.host.render.systemd import (
     NIGHTLY_SUITES,
     ArchivePushServiceArtifact,
 )
-from gideon.host.render.worker import GENERATION_STATES, WORKER_JOB_NAME
+from gideon.host.render.worker import DENSE_QUEUE, GENERATION_STATES, WORKER_JOB_NAME
 from gideon.host.site import load_site
 from gideon.host.steps.command import INSTALL_HOME
 from gideon.host.tree import START_HERE_CARD
@@ -120,13 +123,15 @@ from gideon.improvement import tally
 from gideon.status import attention
 from gideon.turn import caller, denial, measures, turnaudit
 from gideon.turn.states import State
+from gideon.worker import metrics
+from gideon.worker.lexical import LEXICAL_QUEUE
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
 SECOND = ROOT / "tests/fixtures/site/second-office.yaml"
 FULL_DN = ROOT / "tests/fixtures/site/dn-groups.yaml"
 ESCAPED_DN = ROOT / "tests/fixtures/site/dn-groups-escaping.yaml"
-OVERVIEW_TOP_ROW_HEIGHT = 10
+OVERVIEW_TOP_ROW_HEIGHT = 12
 CONTAINER_MEMORY_HEIGHT = 22
 CONTAINER_SHARE_HEIGHT = 14
 OVERVIEW_HOST_KINDS = ((EXAMPLE, False, True), (SECOND, False, False), (EXAMPLE, True, False))
@@ -649,7 +654,7 @@ class Overview(unittest.TestCase):
                         document = json.loads((ROOT / "compose" / board.template_paths[0]).read_text(encoding="utf-8"))
                         expected.append((document["title"], GRAFANA_SUB_PATH + "d/" + document["uid"]))
                 self.assertEqual(links, expected)
-                self.assertEqual(len(links), 2 if no_gpu else 6)
+                self.assertEqual(len(links), 3 if no_gpu else 7)
                 for board in (GrafanaRetrievalArtifact, GrafanaGenerationArtifact):
                     document = json.loads(board.emit(site_inputs))
                     link = (document["title"], GRAFANA_SUB_PATH + "d/" + document["uid"])
@@ -1857,7 +1862,14 @@ class Alerting(unittest.TestCase):
     def test_turn_slo_query_uses_exact_user_buckets_and_guards_empty_windows(self) -> None:
         groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
         rule = next(rule for group in groups for rule in group["rules"] if rule["uid"] == "gideon-turn-slo-breach")
-        branches = rule["data"][0]["model"]["expr"].split(" or ")
+        branches = re.split(r' or (?=\(label_replace\()', rule["data"][0]["model"]["expr"])
+        shares_by_measure = {}
+        for branch in branches:
+            wrapper = re.fullmatch(r'\(label_replace\((.+), "measure", "(M\d+)", "", ""\)\)', branch)
+            assert wrapper is not None, branch
+            branch_share, name = wrapper.groups()
+            shares_by_measure[name] = branch_share
+
         histograms = {
             "M1": (measures.RETRIEVAL_METRIC, measures.RETRIEVAL_BUCKETS),
             "M2": (measures.THROUGH_RERANK_METRIC, measures.THROUGH_RERANK_BUCKETS),
@@ -1865,13 +1877,13 @@ class Alerting(unittest.TestCase):
             "M5": (measures.COMPLETE_METRIC, measures.ANSWER_BUCKETS),
         }
         self.assertCountEqual([entry.name for entry in TURN_SLO_MEASURES], histograms)
-        for branch, entry in zip(branches, TURN_SLO_MEASURES, strict=True):
+        self.assertEqual(len(branches), len(histograms))
+        self.assertCountEqual(shares_by_measure, histograms)
+        for entry in TURN_SLO_MEASURES:
             with self.subTest(measure=entry.name):
-                wrapper = re.fullmatch(r'\(label_replace\((.+), "measure", "(M\d+)", "", ""\)\)', branch)
-                assert wrapper is not None, branch
-                share, name = wrapper.groups()
-                self.assertEqual(name, entry.name)
-                self.assertEqual(share, turn_slo_share_expression(entry))
+                share = turn_slo_share_expression(entry)
+                expected = turn_slo_build_mark(share) if entry.name == "M1" else share
+                self.assertEqual(shares_by_measure[entry.name], expected)
                 # The guard must use the same ungrouped count as the division.
                 expression = re.fullmatch(
                     r'\(sum\(increase\((?P<series>\w+)_bucket'
@@ -1883,7 +1895,7 @@ class Alerting(unittest.TestCase):
                     share,
                 )
                 assert expression is not None, share
-                series, edges = histograms[name]
+                series, edges = histograms[entry.name]
                 self.assertEqual(expression["series"], series)
                 self.assertEqual(expression["job"], API_METRICS_JOB_NAME)
                 self.assertEqual(expression["source"], "user")
@@ -1892,6 +1904,33 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(float(expression["edge"]), entry.bound_seconds)
                 self.assertEqual(int(expression["window"]), TURN_SLO_WINDOW_MINUTES)
                 self.assertLess(int(expression["window"]), int(rule["for"].removesuffix("m")))
+
+    def test_turn_slo_build_mark_uses_the_worker_series_and_preserves_the_plain_share(self) -> None:
+        self.assertEqual(WORKER_QUEUE_JOBS_METRIC, metrics.QUEUE_JOBS_METRIC)
+        self.assertIn(WORKER_DOING_STATUS, metrics.LIVE_STATUSES)
+        self.assertEqual(DENSE_QUEUE, LEXICAL_QUEUE)
+        self.assertIn(DENSE_QUEUE, metrics.KNOWN_QUEUES)
+
+        share = "fictitious_share and fictitious_count > 0"
+        self.assertEqual(
+            turn_slo_build_mark(share),
+            f"((({share}) < {TURN_SLO_SHARE}) - on() "
+            f'(max(max_over_time({metrics.QUEUE_JOBS_METRIC}{{job="{WORKER_JOB_NAME}",'
+            f'queue="{LEXICAL_QUEUE}",status="{WORKER_DOING_STATUS}"}}'
+            f"[{TURN_SLO_WINDOW_MINUTES}m])) > bool 0)) or ({share})",
+        )
+        # The bool comparison subtracts 1 for a build, making a share below the line negative.
+        self.assertLessEqual(TURN_SLO_SHARE, 1)
+
+    def test_turn_slo_summary_names_the_build_only_below_zero(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        rule = next(rule for group in groups for rule in group["rules"] if rule["uid"] == "gideon-turn-slo-breach")
+        plain_summary = "Research turn latency exceeded the {{ $labels.measure }} objective"
+        self.assertEqual(
+            rule["annotations"]["summary"],
+            "{{ if lt $values.A.Value 0.0 }}" + plain_summary + " while an index job was running"
+            + "{{ else }}" + plain_summary + "{{ end }}",
+        )
 
     def test_turn_slo_bounds_match_appendix_b(self) -> None:
         self.assertEqual(

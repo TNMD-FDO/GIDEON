@@ -1,5 +1,5 @@
 {
-  "shape_rule": "citation-shapes@1",
+  "shape_rule": "citation-shapes@2",
   "cases": {
     "clean-full-short": {
       "question": "Fictitious question about the lantern rule.",
@@ -534,6 +534,136 @@
         }
       }
     },
+    "question-spaced-f-3d-holds-compact-reporter": {
+      "question": "What does the fictitious lantern opinion, 947 F. 3d 2837, say?",
+      "answer": "See the fictitious lantern opinion, 947 F.3d 2837.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "question-compact-f-3d-holds-spaced-reporter": {
+      "question": "What does the fictitious beacon opinion, 948 F.3d 2847, say?",
+      "answer": "See the fictitious beacon opinion, 948 F. 3d 2847.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "question-spaced-us-holds-compact-reporter": {
+      "question": "What does the fictitious lantern opinion, 986 U. S. 4207, say?",
+      "answer": "See the fictitious lantern opinion, 986 U.S. 4207.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "question-compact-us-holds-spaced-reporter": {
+      "question": "What does the fictitious beacon opinion, 987 U.S. 4217, say?",
+      "answer": "See the fictitious beacon opinion, 987 U. S. 4217.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "question-compact-s-ct-holds-spaced-reporter": {
+      "question": "What does the fictitious lantern opinion, 389 S.Ct. 4227, say?",
+      "answer": "See the fictitious lantern opinion, 389 S. Ct. 4227.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "question-fed-appx-holds-f-appx-reporter": {
+      "question": "What does the fictitious beacon opinion, 989 Fed. Appx. 4237, say?",
+      "answer": "See the fictitious beacon opinion, 989 F. App'x 4237.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "reporter-respelling-with-different-volume": {
+      "question": "What does the fictitious lantern opinion, 949 F. 3d 2857, say?",
+      "answer": "See the fictitious lantern opinion, 950 F.3d 2857.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "reporter-alias-does-not-hold-different-series": {
+      "question": "What does the fictitious beacon opinion, 983 Fed. Cl. 2867, say?",
+      "answer": "See the fictitious beacon opinion, 983 F. Cl. 2867.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "reporter-respelling-with-different-series": {
+      "question": "What does the fictitious lantern opinion, 953 F. 3d 2897, say?",
+      "answer": "See the fictitious lantern opinion, 953 F.2d 2897.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "reporter-respelling-with-different-first-page": {
+      "question": "What does the fictitious lantern opinion, 951 F. 3d 2877, say?",
+      "answer": "See the fictitious lantern opinion, 951 F.3d 2878.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "reporter-respelling-with-different-page-run": {
+      "question": "What does the fictitious beacon opinion, 952 F. 3d 2887, 2889-2891, say?",
+      "answer": "See the fictitious beacon opinion, 952 F.3d 2887, 2889.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
     "question-holds-same-section-and-subsection": {
       "question": "What does 99 U.S.C. § 7643(a) mean?",
       "answer": "The answer follows 99 United States Code section 7643(a).",
@@ -672,6 +802,112 @@
       "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
       "expected": {
         "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "bare-section-question-marker-case-differs": {
+      "question": "Does section 867432 govern the fictitious lantern charter?",
+      "answer": "Section 867432 governs the fictitious lantern charter.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "bare-section-cited-passage-marker-case-differs": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "Section 867431 governs the fictitious lantern charter. See 836 Fict. 719 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes section 867431."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 54,
+          "content_hash": "fc06f093d5b1feee65228449cf26c0b0108a57e38374a96a2ea02c64eba7e9e0",
+          "opinion": {"reporter_cites": ["836 Fict. 719"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "bare-rule-question-marker-case-differs": {
+      "question": "Does Rule 8764(b) govern the fictitious beacon game?",
+      "answer": "The fictitious beacon game follows rule 8764(b).",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []}
+      }
+    },
+    "bare-rule-cited-passage-marker-case-differs": {
+      "question": "What governs the fictitious beacon game?",
+      "answer": "Rule 8763(b) governs the fictitious beacon game. See 837 Fict. 729 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious beacon game invokes rule 8763(b)."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 48,
+          "content_hash": "961856e9bd111cc91c7b977bf3dbdad7f10339f54ceaa7d1c56b3f88e2a6cecd",
+          "opinion": {"reporter_cites": ["837 Fict. 729"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []}
+      }
+    },
+    "bare-section-designator-case-differs": {
+      "question": "Does section 867433(a) govern the fictitious lantern charter?",
+      "answer": "section 867433(A) governs the fictitious lantern charter.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.grammar": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.grammar/bare_section/typed/none": 1}
+        }
+      }
+    },
+    "bare-section-marker-word-differs": {
+      "question": "Does section 867434 govern the fictitious lantern charter?",
+      "answer": "Sec. 867434 governs the fictitious lantern charter.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.grammar": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.grammar/bare_section/typed/none": 1}
+        }
+      }
+    },
+    "unmarked-docket-case-differs": {
+      "question": "Does 8:98-cv-87654 concern the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter concerns 8:98-CV-87654.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.grammar": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.grammar/docket/typed/none": 1}
+        }
       }
     },
     "verified-quote-marker-ignored": {
@@ -1304,6 +1540,634 @@
         "fabrication": {
           "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
           "finds": {"free-exact-object.own/journal/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-usc-section-held-by-cited-passage": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 18 U.S.C. Section 886431. See 861 Fict. 9221 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 18 U.S.C. Section 886431."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 64,
+          "content_hash": "b4dbf68077900bc8cfea1b02a82c768a9fb10156ee8fca1356b2a302400ae542",
+          "opinion": {"reporter_cites": ["861 Fict. 9221"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "lawbook-stat-held-by-cited-passage": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 976 Stat. 886432. See 862 Fict. 9222 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 976 Stat. 886432."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 56,
+          "content_hash": "fcfc9ed4a7cc02d6cfa6b828242f534f47e708666835a999c804e6fc35edb705",
+          "opinion": {"reporter_cites": ["862 Fict. 9222"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "lawbook-fed-reg-held-by-cited-passage": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 986 Fed. Reg. 886433. See 863 Fict. 9223 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 986 Fed. Reg. 886433."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 60,
+          "content_hash": "434aa664653c464795eea7787f7347cc41709608eaa1a62ba07625787586c4ab",
+          "opinion": {"reporter_cites": ["863 Fict. 9223"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "lawbook-usc-section-untagged": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 18 U.S.C. Section 886431.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/lawbook+statute/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-stat-untagged": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 976 Stat. 886432.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/lawbook/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-fed-reg-untagged": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 986 Fed. Reg. 886433.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/lawbook/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-cal-penal-code-held": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 981 Cal. Penal Code 886434. See 867 Fict. 9227 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 981 Cal. Penal Code 886434."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 66,
+          "content_hash": "a114d3b6d6d6ff77992afc4024c4828508b35449dfaa7b7f403d779ad4517c78",
+          "opinion": {"reporter_cites": ["867 Fict. 9227"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "excepted-ohio-laws-reporter-stays-case-cite": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 987 Ohio Laws Abs. 886435. See 868 Fict. 9228 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 987 Ohio Laws Abs. 886435."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 65,
+          "content_hash": "6ee3dcab46a7da1f76e7039785f6d4d8e2eb95069f49399e9e41cc2dc48aa034",
+          "opinion": {"reporter_cites": ["868 Fict. 9228"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "uscma-reporter-stays-case-cite": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 988 U.S.C.M.A. 886436. See 869 Fict. 9229 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 988 U.S.C.M.A. 886436."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 61,
+          "content_hash": "eea1fda95b7c04f6f84799236f314ae28bed6e6e86b56cb1cbadfd28384fb8ec",
+          "opinion": {"reporter_cites": ["869 Fict. 9229"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-held-only-in-another-paragraph": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 979 Stat. 886447.\n\nSee 870 Fict. 9230 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 979 Stat. 886447."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 56,
+          "content_hash": "0929d572e02acaed982244e0975a93f9f575715b9d7d5c246de4488445a3e721",
+          "opinion": {"reporter_cites": ["870 Fict. 9230"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/lawbook/typed/uncited-passage": 1}
+        }
+      }
+    },
+    "lawbook-la-rev-stat-held-in-full": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 984 La. Rev. Stat. Section 886437. See 871 Fict. 9231 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 984 La. Rev. Stat. Section 886437."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 73,
+          "content_hash": "ef77961a673657a1ab24562c9216264e52223284642af78b45cc9cb30e9fc97e",
+          "opinion": {"reporter_cites": ["871 Fict. 9231"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "lawbook-la-rev-stat-section-alone-insufficient": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 984 La. Rev. Stat. Section 886437. See 872 Fict. 9232 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes Section 886437."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 54,
+          "content_hash": "76b0f8deffcdb26febc9465c731843726a362c4cbd14c6013e684793d91477c8",
+          "opinion": {"reporter_cites": ["872 Fict. 9232"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/lawbook+bare_section/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-slashed-section-held": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 972 Ill. Comp. Stat. 5/8824-1.1. See 881 Fict. 8811 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 972 Ill. Comp. Stat. 5/8824-1.1."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 71,
+          "content_hash": "49b5eebac97e3c123c5e457b07a6e34b0d8dad2f44de51f8a6bee5a22c78e658",
+          "opinion": {"reporter_cites": ["881 Fict. 8811"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "lawbook-other-slashed-section-does-not-hold": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 972 Ill. Comp. Stat. 5/8824-1.1. See 882 Fict. 8821 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 972 Ill. Comp. Stat. 5/8809-1."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 69,
+          "content_hash": "b453a626e25b2273b11c50ed423cbd9e0129ff0a3dc3940c827527f5cc366908",
+          "opinion": {"reporter_cites": ["882 Fict. 8821"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/lawbook/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-other-colon-section-does-not-hold": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 984 La. Rev. Stat. 8814:95. See 883 Fict. 8831 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 984 La. Rev. Stat. 8814:67."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 66,
+          "content_hash": "a6432885c51f071e7aded16c00725e5a83ba0fe1780fd99aa3c2488cbb5abcae",
+          "opinion": {"reporter_cites": ["883 Fict. 8831"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/lawbook/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-listed-section-missing-from-passage": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 972 Ill. Comp. Stat. 5/8824-1, 5/8899. See 884 Fict. 8841 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 972 Ill. Comp. Stat. 5/8824-1."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 69,
+          "content_hash": "7a60b28366c12b7ce236a7fe3deca63329af36c014c8d8eb7c618f16f3e2addb",
+          "opinion": {"reporter_cites": ["884 Fict. 8841"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/lawbook/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-other-listed-subsection-does-not-hold": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 972 Pa. C.S. 889712(b)(1), (2). See 885 Fict. 8851 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 972 Pa. C.S. 889712(b)(1), (3)."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 70,
+          "content_hash": "4932d746da2939a83ea4c51a33fbacebbf01f36f2fa32c718c0ffff3a2be926f",
+          "opinion": {"reporter_cites": ["885 Fict. 8851"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/lawbook+bare_section/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-before-prose-after-a-dash-held": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 976 Stat. 886449—which the fictitious council adopted. See 886 Fict. 8861 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 976 Stat. 886449."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 56,
+          "content_hash": "52da6f73b2bbdcfba0f93cbd88e72da9a79e2d1738553db53bbde39ab11273a0",
+          "opinion": {"reporter_cites": ["886 Fict. 8861"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "lawbook-usc-key-decides-before-a-listed-number": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 18 U.S.C. Section 886450(c), 30 days after the vote. See 887 Fict. 8871 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 18 U.S.C. Section 886450."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 64,
+          "content_hash": "c25114eec3d65bef652eb338e56aeee6d3206dbf5cdaf672c7c03ab774edec64",
+          "opinion": {"reporter_cites": ["887 Fict. 8871"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "lawbook-first-page-range-held": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 983 Stat. 886438–39. See 873 Fict. 9233 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 983 Stat. 886438–39."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 59,
+          "content_hash": "cb164376f1cc93bce88e55628f7ccd801bd8a4998c538427b3db2da074f9ca9a",
+          "opinion": {"reporter_cites": ["873 Fict. 9233"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"lawbooks_held": 1}, "codes": [],
+          "finds": {}
+        }
+      }
+    },
+    "lawbook-first-page-alone-does-not-hold-range": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 983 Stat. 886438–39. See 874 Fict. 9234 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 983 Stat. 886438."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 56,
+          "content_hash": "01ca45c1b7181c8d76f8b47a8760d6bedd94d2b7ab9b7258d926b400463572f3",
+          "opinion": {"reporter_cites": ["874 Fict. 9234"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.own": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.own/lawbook/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-comma-before-case-cite": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 982 Stat. 886440, 975 F.3d 886441. See 875 Fict. 9235 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 982 Stat. 886440, 975 F.3d 886441."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 73,
+          "content_hash": "61fd4c87d1c99f8e291b682d303b0cba2a5f5c88d6e6df351767c86484e45c8b",
+          "opinion": {"reporter_cites": ["875 Fict. 9235"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1, "lawbooks_held": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-spaced-dash-before-case-cite": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 980 Stat. 886442 — 974 F.3d 886443. See 876 Fict. 9236 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 980 Stat. 886442 — 974 F.3d 886443."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 74,
+          "content_hash": "774d39ea3c20240f2bc1dc04ff159a3e27aafedfd797d98cd7e508bda737e513",
+          "opinion": {"reporter_cites": ["876 Fict. 9236"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1, "lawbooks_held": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "case-cite-comma-before-lawbook": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 973 F.3d 886444, 18 U.S.C. Section 886445. See 877 Fict. 9237 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes 973 F.3d 886444, 18 U.S.C. Section 886445."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 81,
+          "content_hash": "2d8e64c9fbf03bea183a08d0429aee490ba90ed44785306e741d30bca57f184f",
+          "opinion": {"reporter_cites": ["877 Fict. 9237"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-case-cite.own": 1, "lawbooks_held": 1}, "codes": ["free-case-cite"],
+          "finds": {"free-case-cite.own/reporter/typed/none": 1}
+        }
+      }
+    },
+    "journal-merged-section-alone-insufficient": {
+      "question": "What governs the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 977 Fict. L. Rev. Section 886446. See 878 Fict. 9238 [1].",
+      "passages": [
+        {"number": 1, "chunk_id": "fictitious-chunk-1", "doc_id": "fictitious-opinion-1", "text": "The fictitious lantern charter invokes Section 886446."}
+      ],
+      "chunks": {
+        "fictitious-chunk-1": {
+          "doc_id": "fictitious-opinion-1",
+          "pipeline": "1000.0.7",
+          "char_start": 0,
+          "char_end": 54,
+          "content_hash": "5cd114e8946221632d0d9c6038b8cd1c22de75b93267d30dfb5f5c5eab68f3d0",
+          "opinion": {"reporter_cites": ["878 Fict. 9238"], "docket": null},
+          "pages": []
+        }
+      },
+      "report": {"full": 1, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": true, "tallies": {"markers": 1}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {"free-exact-object.both": 1}, "codes": ["free-exact-object"],
+          "finds": {"free-exact-object.both/journal+bare_section/typed/none": 1}
+        }
+      }
+    },
+    "lawbook-held-by-question-alone": {
+      "question": "Does 978 Stat. 886448 govern the fictitious lantern charter?",
+      "answer": "The fictitious lantern charter relies on 978 Stat. 886448.",
+      "passages": [],
+      "chunks": {},
+      "report": {"full": 0, "short": 0, "pincites": {}, "unpinciteable_lines": 0},
+      "expected": {
+        "citation_precision": {"counted": false, "tallies": {"markers": 0}, "codes": []},
+        "fabrication": {
+          "counted": true, "tallies": {}, "codes": [],
+          "finds": {}
         }
       }
     },

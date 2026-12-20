@@ -6,6 +6,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
+from test_turn_canonical import FICTITIOUS_PIPELINE
 from test_turn_legs import FIXTURES, turn_fixture
 
 from gideon.extraction.contract import ExactObject, ObjectType
@@ -313,7 +314,7 @@ class TurnProvenance(unittest.TestCase):
         config = effective_config(reranker=False)
         assert isinstance(config, dict)
         generation = PinnedGeneration(
-            "fixture-generation", "fixture-caselaw", "fixture-space", self.lockfiles,
+            "fixture-generation", "fixture-caselaw", "fixture-space", self.lockfiles, FICTITIOUS_PIPELINE,
             StoreNames("fixture-lexical", "fixture-dense"),
         )
         timings = TurnTimings(

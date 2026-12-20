@@ -22,7 +22,7 @@ from test_turn_notice import (
     SCOPE_NOTICE_OPENINGS,
 )
 
-from gideon.evaluation import answer_gates, bound, research_door
+from gideon.evaluation import answer_gates, answer_record, bound, research_door
 from gideon.extraction.grammar import PATTERN_REGISTRY
 from gideon.guardrail.families import REFUSALS
 from gideon.turn import citation, notice, opinions, quotes
@@ -224,6 +224,44 @@ class AnswerGates(unittest.TestCase):
             "near": set(answer_gates._FIND_NEAR),
         })
 
+    def test_reporter_fold(self) -> None:
+        for spelling in ("Fed. Appx.", "F. App'x", "F. App’x"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(answer_gates._fold_reporter(spelling), "FAppx")
+        self.assertEqual(answer_gates._fold_reporter("F. APP'X"), "FAPPX")
+        self.assertEqual(answer_gates._fold_reporter("Fed."), "Fed")
+        self.assertEqual(answer_gates._fold_reporter("F."), "F")
+
+    def test_law_book_exceptions_keep_case_forms(self) -> None:
+        exceptions = answer_gates._LAW_BOOK_EXCEPTIONS
+        self.assertEqual(exceptions, tuple(sorted(set(exceptions))))
+        for entry in exceptions:
+            with self.subTest(entry=entry):
+                self.assertIsNotNone(answer_gates._LAW_BOOK_MARK.search(entry))
+                for cite, expected_form in ((f"12 {entry} 345", "reporter"), (f"12 {entry} at 345", "short")):
+                    forms = [form for shape in answer_gates._own_shapes(cite) for form in shape.own_forms]
+                    self.assertEqual(forms, [(expected_form, (0, len(cite)))])
+
+    def test_law_book_mark(self) -> None:
+        for expected, series in (
+            (True, ("Fed. Reg.", "Cong. Rec.", "U.S.C.A.", "U. S. C.", "C.F.R.", "Del. C.", "Pa. C.S.")),
+            (False, ("U.S.C.M.A.", "Del. Ch.", "F. Supp.", "S. Ct.", "Ohio St.")),
+        ):
+            for abbreviation in series:
+                with self.subTest(abbreviation=abbreviation):
+                    self.assertEqual(bool(answer_gates._LAW_BOOK_MARK.search(abbreviation)), expected)
+
+    def test_law_book_string_takes_its_whole_section_identifiers(self) -> None:
+        for cite in (
+            "972 Ill. Comp. Stat. 5/24-1.1", "972 La. Rev. Stat. 14:95.1(A)", "972 Cal. Penal Code 8913–17–1324",
+            "972 Pa. C.S. 9545(b)(1)", "972 Ill. Comp. Stat. 5/24-1.1, 5/24-2(a), 977", "972 Ill. Comp. Stat. at 5/24-1.1",
+            "972 Pa. C.S. 9712(b)(1), (2)", "972 Pa. C.S. 9712(b)(1) and (2)", "972 Pa. C.S. 9712(b)(1)–(3)", "972 Me. Rev. Stat. 17–A",
+        ):
+            for after in ("", ".", ": the rule", ", 911th Cong.", "—which applies", "–which applies", ", 975 F.3d 8864", "–975 F.3d 8864", "/975 U.S.C. § 8864"):
+                with self.subTest(cite=cite, after=after):
+                    first, *_ = answer_gates._own_shapes(f"See {cite}{after}")
+                    self.assertEqual((first.own_forms[0][0], first.span), ("lawbook", (4, 4 + len(cite))))
+
     def test_quotation_reading_matches_check_two_for_single_hits(self) -> None:
         path = FIXTURE.parent.parent / "turn" / "quote-rule.json"
         fixture = json.loads(path.read_text(encoding="utf-8"))
@@ -246,6 +284,9 @@ class AnswerGates(unittest.TestCase):
 
     def test_quotation_bracket_bound_matches_check_two(self) -> None:
         self.assertEqual(answer_gates.BRACKET_GAP_LIMIT, quotes.BRACKET_GAP_LIMIT)
+
+    def test_case_length_share_matches_the_turn(self) -> None:
+        self.assertEqual(answer_gates.CASE_LENGTH_SHARE, opinions.CASE_LENGTH_SHARE)
 
     def test_reducing_a_caption_with_given_names_preserves_answer_metrics(self) -> None:
         format_6, format_7 = self._read_caption_formats("United States v. Mary Lantern Beacon")
@@ -329,6 +370,36 @@ class AnswerGates(unittest.TestCase):
                 reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report)
                 self.assertEqual(reading.citation_precision.codes, ("cite-not-of-record",))
 
+    def test_a_split_slip_requires_its_own_docket_citation(self) -> None:
+        case_id = "docket-only"
+        case = self.data["cases"][case_id]
+        passages, chunks, report = self._case_evidence(case_id)
+        chunk_id, = chunks
+        chunk = chunks[chunk_id]
+        stored = case["chunks"][chunk_id]["opinion"]
+        own = {"cluster_id": 91, "reporter_cites": stored["reporter_cites"], "caption": "Fictitious Beacon"}
+        reporter = "812 Fict. 51"
+        cited = {
+            "cluster_id": 92, "reporter_cites": [reporter], "caption": "Fictitious reported caption",
+            "precedential": "published", "length": 1000,
+        }
+        borrowed_answer = f"{cited['caption']}, {reporter} [1]."
+        for length, answer, expected in (
+            (800, borrowed_answer, ()),
+            (300, borrowed_answer, ("cite-not-of-record",)),
+            (300, case["answer"], ()),
+        ):
+            with self.subTest(length=length, answer=answer):
+                opinion = answer_record._opinion_row({
+                    **own, "docket": stored["docket"],
+                    "siblings": [{**own, "precedential": "unpublished", "length": length}, cited],
+                })
+                self.assertIsNotNone(opinion)
+                chunks[chunk_id] = replace(chunk, opinion=opinion)
+                reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report)
+                self.assertEqual(reading.citation_precision.codes, expected)
+                self.assertEqual(reading.failed, bool(expected))
+
     def test_located_case_caption_supplies_the_allowance_without_falling_back_to_the_slip(self) -> None:
         case_id = "recorded-caption-holds-local-lead"
         case = self.data["cases"][case_id]
@@ -351,25 +422,39 @@ class AnswerGates(unittest.TestCase):
 
     def test_the_turn_and_the_measure_agree_on_which_sibling_to_borrow(self) -> None:
         doc_id, own_cluster = "fixture-slip", 91
-        cited = answer_gates.CaseSibling(92, ("812 Fict. 51", "59 Imag. 711"), "Fictitious reported caption", "published")
-        vendor = answer_gates.CaseSibling(93, ("2099 WL 46", "2099 U.S. App. LEXIS 313", "2099 BL 31"), None, "unknown")
+        own = answer_gates.CaseSibling(own_cluster, (), "Fictitious slip caption", "unknown", 1000)
+        cited = answer_gates.CaseSibling(92, ("812 Fict. 51", "59 Imag. 711"), "Fictitious reported caption", "published", 1000)
+        vendor = answer_gates.CaseSibling(93, ("2099 WL 46", "2099 U.S. App. LEXIS 313", "2099 BL 31"), None, "unknown", 1000)
         absent_caption = replace(cited, caption=None)
+        cited_above, cited_at, cited_below = (replace(cited, length=length) for length in (501, 500, 499))
         cases = (
             ("no sibling", (), None),
-            ("only vendor", (vendor,), None),
+            ("only vendor", (own, vendor), None),
             ("own cluster", (replace(cited, cluster_id=own_cluster),), None),
-            ("one cited", (cited, vendor), cited),
-            ("agreeing rows", (cited, cited), cited),
-            ("empty and absent captions agree", (replace(cited, caption=""), absent_caption), absent_caption),
-            ("two cited clusters", (cited, replace(cited, cluster_id=94)), None),
-            ("different caption", (cited, absent_caption), None),
-            ("different status", (cited, replace(cited, precedential="unknown")), None),
-            ("different cites", (cited, replace(cited, reporter_cites=cited.reporter_cites[::-1])), None),
-            ("one row of a cited cluster is vendor only", (cited, replace(vendor, cluster_id=cited.cluster_id)), None),
-            ("one disputed and one consistent cited cluster", (cited, absent_caption, replace(cited, cluster_id=94)), None),
+            ("one cited", (own, cited, vendor), cited),
+            ("agreeing rows", (own, cited, cited), cited),
+            ("empty and absent captions agree", (own, replace(cited, caption=""), absent_caption), absent_caption),
+            ("two cited clusters", (own, cited, replace(cited, cluster_id=94)), None),
+            ("different caption", (own, cited, absent_caption), None),
+            ("different status", (own, cited, replace(cited, precedential="unknown")), None),
+            ("different cites", (own, cited, replace(cited, reporter_cites=cited.reporter_cites[::-1])), None),
+            ("one row of a cited cluster is vendor only", (own, cited, replace(vendor, cluster_id=cited.cluster_id)), None),
+            ("one disputed and one consistent cited cluster", (own, cited, absent_caption, replace(cited, cluster_id=94)), None),
+            ("own above the share", (replace(own, length=501), cited), cited),
+            ("own at the share", (replace(own, length=500), cited), cited),
+            ("own below the share", (replace(own, length=499), cited), None),
+            ("cited above the share", (own, cited_above), cited_above),
+            ("cited at the share", (own, cited_at), cited_at),
+            ("cited below the share", (own, cited_below), None),
+            ("own length missing", (replace(own, length=None), cited), None),
+            ("cited length missing", (own, replace(cited, length=None)), None),
+            ("longest own document", (replace(own, length=300), own, replace(own, length=400), cited), cited),
+            ("agreeing cited rows take the longest", (own, cited_below, cited, cited_at), cited),
+            ("longest cited document prevents a join", (own, cited, replace(cited, length=2100), cited), None),
+            ("two cited clusters with only one fitting length", (own, cited, replace(cited_below, cluster_id=94)), None),
         )
         for own_cites in ((), vendor.reporter_cites):
-            slip = answer_gates.OpinionFacts(own_cites, "99-900", "Fictitious slip caption")
+            slip = answer_gates.OpinionFacts(own_cites, "99-900", own.caption)
             headers = opinions._headers([(
                 doc_id, slip.caption, "ca1", date(2099, 3, 4), False, slip.docket, "unknown",
                 list(slip.reporter_cites), own_cluster, None, None, None,
@@ -377,21 +462,22 @@ class AnswerGates(unittest.TestCase):
             for label, rows, expected in cases:
                 with self.subTest(case=label, has_vendor_cites=bool(own_cites)):
                     siblings = opinions._siblings([
-                        (doc_id, row.cluster_id, row.caption, row.precedential, list(row.reporter_cites)) for row in rows
+                        (doc_id, row.cluster_id, row.caption, row.precedential, list(row.reporter_cites), row.length) for row in rows
                     ], {doc_id})
                     turn_case = opinions._cases(headers, siblings)[doc_id]
                     turn_sibling = answer_gates.CaseSibling(
                         turn_case.cluster_id, turn_case.reporter_cites, turn_case.case_name, turn_case.precedential,
                     ) if turn_case.borrowed else None
-                    self.assertEqual(turn_sibling, expected)
-                    self.assertEqual(answer_gates.cited_sibling(slip, own_cluster, rows), turn_sibling)
+                    self.assertEqual(turn_sibling, replace(expected, length=None) if expected is not None else None)
+                    self.assertEqual(answer_gates.cited_sibling(slip, own_cluster, rows), expected)
 
     def test_cited_sibling_requires_a_docket_and_no_own_reporter(self) -> None:
-        sibling = answer_gates.CaseSibling(92, ("812 Fict. 51",), None, "published")
+        own = answer_gates.CaseSibling(91, (), None, "unknown", 800)
+        sibling = answer_gates.CaseSibling(92, ("812 Fict. 51",), None, "published", 1000)
         for docket, cites in ((None, ()), (" \t", ()), ("99-900", ("59 Imag. 711",))):
             with self.subTest(docket=docket, cites=cites):
                 opinion = answer_gates.OpinionFacts(cites, docket)
-                self.assertIsNone(answer_gates.cited_sibling(opinion, 91, (sibling,)))
+                self.assertIsNone(answer_gates.cited_sibling(opinion, own.cluster_id, (own, sibling)))
 
     def test_rewriting_an_in_re_caption_preserves_answer_metrics(self) -> None:
         name = "In Re Mary Lantern, Movant"

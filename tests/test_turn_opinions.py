@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, call
 
 import anyio
 from psycopg import DataError, OperationalError
+from test_turn_canonical import FICTITIOUS_PIPELINE
 from test_turn_generation import record_with_rows
 
 from gideon.api.settings import RecordCoordinates
@@ -29,7 +30,8 @@ _ROW = (
 _SLIP = "fixture-moonbell-slip"
 _SLIP_CITES: list[str] = []
 _SLIP_ROW = (_SLIP, "Moonbell v. Harbor", *_ROW[2:6], "unknown", _SLIP_CITES, _ROW[8] + 1, None, None, None)
-_SIBLING_ROW = (_SLIP, _ROW[8], _CASE_NAME, _ROW[6], _ROW[7])
+_SIBLING_ROW = (_SLIP, _ROW[8], _CASE_NAME, _ROW[6], _ROW[7], 1000)
+_OWN_ROW = (_SLIP, _SLIP_ROW[8], _SLIP_ROW[1], _SLIP_ROW[6], _SLIP_CITES, 800)
 _VENDOR_CITES = ["2099 WL 99009"]
 _SECTION = "fixture-footnote-section"
 _OPINIONS_QUERY = (
@@ -38,7 +40,8 @@ _OPINIONS_QUERY = (
     "FROM public.opinions WHERE doc_id = ANY(%s)"
 )
 _SIBLINGS_QUERY = (
-    "SELECT o.doc_id, s.cluster_id, s.case_name, s.precedential, s.reporter_cites "
+    "SELECT o.doc_id, s.cluster_id, s.case_name, s.precedential, s.reporter_cites, "
+    "(SELECT max(c.char_end) FROM public.chunks AS c WHERE c.doc_id = s.doc_id AND c.pipeline = %s) "
     "FROM public.opinions AS o "
     "JOIN public.documents AS d ON d.doc_id = o.doc_id "
     "JOIN public.opinions AS s ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date "
@@ -83,7 +86,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             (unnamed, None, court, decided, approximate, None, "unknown", cites, cluster_id, None, False, False),
         ]
 
-        record = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), (), connect=self.connect)
+        record = await read_opinions(self.record, (doc_id, unnamed, doc_id, blank), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
 
         self.assertEqual(record.headers, {
             doc_id: OpinionHeader(
@@ -115,7 +118,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                                                    (None, decided.year, decided)):
             with self.subTest(mark=mark):
                 self.cursor.fetchall.return_value = [(*_ROW[:-1], mark)]
-                record = await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
+                record = await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
                 header = record.headers[_DOCUMENT]
                 self.assertEqual((header.year, header.decided_date), (expected_year, expected_date))
 
@@ -125,15 +128,19 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         footnote = (_SECTION, "1", "markup", None)
         self.cursor.fetchall.side_effect = (
             [_SLIP_ROW, _ROW, vendor],
-            [_SIBLING_ROW, _SIBLING_ROW, (other_slip, *_SIBLING_ROW[1:])],
+            [
+                _OWN_ROW, _SIBLING_ROW, _SIBLING_ROW,
+                (other_slip, vendor[8], vendor[1], vendor[6], vendor[7], _OWN_ROW[-1]),
+                (other_slip, *_SIBLING_ROW[1:]),
+            ],
             [footnote],
         )
 
         record = await read_opinions(
-            self.record, (_SLIP, _DOCUMENT, other_slip, _SLIP), (_SECTION,), connect=self.connect,
+            self.record, (_SLIP, _DOCUMENT, other_slip, _SLIP), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect,
         )
 
-        _, cluster, name, status, cites = _SIBLING_ROW
+        _, cluster, name, status, cites, _ = _SIBLING_ROW
         reported = CaseFacts(str(cluster), cluster, name, status, tuple(cites), False)
         borrowed = CaseFacts(str(cluster), cluster, name, status, tuple(cites), True)
         self.assertEqual(record.cases, {_SLIP: borrowed, _DOCUMENT: reported, other_slip: borrowed})
@@ -149,7 +156,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.connection.cursor.assert_called_once_with()
         self.assertEqual(self.cursor.execute.await_args_list, [
             call(_OPINIONS_QUERY, ([_SLIP, _DOCUMENT, other_slip],)),
-            call(_SIBLINGS_QUERY, ([_SLIP, other_slip],)),
+            call(_SIBLINGS_QUERY, (FICTITIOUS_PIPELINE, [_SLIP, other_slip])),
             call(_SECTIONS_QUERY, ([_SECTION],)),
         ])
         self.connection.close.assert_awaited_once()
@@ -161,7 +168,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.cursor.fetchall.return_value = [row]
                 self.cursor.execute.reset_mock()
 
-                record = await read_opinions(self.record, (_SLIP,), (), connect=self.connect)
+                record = await read_opinions(self.record, (_SLIP,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
 
                 self.cursor.execute.assert_awaited_once_with(_OPINIONS_QUERY, ([_SLIP],))
                 self.assertEqual(
@@ -170,30 +177,58 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 )
 
     async def test_only_one_cited_cluster_with_agreeing_rows_can_be_borrowed(self) -> None:
-        slip, cluster, name, status, cites = _SIBLING_ROW
+        slip, cluster, name, status, cites, length = _SIBLING_ROW
         own_cluster = _SLIP_ROW[8]
         other_cluster = own_cluster + 1
-        own = (slip, own_cluster, name, status, cites)
-        vendor = (slip, other_cluster, None, "unknown", _VENDOR_CITES)
-        another_cited = (slip, other_cluster, None, "unknown", cites)
+        own = (slip, own_cluster, name, status, cites, length)
+        vendor = (slip, other_cluster, None, "unknown", _VENDOR_CITES, length)
+        another_cited = (slip, other_cluster, None, "unknown", cites, length)
         own_facts = CaseFacts(str(own_cluster), own_cluster, _SLIP_ROW[1], _SLIP_ROW[6], (), False)
         borrowed = CaseFacts(str(cluster), cluster, name, status, tuple(cites), True)
         for rows, expected in (
             ([], own_facts),
             ([own, vendor], own_facts),
             ([own, vendor, _SIBLING_ROW], borrowed),
-            ([(slip, cluster, "", status, cites)], CaseFacts(str(cluster), cluster, None, status, tuple(cites), True)),
-            ([another_cited, _SIBLING_ROW], own_facts),
-            ([_SIBLING_ROW, (slip, cluster, None, status, cites)], own_facts),
-            ([_SIBLING_ROW, (slip, cluster, name, "unpublished", cites)], own_facts),
-            ([_SIBLING_ROW, (slip, cluster, name, status, cites[::-1])], own_facts),
-            ([_SIBLING_ROW, (slip, cluster, name, status, _VENDOR_CITES)], own_facts),
-            ([_SIBLING_ROW, (slip, cluster, name, status, _VENDOR_CITES), another_cited], own_facts),
+            ([own, (slip, cluster, "", status, cites, length)], CaseFacts(str(cluster), cluster, None, status, tuple(cites), True)),
+            ([own, another_cited, _SIBLING_ROW], own_facts),
+            ([own, _SIBLING_ROW, (slip, cluster, None, status, cites, length)], own_facts),
+            ([own, _SIBLING_ROW, (slip, cluster, name, "unpublished", cites, length)], own_facts),
+            ([own, _SIBLING_ROW, (slip, cluster, name, status, cites[::-1], length)], own_facts),
+            ([own, _SIBLING_ROW, (slip, cluster, name, status, _VENDOR_CITES, length)], own_facts),
+            ([own, _SIBLING_ROW, (slip, cluster, name, status, _VENDOR_CITES, length), another_cited], own_facts),
         ):
             with self.subTest(rows=rows):
                 self.cursor.fetchall.side_effect = ([_SLIP_ROW], rows)
 
-                record = await read_opinions(self.record, (_SLIP,), (), connect=self.connect)
+                record = await read_opinions(self.record, (_SLIP,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+
+                self.assertEqual(record.cases, {_SLIP: expected})
+
+    async def test_join_requires_both_cluster_lengths_and_at_least_half_the_longer(self) -> None:
+        _, own_cluster, own_name, own_status, own_cites, _ = _OWN_ROW
+        _, cluster, name, status, cites, _ = _SIBLING_ROW
+        own = CaseFacts(str(own_cluster), own_cluster, own_name, own_status, tuple(own_cites), False)
+        borrowed = CaseFacts(str(cluster), cluster, name, status, tuple(cites), True)
+        for own_lengths, sibling_lengths, expected in (
+            ((501,), (1000,), borrowed),
+            ((500,), (1000,), borrowed),
+            ((499,), (1000,), own),
+            ((1000,), (501,), borrowed),
+            ((1000,), (500,), borrowed),
+            ((1000,), (499,), own),
+            ((None,), (1000,), own),
+            ((1000,), (None,), own),
+            ((300, 600, 400), (1000,), borrowed),
+            ((1000,), (300, 600, 400), borrowed),
+            ((1000,), (300, 2500, 400), own),
+        ):
+            with self.subTest(own_lengths=own_lengths, sibling_lengths=sibling_lengths):
+                self.cursor.fetchall.side_effect = ([_SLIP_ROW], [
+                    *((*_OWN_ROW[:-1], length) for length in own_lengths),
+                    *((*_SIBLING_ROW[:-1], length) for length in sibling_lengths),
+                ])
+
+                record = await read_opinions(self.record, (_SLIP,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
 
                 self.assertEqual(record.cases, {_SLIP: expected})
 
@@ -202,7 +237,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         label = "Fictitious private label"
         self.cursor.fetchall.side_effect = ([_ROW], [(unnumbered, None, "markup", None), (_SECTION, label, "markup", None)])
 
-        record = await read_opinions(self.record, (_DOCUMENT,), (_SECTION, unnumbered, _SECTION), connect=self.connect)
+        record = await read_opinions(self.record, (_DOCUMENT,), (_SECTION, unnumbered, _SECTION), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
 
         self.assertEqual(set(record.headers), {_DOCUMENT})
         self.assertEqual(record.footnote_labels, {_SECTION: label, unnumbered: None})
@@ -229,7 +264,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             for section_id, source in section_sources.items()
         ])
 
-        record = await read_opinions(self.record, (_DOCUMENT,), section_sources, connect=self.connect)
+        record = await read_opinions(self.record, (_DOCUMENT,), section_sources, pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
 
         self.assertEqual(record.typed_by, section_sources)
         self.assertEqual(record.section_authors, saved_authors)
@@ -272,7 +307,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.cursor.fetchall.return_value = rows
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
+                    await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
                 self.connection.close.assert_awaited_once()
 
@@ -288,7 +323,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.cursor.fetchall.side_effect = ([_ROW], rows)
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), connect=self.connect)
+                    await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
                 self.connection.close.assert_awaited_once()
 
@@ -296,7 +331,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         invalid_fields = (
             (0, _DOCUMENT), (0, 0), (1, True), (1, str(_SIBLING_ROW[1])), (2, 0),
             (3, None), (3, "fictitious status"), (4, None), (4, tuple(_SIBLING_ROW[4])),
-            (4, [0]), (4, [" \t"]),
+            (4, [0]), (4, [" \t"]), (5, 0), (5, -1), (5, True), (5, "1000"),
         )
         malformed = [(*_SIBLING_ROW[:index], value, *_SIBLING_ROW[index + 1:]) for index, value in invalid_fields]
         for row in (list(_SIBLING_ROW), _SIBLING_ROW[:-1], (*_SIBLING_ROW, None), *malformed):
@@ -304,7 +339,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.cursor.fetchall.side_effect = ([_SLIP_ROW, _ROW], [_SIBLING_ROW, row])
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_SLIP, _DOCUMENT), (), connect=self.connect)
+                    await read_opinions(self.record, (_SLIP, _DOCUMENT), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
                 self.connection.close.assert_awaited_once()
 
@@ -318,7 +353,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.cursor.fetchall.side_effect = rows
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), connect=self.connect)
+                    await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
                 self.assert_refusal(caught.exception, state, status)
                 self.connection.close.assert_awaited_once()
 
@@ -327,7 +362,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             with self.subTest(operation=operation):
                 operation.side_effect = OperationalError(_CASE_NAME)
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
+                    await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE)
                 operation.side_effect = None
         self.connection.close.assert_awaited_once()
@@ -340,14 +375,14 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.record.password_file.write_text(password, encoding="utf-8")
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
+                    await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
                 self.assert_refusal(caught.exception, State.RECORD_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE)
         self.connect.assert_not_awaited()
 
     async def test_undecodable_record_data_is_an_invalid_reply(self) -> None:
         self.cursor.fetchall.side_effect = DataError(_CASE_NAME)
         with self.assertRaises(TurnFailure) as caught:
-            await read_opinions(self.record, (_DOCUMENT,), (), connect=self.connect)
+            await read_opinions(self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
         self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
         self.connection.close.assert_awaited_once()
 
@@ -375,7 +410,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.cursor.fetchall.side_effect = ([_SLIP_ROW], [])
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
-                    await read_opinions(self.record, (_SLIP,), (_SECTION,), connect=self.connect, timeout=0)
+                    await read_opinions(self.record, (_SLIP,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect, timeout=0)
                 self.assert_refusal(caught.exception, State.RETRIEVAL_TIMEOUT, HTTPStatus.GATEWAY_TIMEOUT)
                 self.assertEqual(cancelled.pop(), connected)
                 self.assertEqual(self.connection.close.await_count, int(connected))
@@ -400,7 +435,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.cursor.execute.side_effect = stall
         self.connection.close.side_effect = close
         async with anyio.create_task_group() as group:
-            group.start_soon(partial(read_opinions, self.record, (_DOCUMENT,), (), connect=self.connect))
+            group.start_soon(partial(read_opinions, self.record, (_DOCUMENT,), (), pipeline=FICTITIOUS_PIPELINE, connect=self.connect))
             await reading.wait()
             group.cancel_scope.cancel()
 

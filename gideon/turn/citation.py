@@ -16,7 +16,7 @@ from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
 # Bump when rendered citation text or the choice of full and short forms changes.
-CITATION_FORMAT: Final = 13
+CITATION_FORMAT: Final = 14
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",

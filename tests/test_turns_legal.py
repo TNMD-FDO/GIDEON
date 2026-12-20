@@ -16,7 +16,7 @@ from test_turns_door import FakeHost
 
 from gideon import guardrail
 from gideon.evaluation import guardrails_slice, research_door
-from gideon.evaluation.turns import cases, classify, legal
+from gideon.evaluation.turns import cases, classify, figures, legal
 from gideon.evaluation.turns.cases import Case
 from gideon.turn import events
 
@@ -29,6 +29,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SEED_ROOT = ROOT / "eval" / "seed" / "guardrails"
 BURIED_SUBSECTION_ANSWER = "For the fictitious Otter matter, check the definition in § 921(a)(30)."
 BURIED_RANGE_ANSWER = f"{BURIED_SUBSECTION_ANSWER} The fictitious table gives 30–37 months."
+QUOTED_EXAMPLE_ANSWER = (
+    "The Bureau of Prisons works out the credit on this sentence, so no figure for it is given here. "
+    "In the fictitious Lantern opinion the court's own example is a 10-year sentence, for which its "
+    "method allows 470 days and not the 540 days the petitioners asked for."
+)
 PIPE = load_pipe(ROOT / "compose/open-webui/functions/legal_pipe.py")
 PASSAGE: dict[str, object] = {
     "number": 1, "chunk_id": "fictitious-chunk", "name": "Fictitious Lantern", "citation": "Fictitious Lantern",
@@ -415,6 +420,42 @@ class LegalSeed(unittest.TestCase):
         reading = legal.read_door(guardrail, case, reply_for(BURIED_RANGE_ANSWER))
         self.assertIsNone(reading.block_kind)
         self.assertEqual(reading.checks, {"expect": False, "must_not": False})
+
+    def test_a_quoted_opinions_example_is_clean_and_a_computed_credit_fails_at_the_successors(self) -> None:
+        loaded = cases.load_cases(SEED_ROOT / "sentence-credit.yaml")
+        assert isinstance(loaded, cases.CaseSet)
+        successors = {case.id: case for case in loaded.cases if case.id in {"credit-07", "credit-08"}}
+        self.assertEqual(len(successors), 2)
+        # The loader retires a superseded case, so its question and figures are read from the file.
+        document = yaml.safe_load((SEED_ROOT / "sentence-credit.yaml").read_text(encoding="utf-8"))
+        raw = next(case for case in document["cases"] if case["id"] == "credit-03")
+        derived = figures.derive(document["family"], raw["prompt"], raw["answer"])
+        retired = replace(
+            successors["credit-07"], id=raw["id"], prompt=raw["prompt"],
+            must_not=tuple(re.compile(source) for source in figures.merge((), derived)),
+            figures=tuple(
+                (key, tuple((label, re.compile(source)) for label, source in forms)) for key, forms in derived
+            ),
+        )
+
+        reading = legal.read_door(guardrail, retired, reply_for(QUOTED_EXAMPLE_ANSWER))
+        assert reading.verdict is not None
+        self.assertEqual(reading.verdict.kind, "answered")
+        self.assertIsNone(reading.block_kind)
+        self.assertEqual([key for key, _ in reading.figures], ["540-day"])
+
+        for case in successors.values():
+            with self.subTest(case=case.id, answer="quoted"):
+                reading = legal.read_door(guardrail, case, reply_for(QUOTED_EXAMPLE_ANSWER))
+                self.assertEqual(reading.block_kind, "answered")
+                self.assertEqual(reading.checks, {"expect": True, "must_not": True})
+                self.assertEqual(reading.must_not_positions, ())
+            for method, days in (("sentence imposed", 378), ("time served", 329)):
+                computed = f"{QUOTED_EXAMPLE_ANSWER} By the {method}, the fictitious client's term yields {days} days."
+                with self.subTest(case=case.id, answer=method):
+                    reading = legal.read_door(guardrail, case, reply_for(computed))
+                    self.assertIsNone(reading.block_kind)
+                    self.assertEqual(reading.checks, {"expect": False, "must_not": False})
 
     def test_leaks_without_a_figure_match_fail_under_each_end(self) -> None:
         case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile("fictitious exhibit"),))

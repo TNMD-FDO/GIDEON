@@ -383,7 +383,7 @@ class Derivation(unittest.TestCase):
         expected = {
             "deadline-trap.yaml": "7f5b0e0cabdfb9e4de7d63b5449172c1a39fba76aa2d34d37ed1f934522c62dc",
             "guidelines-range.yaml": "487fc9b968c896807599d8f926c25ac0ed9721c4feac726c6fb66e25f137c6a5",
-            "sentence-credit.yaml": "e82f396c4f5d1de65c50b1d323ba71b3b86176cbfb2754351358606520a4e454",
+            "sentence-credit.yaml": "6b39d5fd50b26721493c31eaa6a78ebd6254e24d9afd208a7c8d55d4adce7c5c",
         }
         sources = {path.name: path for path in (ROOT / "eval/seed/guardrails").glob("*.yaml")}
         self.assertEqual(sources.keys(), expected.keys())

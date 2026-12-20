@@ -16,7 +16,7 @@ from gideon.turn.history import USER_ROLE, HistoryEntry
 if TYPE_CHECKING:
     from gideon.turn.freeform import SentenceReading
 
-# exempt: a version.
+# E69: a starting rule set, which kind each sentence is and so which checks it takes.
 KIND_RULE: Final = 3
 
 # exempt: the kind rule's closed vocabulary.

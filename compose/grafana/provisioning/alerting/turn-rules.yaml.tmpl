@@ -62,7 +62,7 @@
         noDataState: OK
         execErrState: OK
         annotations:
-          summary: 'Research turn latency exceeded the {{ $$labels.measure }} objective'
+          summary: '{{ if lt $$values.A.Value 0.0 }}Research turn latency exceeded the {{ $$labels.measure }} objective while an index job was running{{ else }}Research turn latency exceeded the {{ $$labels.measure }} objective{{ end }}'
           runbook: docs/runbooks/observability.md §4
         labels: {class: page}
         isPaused: false

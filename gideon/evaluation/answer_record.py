@@ -31,13 +31,15 @@ _PIPELINE_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _END_WORDS: Final = get_args(EndWord)
 _SIBLINGS_SQL: Final = """(SELECT json_agg(json_build_object(
                       'cluster_id', s.cluster_id, 'reporter_cites', s.reporter_cites,
-                      'caption', s.case_name, 'precedential', s.precedential))
+                      'caption', s.case_name, 'precedential', s.precedential,
+                      'length', (SELECT max(sc.char_end) FROM public.chunks AS sc
+                                 WHERE sc.doc_id = s.doc_id AND sc.pipeline = c.pipeline)))
                   FROM public.documents AS d
                   JOIN public.opinions AS s
                     ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date
                   JOIN public.documents AS sd ON sd.doc_id = s.doc_id
                     AND sd.source = d.source AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready'
-                  WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]' AND s.cluster_id <> o.cluster_id
+                  WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]'
                     AND NOT o.decided_date_is_approximate AND o.decided_date_contradicted IS NOT TRUE
                     AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE)"""
 _PASSAGES_SQL: Final = f"""SELECT row_to_json(passage) FROM (
@@ -156,17 +158,19 @@ def _sibling_rows(rows: object) -> list[answer_gates.CaseSibling] | None:
         return None
     siblings: list[answer_gates.CaseSibling] = []
     for row in rows:
-        if not isinstance(row, dict) or row.keys() != {"cluster_id", "reporter_cites", "caption", "precedential"}:
+        if not isinstance(row, dict) or row.keys() != {"cluster_id", "reporter_cites", "caption", "precedential", "length"}:
             return None
         cluster, cites, caption, status = row["cluster_id"], row["reporter_cites"], row["caption"], row["precedential"]
+        length = row["length"]
         if (
             not _is_cluster_id(cluster)
             or not isinstance(cites, list) or not all(isinstance(cite, str) and cite.strip() for cite in cites)
             or (caption is not None and not isinstance(caption, str))
             or not isinstance(status, str) or status not in PRECEDENTIAL_VALUES
+            or (length is not None and (type(length) is not int or length <= 0))
         ):
             return None
-        siblings.append(answer_gates.CaseSibling(cluster, tuple(cites), caption, status))
+        siblings.append(answer_gates.CaseSibling(cluster, tuple(cites), caption, status, length))
     return siblings
 
 

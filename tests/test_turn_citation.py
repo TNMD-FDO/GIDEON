@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 13)
+        self.assertEqual(citation.CITATION_FORMAT, 14)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)

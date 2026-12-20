@@ -15,10 +15,10 @@ from gideon.api.settings import RecordCoordinates
 from gideon.turn.generation import TURN_COLLECTION, read_generation
 from gideon.turn.states import TurnFailure
 
-type LiveRow = tuple[str, str, str, list[str]]
+type LiveRow = tuple[str, str, str, list[str], str]
 
 
-def record_with_rows(rows: Sequence[LiveRow]) -> tuple[MagicMock, AsyncMock]:
+def record_with_rows(rows: Sequence[tuple[object, ...]]) -> tuple[MagicMock, AsyncMock]:
     cursor = AsyncMock()
     cursor.__aenter__.return_value = cursor
     cursor.fetchall.return_value = rows
@@ -33,10 +33,11 @@ class Generation(unittest.TestCase):
         password = Path(self.enterContext(tempfile.TemporaryDirectory())) / "password"
         password.write_text("fixture-record-password", encoding="utf-8")
         self.record = RecordCoordinates("record.example.invalid", 5432, "fixture-db", "fixture-reader", password)
+        self.pipeline = "83.74.65"
 
     def test_absent_and_ambiguous_live_rows_are_distinct_refusals(self) -> None:
         rows = [
-            (f"fixture-generation-{index}", TURN_COLLECTION, "fixture-space", ["fixture-lockfile"])
+            (f"fixture-generation-{index}", TURN_COLLECTION, "fixture-space", ["fixture-lockfile"], self.pipeline)
             for index in (1, 2)
         ]
         for live_rows, state in (([], "no_live_generation"), (rows, "ambiguous_generation")):
@@ -46,16 +47,17 @@ class Generation(unittest.TestCase):
                     asyncio.run(read_generation(self.record, connect=AsyncMock(return_value=connection)))
                 self.assertEqual(raised.exception.state, state)
                 cursor.execute.assert_awaited_once_with(
-                    "SELECT gen_id, collection, embedding_space, lockfiles "
+                    "SELECT gen_id, collection, embedding_space, lockfiles, pipeline "
                     "FROM public.index_generations WHERE state = 'live'",
                 )
                 connection.close.assert_awaited_once()
 
     def test_live_selection_pins_an_unnamed_generation(self) -> None:
         name = "fixture-live-generation"
-        connection, _ = record_with_rows([(name, TURN_COLLECTION, "fixture-space", ["fixture-lockfile"])])
+        connection, _ = record_with_rows([(name, TURN_COLLECTION, "fixture-space", ["fixture-lockfile"], self.pipeline)])
         pinned = asyncio.run(read_generation(self.record, connect=AsyncMock(return_value=connection)))
         self.assertEqual(pinned.gen_id, name)
+        self.assertEqual(pinned.pipeline, self.pipeline)
         self.assertIs(pinned.named, False)
 
     def test_named_built_and_live_rows_pin_their_own_store_names(self) -> None:
@@ -63,15 +65,16 @@ class Generation(unittest.TestCase):
             with self.subTest(state=state):
                 name = f"fixture-{state}-generation"
                 space, lockfile = "fixture-space", "fixture-lockfile"
-                connection, cursor = record_with_rows([(name, TURN_COLLECTION, space, [lockfile])])
+                connection, cursor = record_with_rows([(name, TURN_COLLECTION, space, [lockfile], self.pipeline)])
                 pinned = asyncio.run(read_generation(self.record, name=name, connect=AsyncMock(return_value=connection)))
                 self.assertEqual((pinned.gen_id, pinned.collection, pinned.embedding_space, pinned.lockfiles), (
                     name, TURN_COLLECTION, space, (lockfile,),
                 ))
+                self.assertEqual(pinned.pipeline, self.pipeline)
                 self.assertEqual((pinned.stores.lexical_index, pinned.stores.dense_collection), (name, name))
                 self.assertIs(pinned.named, True)
                 cursor.execute.assert_awaited_once_with(
-                    "SELECT gen_id, collection, embedding_space, lockfiles "
+                    "SELECT gen_id, collection, embedding_space, lockfiles, pipeline "
                     "FROM public.index_generations WHERE gen_id = %s AND state IN ('built', 'live')",
                     (name,),
                 )
@@ -82,13 +85,25 @@ class Generation(unittest.TestCase):
             with self.subTest(reason=reason):
                 name = f"fixture-{reason}-generation"
                 # The WHERE clause leaves every missing or non-readable state out of the result.
-                rows = [(name, "fixture-other-collection", "fixture-space", ["fixture-lockfile"])] if reason == "other-collection" else []
+                rows = [
+                    (name, "fixture-other-collection", "fixture-space", ["fixture-lockfile"], self.pipeline),
+                ] if reason == "other-collection" else []
                 connection, _ = record_with_rows(rows)
                 with self.assertRaises(TurnFailure) as raised:
                     asyncio.run(read_generation(self.record, name=name, connect=AsyncMock(return_value=connection)))
                 self.assertEqual(raised.exception.state, "generation_not_readable")
                 self.assertEqual(raised.exception.status, HTTPStatus.CONFLICT)
                 self.assertNotIn(name, str(raised.exception.to_body()))
+                connection.close.assert_awaited_once()
+
+    def test_bad_pipeline_is_an_unavailable_record(self) -> None:
+        for pipeline in (None, True, "", self.pipeline.rsplit(".", 1)[0], f"{self.pipeline}.1", f"{self.pipeline}-fixture"):
+            with self.subTest(pipeline=pipeline):
+                row = ("fixture-generation", TURN_COLLECTION, "fixture-space", ["fixture-lockfile"], pipeline)
+                connection, _ = record_with_rows([row])
+                with self.assertRaises(TurnFailure) as raised:
+                    asyncio.run(read_generation(self.record, connect=AsyncMock(return_value=connection)))
+                self.assertEqual(raised.exception.state, "record_unavailable")
                 connection.close.assert_awaited_once()
 
     def test_failed_connect_refuses_without_exposing_driver_detail(self) -> None:

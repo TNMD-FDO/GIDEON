@@ -5,14 +5,14 @@ selection and before frontend deletion. Each owner's chats go before their
 uploads, with surviving chats and knowledge bases protecting shared files.
 Feedback goes by age, with a swept chat, as a confirmed Legal orphan, or
 when its chat is in no account's listing and a read by id finds it gone.
-Audit writes carry identifiers, counts, and outcome words.
+Audit writes carry identifiers, counts, ages, and outcome words.
 """
 
 import re
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +43,7 @@ _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 _READY_ATTEMPTS: Final[int] = 12
 # The admin chat listing's fixed page size.
 _CHAT_PAGE_SIZE: Final[int] = 60
+_DAY_SECONDS: Final = 24 * 60 * 60
 RETENTION_DAYS: Final[Mapping[str, int]] = {
     "1d": 1,
     "7d": 7,
@@ -101,6 +102,7 @@ class SweptChat:
 class _ListedChat:
     chat_id: str
     expired: bool
+    idle_s: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +120,21 @@ def cutoff(clock_now: float, value: str, *, key: str = "retention.chats") -> int
 
     if value not in RETENTION_DAYS:
         raise ValueError(f"{key} in the site file is invalid.")
-    return int(clock_now) - RETENTION_DAYS[value] * 24 * 60 * 60
+    return int(clock_now) - RETENTION_DAYS[value] * _DAY_SECONDS
+
+
+def _idle_bands(ages: Iterable[int]) -> dict[str, int]:
+    """Count chats under the shortest interval that would keep them."""
+
+    bands = dict.fromkeys((*RETENTION_DAYS, "older"), 0)
+    for age in ages:
+        for interval, days in RETENTION_DAYS.items():
+            if age <= days * _DAY_SECONDS:
+                bands[interval] += 1
+                break
+        else:
+            bands["older"] += 1
+    return bands
 
 
 def _root_fix() -> str:
@@ -229,12 +245,14 @@ class _Sweep:
 
     def __init__(
         self, client: owui.Client, io: Host, rendered_dir: PathLike, boundary: int,
-        *, run_id: str, keeping: bool, capture: keptturns.CaptureResult, summary: SweepReport,
+        *, start_second: int, run_id: str, keeping: bool, capture: keptturns.CaptureResult,
+        summary: SweepReport,
     ) -> None:
         self.client = client
         self.io = io
         self.rendered_dir = rendered_dir
         self.boundary = boundary
+        self.start_second = start_second
         self.run_id = run_id
         self.keeping = keeping
         self.capture = capture
@@ -333,7 +351,11 @@ class _Sweep:
                 if not isinstance(item, Mapping):
                     raise _invalid()
                 chat_id = _identifier(item.get("id"))
-                chats[chat_id] = _ListedChat(chat_id, _expired(item.get("updated_at"), self.boundary))
+                updated_at = _updated_at(item.get("updated_at"))
+                chats[chat_id] = _ListedChat(
+                    chat_id, expired=updated_at < self.boundary,
+                    idle_s=max(0, self.start_second - updated_at),
+                )
             if len(body) < _CHAT_PAGE_SIZE:
                 self.summary = replace(
                     self.summary,
@@ -415,6 +437,7 @@ class _Sweep:
             or item.chat_id in self.gone_chat_ids
             for item in self.feedback
         )
+        ages = [chat.idle_s for chats in self.chats.values() for chat in chats]
         # The insert, rather than the reachability probe, must succeed before
         # any delete. Applied rows follow each finished account's work.
         if not self.write((self.row("retention_sweep", detail={
@@ -426,6 +449,8 @@ class _Sweep:
             "feedback_read": self.summary.feedback_read,
             "feedback_candidates": feedback_candidates,
             "feedback_unconfirmed": sum(self._feedback_unconfirmed(item) for item in self.feedback),
+            "idle_bands": _idle_bands(ages),
+            "oldest_idle_s": max(ages, default=None),
         }),)):
             return
 
@@ -733,10 +758,11 @@ def run_retention_sweep(
     started = clock()
     kept_interval = config.retention.kept_turns
     try:
-        boundary = cutoff(started, config.retention.chats)
+        start_second = int(started)
+        boundary = cutoff(start_second, config.retention.chats)
         kept_boundary = (
             None if kept_interval == "off"
-            else cutoff(started, kept_interval, key="retention.kept_turns")
+            else cutoff(start_second, kept_interval, key="retention.kept_turns")
         )
     except ValueError as exc:
         return _refuse(str(exc), "Correct the site file, then retry.")
@@ -787,7 +813,7 @@ def run_retention_sweep(
             return 1
         report.print_stage(StageResult("signin", True, "signed in as the break-glass administrator", ""))
         sweep = _Sweep(
-            client, io, rendered_dir, boundary, run_id=run_id, keeping=keeping,
+            client, io, rendered_dir, boundary, start_second=start_second, run_id=run_id, keeping=keeping,
             capture=capture, summary=summary,
         )
         sweep.select()

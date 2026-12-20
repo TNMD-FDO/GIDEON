@@ -1,6 +1,7 @@
 """Read the turn's live or named generation and pin both store addresses."""
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final
@@ -19,8 +20,9 @@ from gideon.turn.states import State, TurnFailure
 TURN_COLLECTION: Final = "caselaw"
 # exempt: a starting bound, corrected by the M1 reading.
 RECORD_TIMEOUT_SECONDS: Final = 2.0
+_PIPELINE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 _GENERATION_SQL: Final = (
-    "SELECT gen_id, collection, embedding_space, lockfiles "
+    "SELECT gen_id, collection, embedding_space, lockfiles, pipeline "
     "FROM public.index_generations"
 )
 _LIVE_SQL: Final = _GENERATION_SQL + " WHERE state = 'live'"
@@ -35,6 +37,7 @@ class _GenerationRow:
     collection: str
     embedding_space: str
     lockfiles: tuple[str, ...]
+    pipeline: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,16 +49,17 @@ class PinnedGeneration(_GenerationRow):
 
 
 def _generation_row(row: tuple[object, ...]) -> _GenerationRow:
-    gen_id, collection, embedding_space, lockfiles = row
+    gen_id, collection, embedding_space, lockfiles, pipeline = row
     if not (
         isinstance(gen_id, str) and gen_id
         and isinstance(collection, str) and collection
         and isinstance(embedding_space, str) and embedding_space
         and isinstance(lockfiles, (list, tuple)) and lockfiles
         and all(isinstance(label, str) and label for label in lockfiles)
+        and isinstance(pipeline, str) and _PIPELINE.fullmatch(pipeline)
     ):
         raise ValueError("Invalid generation row.")
-    return _GenerationRow(gen_id, collection, embedding_space, tuple(lockfiles))
+    return _GenerationRow(gen_id, collection, embedding_space, tuple(lockfiles), pipeline)
 
 
 async def read_generation(
@@ -107,5 +111,6 @@ async def read_generation(
         raise TurnFailure(State.AMBIGUOUS_GENERATION)
     row = next(row for row in rows if (row.gen_id, row.collection) == (selected.gen_id, selected.collection))
     return PinnedGeneration(
-        row.gen_id, row.collection, row.embedding_space, row.lockfiles, store_names(selected), named=name is not None,
+        row.gen_id, row.collection, row.embedding_space, row.lockfiles, row.pipeline,
+        store_names(selected), named=name is not None,
     )

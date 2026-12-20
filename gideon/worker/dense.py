@@ -45,8 +45,7 @@ DENSE_COUNT_KEYS: Final = (
 SERVED_MODEL_PATTERN: Final = r"[A-Za-z0-9._-]{1,64}"
 # exempt: the bound caps a job argument's vector width and its allocation.
 DIMENSIONS_MAX: Final = 65_536
-# exempt: two writers are the starting store-load setting, corrected by measurement.
-BULK_WRITERS: Final = 2
+BULK_WRITERS: Final = 2  # E71 starting value: writers loading vectors into the stores at once.
 # exempt: requests use the measured 32-text, 16384-token throughput batch.
 EMBED_BATCH_TEXTS: Final = 32
 EMBED_BATCH_TOKENS: Final = 16_384

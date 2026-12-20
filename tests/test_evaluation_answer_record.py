@@ -77,7 +77,7 @@ class PassageRead(unittest.TestCase):
             "cluster_id": 91, "siblings": [],
         }
         self.chunk = {"chunk_id": self.chunk_id, **asdict(self.facts), "opinion": self.opinion}
-        self.sibling_facts = answer_gates.CaseSibling(92, ("812 Fict. 51",), "Fictitious reported caption", "published")
+        self.sibling_facts = answer_gates.CaseSibling(92, ("812 Fict. 51",), "Fictitious reported caption", "published", 1000)
         self.sibling = asdict(self.sibling_facts)
         self.page = asdict(first_page)
         self.next_page = asdict(next_page)
@@ -106,12 +106,14 @@ class PassageRead(unittest.TestCase):
             "json_build_object( 'reporter_cites', o.reporter_cites, 'docket', o.docket, 'caption', o.case_name, "
             "'cluster_id', o.cluster_id, 'siblings', COALESCE(",
             "json_build_object( 'cluster_id', s.cluster_id, 'reporter_cites', s.reporter_cites, "
-            "'caption', s.case_name, 'precedential', s.precedential)",
+            "'caption', s.case_name, 'precedential', s.precedential, "
+            "'length', (SELECT max(sc.char_end) FROM public.chunks AS sc "
+            "WHERE sc.doc_id = s.doc_id AND sc.pipeline = c.pipeline)))",
             "FROM public.documents AS d JOIN public.opinions AS s "
             "ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date",
             "JOIN public.documents AS sd ON sd.doc_id = s.doc_id AND sd.source = d.source "
             "AND sd.source_snapshot = d.source_snapshot AND sd.status = 'ready'",
-            "WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]' AND s.cluster_id <> o.cluster_id",
+            "WHERE d.doc_id = o.doc_id AND o.docket ~ '[^[:space:]]' "
             "AND NOT o.decided_date_is_approximate AND o.decided_date_contradicted IS NOT TRUE",
             "AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE), '[]'::json)",
             "FROM public.opinions AS o WHERE o.doc_id = c.doc_id",
@@ -145,7 +147,11 @@ class PassageRead(unittest.TestCase):
 
     def test_a_valid_sibling_adds_case_facts_without_replacing_the_opinions_facts(self) -> None:
         cites = ["2099 WL 37"]
-        row = {**self.chunk, "opinion": {**self.opinion, "reporter_cites": cites, "siblings": [self.sibling]}}
+        own = {
+            "cluster_id": self.opinion["cluster_id"], "reporter_cites": cites, "caption": self.caption,
+            "precedential": "unpublished", "length": 800,
+        }
+        row = {**self.chunk, "opinion": {**self.opinion, "reporter_cites": cites, "siblings": [own, self.sibling]}}
         with patch.object(self.host, "run", return_value=completed(row)):
             result = answer_record.read_passages((self.chunk_id,), self.context)
 
@@ -231,6 +237,7 @@ class PassageRead(unittest.TestCase):
             "reporter_cites": (None, [None], [" \t"], SENTINEL),
             "caption": (False, [SENTINEL]),
             "precedential": (None, " ", SENTINEL),
+            "length": (0, -1, True, "1000", 1.0),
         }
         cases: tuple[object, ...] = (
             None, {}, [sibling, None], [sibling, {**sibling, "extra": SENTINEL}],
@@ -424,7 +431,7 @@ class BatchedReportReads(unittest.TestCase):
         self.opinion_row = asdict(self.opinion)
         self.chunk_id = "a" * 64
         self.chunk = {"chunk_id": self.chunk_id, "section_type": "dissent", "opinion": self.opinion_row, "siblings": []}
-        self.sibling = answer_gates.CaseSibling(92, ("813 Fict. 73",), "Fictitious sibling caption", "published")
+        self.sibling = answer_gates.CaseSibling(92, ("813 Fict. 73",), "Fictitious sibling caption", "published", 1000)
         self.cluster = {"cluster_id": 91}
 
     def assert_batches(self, sql: str, ids: list[str]) -> None:
@@ -479,15 +486,17 @@ class BatchedReportReads(unittest.TestCase):
 
     def test_displayed_chunks_keep_only_the_cited_siblings_cluster_id(self) -> None:
         slip = replace(self.opinion, reporter_cites=())
+        own = answer_gates.CaseSibling(slip.cluster_id, slip.reporter_cites, None, "unpublished", 800)
         second_sibling = replace(self.sibling, cluster_id=93, reporter_cites=("814 Fict. 12",))
-        vendor_only = replace(self.sibling, reporter_cites=("2099 WL 37",))
+        vendor_only = replace(self.sibling, reporter_cites=("2099 WL 37",), length=None)
         cases = (
-            ("one cited sibling", slip, (self.sibling,), self.sibling.cluster_id),
+            ("one cited sibling", slip, (own, self.sibling), self.sibling.cluster_id),
+            ("split by length", slip, (replace(own, length=300), self.sibling), None),
             ("no sibling", slip, (), None),
-            ("no cited sibling", slip, (vendor_only,), None),
-            ("several cited siblings", slip, (self.sibling, second_sibling), None),
-            ("empty docket", replace(slip, docket=""), (self.sibling,), None),
-            ("own reporter cite", self.opinion, (self.sibling,), None),
+            ("no cited sibling", slip, (own, vendor_only), None),
+            ("several cited siblings", slip, (own, self.sibling, second_sibling), None),
+            ("empty docket", replace(slip, docket=""), (own, self.sibling), None),
+            ("own reporter cite", self.opinion, (replace(own, reporter_cites=self.opinion.reporter_cites), self.sibling), None),
         )
         for name, opinion, siblings, expected in cases:
             row = {**self.chunk, "opinion": asdict(opinion), "siblings": [asdict(sibling) for sibling in siblings]}
@@ -508,6 +517,7 @@ class BatchedReportReads(unittest.TestCase):
             {**slip, "siblings": [sibling, {**sibling, "cluster_id": True}]},
             {**slip, "siblings": [{**sibling, "reporter_cites": [" "]}]},
             {**slip, "siblings": [{**sibling, "precedential": SENTINEL}]},
+            {**slip, "siblings": [{**sibling, "length": True}]},
             {**slip, "opinion": None, "siblings": [sibling]},
         ):
             with self.subTest(row=row), patch.object(self.host, "run", return_value=completed(row)):

@@ -2,13 +2,16 @@
 
 import argparse
 import contextlib
+import fcntl
 import io
 import os
 import pty
 import re
 import shlex
+import struct
 import sys
 import termios
+import time
 import unittest
 from collections.abc import Callable, Iterator, Mapping
 from itertools import chain, repeat
@@ -856,6 +859,25 @@ class Menu(unittest.TestCase):
         self.assertEqual(host.closed_streams, [23])
 
 
+def wait_for_keys(terminal: int, count: int) -> None:
+    """Wait until *count* typed keys have reached a pseudo-terminal.
+
+    The kernel hands a key over on a worker of its own, so one typed just before a flush can
+    arrive after it. An unfinished line is countable only outside canonical mode.
+    """
+
+    mode = termios.tcgetattr(terminal)
+    countable = termios.tcgetattr(terminal)
+    countable[3] &= ~termios.ICANON
+    termios.tcsetattr(terminal, termios.TCSANOW, countable)
+    deadline = time.monotonic() + 30
+    while struct.unpack("i", fcntl.ioctl(terminal, termios.FIONREAD, bytes(4)))[0] < count:
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{count} typed keys never reached the terminal")
+        time.sleep(0.001)
+    termios.tcsetattr(terminal, termios.TCSANOW, mode)
+
+
 class StyledMenu(unittest.TestCase):
     hostname = "fictitious-host"
 
@@ -947,8 +969,11 @@ class StyledMenu(unittest.TestCase):
                 stdout = FakeTerminal()
                 write = stdout.write
 
-                def type_early(controller: int = controller, typed: str = typed) -> int:
+                def type_early(
+                    controller: int = controller, terminal: int = terminal, typed: str = typed,
+                ) -> int:
                     os.write(controller, typed.encode())
+                    wait_for_keys(terminal, len(typed))
                     return 0
 
                 def answer(

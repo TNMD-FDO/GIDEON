@@ -492,6 +492,7 @@ class Registry(unittest.TestCase):
                 "grafana/dashboards/generation.json",
                 "grafana/dashboards/evaluation.json",
                 "grafana/dashboards/corpus.json",
+                "grafana/dashboards/retention.json",
                 "loki/config.yaml",
                 "postgres/pgbackrest.conf",
                 "caddy/Caddyfile",
@@ -560,39 +561,40 @@ class Registry(unittest.TestCase):
         self.assertEqual(ARTIFACTS[15].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[16].owners, ("grafana",))
         self.assertEqual(ARTIFACTS[17].owners, ("grafana",))
-        self.assertEqual(ARTIFACTS[18].owners, ("loki",))
-        self.assertEqual(ARTIFACTS[19].owners, ("postgres",))
-        self.assertEqual(ARTIFACTS[20].owners, ("caddy",))
-        self.assertEqual(ARTIFACTS[21].owners, ("open-webui",))
-        self.assertTrue(ARTIFACTS[21].secret)
-        self.assertEqual(ARTIFACTS[21].mode, 0o600)
-        self.assertEqual(ARTIFACTS[22].owners, ())
-        self.assertEqual(ARTIFACTS[23].owners, (API_SERVICE_NAME,))
-        self.assertEqual(ARTIFACTS[23].mode, 0o644)
-        self.assertFalse(ARTIFACTS[23].secret)
+        self.assertEqual(ARTIFACTS[18].owners, ("grafana",))
+        self.assertEqual(ARTIFACTS[19].owners, ("loki",))
+        self.assertEqual(ARTIFACTS[20].owners, ("postgres",))
+        self.assertEqual(ARTIFACTS[21].owners, ("caddy",))
+        self.assertEqual(ARTIFACTS[22].owners, ("open-webui",))
+        self.assertTrue(ARTIFACTS[22].secret)
+        self.assertEqual(ARTIFACTS[22].mode, 0o600)
+        self.assertEqual(ARTIFACTS[23].owners, ())
         self.assertEqual(ARTIFACTS[24].owners, (API_SERVICE_NAME,))
         self.assertEqual(ARTIFACTS[24].mode, 0o644)
         self.assertFalse(ARTIFACTS[24].secret)
+        self.assertEqual(ARTIFACTS[25].owners, (API_SERVICE_NAME,))
+        self.assertEqual(ARTIFACTS[25].mode, 0o644)
+        self.assertFalse(ARTIFACTS[25].secret)
         self.assertEqual(
-            ARTIFACTS[25].owners,
+            ARTIFACTS[26].owners,
             tuple(member.service_name for member in MODEL_SERVERS),
         )
-        self.assertEqual(ARTIFACTS[25].mode, 0o644)
-        self.assertEqual(ARTIFACTS[26].owners, (RERANK.service_name,))
         self.assertEqual(ARTIFACTS[26].mode, 0o644)
-        self.assertEqual(ARTIFACTS[27].owners, ("searxng",))
+        self.assertEqual(ARTIFACTS[27].owners, (RERANK.service_name,))
         self.assertEqual(ARTIFACTS[27].mode, 0o644)
         self.assertEqual(ARTIFACTS[28].owners, ("searxng",))
-        self.assertTrue(ARTIFACTS[28].secret)
-        self.assertEqual(ARTIFACTS[28].mode, 0o600)
-        self.assertEqual(ARTIFACTS[29].relative_path, "gideon-egress/env")
-        self.assertEqual(ARTIFACTS[29].owners, ("gideon-egress",))
+        self.assertEqual(ARTIFACTS[28].mode, 0o644)
+        self.assertEqual(ARTIFACTS[29].owners, ("searxng",))
         self.assertTrue(ARTIFACTS[29].secret)
         self.assertEqual(ARTIFACTS[29].mode, 0o600)
-        self.assertEqual(ARTIFACTS[30].relative_path, "searxng/logging.json")
-        self.assertEqual(ARTIFACTS[30].owners, ("searxng",))
-        self.assertFalse(ARTIFACTS[30].secret)
-        self.assertEqual(ARTIFACTS[30].mode, 0o644)
+        self.assertEqual(ARTIFACTS[30].relative_path, "gideon-egress/env")
+        self.assertEqual(ARTIFACTS[30].owners, ("gideon-egress",))
+        self.assertTrue(ARTIFACTS[30].secret)
+        self.assertEqual(ARTIFACTS[30].mode, 0o600)
+        self.assertEqual(ARTIFACTS[31].relative_path, "searxng/logging.json")
+        self.assertEqual(ARTIFACTS[31].owners, ("searxng",))
+        self.assertFalse(ARTIFACTS[31].secret)
+        self.assertEqual(ARTIFACTS[31].mode, 0o644)
         self.assertEqual(ARTIFACTS[-1].owners, ("dcgm-exporter",))
         self.assertEqual(ARTIFACTS[-1].mode, 0o644)
         self.assertTrue(
@@ -2129,6 +2131,7 @@ class Core(unittest.TestCase):
                 "grafana/dashboards/generation.json",
                 "grafana/dashboards/evaluation.json",
                 "grafana/dashboards/corpus.json",
+                "grafana/dashboards/retention.json",
                 "loki/config.yaml",
                 "postgres/pgbackrest.conf",
                 "caddy/Caddyfile",

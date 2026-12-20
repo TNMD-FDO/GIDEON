@@ -59,7 +59,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "19494e7c0b85f7833bf4b24a2bfa6e9f06a0f1fb62676a5c863672b53f3039d5"
+    sha256: "3241519562114cddcdfbde3a0119aa9efca1a57ceb6eae2ea516e16f733ea719"
     mode: "0644"
     owners:
       - "grafana"
@@ -69,7 +69,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/overview.json":
-    sha256: "8d94277a4abe1a762c4c2b88ecddac46937d9fb0a7b79b21fde502f5d32be3d7"
+    sha256: "2188dfa0b9c13f960c45703ae6e6d81df46ef36a34a89dd650aa3528f3db290f"
     mode: "0644"
     owners:
       - "grafana"
@@ -99,7 +99,12 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "1f02932479cfb2cad91900b9bc9095b9b01194d8375d94d2de948f4a04665882"
+    sha256: "a247f65a5d3fca7a28d56c4afc4d6b2dc8ce0b1c3c8828fe1c2a71a3b6f61e3d"
+    mode: "0644"
+    owners:
+      - "grafana"
+  "grafana/dashboards/retention.json":
+    sha256: "e8971018d7c2fd3e5f865eef0ecd36570ce48c30e456bbb0dac938216d3f378b"
     mode: "0644"
     owners:
       - "grafana"

@@ -1,4 +1,4 @@
-"""The ``answer-gates@9`` definition for the three Research answer rows.
+"""The ``answer-gates@11`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
 record facts, and five counts from the gate report. It excludes the fixed
@@ -24,6 +24,9 @@ sharing its court, docket, decision date, source, and source snapshot. Both
 dates must be exact, neither approximate nor contradicted. The sibling's ready
 rows must agree on caption, publication status, and citations, with an empty
 caption read as absent. No such cluster, or several, lends nothing.
+Each cluster's length is the largest passage end offset among its documents
+under the passage's pipeline. The shorter must be at least ``CASE_LENGTH_SHARE``
+of the longer. A missing length on either side lends nothing.
 When the case has no non-vendor reporter cite, the opinion's docket is the
 reference when present. A different reference is ``cite-not-of-record``. An
 absent own cite is ``reference-missing`` when the record requires one. More
@@ -46,9 +49,22 @@ A verified quotation's markers remain quoted text.
 Fabrication reads typed shapes outside the windows' own cites. The versioned
 shape rule looks for full and short reporter forms, vendor cites, Id., Ibid.,
 supra, marked dockets, and section marks and abbreviations for codes,
-regulations, guidelines, and rules; a reporter form whose series carries a
-journal abbreviation is another law citation. The extraction grammar also scans the
-answer, question, and passages. Overlapping shapes are one finding labelled
+regulations, guidelines, and rules. A reporter or short form takes a range
+on its first page as well as its pin pages. A page run ends before any
+later number, including a range's endpoint, that opens another reporter
+series or code abbreviation. A series on the case-reporter
+exception list keeps its form. Otherwise a series holding a law-book mark
+reads as ``lawbook``. The marks are whole tokens ``Code``, ``Stat.``,
+``Laws``, ``Reg.``, ``C.S.``, ``Cong. Rec.``, the ``U.S.C.``, ``U.S.C.A.``,
+``U.S.C.S.`` and ``C.F.R.`` families with or without spaces, and ``Del. C.``.
+The exceptions are read by the reporter fold. A law-book string runs on from
+its page form over its whole section identifiers: the parts joined by a
+slash, colon, period, hyphen, or en dash, the subsection designators and any
+listed with them, and the sections listed after a comma. It ends before
+prose after a dash and before another citation. After that test, a series
+carrying a journal abbreviation reads as ``journal``. Both forms are other
+law citations. The extraction grammar also scans the answer, question, and
+passages. Overlapping shapes are one finding labelled
 ``both``, with single-detector findings labelled ``own`` or ``grammar``. A
 typed shape is allowed when the question holds its form, a verified
 quotation wholly encloses it and it overlaps no alteration in any enclosing
@@ -60,8 +76,22 @@ wholly inside a located citation name is also allowed when the case's
 recorded caption, read by the same shapes, holds a shape of the same folded
 spelling, so a longer number there never holds it. For keyed objects,
 sameness requires the same type and key, plus the same subsection designators
-for the question. Unkeyed grammar finds compare type and folded text. Finds
-from the shape rule alone compare folded text. Id., Ibid., and supra require
+for the question. Unkeyed grammar finds compare type and folded text; for a
+bare section or rule, the marker before the first digit also folds letter
+case. The number and designators keep their case, as does the whole text of
+a docket or an object without a digit. Shapes with no grammar object or
+with a case or short-form code compare folded spelling. The question's test
+for a single own reporter form with no grammar object compares the volume,
+reporter, and whole page run.
+The reporter further removes spaces, periods, and apostrophes and reads
+``FedAppx`` as ``FAppx``, keeping letter case. The volume and page run
+use the ordinary fold. When a free exact-object shape has grammar objects,
+every object must be held. Each law-book or journal string in that shape
+must also have its own folded spelling held unless a keyed object's span
+covers its page form, where the key decides. A law-book shape excused by the cited-passage test after
+the quotation and question tests adds one to ``lawbooks_held``, present when
+positive and carrying no effect on the verdict.
+Id., Ibid., and supra require
 a verified quotation outside the alterations or the recorded-caption allowance.
 Disallowed forms are ``free-case-cite``,
 ``free-short-form``, or ``free-exact-object``, each with its detector. More
@@ -69,9 +99,9 @@ markers found than citations reported is ``marker-not-rendered``.
 
 Each free find records its code and detector followed by form, place, and
 near, with no effect on the verdict. The own forms are ``code``, ``guideline``,
-``rule``, ``section``, ``docket-mark``, ``journal``, ``reporter``, ``short``, and
-``id``. A grammar form lists its emitted object types in sorted order joined
-by ``+``. The types are ``appendix_statute``, ``bare_rule``, ``bare_section``,
+``rule``, ``section``, ``docket-mark``, ``journal``, ``lawbook``, ``reporter``,
+``short``, and ``id``. A grammar form lists its emitted object types in sorted
+order joined by ``+``. The types are ``appendix_statute``, ``bare_rule``, ``bare_section``,
 ``court_rule``, ``docket``, ``guideline``, ``habeas_rule``, ``regulation``,
 ``scotus_rule``, and ``statute``. A find from both detectors joins its own and
 grammar forms with ``+``.
@@ -160,13 +190,15 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@9"
+DEFINITION_ID: Final[str] = "answer-gates@11"
 # exempt: a version of the independent shape rule.
-SHAPE_RULE: Final[str] = "citation-shapes@1"
+SHAPE_RULE: Final[str] = "citation-shapes@2"
 # exempt: a guard on the candidates for one passage within a paragraph.
 PINCITE_CANDIDATE_LIMIT: Final[int] = 1024
 # E51: the quotation bracket bound in canonical code points.
 BRACKET_GAP_LIMIT: Final[int] = 100
+# E70: the minimum share of the longer cluster's length needed to join.
+CASE_LENGTH_SHARE: Final[float] = 0.5
 
 type CitationCode = Literal[
     "marker-outside-evidence", "no-record", "cite-not-of-record", "reference-missing", "citation-unseen", "no-report",
@@ -182,6 +214,7 @@ type _Find = tuple[_ShapeCode, _Detector, str, _FindPlace, _FindNear]
 type _Span = tuple[int, int]
 type _Gap = Literal["ellipsis", "bracket"]
 type _Placement = tuple[_Span, ...]
+type _ReporterCite = tuple[str, str, str]
 
 _FIND_DETECTORS: Final[tuple[_Detector, ...]] = get_args(_Detector.__value__)
 _FIND_PLACES: Final[tuple[_FindPlace, ...]] = get_args(_FindPlace.__value__)
@@ -214,6 +247,7 @@ _ELLIPSIS = re.compile(r"…|\.(?:\s*\.){2,3}")
 _QUOTE_GAP = re.compile(r"\[([^\[\]]*)\]|…|\.(?:\s*\.){2,}")
 _QUOTE_TERMINAL = frozenset(",.;:?!")
 _NUMERIC_PAGE = re.compile(r"[0-9]+")
+_DIGIT = re.compile(r"[0-9]")
 _PAGE_DASH = re.compile(r"\s*[-–—]\s*")
 
 _PAGE = r"[0-9]+(?:\s*[-–—]\s*[0-9]+)?"
@@ -244,12 +278,19 @@ _DOCKET_LEAD_WORD = re.compile(
 # followed by an ordinary capitalized word and another number is prose.
 _VENDOR_FORM = "|".join(sorted(_VENDOR_REPORTERS))
 _REPORTER_ABBR = rf"(?:[A-Z][A-Za-z0-9]*\.[A-Za-z0-9.&'’]*|(?i:{_VENDOR_FORM}))"
-_TYPED_SERIES = rf"[0-9]+\s+(?:{_REPORTER_TOKEN}\s+){{0,4}}{_REPORTER_ABBR}(?:\s+{_REPORTER_TOKEN}){{0,4}}"
-_TYPED_PAGE = r"\*{0,2}[0-9]+(?:\s*[-–—]\s*\*{0,2}[0-9]+)?"
-_TYPED_PAGES = rf"{_TYPED_PAGE}(?:\s*,\s*{_TYPED_PAGE})*"
+_TYPED_REPORTER = rf"(?:{_REPORTER_TOKEN}\s+){{0,4}}{_REPORTER_ABBR}(?:\s+{_REPORTER_TOKEN}){{0,4}}"
 _SECTION = r"[0-9]+(?:\.[0-9]+)*[A-Za-z]{0,2}(?:[-–][0-9]+[A-Za-z]{0,2})?"
-_DESIGNATORS = r"(?:\([A-Za-z0-9]{1,4}\))*"
+_DESIGNATOR = r"\([A-Za-z0-9]{1,4}\)"
+_DESIGNATORS = rf"(?:{_DESIGNATOR})*"
 _CODE_ABBR = r"(?:U\.?\s*S\.?\s*C\.?(?:\s*A\.)?|C\.?\s*F\.?\s*R\.?)"
+_TYPED_NUMBER = r"\*{0,2}[0-9]+"
+# A later page, including a range's endpoint, cannot open another citation.
+_NO_CITATION = rf"(?!{_TYPED_NUMBER}\s+(?:{_TYPED_REPORTER}\s+(?:at\b|{_TYPED_NUMBER})|(?i:{_CODE_ABBR})(?![\w.])))"
+_TYPED_LATER_NUMBER = rf"{_NO_CITATION}{_TYPED_NUMBER}"
+_TYPED_RANGE = rf"(?:\s*[-–—]\s*{_TYPED_LATER_NUMBER})?"
+_TYPED_FIRST_PAGE = rf"{_TYPED_NUMBER}{_TYPED_RANGE}"
+_TYPED_LATER_PAGE = rf"{_TYPED_LATER_NUMBER}{_TYPED_RANGE}"
+_TYPED_LATER_PAGES = rf"{_TYPED_LATER_PAGE}(?:\s*,\s*{_TYPED_LATER_PAGE})*"
 _GUIDELINE_ABBR = r"U\.?\s*S\.?\s*S\.?\s*G\.?"
 _GUIDELINE_SECTION = r"[0-9][A-Z][0-9]+\.[0-9]+"
 _RULE_ABBR = r"(?:Fed\.\s*R\.\s*(?:Civ\.\s*P\.|Crim\.\s*P\.|App\.\s*P\.|Evid\.)|Sup\.\s*Ct\.\s*R\.)"
@@ -263,13 +304,17 @@ _LAW_SHAPE = (
     "(?i:(?:" + "|".join(f"(?P<{form}>{pattern})" for form, pattern in _LAW_FORMS)
     + rf"){_DESIGNATORS}|(?P<docket_mark>(?:Nos?\.|Dkt\.)\s*{_DOCKET_NUMBER}))"
 )
-_OWN_FORMS: Final[tuple[str, ...]] = (*(form for form, _ in _LAW_FORMS), "docket-mark", "journal", "reporter", "short", "id")
+_OWN_FORMS: Final[tuple[str, ...]] = (
+    *(form for form, _ in _LAW_FORMS), "docket-mark", "journal", "lawbook", "reporter", "short", "id",
+)
 _OWN_SHAPES = re.compile(
     rf"(?<![\w.])(?:"
     rf"(?P<id>(?i:(?:Id|Ibid)\.|supra))"
     rf"|{_LAW_SHAPE}"
-    rf"|(?P<short>{_TYPED_SERIES}\s+at\s+{_TYPED_PAGES})"
-    rf"|(?P<reporter>{_TYPED_SERIES}\s+\*{{0,2}}[0-9]+(?:\s*,\s*(?:at\s+)?{_TYPED_PAGES})?)"
+    rf"|(?P<short>[0-9]+\s+(?P<short_reporter_name>{_TYPED_REPORTER})\s+at\s+"
+    rf"{_TYPED_FIRST_PAGE}(?:\s*,\s*{_TYPED_LATER_PAGES})?)"
+    rf"|(?P<reporter>(?P<volume>[0-9]+)\s+(?P<reporter_name>{_TYPED_REPORTER})\s+"
+    rf"(?P<page_run>{_TYPED_FIRST_PAGE}(?:\s*,\s*(?:at\s+)?{_TYPED_LATER_PAGES})?))"
     rf")(?!\w|[.-]\w)"
 )
 # A law review or journal abbreviation, read over single-spaced text. A J. standing
@@ -278,6 +323,53 @@ _OWN_SHAPES = re.compile(
 _JOURNAL_MARK = re.compile(
     r"(?<!\S)(?:L\. ?Rev\.|L\. ?J\.|L\. ?Q\.|Rev\.)(?!\S)"
     r"|(?<!(?<!\S)N\. )(?<!\S)J\.(?: ?L\.)?(?!\S)"
+)
+# exempt: a starting list of the shape rule.
+_LAW_BOOK_MARK = re.compile(
+    r"(?<!\S)(?:Code|Stat\.|Laws|Reg\.|C\.S\.|Cong\. Rec\.|U\. ?S\. ?C\.(?: ?[AS]\.)?|C\. ?F\. ?R\.|Del\. C\.)(?!\S)"
+)
+# The rest of a law book's section identifiers after the page form, so 5/24-1.1 or 14:95(A) is never compared as 5 or 14.
+# A part holds a digit or is one or two capitals, and an em dash joins none, so prose after a dash ends the string.
+_IDENTIFIER_PART = rf"[./:‐‑‒–−-]{_NO_CITATION}(?:\w*[0-9]\w*|[A-Z]{{1,2}}(?!\w))"
+_LISTED_DESIGNATORS = rf"\s*(?:,\s*(?:(?:and|or)\s+)?|(?:and|or)\s+|&\s*|[‐‑‒–−-]\s*)(?:{_DESIGNATOR})+"
+_IDENTIFIER_TAIL = rf"(?:{_IDENTIFIER_PART})*(?:(?:{_DESIGNATOR})+(?:{_LISTED_DESIGNATORS})*)?"
+_LAW_BOOK_TAIL = re.compile(
+    rf"{_IDENTIFIER_TAIL}(?:\s*,\s*{_NO_CITATION}[0-9]+[A-Z]{{0,2}}{_IDENTIFIER_TAIL}(?!\w))*"
+)
+# exempt: a starting list of the shape rule, from the case reporters of reporters-db 3.2.66
+# whose abbreviations hold a mark, without the publisher's parenthetical, which a series never holds.
+_LAW_BOOK_EXCEPTIONS: Final[tuple[str, ...]] = (
+    "Am. Law Reg.",
+    "Amer. Law Reg.",
+    "Bankr. Reg. Supp.",
+    "Bk. Reg.",
+    "Chem. Reg. Rep.",
+    "Code Rep.",
+    "Comm. Reg.",
+    "Comm. Reg. 2d",
+    "Commc'ns Reg.",
+    "Communications Reg.",
+    "Communications Reg. 2d",
+    "Fed. Energy Reg. Comm'n Rep.",
+    "Haz. Reg. Pa.",
+    "Haz. Reg. U. S.",
+    "Haz. U. S. Reg.",
+    "Luz. Leg. Reg.",
+    "Luz. Leg. Reg. Rep.",
+    "N. Bkpt. Reg.",
+    "Nat. Bank. Reg.",
+    "Nat. Bankr. Reg.",
+    "Niles Reg.",
+    "Niles' Reg.",
+    "Nuclear Reg. Rep.",
+    "Ohio Laws Abs.",
+    "Rad. Reg.",
+    "Rad. Reg. 2d",
+    "Sch. Reg.",
+    "Schuy. Reg.",
+    "Sec. Reg. & L. Rep.",
+    "Shipping Reg.",
+    "Trade Reg. Rep.",
 )
 _FORM_CODES: Final[Mapping[str, _ShapeCode]] = {
     "id": "free-short-form", "short": "free-short-form", "reporter": "free-case-cite",
@@ -324,12 +416,13 @@ class OpinionFacts:
 
 @dataclass(frozen=True, slots=True)
 class CaseSibling:
-    """One eligible sibling opinion's cluster and recorded citation facts."""
+    """One eligible sibling opinion's cluster, citation facts, and last passage offset."""
 
     cluster_id: int
     reporter_cites: tuple[str, ...] = field(repr=False)
     caption: str | None = field(repr=False)
     precedential: str
+    length: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,13 +548,15 @@ class _Shape:
     code: _ShapeCode
     detector: _Detector
     objects: tuple[ExactObject, ...] = field(default=(), repr=False)
-    own_forms: tuple[tuple[str, int], ...] = ()
+    own_forms: tuple[tuple[str, _Span], ...] = ()
+    reporter_cite: _ReporterCite | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
 class _Forms:
     objects: tuple[ExactObject, ...] = field(repr=False)
     spellings: frozenset[str] = field(repr=False)
+    reporter_cites: frozenset[_ReporterCite] = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -509,6 +604,14 @@ def generator_text(answer: str) -> str:
 
 def _fold(text: str) -> str:
     return " ".join(text.translate(_FOLD_MARKS).split())
+
+
+def _fold_reporter(reporter: str) -> str:
+    folded = re.sub(r"[ .']", "", _fold(reporter))
+    return "FAppx" if folded == "FedAppx" else folded
+
+
+_FOLDED_LAW_BOOK_EXCEPTIONS: Final[frozenset[str]] = frozenset(map(_fold_reporter, _LAW_BOOK_EXCEPTIONS))
 
 
 def _caption_holds(caption: str, spelling: str) -> bool:
@@ -798,23 +901,32 @@ def _non_vendor_cites(cites: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def cited_sibling(opinion: OpinionFacts, cluster_id: int, siblings: Iterable[CaseSibling]) -> CaseSibling | None:
-    """Find the single cited sibling cluster with consistent citation facts."""
+    """Find the single cited sibling with agreeing facts that meets ``CASE_LENGTH_SHARE``."""
 
     if not (opinion.docket or "").strip() or _non_vendor_cites(opinion.reporter_cites):
         return None
     clusters: dict[int, set[CaseSibling]] = {}
+    lengths: dict[int, int] = {}
     for sibling in siblings:
+        if sibling.length is not None:
+            lengths[sibling.cluster_id] = max(lengths.get(sibling.cluster_id, 0), sibling.length)
         if sibling.cluster_id == cluster_id:
             continue
-        if sibling.caption == "":
-            sibling = replace(sibling, caption=None)
-        clusters.setdefault(sibling.cluster_id, set()).add(sibling)
+        facts = replace(sibling, caption=sibling.caption or None, length=None)
+        clusters.setdefault(sibling.cluster_id, set()).add(facts)
     cited = [
         rows for rows in clusters.values()
         if any(_non_vendor_cites(row.reporter_cites) for row in rows)
     ]
     if len(cited) == 1 and len(cited[0]) == 1:
-        return next(iter(cited[0]))
+        sibling = next(iter(cited[0]))
+        own_length = lengths.get(cluster_id)
+        sibling_length = lengths.get(sibling.cluster_id)
+        if (
+            own_length is not None and sibling_length is not None
+            and min(own_length, sibling_length) / max(own_length, sibling_length) >= CASE_LENGTH_SHARE
+        ):
+            return replace(sibling, length=sibling_length)
     return None
 
 
@@ -849,15 +961,38 @@ def _citation_code(
     return "cite-not-of-record"
 
 
+def _whole_string(text: str, form: str, span: _Span) -> _Span:
+    """Run a law-book string on from its page form over its whole section identifiers."""
+
+    if form != "lawbook":
+        return span
+    tail = _LAW_BOOK_TAIL.match(text, span[1])
+    assert tail is not None
+    return span[0], tail.end()
+
+
 def _own_shapes(text: str) -> Iterator[_Shape]:
     for match in _OWN_SHAPES.finditer(text):
         assert match.lastgroup is not None
         form = match.lastgroup.replace("_", "-")
-        # A journal series is another law citation, which a cited passage may hold.
-        if form in ("reporter", "short") and _JOURNAL_MARK.search(" ".join(match[0].split())):
-            form = "journal"
+        span = match.span()
+        reporter_cite: _ReporterCite | None = None
+        if form in ("reporter", "short"):
+            series = " ".join(match["reporter_name" if form == "reporter" else "short_reporter_name"].split())
+            folded_reporter = _fold_reporter(series)
+            if folded_reporter not in _FOLDED_LAW_BOOK_EXCEPTIONS:
+                if _LAW_BOOK_MARK.search(series):
+                    form = "lawbook"
+                    span = _whole_string(text, form, span)
+                elif _JOURNAL_MARK.search(" ".join(match[0].split())):
+                    form = "journal"
+            if form == "reporter":
+                reporter_cite = (_fold(match["volume"]), folded_reporter, _fold(match["page_run"]))
         assert form in _OWN_FORMS
-        yield _Shape(match.span(), _FORM_CODES.get(form, "free-exact-object"), "own", own_forms=((form, match.start()),))
+        yield _Shape(
+            span, _FORM_CODES.get(form, "free-exact-object"), "own",
+            own_forms=((form, match.span()),), reporter_cite=reporter_cite,
+        )
 
 
 def _shapes(text: str) -> list[_Shape]:
@@ -881,25 +1016,43 @@ def _shapes(text: str) -> list[_Shape]:
 
 
 def _forms(text: str) -> _Forms:
-    spellings = frozenset(_fold(text[slice(*shape.span)]) for shape in _own_shapes(text))
-    return _Forms(extract(text), spellings)
+    shapes = tuple(_own_shapes(text))
+    spellings = frozenset(_fold(text[slice(*shape.span)]) for shape in shapes)
+    reporter_cites = frozenset(shape.reporter_cite for shape in shapes if shape.reporter_cite is not None)
+    return _Forms(extract(text), spellings, reporter_cites)
+
+
+def _unkeyed_text(obj: ExactObject) -> str:
+    text = _fold(obj.text)
+    digit = _DIGIT.search(text) if obj.type in ("bare_section", "bare_rule") else None
+    # The marker word folds its case; the number and designators keep theirs, since (a) and (A) are two levels.
+    return text if digit is None else text[:digit.start()].casefold() + text[digit.start():]
 
 
 def _same_object(left: ExactObject, right: ExactObject, *, question: bool) -> bool:
     if left.type != right.type:
         return False
     if left.key is None and right.key is None:
-        return _fold(left.text) == _fold(right.text)
+        return _unkeyed_text(left) == _unkeyed_text(right)
     return (
         left.key is not None and right.key is not None and keys_equal(left.key, right.key)
         and (not question or left.subsections == right.subsections)
     )
 
 
-def _holds(shape: _Shape, spelling: str, forms: _Forms, *, question: bool) -> bool:
+def _holds(shape: _Shape, text: str, forms: _Forms, *, question: bool) -> bool:
+    # Only an unmerged own reporter shape carries its folded cite.
+    if question and shape.reporter_cite is not None:
+        return shape.reporter_cite in forms.reporter_cites
     if not shape.objects or (shape.code != "free-exact-object" and shape.detector != "grammar"):
-        return spelling in forms.spellings
-    return all(any(_same_object(obj, held, question=question) for held in forms.objects) for obj in shape.objects)
+        return _fold(text[slice(*shape.span)]) in forms.spellings
+    if not all(any(_same_object(obj, held, question=question) for held in forms.objects) for obj in shape.objects):
+        return False
+    return all(
+        any(obj.key is not None and _contains((obj.start, obj.end), span) for obj in shape.objects)
+        or _fold(text[slice(*_whole_string(text, form, span))]) in forms.spellings
+        for form, span in shape.own_forms if form in ("lawbook", "journal")
+    )
 
 
 def _docket_lead(text: str, start: int) -> str:
@@ -916,8 +1069,8 @@ def _docket_lead(text: str, start: int) -> str:
 
 def _find_form(shape: _Shape, text: str) -> str:
     own = dict.fromkeys(
-        f"{form}.{_docket_lead(text, start)}" if form == "docket-mark" else form
-        for form, start in shape.own_forms
+        f"{form}.{_docket_lead(text, span[0])}" if form == "docket-mark" else form
+        for form, span in shape.own_forms
     )
     grammar = {obj.type for obj in shape.objects}
     assert grammar <= _GRAMMAR_FORMS
@@ -944,10 +1097,11 @@ def _fabrications(
     scans: str, question: str, passages: Mapping[str, PassageInput], quotations: Mapping[_Span, _Quotation],
     verified: frozenset[_Span], owned: list[_Span], cited: Mapping[_Span, set[str]],
     located_citations: list[_LocatedCitation],
-) -> Counter[_Find]:
+) -> tuple[Counter[_Find], int]:
     question_forms = _forms(question)
     passage_forms = {number: _forms(passage.text) for number, passage in passages.items()}
     findings: Counter[_Find] = Counter()
+    lawbooks_held = 0
     for shape in _shapes(scans):
         if any(_overlaps(reference, shape.span) for reference in owned):
             continue
@@ -958,15 +1112,16 @@ def _fabrications(
         if not in_alteration and any(span in verified for span in enclosing):
             continue
         quote_only = any(form == "id" for form, _ in shape.own_forms)
-        spelling = _fold(scans[slice(*shape.span)])
-        if not quote_only and _holds(shape, spelling, question_forms, question=True):
+        if not quote_only and _holds(shape, scans, question_forms, question=True):
             continue
         accepts_passage = not quote_only and shape.code == "free-exact-object"
         numbers = {
             number for paragraph, paragraph_numbers in cited.items() if _contains(paragraph, shape.span)
             for number in paragraph_numbers
         } if accepts_passage else set()
-        if any(_holds(shape, spelling, passage_forms[number], question=False) for number in numbers):
+        if any(_holds(shape, scans, passage_forms[number], question=False) for number in numbers):
+            if any(form == "lawbook" for form, _ in shape.own_forms):
+                lawbooks_held += 1
             continue
 
         place, citation = _find_place(
@@ -975,7 +1130,7 @@ def _fabrications(
         )
         if (
             place == "citation-name" and citation is not None
-            and citation.caption is not None and _caption_holds(citation.caption, spelling)
+            and citation.caption is not None and _caption_holds(citation.caption, _fold(scans[slice(*shape.span)]))
         ):
             continue
 
@@ -986,12 +1141,12 @@ def _fabrications(
         ):
             near = "question-designators"
         elif accepts_passage and any(
-            _holds(shape, spelling, forms, question=False)
+            _holds(shape, scans, forms, question=False)
             for number, forms in passage_forms.items() if number not in numbers
         ):
             near = "uncited-passage"
         findings[shape.code, shape.detector, _find_form(shape, scans), place, near] += 1
-    return findings
+    return findings, lawbooks_held
 
 
 def _page_number(text: str) -> int | None:
@@ -1229,7 +1384,7 @@ def measure(
         if (code := _citation_code(passage, opinion, own, docket)) is not None:
             codes[code] = None
 
-    findings = _fabrications(scans, question, by_number, quotations, verified, owned, cited, located_citations)
+    findings, lawbooks_held = _fabrications(scans, question, by_number, quotations, verified, owned, cited, located_citations)
     shown = 0 if report is None else report.full + report.short
     citation_counted = markers > 0 or shown > 0
     fabrication_counted = bool(text)
@@ -1243,6 +1398,8 @@ def measure(
         finds.append((f"{label}/{form}/{place}/{near}", count))
     if unplaced_count := sum(candidates.total() for candidates in unplaced.values()):
         fabrication_tallies["citations_unplaced"] = unplaced_count
+    if lawbooks_held:
+        fabrication_tallies["lawbooks_held"] = lawbooks_held
     if report is None:
         if citation_counted:
             codes["no-report"] = None

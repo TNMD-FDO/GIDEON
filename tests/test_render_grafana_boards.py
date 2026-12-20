@@ -10,8 +10,16 @@ from typing import Any
 
 import test_index_inventory
 import test_render
+import test_retention_sweep
 import yaml  # type: ignore[import-untyped]
-from test_render_grafana import EXAMPLE, ROOT, SECOND, _datasource_uids, inputs
+from test_render_grafana import (
+    EXAMPLE,
+    OVERVIEW_HOST_KINDS,
+    ROOT,
+    SECOND,
+    _datasource_uids,
+    inputs,
+)
 from test_render_grafana_runbook import render_tile_facts
 
 from gideon.evaluation import bound, guardrails_slice, panel_record
@@ -29,20 +37,34 @@ from gideon.host.render.grafana import (
     DATASOURCES_TEMPLATE,
     DRILL_MAX_GAP_DAYS,
     EVAL_TEMPLATE,
+    RETENTION_TEMPLATE,
     TURN_SLO_MEASURES,
     TURN_SLO_SHARE,
+    WORKER_DOING_STATUS,
+    WORKER_QUEUE_JOBS_METRIC,
     GrafanaBackupArtifact,
     GrafanaCorpusArtifact,
     GrafanaEvalArtifact,
     GrafanaGenerationArtifact,
     GrafanaGpuArtifact,
     GrafanaOverviewArtifact,
+    GrafanaRetentionArtifact,
     GrafanaRetrievalArtifact,
     GrafanaRulesArtifact,
     turn_slo_share_expression,
 )
-from gideon.host.render.systemd import NIGHTLY_CALENDAR
-from gideon.host.render.worker import NO_STATE_REASONS, TREATMENT_SIGNALS
+from gideon.host.render.services.node_exporter import (
+    BUILD_BOX_UNIT_PATTERN,
+    UNIT_PATTERN,
+)
+from gideon.host.render.systemd import NIGHTLY_CALENDAR, RetentionSweepServiceArtifact
+from gideon.host.render.worker import (
+    DENSE_QUEUE,
+    NO_STATE_REASONS,
+    TREATMENT_SIGNALS,
+    WORKER_JOB_NAME,
+)
+from gideon.host.retention import RETENTION_DAYS
 from gideon.host.site import FIELD_REGISTRY
 from gideon.improvement import tally
 from gideon.improvement.triggers import load_trigger_registry, render_errors
@@ -262,16 +284,19 @@ def _sql_top_level_tokens(sql: str) -> list[tuple[str, int, int]]:
     return tokens
 
 
-def outer_select_columns(sql: str) -> list[str]:
-    """Read outermost SELECT names, using an alias or the final identifier."""
-
+def _outer_select_clause(sql: str) -> str:
     tokens = _sql_top_level_tokens(sql)
     select = next((end for word, _, end in tokens if word == "SELECT"), None)
     assert select is not None
     source = next((start for word, start, _ in tokens if word == "FROM" and start > select), None)
     assert source is not None
-    clause = sql[select:source]
-    clause = re.sub(r"(?is)^\s*DISTINCT\s+ON\s*\([^)]*\)\s*", "", clause, count=1)
+    return re.sub(r"(?is)^\s*DISTINCT\s+ON\s*\([^)]*\)\s*", "", sql[select:source], count=1)
+
+
+def outer_select_columns(sql: str) -> list[str]:
+    """Read outermost SELECT names, using an alias or the final identifier."""
+
+    clause = _outer_select_clause(sql)
     commas = [start for word, start, _ in _sql_top_level_tokens(clause) if word == ","]
     boundaries = [-1, *commas, len(clause)]
     names = []
@@ -320,7 +345,7 @@ def _leaf_panels(dashboard: dict[str, Any]) -> list[dict[str, Any]]:
 
 class Dashboards(unittest.TestCase):
     def test_table_columns_have_readable_display_names(self) -> None:
-        for artifact in (GrafanaBackupArtifact, GrafanaEvalArtifact, GrafanaCorpusArtifact):
+        for artifact in (GrafanaBackupArtifact, GrafanaEvalArtifact, GrafanaCorpusArtifact, GrafanaRetentionArtifact):
             board = json.loads(artifact.emit(inputs()))
             for panel in board["panels"]:
                 if panel["type"] != "table" and not (
@@ -1411,7 +1436,7 @@ class EvalBoard(unittest.TestCase):
             self.assertFalse(overlap, (left["title"], right["title"]))
 
     def test_every_board_table_headers_fit_without_sideways_scroll(self) -> None:
-        for artifact in (GrafanaBackupArtifact, GrafanaEvalArtifact, GrafanaCorpusArtifact):
+        for artifact in (GrafanaBackupArtifact, GrafanaEvalArtifact, GrafanaCorpusArtifact, GrafanaRetentionArtifact):
             board = json.loads(artifact.emit(inputs()))
             for panel in board["panels"]:
                 if panel["type"] != "table":
@@ -1976,8 +2001,67 @@ class CorpusBoard(unittest.TestCase):
                 ("Worker jobs waiting", 18),
                 ("Worker jobs running", 19),
                 ("Worker heartbeat and slots", 20),
+                ("User retrieval: build hours and other hours", 23),
             ],
         )
+
+    def test_m21_classifies_user_retrieval_slots_by_clock_hour(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        panel = board["panels"][-1]
+        self.assertEqual(panel["datasource"], {"type": "prometheus", "uid": "prometheus"})
+        targets = panel["targets"]
+        self.assertEqual(
+            [(target["refId"], target["legendFormat"]) for target in targets],
+            [("A", "build p95"), ("B", "build turns"), ("C", "other p95"), ("D", "other turns")],
+        )
+        queries = {}
+        for target in targets:
+            with self.subTest(target=target["refId"]):
+                self.assertIs(target["instant"], True)
+                self.assertEqual(target["datasource"], panel["datasource"])
+                queries[target["legendFormat"]] = target["expr"]
+
+        worker = (
+            f'{WORKER_QUEUE_JOBS_METRIC}{{job="{WORKER_JOB_NAME}",queue="{DENSE_QUEUE}",'
+            f'status="{WORKER_DOING_STATUS}"}}'
+        )
+        build_hour = f"max(last_over_time((max_over_time({worker}[1h]))[1h:1h] offset -59m))"
+        series = TURN_SLO_MEASURES[0].series
+        users = f'{{job="{API_METRICS_JOB_NAME}",source="user"}}'
+        slot_count = f"sum(increase({series}_count{users}[5m]))"
+        slot_buckets = f"sum by (le) (increase({series}_bucket{users}[5m]))"
+        for side, operator in (("build", "and"), ("other", "unless")):
+            with self.subTest(side=side):
+                classification = f"{operator} on() ({build_hour} > 0)"
+                turns = f"sum_over_time(({slot_count} {classification})[$__range:5m])"
+                buckets = f"sum_over_time(({slot_buckets} {classification})[$__range:5m])"
+                self.assertEqual(queries[f"{side} turns"], f"{turns} or vector(0)")
+                self.assertEqual(
+                    queries[f"{side} p95"],
+                    f"histogram_quantile(0.95, sum by (le) ({buckets})) and on() ({turns} > 0)",
+                )
+
+    def test_m21_displays_whole_turns_and_p95_seconds_with_readable_names(self) -> None:
+        board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
+        heartbeat, panel = board["panels"][-2:]
+        self.assertEqual(heartbeat["id"], 20)
+        self.assertEqual(panel["type"], "stat")
+        self.assertEqual(panel["gridPos"], {"h": 5, "w": 24, "x": 0, "y": 122})
+        self.assertEqual(panel["options"], heartbeat["options"])
+        self.assertEqual(panel["fieldConfig"]["defaults"], {"unit": "none", "decimals": 0})
+        self.assertEqual(column_overrides(panel), {
+            "build p95": {"unit": "s", "decimals": 2},
+            "other p95": {"unit": "s", "decimals": 2},
+        })
+        names = [target["legendFormat"] for target in panel["targets"]]
+        position = panel["gridPos"]
+        tiles = stat_tiles(position["w"], position["h"], len(names))
+        room = title_room(tiles["width"], tiles["height"])
+        for name in names:
+            with self.subTest(name=name):
+                self.assertLessEqual(len(name) * TITLE_CHAR_WIDTH_BOUND, room)
+        self.assertIn("M21", panel["description"])
+        self.assertIn("docs/runbooks/observability.md §3", panel["description"])
 
     def test_rows_panels_read_only_recorded_counts_and_ids(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
@@ -2132,6 +2216,288 @@ class CorpusBoard(unittest.TestCase):
             override["properties"],
             [{"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}}],
         )
+
+
+class RetentionBoard(unittest.TestCase):
+    """The Retention board reads the sweep's audit rows and current unit state."""
+
+    def setUp(self) -> None:
+        self.template = (ROOT / "compose" / RETENTION_TEMPLATE).read_text(encoding="utf-8")
+        self.board = json.loads(self.template)
+        self.panels = {panel["title"]: panel for panel in self.board["panels"]}
+
+    def _run_ctes(self) -> dict[str, str]:
+        sql = self.panels["Last ten sweeps"]["targets"][0]["rawSql"]
+        return dict(re.findall(r"(?ms)^(?:WITH )?(\w+) AS \(\n(.*?)^\),?$", sql))
+
+    def test_board_renders_verbatim_on_every_host_kind(self) -> None:
+        self.assertIsInstance(GrafanaRetentionArtifact, VerbatimArtifact)
+        self.assertEqual(GrafanaRetentionArtifact.owners, ("grafana",))
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                site_inputs = test_render.inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+                rendered = render_all(site_inputs).by_path[GrafanaRetentionArtifact.relative_path]
+                self.assertEqual(rendered.content, self.template)
+        self.assertEqual(self.board["uid"], "gideon-retention")
+        self.assertEqual(self.board["title"], "GIDEON Retention")
+        self.assertEqual(self.board["tags"], ["GIDEON", "retention"])
+        self.assertEqual(self.board["time"], {"from": "now-30d", "to": "now"})
+        self.assertEqual(self.board["refresh"], "5m")
+        self.assertEqual(self.board["schemaVersion"], 41)
+
+    def test_grid_tiles_in_screen_order_without_gaps_or_overlap(self) -> None:
+        panels = self.board["panels"]
+        self.assertEqual([(p["title"], p["type"], p["gridPos"]["w"]) for p in panels], [
+            ("Newest sweep age", "stat", 8),
+            ("Sweep unit", "stat", 8),
+            ("Oldest chat", "stat", 8),
+            ("Chats by idle age", "table", 12),
+            ("Oldest chat against the limit", "timeseries", 12),
+            ("Chats past the limit, and swept", "timeseries", 24),
+            ("Last ten sweeps", "table", 24),
+            ("Kept turns copied", "table", 24),
+            ("Kept turns dropped", "table", 24),
+        ])
+        bottom = 0
+        for y, row in groupby(panels, key=lambda panel: panel["gridPos"]["y"]):
+            self.assertEqual(y, bottom)
+            right = 0
+            heights = set()
+            for panel in row:
+                grid = panel["gridPos"]
+                self.assertEqual(grid["x"], right)
+                self.assertGreater(grid["h"], 0)
+                if panel["type"] == "stat":
+                    self.assertEqual(grid["h"], 5)
+                heights.add(grid["h"])
+                right += grid["w"]
+            self.assertEqual(right, GRID_COLUMNS)
+            height, = heights
+            bottom += height
+
+    def test_sql_reads_only_the_sweeps_recorded_kinds_and_detail_fields(self) -> None:
+        sweep = test_retention_sweep.SweepCase()
+        sweep.setUp()
+        self.addCleanup(sweep.doCleanups)
+        sweep.front.add_chat("fixture-board-chat", sweep.boundary - 1, file_ids=("fixture-board-upload",))
+        sweep.front.add_feedback("fixture-linked-rating", int(test_retention_sweep.NOW), chat_id="fixture-board-chat")
+        sweep.front.add_feedback("fixture-old-rating", sweep.boundary - 1)
+        sweep.assert_success()
+        details = {
+            row["kind"]: row["detail"]
+            for batch in test_retention_sweep.audit_batches(sweep.host) for row in batch
+        }
+        file, = details["chat_swept"]["files"]
+        self.assertTrue(details["chat_swept"]["feedback"])
+        run_ctes = self._run_ctes()
+        self.assertLessEqual(set(re.findall(r"\bitem->>'([^']+)'", run_ctes["file_outcomes"])), set(file))
+
+        sql_panels = {
+            "Newest sweep age": ("retention_sweep", ["age_seconds"]),
+            "Oldest chat": ("retention_sweep", ["oldest_idle_s"]),
+            "Chats by idle age": ("retention_sweep", ["idle_age", "chats", "would_delete", "policy"]),
+            "Oldest chat against the limit": ("retention_sweep", ["time", "oldest_days", "limit_days"]),
+            "Chats past the limit, and swept": ("retention_sweep", ["time", "candidates", "swept"]),
+            "Last ten sweeps": ("retention_sweep", [
+                "time", "listing", "interval", "chats_read", "candidates", "swept", "unrecorded",
+                "files_deleted", "files_gone", "files_kept", "files_failed", "feedback_swept",
+            ]),
+            "Kept turns copied": ("kept_turns_capture", [
+                "time", "outcome", "read", "new", "changed", "unchanged", "stale", "unreadable", "uncopied",
+            ]),
+            "Kept turns dropped": ("kept_turns_exits", [
+                "time", "outcome", "interval", "expired", "withdrawn", "marked", "dropped", "kept",
+            ]),
+        }
+        self.assertEqual(
+            {title for title, panel in self.panels.items() if any("rawSql" in target for target in panel["targets"])},
+            set(sql_panels),
+        )
+        all_kinds = set()
+        detail_pattern = r"\bdetail->>?'([^']+)'"
+        for title, (kind, columns) in sql_panels.items():
+            with self.subTest(panel=title):
+                panel = self.panels[title]
+                self.assertEqual(panel["datasource"]["uid"], "gideon-rows")
+                target, = panel["targets"]
+                sql = target["rawSql"]
+                for predicate in re.findall(r"(?i)\bkind\s*(?:=\s*'[^']+'|IN\s*\([^)]+\))", sql):
+                    all_kinds.update(re.findall(r"'([^']+)'", predicate))
+                sources = [(kind, sql)]
+                if title == "Last ten sweeps":
+                    sources = [
+                        (kind, run_ctes["listings"]),
+                        ("chat_swept", run_ctes["file_outcomes"]),
+                        ("chat_swept", run_ctes["chat_feedback"]),
+                    ]
+                checked_keys = set()
+                for kind, source in sources:
+                    keys = set(re.findall(detail_pattern, source))
+                    self.assertLessEqual(keys, set(details[kind]))
+                    checked_keys.update(keys)
+                self.assertEqual(checked_keys, set(re.findall(detail_pattern, sql)))
+                self.assertNotRegex(sql, r'(?i)\b(?:FROM|JOIN)\s+(?:ONLY\s+)?(?:"?\w+"?\s*\.\s*)?"?kept_turns\b')
+                self.assertEqual(outer_select_columns(sql), columns)
+                self.assertNotRegex(_outer_select_clause(sql), r"(?i)\b(?:id|\w+_id)\b")
+        self.assertEqual(all_kinds, set(details))
+
+    def test_swept_chart_counts_recorded_rows_per_listing(self) -> None:
+        panel = self.panels["Chats past the limit, and swept"]
+        target, = panel["targets"]
+        self.assertEqual(target["format"], "time_series")
+        sql = " ".join(target["rawSql"].split())
+        self.assertIn("SELECT run_id, count(*) AS swept FROM audit_log WHERE kind = 'chat_swept' GROUP BY run_id", sql)
+        self.assertIn("(entry.detail->>'candidates')::bigint AS candidates, COALESCE(chat_counts.swept, 0) AS swept", sql)
+        self.assertTrue(sql.endswith(
+            "FROM audit_log AS entry LEFT JOIN chat_counts USING (run_id) WHERE entry.kind = 'retention_sweep' ORDER BY time"
+        ))
+
+    def test_runs_start_from_the_ten_newest_headers_and_preserve_missing_figures(self) -> None:
+        ctes = self._run_ctes()
+        runs = " ".join(ctes["runs"].split())
+        self.assertIn("SELECT run_id, min(at) AS started_at FROM audit_log", runs)
+        self.assertTrue(runs.endswith("GROUP BY run_id ORDER BY started_at DESC, run_id DESC LIMIT 10"))
+        self.assertIn("kind IN ('kept_turns_capture', 'kept_turns_exits', 'retention_sweep')", runs)
+        self.assertIn("SELECT DISTINCT ON (entry.run_id) entry.run_id, 'chats listed' AS listing", ctes["listings"])
+        self.assertIn("WHERE entry.kind = 'retention_sweep'", ctes["listings"])
+
+        sql = self.panels["Last ten sweeps"]["targets"][0]["rawSql"]
+        projection = _outer_select_clause(sql)
+        self.assertEqual(projection.count("COALESCE("), 1)
+        self.assertIn("COALESCE(listings.listing, 'no listing recorded') AS listing", projection)
+        self.assertIn("listings.candidates - listings.swept AS unrecorded", projection)
+        self.assertTrue(sql.endswith("FROM runs LEFT JOIN listings USING (run_id) ORDER BY time DESC, runs.run_id DESC"))
+        for count in (
+            "chat_counts.swept", "file_counts.deleted", "file_counts.gone", "file_counts.kept",
+            "file_counts.failed", "chat_feedback.swept", "other_feedback.swept",
+        ):
+            with self.subTest(count=count):
+                self.assertIn(f"COALESCE({count}, 0)", ctes["listings"])
+
+    def test_run_totals_aggregate_each_source_before_joining(self) -> None:
+        ctes = self._run_ctes()
+        self.assertIn("WHERE entry.kind = 'chat_swept'", ctes["swept_chats"])
+        self.assertIn("count(*) AS swept FROM swept_chats GROUP BY run_id", ctes["chat_counts"])
+        self.assertIn("WHERE entry.kind = 'feedback_swept' GROUP BY entry.run_id", ctes["other_feedback"])
+        self.assertIn("count(feedback.item) AS swept", ctes["chat_feedback"])
+        self.assertIn("GROUP BY chat.run_id", ctes["chat_feedback"])
+        self.assertIn(
+            "COALESCE(chat_feedback.swept, 0) + COALESCE(other_feedback.swept, 0) AS feedback_swept", ctes["listings"]
+        )
+        for cte in ("chat_counts", "file_counts", "chat_feedback", "other_feedback"):
+            self.assertIn(f"LEFT JOIN {cte} USING (run_id)", ctes["listings"])
+
+    def test_files_are_distinct_and_both_array_arguments_are_guarded(self) -> None:
+        ctes = self._run_ctes()
+        files = ctes["file_outcomes"]
+        self.assertIn("count(DISTINCT (chat.run_id, chat.user_id, file.item->>'id', file.item->>'outcome'))", files)
+        self.assertIn("GROUP BY chat.run_id, outcome", files)
+        self.assertIn("FROM file_outcomes GROUP BY run_id", ctes["file_counts"])
+        for outcome in ("deleted", "gone", "kept", "failed"):
+            self.assertIn(f"FILTER (WHERE outcome = '{outcome}') AS {outcome}", ctes["file_counts"])
+        for statement, function, key in (
+            (files, "jsonb_array_elements", "files"),
+            (ctes["chat_feedback"], "jsonb_array_elements_text", "feedback"),
+        ):
+            with self.subTest(key=key):
+                detail = f"chat.detail->'{key}'"
+                self.assertIn(
+                    f"{function}( CASE WHEN jsonb_typeof({detail}) = 'array' THEN {detail} ELSE '[]'::jsonb END )",
+                    " ".join(statement.split()),
+                )
+
+    def test_kept_turn_tables_take_the_newest_ten_rows_without_filling_missing_counts(self) -> None:
+        for title, kind in (("Kept turns copied", "kept_turns_capture"), ("Kept turns dropped", "kept_turns_exits")):
+            with self.subTest(panel=title):
+                sql = self.panels[title]["targets"][0]["rawSql"]
+                self.assertTrue(sql.startswith("SELECT at AS time,"))
+                self.assertTrue(sql.endswith(f"FROM audit_log WHERE kind = '{kind}' ORDER BY at DESC LIMIT 10"))
+                for column in outer_select_columns(sql)[2:]:
+                    if column != "interval":
+                        self.assertIn(f"(detail->>'{column}')::bigint AS {column}", sql)
+                self.assertNotRegex(sql, r"(?i)\b(?:coalesce|case)\b")
+
+    def test_ten_row_tables_fit_at_1280_without_a_pager(self) -> None:
+        for title in ("Last ten sweeps", "Kept turns copied", "Kept turns dropped"):
+            with self.subTest(panel=title):
+                panel = self.panels[title]
+                target, = panel["targets"]
+                self.assertEqual(target["format"], "table")
+                self.assertFalse(panel["options"].get("enablePagination", False))
+                self.assertTrue(panel["options"]["showHeader"])
+                self.assertGreaterEqual(table_whole_rows(panel), 10)
+                columns = outer_select_columns(target["rawSql"])
+                modifiers = column_overrides(panel)
+                for name in columns:
+                    self.assertGreater(modifiers[name]["custom.width"], 0)
+                self.assertLessEqual(
+                    sum(table_column_widths(panel, columns, viewport=1280).values()),
+                    table_inner_width(panel, viewport=1280),
+                )
+
+    def test_board_does_not_claim_a_run_completed_or_succeeded(self) -> None:
+        self.assertNotRegex(self.template, r"(?i)\b(?:completed|succeeded)\b")
+
+    def test_latest_age_panels_read_the_newest_row(self) -> None:
+        sweep_age = self.panels["Newest sweep age"]["targets"][0]["rawSql"]
+        self.assertIn("now() - max(at)", sweep_age)
+        oldest = self.panels["Oldest chat"]["targets"][0]["rawSql"]
+        self.assertRegex(oldest, r"SELECT \(detail->>'oldest_idle_s'\)::bigint AS oldest_idle_s\b")
+        self.assertRegex(oldest, r"FROM audit_log WHERE kind = 'retention_sweep' ORDER BY at DESC LIMIT 1$")
+
+    def test_idle_table_uses_the_newest_listing_and_policy_edges(self) -> None:
+        panel = self.panels["Chats by idle age"]
+        sql = panel["targets"][0]["rawSql"]
+        self.assertRegex(sql, r"\bnewest AS \(SELECT detail FROM audit_log WHERE kind = 'retention_sweep' ORDER BY at DESC LIMIT 1\)")
+        self.assertIn("FROM newest CROSS JOIN bands WHERE jsonb_typeof(detail->'idle_bands') = 'object'", sql)
+        band_rows = re.search(r"\bbands\(band, days\) AS \(VALUES (.+?)\), counts AS", sql)
+        assert band_rows is not None
+        self.assertEqual(
+            [(band, None if days == "NULL" else int(days)) for band, days in
+             re.findall(r"\('([^']+)', (\d+|NULL)\)", band_rows.group(1))],
+            [*RETENTION_DAYS.items(), ("older", None)],
+        )
+        self.assertIn("CASE WHEN days IS NULL THEN NULL ELSE sum(chats)", sql)
+        self.assertIn("ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING", sql)
+        self.assertIn("CASE WHEN band = applied_interval THEN 'in force' END", sql)
+        self.assertTrue(sql.endswith("ORDER BY days NULLS LAST"))
+        self.assertGreaterEqual(table_whole_rows(panel), len(RETENTION_DAYS) + 1)
+
+    def test_chart_uses_recorded_cutoff_in_whole_days_for_its_dashed_limit(self) -> None:
+        panel = self.panels["Oldest chat against the limit"]
+        target, = panel["targets"]
+        self.assertEqual(target["format"], "time_series")
+        day_seconds = test_retention_sweep.DAY_SECONDS
+        self.assertIn(f"(detail->>'oldest_idle_s')::double precision / {day_seconds} AS oldest_days", target["rawSql"])
+        self.assertIn(
+            f"floor((EXTRACT(EPOCH FROM at) - (detail->>'cutoff')::bigint) / {day_seconds})::integer AS limit_days",
+            target["rawSql"],
+        )
+        self.assertEqual(column_overrides(panel)["limit_days"]["custom.lineStyle"]["fill"], "dash")
+
+    def test_only_sweep_unit_uses_status_colours(self) -> None:
+        unit = RetentionSweepServiceArtifact.relative_path.rsplit("/", 1)[1]
+        for pattern in (UNIT_PATTERN, BUILD_BOX_UNIT_PATTERN):
+            self.assertRegex(unit, pattern)
+        for title, panel in self.panels.items():
+            with self.subTest(panel=title):
+                defaults = panel["fieldConfig"]["defaults"]
+                if title != "Sweep unit":
+                    self.assertNotIn("thresholds", defaults)
+                    self.assertNotIn("mappings", defaults)
+                    if panel["type"] == "stat":
+                        self.assertEqual(panel["options"]["colorMode"], "none")
+                    continue
+                target, = panel["targets"]
+                self.assertEqual(target["expr"], f'node_systemd_unit_state{{name="{unit}",state="failed"}}')
+                self.assertTrue(target["instant"])
+                self.assertEqual(panel["options"]["colorMode"], "value")
+                mapping, = defaults["mappings"]
+                self.assertEqual(mapping["type"], "value")
+                self.assertEqual(mapping["options"], {
+                    "0": {"text": "not failed", "color": "green", "index": 0},
+                    "1": {"text": "failed", "color": "red", "index": 1},
+                })
 
 
 class TurnBoards(unittest.TestCase):

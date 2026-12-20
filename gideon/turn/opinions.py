@@ -1,4 +1,9 @@
-"""Read opinion headers, case facts, and section metadata for a turn from the corpus record."""
+"""Read opinion headers, case facts, and section metadata for a turn.
+
+A slip can join one cited sibling whose rows agree. Both clusters need a
+length under the pinned pipeline, the largest passage end offset among their
+documents, and the shorter must be at least ``CASE_LENGTH_SHARE`` of the longer.
+"""
 
 import asyncio
 from collections import defaultdict
@@ -19,6 +24,8 @@ from gideon.turn.tier import PRECEDENTIAL_VALUES
 
 # exempt: a starting bound, corrected by the opinions timing.
 OPINIONS_TIMEOUT_SECONDS: Final = 2.0
+# E70: the minimum share of the longer cluster's length needed to join.
+CASE_LENGTH_SHARE: Final = 0.5
 # Keep this vocabulary in step with gideon.worker.sections.TYPED_BY.
 TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
 SECTION_READ_TYPES: Final = frozenset({"footnote", *NAMED_SECTIONS})
@@ -28,7 +35,8 @@ _OPINIONS_SQL: Final = (
     "FROM public.opinions WHERE doc_id = ANY(%s)"
 )
 _SIBLINGS_SQL: Final = (
-    "SELECT o.doc_id, s.cluster_id, s.case_name, s.precedential, s.reporter_cites "
+    "SELECT o.doc_id, s.cluster_id, s.case_name, s.precedential, s.reporter_cites, "
+    "(SELECT max(c.char_end) FROM public.chunks AS c WHERE c.doc_id = s.doc_id AND c.pipeline = %s) "
     "FROM public.opinions AS o "
     "JOIN public.documents AS d ON d.doc_id = o.doc_id "
     "JOIN public.opinions AS s ON s.court = o.court AND s.docket = o.docket AND s.decided_date = o.decided_date "
@@ -71,6 +79,9 @@ class CaseFacts:
     precedential: str
     reporter_cites: tuple[str, ...] = field(repr=False)
     borrowed: bool
+
+
+type _Sibling = tuple[CaseFacts, int | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,12 +140,12 @@ def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[st
     return headers
 
 
-def _siblings(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, list[CaseFacts]]:
-    siblings: dict[str, list[CaseFacts]] = defaultdict(list)
+def _siblings(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, list[_Sibling]]:
+    siblings: dict[str, list[_Sibling]] = defaultdict(list)
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 5:
+        if not isinstance(row, tuple) or len(row) != 6:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        doc_id, cluster_id, case_name, precedential, reporter_cites = row
+        doc_id, cluster_id, case_name, precedential, reporter_cites, length = row
         if not (
             isinstance(doc_id, str) and doc_id in requested
             and type(cluster_id) is int
@@ -142,15 +153,15 @@ def _siblings(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[s
             and isinstance(precedential, str) and precedential in PRECEDENTIAL_VALUES
             and isinstance(reporter_cites, list)
             and all(isinstance(cite, str) and cite.strip() for cite in reporter_cites)
+            and (length is None or (type(length) is int and length > 0))
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        siblings[doc_id].append(
-            CaseFacts(str(cluster_id), cluster_id, case_name or None, precedential, tuple(reporter_cites), True),
-        )
+        facts = CaseFacts(str(cluster_id), cluster_id, case_name or None, precedential, tuple(reporter_cites), True)
+        siblings[doc_id].append((facts, length))
     return siblings
 
 
-def _cases(headers: Mapping[str, OpinionHeader], siblings: Mapping[str, list[CaseFacts]]) -> dict[str, CaseFacts]:
+def _cases(headers: Mapping[str, OpinionHeader], siblings: Mapping[str, list[_Sibling]]) -> dict[str, CaseFacts]:
     cases = {
         doc_id: CaseFacts(
             str(header.cluster_id), header.cluster_id, header.case_name, header.precedential, header.reporter_cites, False,
@@ -158,16 +169,27 @@ def _cases(headers: Mapping[str, OpinionHeader], siblings: Mapping[str, list[Cas
         for doc_id, header in headers.items()
     }
     for doc_id, candidates in siblings.items():
+        own_cluster = headers[doc_id].cluster_id
         clusters: dict[int, set[CaseFacts]] = defaultdict(set)
-        for candidate in candidates:
-            if candidate.cluster_id != headers[doc_id].cluster_id:
+        lengths: dict[int, int] = {}
+        for candidate, length in candidates:
+            if length is not None:
+                lengths[candidate.cluster_id] = max(lengths.get(candidate.cluster_id, 0), length)
+            if candidate.cluster_id != own_cluster:
                 clusters[candidate.cluster_id].add(candidate)
         cited = [
             facts for facts in clusters.values()
             if any(select_reporter_cite(row.reporter_cites) is not None for row in facts)
         ]
         if len(cited) == 1 and len(cited[0]) == 1:
-            cases[doc_id] = next(iter(cited[0]))
+            sibling = next(iter(cited[0]))
+            own_length = lengths.get(own_cluster)
+            sibling_length = lengths.get(sibling.cluster_id)
+            if (
+                own_length is not None and sibling_length is not None
+                and min(own_length, sibling_length) / max(own_length, sibling_length) >= CASE_LENGTH_SHARE
+            ):
+                cases[doc_id] = sibling
     return cases
 
 
@@ -206,9 +228,14 @@ async def _fetch_rows(cursor: AsyncCursor[tuple[object, ...]]) -> list[tuple[obj
 
 async def read_opinions(
     record: RecordCoordinates, doc_ids: Iterable[str], section_ids: Iterable[str],
-    *, connect: Connect = AsyncConnection.connect, timeout: float = OPINIONS_TIMEOUT_SECONDS,
+    *, pipeline: str, connect: Connect = AsyncConnection.connect, timeout: float = OPINIONS_TIMEOUT_SECONDS,
 ) -> EvidenceRecord:
-    """Read distinct opinions, their cases, and sections under one deadline."""
+    """Read distinct opinions, their cases, and sections under one deadline.
+
+    A slip joins exactly one cited sibling cluster with agreeing rows only when
+    both clusters have a length under the given pipeline and the shorter is at
+    least ``CASE_LENGTH_SHARE`` of the longer.
+    """
 
     ids = list(dict.fromkeys(doc_ids))
     distinct_section_ids = list(dict.fromkeys(section_ids))
@@ -226,7 +253,7 @@ async def read_opinions(
         labels: dict[str, str | None] = {}
         typed_by: dict[str, str] = {}
         authors: dict[str, str] = {}
-        siblings: dict[str, list[CaseFacts]] = {}
+        siblings: dict[str, list[_Sibling]] = {}
         async with connection.cursor() as cursor:
             await cursor.execute(_OPINIONS_SQL, (ids,))
             headers = _headers(await _fetch_rows(cursor), set(ids))
@@ -237,7 +264,7 @@ async def read_opinions(
                 and select_reporter_cite(header.reporter_cites) is None
             ]
             if qualifying:
-                await cursor.execute(_SIBLINGS_SQL, (qualifying,))
+                await cursor.execute(_SIBLINGS_SQL, (pipeline, qualifying))
                 siblings = _siblings(await _fetch_rows(cursor), set(qualifying))
             if distinct_section_ids:
                 await cursor.execute(_SECTIONS_SQL, (distinct_section_ids,))

@@ -2466,6 +2466,120 @@
           "valueSize": 28
         }
       }
+    },
+    {
+      "id": 23,
+      "description": "M21 shows users' retrieval p95 and turn counts in build hours and other hours. A build hour is a clock hour in which an index job was running at any time. The p95s are estimated from histogram buckets and the counts from scrapes, so a count can lose or round up a lone turn. An hour with no worker figures counts among the other hours. Widen the board range to before the build started so the other hours include turns. Act when the build p95 is near the 1 second retrieval objective or far above the p95 for other hours. The panel reads no turns on a host without a GPU. Follow docs/runbooks/observability.md §3.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "build p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "other p95"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 122
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (sum_over_time((sum by (le) (increase(gideon_turn_retrieval_seconds_bucket{job=\"api-metrics\",source=\"user\"}[5m])) and on() (max(last_over_time((max_over_time(gideon_worker_queue_jobs{job=\"worker\",queue=\"index\",status=\"doing\"}[1h]))[1h:1h] offset -59m)) > 0))[$__range:5m]))) and on() (sum_over_time((sum(increase(gideon_turn_retrieval_seconds_count{job=\"api-metrics\",source=\"user\"}[5m])) and on() (max(last_over_time((max_over_time(gideon_worker_queue_jobs{job=\"worker\",queue=\"index\",status=\"doing\"}[1h]))[1h:1h] offset -59m)) > 0))[$__range:5m]) > 0)",
+          "legendFormat": "build p95",
+          "refId": "A",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum_over_time((sum(increase(gideon_turn_retrieval_seconds_count{job=\"api-metrics\",source=\"user\"}[5m])) and on() (max(last_over_time((max_over_time(gideon_worker_queue_jobs{job=\"worker\",queue=\"index\",status=\"doing\"}[1h]))[1h:1h] offset -59m)) > 0))[$__range:5m]) or vector(0)",
+          "legendFormat": "build turns",
+          "refId": "B",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le) (sum_over_time((sum by (le) (increase(gideon_turn_retrieval_seconds_bucket{job=\"api-metrics\",source=\"user\"}[5m])) unless on() (max(last_over_time((max_over_time(gideon_worker_queue_jobs{job=\"worker\",queue=\"index\",status=\"doing\"}[1h]))[1h:1h] offset -59m)) > 0))[$__range:5m]))) and on() (sum_over_time((sum(increase(gideon_turn_retrieval_seconds_count{job=\"api-metrics\",source=\"user\"}[5m])) unless on() (max(last_over_time((max_over_time(gideon_worker_queue_jobs{job=\"worker\",queue=\"index\",status=\"doing\"}[1h]))[1h:1h] offset -59m)) > 0))[$__range:5m]) > 0)",
+          "legendFormat": "other p95",
+          "refId": "C",
+          "instant": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum_over_time((sum(increase(gideon_turn_retrieval_seconds_count{job=\"api-metrics\",source=\"user\"}[5m])) unless on() (max(last_over_time((max_over_time(gideon_worker_queue_jobs{job=\"worker\",queue=\"index\",status=\"doing\"}[1h]))[1h:1h] offset -59m)) > 0))[$__range:5m]) or vector(0)",
+          "legendFormat": "other turns",
+          "refId": "D",
+          "instant": true
+        }
+      ],
+      "title": "User retrieval: build hours and other hours",
+      "type": "stat",
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 28
+        }
+      }
     }
   ],
   "refresh": "30s",

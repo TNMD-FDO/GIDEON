@@ -1018,6 +1018,7 @@ class TurnEndpoint:
             evidence_record = await self._read_opinions(
                 settings.corpus_record, (hit.doc_id for hit in retrieval.final_set.hits),
                 (passage.section_id for passage in retrieval.selected if passage.section_type in SECTION_READ_TYPES),
+                pipeline=generation.pipeline,
             )
         finally:
             turn_log.timings_ms["opinions"] = (self._clock() - opinions_started) * 1000

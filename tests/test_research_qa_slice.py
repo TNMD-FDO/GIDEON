@@ -3051,13 +3051,14 @@ class ReportReadings(unittest.TestCase):
                 cited = host.add_chunk(_coordinate(1))
                 slip = host.add_chunk(_coordinate(2))
                 cited_doc, slip_doc = (host.chunks[chunk][0] for chunk in (cited, slip))
-                cited_cluster = 101
+                cited_cluster, slip_cluster = 101, 777
                 docket = "No. 97-114"
                 host.opinion_facts[cited_doc] = dict(_opinion_facts(cited_cluster), docket=docket, reporter_cites=[CITE])
-                host.opinion_facts[slip_doc] = dict(_opinion_facts(777), docket=docket)
+                host.opinion_facts[slip_doc] = dict(_opinion_facts(slip_cluster), docket=docket)
                 host.reporter_cites[cited_doc] = (CITE,)
-                sibling = answer_gates.CaseSibling(cited_cluster, (CITE,), "Fictitious reported sibling", "published")
-                host.siblings[slip_doc] = [asdict(sibling)]
+                sibling = answer_gates.CaseSibling(cited_cluster, (CITE,), "Fictitious reported sibling", "published", 1000)
+                own = answer_gates.CaseSibling(slip_cluster, (), "Fictitious slip", "unpublished", 800)
+                host.siblings[slip_doc] = [asdict(own), asdict(sibling)]
                 section = "majority" if is_treatment else "dissent"
                 host.displayed_sections.update({slip: section, cited: "majority"})
                 form = "(overruled)" if is_treatment else citation.SECTION_LABELS[section]

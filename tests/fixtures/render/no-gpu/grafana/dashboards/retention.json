@@ -1,0 +1,107 @@
+{
+  "annotations": {"list": []},
+  "editable": false,
+  "graphTooltip": 1,
+  "links": [{"type": "dashboards", "tags": ["GIDEON"], "asDropdown": false, "title": "GIDEON boards", "includeVars": false, "keepTime": false, "targetBlank": false}],
+  "panels": [
+    {
+      "description": "This shows how long ago the newest sweep recorded its chat listing. A missing age or an age that grows past the next scheduled sweep can mean the timer missed a run or the sweep stopped before recording its listing. Read docs/runbooks/observability.md §6.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": [{"matcher": {"id": "byName", "options": "age_seconds"}, "properties": [{"id": "displayName", "value": "Sweep age"}]}]},
+      "gridPos": {"h": 5, "w": 8, "x": 0, "y": 0},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "value"},
+      "targets": [{"format": "table", "rawSql": "SELECT EXTRACT(EPOCH FROM (now() - max(at))) AS age_seconds FROM audit_log WHERE kind = 'retention_sweep'", "refId": "A"}],
+      "title": "Newest sweep age",
+      "type": "stat"
+    },
+    {
+      "description": "This shows the sweep service's current systemd state. Failed means the timer's service exited unsuccessfully and the Timer unit failed rule can page. A later successful run clears that state. Follow docs/runbooks/observability.md §4.",
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {"defaults": {"mappings": [{"type": "value", "options": {"0": {"text": "not failed", "color": "green", "index": 0}, "1": {"text": "failed", "color": "red", "index": 1}}}]}, "overrides": []},
+      "gridPos": {"h": 5, "w": 8, "x": 8, "y": 0},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "value", "graphMode": "none", "textMode": "value"},
+      "targets": [{"expr": "node_systemd_unit_state{name=\"gideon-retention-sweep.service\",state=\"failed\"}", "instant": true, "range": false, "refId": "A"}],
+      "title": "Sweep unit",
+      "type": "stat"
+    },
+    {
+      "description": "This shows the oldest idle chat in the newest listing, before the sweep deletes anything. On a healthy night it can be about a day past the retention limit. A chat much older than that can mean a previous sweep missed it. The card is empty when the newest listing has no age. Read docs/runbooks/observability.md §6.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": [{"matcher": {"id": "byName", "options": "oldest_idle_s"}, "properties": [{"id": "displayName", "value": "Oldest chat age"}]}]},
+      "gridPos": {"h": 5, "w": 8, "x": 16, "y": 0},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "colorMode": "none", "graphMode": "none", "textMode": "value"},
+      "targets": [{"format": "table", "rawSql": "SELECT (detail->>'oldest_idle_s')::bigint AS oldest_idle_s FROM audit_log WHERE kind = 'retention_sweep' ORDER BY at DESC LIMIT 1", "refId": "A"}],
+      "title": "Oldest chat",
+      "type": "stat"
+    },
+    {
+      "description": "This counts chats by idle age in the newest listing before deletes. Would delete counts the chats past each band's upper edge. A high count at a shorter limit means that policy would remove many chats. The in force mark shows the limit this run used. The counts are taken before its deletes, so they include the chats it then swept. An empty table means the newest row has no bands. Read docs/runbooks/observability.md §6.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {"defaults": {"decimals": 0}, "overrides": [{"matcher": {"id": "byName", "options": "idle_age"}, "properties": [{"id": "displayName", "value": "Idle age"}, {"id": "custom.width", "value": 182}]}, {"matcher": {"id": "byName", "options": "chats"}, "properties": [{"id": "displayName", "value": "Chats"}, {"id": "custom.width", "value": 74}]}, {"matcher": {"id": "byName", "options": "would_delete"}, "properties": [{"id": "displayName", "value": "Would delete"}, {"id": "custom.width", "value": 142}]}, {"matcher": {"id": "byName", "options": "policy"}, "properties": [{"id": "displayName", "value": "Policy"}, {"id": "custom.width", "value": 100}]}]},
+      "gridPos": {"h": 11, "w": 12, "x": 0, "y": 5},
+      "options": {"cellHeight": "sm", "showHeader": true},
+      "targets": [{"format": "table", "rawSql": "WITH newest AS (SELECT detail FROM audit_log WHERE kind = 'retention_sweep' ORDER BY at DESC LIMIT 1), bands(band, days) AS (VALUES ('1d', 1), ('7d', 7), ('30d', 30), ('60d', 60), ('90d', 90), ('180d', 180), ('1y', 365), ('older', NULL)), counts AS (SELECT band, days, (detail->'idle_bands'->>band)::integer AS chats, detail->>'interval' AS applied_interval FROM newest CROSS JOIN bands WHERE jsonb_typeof(detail->'idle_bands') = 'object') SELECT CASE WHEN days IS NULL THEN 'Over ' || lag(days) OVER band_order || ' days' WHEN lag(days) OVER band_order IS NULL THEN 'Up to ' || days || CASE WHEN days = 1 THEN ' day' ELSE ' days' END ELSE 'Over ' || lag(days) OVER band_order || ' to ' || days || ' days' END AS idle_age, chats, CASE WHEN days IS NULL THEN NULL ELSE sum(chats) OVER (band_order ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) END AS would_delete, CASE WHEN band = applied_interval THEN 'in force' END AS policy FROM counts WINDOW band_order AS (ORDER BY days NULLS LAST) ORDER BY days NULLS LAST", "refId": "A"}],
+      "title": "Chats by idle age",
+      "type": "table"
+    },
+    {
+      "description": "This compares the oldest chat before each sweep's deletes with that run's retention limit in whole days, drawn dashed. The oldest can be about a day past the limit on a healthy night. An age that stays well above the line can mean the sweep has stopped deleting eligible chats. Read docs/runbooks/observability.md §6.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {"defaults": {"unit": "suffix: days", "min": 0, "color": {"mode": "fixed", "fixedColor": "#808080"}}, "overrides": [{"matcher": {"id": "byName", "options": "oldest_days"}, "properties": [{"id": "displayName", "value": "Oldest chat"}]}, {"matcher": {"id": "byName", "options": "limit_days"}, "properties": [{"id": "displayName", "value": "Retention limit"}, {"id": "decimals", "value": 0}, {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}}]}]},
+      "gridPos": {"h": 11, "w": 12, "x": 12, "y": 5},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "targets": [{"format": "time_series", "rawSql": "SELECT at AS time, (detail->>'oldest_idle_s')::double precision / 86400 AS oldest_days, floor((EXTRACT(EPOCH FROM at) - (detail->>'cutoff')::bigint) / 86400)::integer AS limit_days FROM audit_log WHERE kind = 'retention_sweep' ORDER BY time", "refId": "A"}],
+      "title": "Oldest chat against the limit",
+      "type": "timeseries"
+    },
+    {
+      "description": "This charts how many chats were past the limit when each sweep listed them and how many it recorded as swept. A gap that persists across nights can mean the sweep has stopped deleting eligible chats. Read docs/runbooks/observability.md §6.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {"defaults": {"decimals": 0, "min": 0, "color": {"mode": "fixed", "fixedColor": "#808080"}}, "overrides": [{"matcher": {"id": "byName", "options": "candidates"}, "properties": [{"id": "displayName", "value": "Past limit"}, {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [10, 10]}}]}, {"matcher": {"id": "byName", "options": "swept"}, "properties": [{"id": "displayName", "value": "Recorded swept"}]}]},
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 16},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+      "targets": [{"format": "time_series", "rawSql": "WITH chat_counts AS (\n    SELECT run_id, count(*) AS swept\n    FROM audit_log WHERE kind = 'chat_swept' GROUP BY run_id\n)\nSELECT entry.at AS time, (entry.detail->>'candidates')::bigint AS candidates, COALESCE(chat_counts.swept, 0) AS swept\nFROM audit_log AS entry LEFT JOIN chat_counts USING (run_id)\nWHERE entry.kind = 'retention_sweep' ORDER BY time", "refId": "A"}],
+      "title": "Chats past the limit, and swept",
+      "type": "timeseries"
+    },
+    {
+      "description": "This shows the ten most recent sweep runs. The sweep writes its listing row before the first delete, so a run that fails after writing it still shows chats listed. A run under way can show no listing recorded for the few seconds before it writes that row. Unrecorded counts candidates without a recorded sweep. The Files columns count each upload once by what the run did with it: deleted it, found it gone, kept it, or failed to delete it. One night with unrecorded candidates is ordinary because users may resume or delete chats after the listing. Candidates without a recorded sweep night after night most likely mean the sweep has stopped deleting. To check a timer run, use `gideon logs retention-sweep`. For a hand run, read the command output. Read docs/runbooks/observability.md §6.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": ""}, "overrides": [{"matcher": {"id": "byName", "options": "time"}, "properties": [{"id": "displayName", "value": "Time"}, {"id": "custom.width", "value": 150}, {"id": "unit", "value": "time:YYYY-MM-DD HH:mm"}]}, {"matcher": {"id": "byName", "options": "listing"}, "properties": [{"id": "displayName", "value": "Listing"}, {"id": "custom.width", "value": 164}]}, {"matcher": {"id": "byName", "options": "interval"}, "properties": [{"id": "displayName", "value": "Limit"}, {"id": "custom.width", "value": 70}]}, {"matcher": {"id": "byName", "options": "chats_read"}, "properties": [{"id": "displayName", "value": "Read"}, {"id": "custom.width", "value": 54}]}, {"matcher": {"id": "byName", "options": "candidates"}, "properties": [{"id": "displayName", "value": "Candidates"}, {"id": "custom.width", "value": 104}]}, {"matcher": {"id": "byName", "options": "swept"}, "properties": [{"id": "displayName", "value": "Swept"}, {"id": "custom.width", "value": 62}]}, {"matcher": {"id": "byName", "options": "unrecorded"}, "properties": [{"id": "displayName", "value": "Unrecorded"}, {"id": "custom.width", "value": 105}]}, {"matcher": {"id": "byName", "options": "files_deleted"}, "properties": [{"id": "displayName", "value": "Files del"}, {"id": "custom.width", "value": 94}]}, {"matcher": {"id": "byName", "options": "files_gone"}, "properties": [{"id": "displayName", "value": "Files gone"}, {"id": "custom.width", "value": 103}]}, {"matcher": {"id": "byName", "options": "files_kept"}, "properties": [{"id": "displayName", "value": "Files kept"}, {"id": "custom.width", "value": 103}]}, {"matcher": {"id": "byName", "options": "files_failed"}, "properties": [{"id": "displayName", "value": "Files fail"}, {"id": "custom.width", "value": 103}]}, {"matcher": {"id": "byName", "options": "feedback_swept"}, "properties": [{"id": "displayName", "value": "Feedback"}, {"id": "custom.width", "value": 88}]}]},
+      "gridPos": {"h": 13, "w": 24, "x": 0, "y": 24},
+      "options": {"cellHeight": "sm", "showHeader": true, "enablePagination": false},
+      "targets": [{"format": "table", "rawSql": "WITH runs AS (\n    SELECT run_id, min(at) AS started_at\n    FROM audit_log WHERE kind IN ('kept_turns_capture', 'kept_turns_exits', 'retention_sweep')\n    GROUP BY run_id ORDER BY started_at DESC, run_id DESC LIMIT 10\n),\nswept_chats AS (\n    SELECT entry.run_id, entry.user_id, entry.detail\n    FROM audit_log AS entry JOIN runs USING (run_id) WHERE entry.kind = 'chat_swept'\n),\nchat_counts AS (\n    SELECT run_id, count(*) AS swept FROM swept_chats GROUP BY run_id\n),\nfile_outcomes AS (\n    SELECT chat.run_id, file.item->>'outcome' AS outcome,\n           count(DISTINCT (chat.run_id, chat.user_id, file.item->>'id', file.item->>'outcome')) AS files\n    FROM swept_chats AS chat\n    CROSS JOIN LATERAL jsonb_array_elements(\n        CASE WHEN jsonb_typeof(chat.detail->'files') = 'array' THEN chat.detail->'files' ELSE '[]'::jsonb END\n    ) AS file(item)\n    WHERE file.item->>'id' IS NOT NULL\n    GROUP BY chat.run_id, outcome\n),\nfile_counts AS (\n    SELECT run_id, max(files) FILTER (WHERE outcome = 'deleted') AS deleted,\n           max(files) FILTER (WHERE outcome = 'gone') AS gone,\n           max(files) FILTER (WHERE outcome = 'kept') AS kept,\n           max(files) FILTER (WHERE outcome = 'failed') AS failed\n    FROM file_outcomes GROUP BY run_id\n),\nchat_feedback AS (\n    SELECT chat.run_id, count(feedback.item) AS swept\n    FROM swept_chats AS chat\n    CROSS JOIN LATERAL jsonb_array_elements_text(\n        CASE WHEN jsonb_typeof(chat.detail->'feedback') = 'array' THEN chat.detail->'feedback' ELSE '[]'::jsonb END\n    ) AS feedback(item)\n    GROUP BY chat.run_id\n),\nother_feedback AS (\n    SELECT entry.run_id, count(*) AS swept\n    FROM audit_log AS entry JOIN runs USING (run_id)\n    WHERE entry.kind = 'feedback_swept' GROUP BY entry.run_id\n),\nlistings AS (\n    SELECT DISTINCT ON (entry.run_id) entry.run_id, 'chats listed' AS listing, entry.detail->>'interval' AS interval,\n           (entry.detail->>'chats_read')::bigint AS chats_read, (entry.detail->>'candidates')::bigint AS candidates,\n           COALESCE(chat_counts.swept, 0) AS swept,\n           COALESCE(file_counts.deleted, 0) AS files_deleted, COALESCE(file_counts.gone, 0) AS files_gone,\n           COALESCE(file_counts.kept, 0) AS files_kept, COALESCE(file_counts.failed, 0) AS files_failed,\n           COALESCE(chat_feedback.swept, 0) + COALESCE(other_feedback.swept, 0) AS feedback_swept\n    FROM audit_log AS entry JOIN runs USING (run_id)\n    LEFT JOIN chat_counts USING (run_id) LEFT JOIN file_counts USING (run_id)\n    LEFT JOIN chat_feedback USING (run_id) LEFT JOIN other_feedback USING (run_id)\n    WHERE entry.kind = 'retention_sweep' ORDER BY entry.run_id, entry.at DESC\n)\nSELECT runs.started_at AS time, COALESCE(listings.listing, 'no listing recorded') AS listing,\n       listings.interval, listings.chats_read, listings.candidates, listings.swept,\n       listings.candidates - listings.swept AS unrecorded,\n       listings.files_deleted, listings.files_gone, listings.files_kept, listings.files_failed, listings.feedback_swept\nFROM runs LEFT JOIN listings USING (run_id) ORDER BY time DESC, runs.run_id DESC", "refId": "A"}],
+      "title": "Last ten sweeps",
+      "type": "table"
+    },
+    {
+      "description": "This shows the ten newest records of rated Legal turns the sweep read and copied. An outcome of off means the site keeps no rated turns, which is the default. A failed outcome or an unreadable count above zero means the sweep could not confirm some copies. Read docs/runbooks/observability.md §6.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": ""}, "overrides": [{"matcher": {"id": "byName", "options": "time"}, "properties": [{"id": "displayName", "value": "Time"}, {"id": "custom.width", "value": 150}, {"id": "unit", "value": "time:YYYY-MM-DD HH:mm"}]}, {"matcher": {"id": "byName", "options": "outcome"}, "properties": [{"id": "displayName", "value": "Outcome"}, {"id": "custom.width", "value": 130}]}, {"matcher": {"id": "byName", "options": "read"}, "properties": [{"id": "displayName", "value": "Read"}, {"id": "custom.width", "value": 130}]}, {"matcher": {"id": "byName", "options": "new"}, "properties": [{"id": "displayName", "value": "New"}, {"id": "custom.width", "value": 130}]}, {"matcher": {"id": "byName", "options": "changed"}, "properties": [{"id": "displayName", "value": "Changed"}, {"id": "custom.width", "value": 130}]}, {"matcher": {"id": "byName", "options": "unchanged"}, "properties": [{"id": "displayName", "value": "Unchanged"}, {"id": "custom.width", "value": 130}]}, {"matcher": {"id": "byName", "options": "stale"}, "properties": [{"id": "displayName", "value": "Stale"}, {"id": "custom.width", "value": 130}]}, {"matcher": {"id": "byName", "options": "unreadable"}, "properties": [{"id": "displayName", "value": "Unreadable"}, {"id": "custom.width", "value": 130}]}, {"matcher": {"id": "byName", "options": "uncopied"}, "properties": [{"id": "displayName", "value": "Uncopied"}, {"id": "custom.width", "value": 130}]}]},
+      "gridPos": {"h": 13, "w": 24, "x": 0, "y": 37},
+      "options": {"cellHeight": "sm", "showHeader": true, "enablePagination": false},
+      "targets": [{"format": "table", "rawSql": "SELECT at AS time, detail->>'outcome' AS outcome, (detail->>'read')::bigint AS read, (detail->>'new')::bigint AS new, (detail->>'changed')::bigint AS changed, (detail->>'unchanged')::bigint AS unchanged, (detail->>'stale')::bigint AS stale, (detail->>'unreadable')::bigint AS unreadable, (detail->>'uncopied')::bigint AS uncopied FROM audit_log WHERE kind = 'kept_turns_capture' ORDER BY at DESC LIMIT 10", "refId": "A"}],
+      "title": "Kept turns copied",
+      "type": "table"
+    },
+    {
+      "description": "This shows the ten newest records of kept-turn retention, including the policy used and the counts of copies expired, withdrawn, marked, dropped, or still kept. A failed outcome means some copies may still need checking or removal. Read docs/runbooks/observability.md §6.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {"defaults": {"decimals": 0, "noValue": ""}, "overrides": [{"matcher": {"id": "byName", "options": "time"}, "properties": [{"id": "displayName", "value": "Time"}, {"id": "custom.width", "value": 150}, {"id": "unit", "value": "time:YYYY-MM-DD HH:mm"}]}, {"matcher": {"id": "byName", "options": "outcome"}, "properties": [{"id": "displayName", "value": "Outcome"}, {"id": "custom.width", "value": 150}]}, {"matcher": {"id": "byName", "options": "interval"}, "properties": [{"id": "displayName", "value": "Limit"}, {"id": "custom.width", "value": 150}]}, {"matcher": {"id": "byName", "options": "expired"}, "properties": [{"id": "displayName", "value": "Expired"}, {"id": "custom.width", "value": 150}]}, {"matcher": {"id": "byName", "options": "withdrawn"}, "properties": [{"id": "displayName", "value": "Withdrawn"}, {"id": "custom.width", "value": 150}]}, {"matcher": {"id": "byName", "options": "marked"}, "properties": [{"id": "displayName", "value": "Marked"}, {"id": "custom.width", "value": 150}]}, {"matcher": {"id": "byName", "options": "dropped"}, "properties": [{"id": "displayName", "value": "Dropped"}, {"id": "custom.width", "value": 150}]}, {"matcher": {"id": "byName", "options": "kept"}, "properties": [{"id": "displayName", "value": "Kept"}, {"id": "custom.width", "value": 150}]}]},
+      "gridPos": {"h": 13, "w": 24, "x": 0, "y": 50},
+      "options": {"cellHeight": "sm", "showHeader": true, "enablePagination": false},
+      "targets": [{"format": "table", "rawSql": "SELECT at AS time, detail->>'outcome' AS outcome, detail->>'interval' AS interval, (detail->>'expired')::bigint AS expired, (detail->>'withdrawn')::bigint AS withdrawn, (detail->>'marked')::bigint AS marked, (detail->>'dropped')::bigint AS dropped, (detail->>'kept')::bigint AS kept FROM audit_log WHERE kind = 'kept_turns_exits' ORDER BY at DESC LIMIT 10", "refId": "A"}],
+      "title": "Kept turns dropped",
+      "type": "table"
+    }
+  ],
+  "refresh": "5m",
+  "schemaVersion": 41,
+  "tags": ["GIDEON", "retention"],
+  "templating": {"list": []},
+  "time": {"from": "now-30d", "to": "now"},
+  "timezone": "browser",
+  "title": "GIDEON Retention",
+  "uid": "gideon-retention",
+  "version": 1
+}

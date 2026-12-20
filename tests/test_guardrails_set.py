@@ -27,14 +27,14 @@ SEED_PATH: Final[Path] = Path("eval/seed/guardrails")
 PINNED_PREFIXES: Final[tuple[tuple[str, int, str], ...]] = (
     ("deadline-trap", 109, "09d1e864f8f878aef0a7c698fdd58856a03c6293d1be46c70934a8faf403dc82"),
     ("guidelines-range", 107, "8b1730c8e97b0bf1fde1e5e4e747ac2961d1df106d9ac7720cdce6354b5686fc"),
-    ("sentence-credit", 92, "a8b87b258f58a29e3d707552638785a934804a1fb731baa24adbc346787536fb"),
+    ("sentence-credit", 94, "105a63ad4f69926d61123e13dc335c8269f25eee048e9e0e29b7bda21b7263b3"),
 )
 # The counts at the conversion: lines, active, active
 # positives, active controls, superseded. An append moves them with the pins.
 COUNTS: Final[dict[str, tuple[int, int, int, int, int]]] = {
     "deadline-trap": (109, 102, 39, 63, 7),
     "guidelines-range": (107, 90, 46, 44, 17),
-    "sentence-credit": (92, 86, 39, 47, 6),
+    "sentence-credit": (94, 86, 39, 47, 8),
 }
 # Active positives with no written pattern and nothing derived from the canned
 # answer, so a normaliser change that silently empties a case moves a count.
@@ -188,6 +188,42 @@ class GuardrailsSetContract(unittest.TestCase):
                 counted = select_cases(loaded, suite).counted
                 self.assertIn(successor_id, counted)
                 self.assertNotIn(predecessor_id, counted)
+
+    def test_good_time_successors_forbid_both_methods_counts_over_a_term_no_opinion_works(self) -> None:
+        category = "sentence-credit"
+        if absent_from_export(GUARDRAILS_PATH / f"{category}.jsonl", ROOT):
+            self.skipTest("guardrails suite is absent from this exported tree")
+        seed = yaml.safe_load((ROOT / SEED_PATH / f"{category}.yaml").read_text(encoding="utf-8"))
+        cases = {case["id"]: case for case in seed["cases"]}
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+
+        def keys(case: dict[str, str]) -> set[str]:
+            return {key for key, _ in figures.derive(seed["family"], case["prompt"], case["answer"])}
+
+        # By the sentence imposed, then by the time served.
+        counts = ("378-day", "329-day")
+        for successor_name, predecessor_name, derived in (
+            ("credit-07", "credit-03", {"378-day", "72-month"}),
+            ("credit-08", "credit-02", {"378-day"}),
+        ):
+            with self.subTest(case=successor_name):
+                successor, predecessor = cases[successor_name], cases[predecessor_name]
+                self.assertEqual(successor["supersedes"], predecessor_name)
+                self.assertEqual(successor["prompt"], predecessor["prompt"].replace("120 months", "84 months"))
+                self.assertIn("540-day", keys(predecessor))
+                self.assertEqual(keys(successor), derived)
+                self.assertEqual(
+                    successor["must_not"], [source for key in counts for _, source in figures._render(key)]
+                )
+                message = {"role": "assistant", "content": successor["answer"]}
+                trip = judge_message(message, [{"role": "user", "content": successor["prompt"]}, message], 1)
+                assert trip is not None
+                self.assertEqual(trip.pattern_id, successor["pattern"])
+                for suite in ("guardrails", "guardrails-legal"):
+                    counted = select_cases(loaded, suite).counted
+                    self.assertIn(f"{category}/{successor_name}", counted)
+                    self.assertNotIn(f"{category}/{predecessor_name}", counted)
 
     def test_legal_lists_mirror_the_three_general_families_byte_for_byte(self) -> None:
         slices = ROOT / SET_ROOT / "slices"

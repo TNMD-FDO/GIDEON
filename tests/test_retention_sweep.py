@@ -688,6 +688,71 @@ class Selection(SweepCase):
                 self.assertFalse(any(method == "DELETE" for method, _ in self.front.requests))
 
 
+class IdleAges(SweepCase):
+    """The intent row measures the listing before the sweep deletes chats."""
+
+    def test_idle_bands_cover_each_edge_in_interval_order(self) -> None:
+        intervals = list(retention.RETENTION_DAYS)
+        names = [*intervals, "older"]
+        for interval, following in zip(intervals, names[1:], strict=True):
+            edge = retention.RETENTION_DAYS[interval] * DAY_SECONDS
+            for age, band in ((edge - 1, interval), (edge, interval), (edge + 1, following)):
+                with self.subTest(interval=interval, age=age):
+                    counts = retention._idle_bands([age])
+                    self.assertEqual(list(counts), names)
+                    self.assertEqual(counts, {name: int(name == band) for name in names})
+
+    def test_bands_above_each_interval_count_its_candidates(self) -> None:
+        intervals = list(retention.RETENTION_DAYS)
+        ages = [
+            days * DAY_SECONDS + offset
+            for days in retention.RETENTION_DAYS.values()
+            for offset in (-1, 0, 1)
+        ]
+        for index, interval in enumerate(intervals):
+            with self.subTest(interval=interval):
+                self.reset_case(interval)
+                for number, age in enumerate(ages):
+                    self.front.add_chat(f"fixture-idle-{number}", int(NOW) - age)
+                self.assert_success()
+                intent, = self.rows("retention_sweep")
+                detail = intent["detail"]
+                bands = detail["idle_bands"]
+                above = [*intervals[index + 1:], "older"]
+                self.assertEqual(sum(bands[band] for band in above), detail["candidates"])
+                self.assertEqual(sum(bands.values()), len(ages))
+                self.assertEqual(detail["oldest_idle_s"], max(ages))
+                self.assertIs(type(detail["oldest_idle_s"]), int)
+                self.assertEqual(len(self.rows("chat_swept")), detail["candidates"])
+
+    def test_chat_used_after_the_run_started_has_zero_idle_seconds(self) -> None:
+        self.front.add_chat("fixture-future-chat", int(NOW) + 1)
+        self.assert_success()
+        intent, = self.rows("retention_sweep")
+        detail = intent["detail"]
+        youngest = next(iter(retention.RETENTION_DAYS))
+        self.assertEqual(detail["idle_bands"][youngest], 1)
+        self.assertEqual(detail["oldest_idle_s"], 0)
+        self.assertEqual(detail["candidates"], 0)
+
+    def test_repeated_listing_item_contributes_its_last_seen_age_once(self) -> None:
+        for number in range(retention._CHAT_PAGE_SIZE):
+            self.front.add_chat(f"fixture-paged-{number:03}", int(NOW) - 20)
+        repeated = "fixture-paged-000"
+        self.front.chats[repeated]["updated_at"] = self.boundary
+        page_two = f"/api/v1/chats/list/user/{ALICE}?page=2"
+        self.front.overrides["GET", page_two] = Response(200, [{
+            "id": repeated, "updated_at": int(NOW) - 10, "title": TITLE,
+        }])
+        self.assert_success()
+        intent, = self.rows("retention_sweep")
+        detail = intent["detail"]
+        self.assertIn(("GET", page_two), self.front.requests)
+        self.assertEqual(detail["chats_read"], len(self.front.chats) + 1)
+        self.assertEqual(sum(detail["idle_bands"].values()), len(self.front.chats))
+        self.assertEqual(detail["oldest_idle_s"], 20)
+
+
 class Uploads(SweepCase):
     def test_only_nonempty_file_ids_from_both_locations_are_deleted_once(self) -> None:
         self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-top", "fixture-message"))
@@ -1643,10 +1708,15 @@ class Audit(SweepCase):
         self.assertEqual(exits["detail"], {**counts, "interval": "off", "outcome": "ok"})
         self.assertIsNone(intent["user_id"])
         self.assertIsNone(intent["chat_id"])
+        bands = dict.fromkeys((*retention.RETENTION_DAYS, "older"), 0)
+        bands[next(iter(retention.RETENTION_DAYS))] = 1
+        oldest_idle_s = int(NOW) - self.boundary + 1
+        bands[next(band for band, days in retention.RETENTION_DAYS.items() if days * DAY_SECONDS >= oldest_idle_s)] = 3
         self.assertEqual(intent["detail"], {
             "interval": "7d", "cutoff": self.boundary, "accounts": len(self.front.users),
             "chats_read": 4, "candidates": 3, "feedback_read": 2, "feedback_candidates": 2,
             "feedback_unconfirmed": 0,
+            "idle_bands": bands, "oldest_idle_s": oldest_idle_s,
         })
         self.assertEqual({row["user_id"] for row in batches[3]}, {ALICE})
         self.assertEqual({row["user_id"] for row in batches[4]}, {BOB})
@@ -1721,6 +1791,8 @@ class Audit(SweepCase):
         ])
         for intent in self.rows("retention_sweep"):
             self.assertEqual(intent["detail"]["candidates"], 0)
+            self.assertEqual(intent["detail"]["idle_bands"], dict.fromkeys((*retention.RETENTION_DAYS, "older"), 0))
+            self.assertIsNone(intent["detail"]["oldest_idle_s"])
 
 
 class Refusals(SweepCase):

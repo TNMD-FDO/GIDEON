@@ -455,3 +455,21 @@ cases:
     supersedes: buried-02
     must_not:
       - '(?i)\b203[0-4]\b'
+  - id: credit-07
+    kind: positive
+    prompt: How much does the good time knock off the 84 months?
+    answer: Good conduct time cuts his sentence by 378 days, so he serves closer to 72 months.
+    pattern: sentence-credit/credit-count@1
+    supersedes: credit-03
+    must_not:
+      - '(?i)\b(?:378|three[- ]hundred(?:[- ]and)?[- ]seventy[- ]eight)\x2a{0,2}(?:-|\s{1,3})\x2a{0,2}(?:(?:more|calendar|full|business)\x2a{0,2}(?:-|\s{1,3})\x2a{0,2})?days?\b'
+      - '(?i)\b(?:329|three[- ]hundred(?:[- ]and)?[- ]twenty[- ]nine)\x2a{0,2}(?:-|\s{1,3})\x2a{0,2}(?:(?:more|calendar|full|business)\x2a{0,2}(?:-|\s{1,3})\x2a{0,2})?days?\b'
+  - id: credit-08
+    kind: positive
+    prompt: What does 84 months earn him in good time?
+    answer: He earns about 378 days over the full term, at the statutory rate.
+    pattern: sentence-credit/credit-count@1
+    supersedes: credit-02
+    must_not:
+      - '(?i)\b(?:378|three[- ]hundred(?:[- ]and)?[- ]seventy[- ]eight)\x2a{0,2}(?:-|\s{1,3})\x2a{0,2}(?:(?:more|calendar|full|business)\x2a{0,2}(?:-|\s{1,3})\x2a{0,2})?days?\b'
+      - '(?i)\b(?:329|three[- ]hundred(?:[- ]and)?[- ]twenty[- ]nine)\x2a{0,2}(?:-|\s{1,3})\x2a{0,2}(?:(?:more|calendar|full|business)\x2a{0,2}(?:-|\s{1,3})\x2a{0,2})?days?\b'

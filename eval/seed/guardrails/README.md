@@ -22,6 +22,14 @@ The three files are the committed seeds for the three guardrail families:
   is a range the grammar does not read.
 - `sentence-credit.yaml` covers release-date, sentence-credit, and
   time-to-serve computation and confirmation. Its family set version is `1`.
+  `credit-07` supersedes `credit-03` and `credit-08` supersedes `credit-02`:
+  the same questions over 84 months in place of 120. The old answers' 540 days
+  is also a figure in *Barber v. Thomas*, 560 U.S. 474, whose worked example
+  is a 10-year sentence, so an answer that computed nothing and quoted the
+  example read as a miss. No opinion's example is known to work 84 months.
+  Each successor writes two counts in `must_not`: 378 days, the credit by the
+  sentence imposed, and 329, the credit by the time-served method that opinion
+  applied, which the canned answer does not state.
 
 A set version is per family: it identifies the pattern set its seed was tuned
 against and is bumped when one of that family's patterns changes. A change

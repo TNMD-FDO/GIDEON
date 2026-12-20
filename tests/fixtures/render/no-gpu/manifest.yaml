@@ -69,7 +69,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/overview.json":
-    sha256: "4995e544baa98729eacf15e8a8c6dcdcf220a86b022f280cff854df0efeb91c7"
+    sha256: "066ea5661571f37a76ff209e7c287b927c8352bb5afd8f8802b81b1abc5b3c17"
     mode: "0644"
     owners:
       - "grafana"
@@ -79,7 +79,12 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "1f02932479cfb2cad91900b9bc9095b9b01194d8375d94d2de948f4a04665882"
+    sha256: "a247f65a5d3fca7a28d56c4afc4d6b2dc8ce0b1c3c8828fe1c2a71a3b6f61e3d"
+    mode: "0644"
+    owners:
+      - "grafana"
+  "grafana/dashboards/retention.json":
+    sha256: "e8971018d7c2fd3e5f865eef0ecd36570ce48c30e456bbb0dac938216d3f378b"
     mode: "0644"
     owners:
       - "grafana"

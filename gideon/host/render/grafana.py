@@ -37,6 +37,7 @@ from gideon.host.render.systemd import (
     VerifyServiceArtifact,
     nightly_suites,
 )
+from gideon.host.render.worker import DENSE_QUEUE, WORKER_JOB_NAME
 from gideon.host.steps.command import INSTALL_HOME
 
 LDAP_TEMPLATE: Final = "grafana/ldap.toml.tmpl"
@@ -52,6 +53,7 @@ RETRIEVAL_TEMPLATE: Final = "grafana/dashboards/retrieval.json"
 GENERATION_TEMPLATE: Final = "grafana/dashboards/generation.json"
 EVAL_TEMPLATE: Final = "grafana/dashboards/evaluation.json"
 CORPUS_TEMPLATE: Final = "grafana/dashboards/corpus.json"
+RETENTION_TEMPLATE: Final = "grafana/dashboards/retention.json"
 CONTACT_POINTS_TEMPLATE: Final = "grafana/provisioning/alerting/contact-points.yaml.tmpl"
 PAGE_MESSAGE_TEMPLATE: Final = "grafana/provisioning/alerting/page-message.tmpl"
 # Content indentation under the contact-points template's `message: |` keys.
@@ -222,6 +224,9 @@ TURN_SLO_SHARE: Final = 0.95
 TURN_SLO_WINDOW_MINUTES: Final = 10
 # fixed by rule: an SLO breach pages once it has held for fifteen minutes.
 TURN_SLO_PENDING_PERIOD: Final = "15m"
+# Matches the worker metrics series and its running status.
+WORKER_QUEUE_JOBS_METRIC: Final = "gideon_worker_queue_jobs"
+WORKER_DOING_STATUS: Final = "doing"
 # Matches the turn service's count and the labels for an unavailable live generation.
 TURNS_METRIC: Final = "gideon_turn_turns_total"
 TURN_FAILED_OUTCOME: Final = "failed"
@@ -267,13 +272,36 @@ def turn_slo_share_expression(measure: TurnSloMeasure) -> str:
     return f"({bucket} / {count}) and {count} > 0"
 
 
+def turn_slo_build_mark(share: str) -> str:
+    """Mark a breaching M1 share when an index job ran in the window.
+
+    In Grafana, a failed query or one returning no data makes the whole rule
+    read no data, which this rule treats as OK. A second query could silence
+    every measure. Keeping the mark inside M1 lets an absent worker series fall
+    back to the plain share. Shares at or above the line keep their value, so a
+    build alone fires nothing.
+    """
+
+    worker_jobs = (
+        f'{WORKER_QUEUE_JOBS_METRIC}{{job="{WORKER_JOB_NAME}",queue="{DENSE_QUEUE}",'
+        f'status="{WORKER_DOING_STATUS}"}}[{TURN_SLO_WINDOW_MINUTES}m]'
+    )
+    return (
+        f"((({share}) < {TURN_SLO_SHARE}) - on() "
+        f"(max(max_over_time({worker_jobs})) > bool 0)) or ({share})"
+    )
+
+
 def turn_slo_query() -> str:
     """Return the alert query with one labelled result per measure."""
 
-    return " or ".join(
-        f'(label_replace({turn_slo_share_expression(measure)}, "measure", "{measure.name}", "", ""))'
-        for measure in TURN_SLO_MEASURES
-    )
+    branches = []
+    for measure in TURN_SLO_MEASURES:
+        share = turn_slo_share_expression(measure)
+        if measure.series == TURN_SLO_MEASURES[0].series:
+            share = turn_slo_build_mark(share)
+        branches.append(f'(label_replace({share}, "measure", "{measure.name}", "", ""))')
+    return " or ".join(branches)
 
 
 def drill_overdue_seconds(interval: str) -> int:
@@ -617,7 +645,7 @@ class GrafanaOverviewArtifact(Artifact):
     owners = ("grafana",)
     template_paths = (
         OVERVIEW_TEMPLATE, BACKUP_TEMPLATE, GPU_TEMPLATE, RETRIEVAL_TEMPLATE,
-        GENERATION_TEMPLATE, EVAL_TEMPLATE, CORPUS_TEMPLATE,
+        GENERATION_TEMPLATE, EVAL_TEMPLATE, CORPUS_TEMPLATE, RETENTION_TEMPLATE,
     )
 
     def emit(self, inputs: RenderInputs) -> str:
@@ -731,6 +759,13 @@ GrafanaCorpusArtifact = VerbatimArtifact(
     owners=("grafana",),
 )
 
+GrafanaRetentionArtifact = VerbatimArtifact(
+    name="grafana-retention",
+    relative_path=RETENTION_TEMPLATE,
+    template_path=RETENTION_TEMPLATE,
+    owners=("grafana",),
+)
+
 # The dashboard artifacts linked from the Overview, in display order.
 FRONT_DOOR_BOARDS: Final = (
     GrafanaBackupArtifact,
@@ -739,6 +774,7 @@ FRONT_DOOR_BOARDS: Final = (
     GrafanaGenerationArtifact,
     GrafanaEvalArtifact,
     GrafanaCorpusArtifact,
+    GrafanaRetentionArtifact,
 )
 
 

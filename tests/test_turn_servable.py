@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from test_turn_canonical import FICTITIOUS_PIPELINE
 
 from gideon.host.index.serving import StoreNames
 from gideon.turn import dense, lexical, servable
@@ -46,7 +47,7 @@ class Servable(unittest.IsolatedAsyncioTestCase):
         for path in self.credentials.values():
             path.write_text("fixture-store-credential\n", encoding="utf-8")
         self.pin = PinnedGeneration(
-            "fixture-generation", "fixture-caselaw", "fixture-space", ("fixture-lockfile",),
+            "fixture-generation", "fixture-caselaw", "fixture-space", ("fixture-lockfile",), FICTITIOUS_PIPELINE,
             StoreNames("fixture-lexical-index", "fixture-dense-collection"),
         )
 
