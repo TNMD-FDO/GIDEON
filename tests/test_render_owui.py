@@ -12,6 +12,7 @@ from unittest import mock
 
 import yaml  # type: ignore[import-untyped]
 from test_render import artifact_source_files, declared_source_files, render_templates
+from test_render_qdrant import assert_read_token
 
 from gideon.host.courts import load_court_map
 from gideon.host.egress import load_egress_allowlist
@@ -69,6 +70,7 @@ from gideon.host.render.owui import (
     MODEL_GRANT_CREATED_AT,
     MODEL_GRANT_ID,
     MODEL_GRANT_RESOURCE_TYPE,
+    OWUI_COLLECTION_NAMES,
     OWUI_COLLECTION_PREFIX,
     OWUI_SECRET_NAMES,
     PERMISSIONS_TEMPLATE,
@@ -97,6 +99,7 @@ from gideon.host.render.owui import (
 from gideon.host.render.pgbackrest import PG_BACKREST_CONF_PATH, REPOSITORY_PATH
 from gideon.host.render.qdrant import (
     QDRANT_READ_ONLY_SECRET_NAME,
+    QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
     qdrant_rest_url,
 )
@@ -614,29 +617,41 @@ class Environment(unittest.TestCase):
         self.assertEqual(owui_environment(base)["WEB_SEARCH_DOMAIN_FILTER_LIST"], "[]")
 
 class SecretEnv(unittest.TestCase):
+    def test_collection_names_match_the_frontends_multitenancy_layout(self) -> None:
+        self.assertEqual(
+            OWUI_COLLECTION_NAMES,
+            tuple(
+                f"{OWUI_COLLECTION_PREFIX}_{kind}"
+                for kind in ("memories", "knowledge", "files", "web-search", "hash-based")
+            ),
+        )
+
     def test_env_file_carries_only_the_values_without_a_file_path(self) -> None:
         values = owui_secret_environment(inputs())
         self.assertEqual(list(values), ["LDAP_APP_PASSWORD", "DATABASE_URL", "WEBUI_ADMIN_PASSWORD", "OPENAI_API_KEYS", "QDRANT_API_KEY"])
         self.assertEqual(values["LDAP_APP_PASSWORD"], SECRETS["ldap_bind_password"])
         self.assertEqual(values["DATABASE_URL"], "postgresql://openwebui:p%40ss%2Fword@postgres:5432/openwebui")
         self.assertEqual(values["OPENAI_API_KEYS"], SECRETS["gideon_api_key"])
-        self.assertEqual(values["QDRANT_API_KEY"], SECRETS[QDRANT_READ_ONLY_SECRET_NAME])
+        assert_read_token(self, values["QDRANT_API_KEY"], SECRETS[QDRANT_SECRET_NAME], OWUI_COLLECTION_NAMES)
         self.assertNotIn(SECRETS["engine_api_key"], values.values())
         self.assertNotIn(SECRETS["embed_api_key"], values.values())
 
     def test_directory_false_omits_the_bind_secret_and_name(self) -> None:
         values = owui_secret_environment(inputs(), directory=False)
         self.assertNotIn("LDAP_APP_PASSWORD", values)
-        self.assertNotIn("ldap_bind_password", owui_secret_names(inputs(), directory=False))
+        self.assertEqual(owui_secret_names(inputs(), directory=False), OWUI_SECRET_NAMES[1:])
 
     def test_store_false_omits_its_key_and_declared_name(self) -> None:
         self.assertNotIn("QDRANT_API_KEY", owui_secret_environment(inputs(), store=False))
-        self.assertNotIn(QDRANT_READ_ONLY_SECRET_NAME, owui_secret_names(inputs(), store=False))
+        self.assertEqual(
+            owui_secret_names(inputs(), store=False),
+            tuple(name for name in OWUI_SECRET_NAMES if name != QDRANT_SECRET_NAME),
+        )
         proxied_names = owui_secret_names(
             inputs(SECOND, secrets={**SECRETS, "proxy_auth": "user:password"})
         )
         self.assertLess(
-            proxied_names.index(QDRANT_READ_ONLY_SECRET_NAME),
+            proxied_names.index(QDRANT_SECRET_NAME),
             proxied_names.index("proxy_auth"),
         )
 
@@ -647,7 +662,11 @@ class SecretEnv(unittest.TestCase):
             if name not in {"engine_api_key", "embed_api_key", "gideon_api_key"}
         }))
         self.assertNotIn("OPENAI_API_KEYS", values)
-        self.assertEqual(values["QDRANT_API_KEY"], SECRETS[QDRANT_READ_ONLY_SECRET_NAME])
+        assert_read_token(self, values["QDRANT_API_KEY"], SECRETS[QDRANT_SECRET_NAME], OWUI_COLLECTION_NAMES)
+        self.assertEqual(
+            owui_secret_names(inputs(no_gpu=True)),
+            tuple(name for name in OWUI_SECRET_NAMES if name != "gideon_api_key"),
+        )
         self.assertNotIn(SECRETS["engine_api_key"], values.values())
         self.assertNotIn(SECRETS["embed_api_key"], values.values())
 
@@ -671,11 +690,15 @@ class SecretEnv(unittest.TestCase):
         self.assertTrue(artifact.secret)
         self.assertEqual(artifact.mode, 0o600)
         self.assertEqual(artifact.owners, ("open-webui",))
-        lines = artifact.emit(inputs()).splitlines()
+        env_text = artifact.emit(inputs())
+        lines = env_text.splitlines()
         self.assertEqual(lines[0], f"LDAP_APP_PASSWORD={SECRETS['ldap_bind_password']}")
-        self.assertIn(
-            f"QDRANT_API_KEY={SECRETS[QDRANT_READ_ONLY_SECRET_NAME]}", lines
+        token = next(
+            line.removeprefix("QDRANT_API_KEY=") for line in lines if line.startswith("QDRANT_API_KEY=")
         )
+        assert_read_token(self, token, SECRETS[QDRANT_SECRET_NAME], OWUI_COLLECTION_NAMES)
+        self.assertNotIn(SECRETS[QDRANT_SECRET_NAME], env_text)
+        self.assertNotIn(SECRETS[QDRANT_READ_ONLY_SECRET_NAME], env_text)
         self.assertTrue(all("=" in line and not line.startswith(" ") for line in lines))
         self.assertEqual(
             tuple(name for name in OWUI_SECRET_NAMES),
@@ -684,9 +707,10 @@ class SecretEnv(unittest.TestCase):
                 "postgres_openwebui_password",
                 "gideon_admin_password",
                 "gideon_api_key",
-                QDRANT_READ_ONLY_SECRET_NAME,
+                QDRANT_SECRET_NAME,
             ),
         )
+        self.assertEqual(owui_secret_names(inputs()), OWUI_SECRET_NAMES)
 
 
 class Manifest(unittest.TestCase):
@@ -1512,6 +1536,14 @@ class CommandSecrets(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("CR, LF, or NUL: /etc/gideon/secrets/ldap_bind_password", err)
 
+    def test_invalid_token_claim_refuses_render_with_a_fix(self) -> None:
+        with mock.patch("gideon.host.render.owui.OWUI_COLLECTION_NAMES", ()):
+            code, out, err = self.render(self.files())
+        self.assertEqual(code, 1)
+        self.assertIn("render failed: ValueError: The Qdrant read token requires collection names.", err)
+        self.assertIn("Fix: Correct the render inputs, then re-run render.", err)
+        self.assertNotIn(SECRETS[QDRANT_SECRET_NAME], out + err)
+
     def test_secrets_never_reach_stdout_and_the_env_file_is_written(self) -> None:
         files = self.files()
         files["/etc/gideon/secrets/proxy_auth"] = "u:p\n"
@@ -1520,3 +1552,4 @@ class CommandSecrets(unittest.TestCase):
         self.assertIn("open-webui/env: new", out)
         for value in SECRETS.values():
             self.assertNotIn(value, out)
+        self.assertNotIn(owui_secret_environment(inputs())["QDRANT_API_KEY"], out + err)

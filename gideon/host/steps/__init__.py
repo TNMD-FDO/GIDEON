@@ -515,7 +515,8 @@ class Step:
     summary: str = ""
     needs_site: bool = False
     gpu_host_only: bool = False
-    # The kvm, registry, gh-runner, archive-tools, and session-hook roles run only on the declared build box.
+    # The kvm, registry, gh-runner, archive-tools, session-hook, and dev-wrappers roles run only on
+    # the declared build box.
     build_box_only: bool = False
     requires: tuple[str, ...] = ()
     settings: tuple[BoxWideSetting, ...] = ()
@@ -535,6 +536,7 @@ STEPS: list[Step] = []
 def _registered_steps() -> tuple[Step, ...]:
     from gideon.host.steps.accounts import CsaAccountsStep, ServiceUserStep
     from gideon.host.steps.command import GideonCommandStep
+    from gideon.host.steps.devwrappers import DevWrappersStep
     from gideon.host.steps.disk import DiskLayoutStep
     from gideon.host.steps.docker import DockerEngineStep
     from gideon.host.steps.maintenance import UnattendedUpgradesStep
@@ -578,6 +580,7 @@ def _registered_steps() -> tuple[Step, ...]:
         GhRunnerStep(),
         ArchiveToolsStep(),
         SessionHookStep(),
+        DevWrappersStep(),
     )
 
 

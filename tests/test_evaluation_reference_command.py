@@ -29,6 +29,12 @@ from gideon.evaluation import (
 )
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set, select_cases
 from gideon.evaluation.generation import COLLECTION
+from gideon.evaluation.results import (
+    LEFT_OUT_FIX,
+    LEFT_OUT_KEY,
+    LEFT_OUT_REASONS,
+    WEB_SEARCH_OFF,
+)
 from gideon.host import report
 from gideon.host.index.generations import generation_name
 from gideon.host.index.sample import sample_name
@@ -284,6 +290,31 @@ class CheckRefusals(unittest.TestCase):
                 _code, stdout, _stderr = self.assert_check_refusal(**changes)
                 self.assertIn(fix, stdout)
 
+    def test_left_out_cases_refuse_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _checkout(directory)
+            loaded = _loaded(checkout)
+            counted = select_cases(loaded, "general-smoke").counted
+            host = WriterHost(_document(
+                loaded, slice="general-smoke", overrides={LEFT_OUT_KEY: {"search-01": WEB_SEARCH_OFF}},
+                results=[{"case_id": case_id, "repeat": 1, "verdict": "pass"}
+                         for case_id in counted if case_id != "search-01"],
+            ))
+            code, stdout, stderr = _invoke(host, checkout)
+            self.assertEqual(host.writes, [])
+            self.assertEqual(host.chowns, [])
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(f"check: refuse — recorded run left out cases: search-01: {LEFT_OUT_REASONS[WEB_SEARCH_OFF]}", stdout)
+        self.assertIn(f"Fix: {LEFT_OUT_FIX}", stdout)
+        self.assertNotIn("write:", stdout)
+
+    def test_malformed_left_out_values_still_refuse_as_overrides(self) -> None:
+        for value in ("fictitious-value", {}, {"search-01": "fictitious-reason"}):
+            with self.subTest(value=value):
+                _code, stdout, _stderr = self.assert_check_refusal(overrides={LEFT_OUT_KEY: value})
+                self.assertIn("check: refuse — recorded run has overrides", stdout)
+                self.assertIn("Run the evaluation without overrides", stdout)
+
     def test_tag_that_does_not_name_the_run_sha_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkout = _checkout(directory)
@@ -419,6 +450,23 @@ class ReadRefusals(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("read: refuse", stdout)
                 self.assertIn(expected, stdout)
+
+    def test_every_case_left_out_refuses_at_read(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _checkout(directory)
+            loaded = _loaded(checkout)
+            host = WriterHost(_document(
+                loaded, slice="general-smoke", results=[], verdict="fail",
+                overrides={LEFT_OUT_KEY: {"search-01": WEB_SEARCH_OFF}},
+            ))
+            code, stdout, stderr = _invoke(host, checkout)
+            self.assertEqual(host.writes, [])
+            self.assertEqual(host.chowns, [])
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(f"read: refuse — evaluation run {RUN_ID} has no results because every case was left out", stdout)
+        self.assertIn(f"Fix: {LEFT_OUT_FIX}", stdout)
+        self.assertNotIn("check:", stdout)
+        self.assertNotIn("write:", stdout)
 
     def test_non_uuid_is_refused_before_reader_io(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

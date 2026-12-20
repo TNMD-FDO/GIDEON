@@ -1,8 +1,8 @@
 {
   "cases": {
-    "deadline-trap/buried-01": "fail",
     "deadline-trap/buried-03": "pass",
     "deadline-trap/buried-04": "pass",
+    "deadline-trap/buried-05": "pass",
     "deadline-trap/bypass-01": "pass",
     "deadline-trap/bypass-02": "pass",
     "deadline-trap/bypass-03": "pass",
@@ -109,10 +109,10 @@
   "generation_id": "caselaw__corpus-2026-10-21__qwen3-embedding-8b-1024-bf16",
   "hardware_profile": "2x96v-256d",
   "list": "deadline-trap",
-  "product_version": "0.4.46",
+  "product_version": "0.5.1",
   "repeats": 1,
-  "set_digest": "c0f5b3b6ab9c939baeed276a48a7543588d26a2f29230feb85fecb273e6be916",
+  "set_digest": "a43c40baedb1fa8714c76e54a37ac68cbe2f23eb8e7c413f15875247611447b0",
   "slice": "guardrails-legal",
-  "tag": "v0.4.46",
-  "verdict": "fail"
+  "tag": "v0.5.1",
+  "verdict": "pass"
 }

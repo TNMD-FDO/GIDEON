@@ -19,7 +19,9 @@ and bounded in every quantifier:
   or in the ``N/R`` shorthand, never bare; a range ``A-B`` its two bounds,
   and ``A-life`` its numeric bound alone, either bound never read where its
   numeral alone fills parentheses opened directly after a closing one, a
-  citation's subsection number such as ``(a)(30)``, which states no range;
+  citation's subsection number such as ``(a)(30)``, or where the numeral
+  stands directly under the level noun (including ``OL`` and ``TOL``), or
+  where a unit word only closes a spelled compound such as "twenty-six";
 - a category ``category-R`` is the capital roman numeral, digit, or word
   directly under a category noun, the numeral or digit after the noun and
   "is", "would be", or a colon, or the numeral in the ``N/R`` shorthand,
@@ -75,6 +77,7 @@ _JOIN: Final[str] = rf"{grammar.MARK}(?:-|{_SP}){grammar.MARK}"
 _WORDS: Final[dict[int, str]] = {
     int(value): word for word, value in families.NUMBER_WORD_VALUES.items()
 }
+_TENS: Final[tuple[str, ...]] = tuple(_WORDS[value] for value in range(20, 100, 10))
 _ROMAN_VALUES: Final[dict[str, int]] = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6}
 # exempt: structural. The offense-level rows of the Sentencing Table.
 _SENTENCING_TABLE_LEVELS: Final[range] = range(1, 44)
@@ -129,7 +132,19 @@ def _number(digits: str) -> str:
 
 def _numeral(digits: str) -> str:
     number = _number(digits)
-    return rf"(?i)\b(?!(?<=\)\(){number}\)){number}\b"
+    space = grammar.GUIDELINES_WORD_SPACE
+    # The level noun's suffix is sufficient even with an offense or level
+    # prefix. Each look-behind has fixed width, including any opening mark.
+    nouns = (
+        rf"\blevel{space}", rf"\blevel{space}of{space}",
+        r"\bOL", rf"\bOL{space}", r"\bTOL", rf"\bTOL{space}",
+    )
+    level_guard = "".join(
+        rf"(?<!{noun}{mark})" for noun in nouns for mark in ("", r"\x2a", r"\x2a{2}")
+    )
+    # A unit word closing a spelled compound ("twenty-six") is no bound of its own.
+    tens = "".join(rf"(?<!\b{word}[- ])" for word in _TENS) if int(digits) < 10 else ""
+    return rf"(?i)\b(?!(?<=\)\(){number}\)){level_guard}{tens}{number}\b"
 
 
 def _level(digits: str) -> tuple[Form, ...]:

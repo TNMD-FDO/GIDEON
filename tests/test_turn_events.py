@@ -27,7 +27,7 @@ class TurnEvents(unittest.TestCase):
 
     def test_closing_part_vocabulary(self) -> None:
         self.assertEqual(
-            get_args(events.ClosingPartKind), ("refusal", "thin_support", "cut_short", "removals", "reach", "footer"),
+            get_args(events.ClosingPartKind), ("refusal", "thin_support", "cut_short", "removals", "reach", "statutes", "footer"),
         )
 
     def test_passage_carries_its_number_id_rank_and_source_chip(self) -> None:
@@ -212,13 +212,14 @@ class TurnEvents(unittest.TestCase):
             {"kind": "removals", "text": "Fictitious removal.", "reasons": [{"reason": "fictitious", "count": 1}]},
             {"kind": "reach", "text": "Fictitious reach."},
             {"kind": "fictitious_new_part", "text": "Fictitious extra."},
+            {"kind": "statutes", "text": "Fictitious statute notice."},
             {"kind": "footer", "text": "Fictitious footer."},
         ]
         self.assertEqual(events.compose_reply(text, []), text)
         self.assertEqual(events.compose_reply(text, [], []), text)
         self.assertEqual(
             events.compose_reply(text, [], parts),
-            f"{text}\n\nFictitious support.\n\nFictitious reach.\n\nFictitious footer.",
+            f"{text}\n\nFictitious support.\n\nFictitious reach.\n\nFictitious statute notice.\n\nFictitious footer.",
         )
 
     def test_refusal_separator_follows_wire_text_and_citations(self) -> None:
@@ -298,6 +299,7 @@ class TurnEventsDocument(unittest.TestCase):
             {"kind": "cut_short", "text": "Fictitious length notice."},
             {"kind": "removals", "text": "Fictitious removal notice.", "reasons": [{"reason": reason, "count": 1}]},
             {"kind": "reach", "text": "Fictitious search limits."},
+            {"kind": "statutes", "text": "Fictitious statute notice."},
             {"kind": "footer", "text": "Fictitious footer."},
         )
         variants = {

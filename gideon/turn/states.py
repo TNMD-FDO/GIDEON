@@ -46,19 +46,20 @@ class State(StrEnum):
 
 StageWord = Literal[
     "admission", "record", "extraction", "embedding", "later_copies", "fusion", "rerank", "retrieve", "passages", "opinions",
-    "treatment", "canonical", "citations", "generate",
+    "carry", "treatment", "canonical", "citations", "generate",
 ]
 LegWord = Literal["dense", "lexical", "objects", "controlling"]
 ReasonWord = Literal["generation", "repository", "width", "listing"]
 RequestWord = Literal[
-    "message", "message_id", "history", "kb_ids", "session_token", "stop_after", "evidence", "overrides", "generation",
-    "thinking_budget", "repair_thinking", "analysis_repair", "sampling",
+    "message", "message_id", "parent_message_id", "history", "kb_ids", "session_token",
+    "stop_after", "evidence", "overrides", "generation",
+    "thinking_budget", "repair_thinking", "analysis_repair", "release_unit", "sampling",
     "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "exact_object_cap",
     "rrf.k", "collapse", "dense.rescore", "dense.oversampling", "boilerplate_weight", "query_plan",
     "rerank.stage1", "rerank.stage2", "stage2_depth", "rerank.semaphore", "rerank.timeout_s", "final_k",
     "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_exact_object",
     "per_document_cap", "per_hit_chunks",
-    "context_budget_tokens", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
+    "context_budget_tokens", "carry.last_answer", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
 ]
 type FailureWord = StageWord | LegWord | ReasonWord | RequestWord
 

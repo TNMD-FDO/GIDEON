@@ -34,6 +34,7 @@ RetrievalConfig = TypedDict(
         "per_document_cap": int,
         "per_hit_chunks": int,
         "context_budget_tokens": int,
+        "carry.last_answer": Literal["on", "off"],
         "abstention.floor": float,
         "abstention.out_of_corpus_scope": Literal["on", "off"],
         "abstention.thin_below": int,
@@ -80,6 +81,7 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "per_document_cap": 3,  # E24 corrects the cap.
     "per_hit_chunks": 3,  # E12 governs when neighbour expansion is enabled.
     "context_budget_tokens": 40_000,  # E25 corrects the retrieved-token budget.
+    "carry.last_answer": "on",  # E72 reads the follow-up's carried passages.
     "abstention.floor": 0.5,  # E26 tunes this placeholder; 0 is the off state.
     "abstention.out_of_corpus_scope": "on",  # E61 reads off against on; on abstains on an out-of-corpus scope.
     "abstention.thin_below": 3,  # exempt: thin support is one or two hits.
@@ -111,7 +113,7 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
             return type(value) is int and 0 < value <= _HARD_CAP
         case "rrf.k":
             return type(value) is int and value > 0
-        case "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope":
+        case "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope" | "carry.last_answer":
             return isinstance(value, str) and value in ("on", "off")
         case "rerank.stage2":
             return isinstance(value, str) and (value == "off" or (reranker and value == "on"))

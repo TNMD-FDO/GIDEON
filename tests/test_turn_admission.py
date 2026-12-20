@@ -21,6 +21,8 @@ from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.history import HistoryEntry
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
+    RELEASE_UNIT,
+    RELEASE_UNITS,
     REPAIR_THINKING,
     RESEARCH_CONFIG,
     SAMPLING,
@@ -54,6 +56,7 @@ class Admission(unittest.TestCase):
         invalid_fields: dict[str, tuple[object, ...]] = {
             "message": (None, [], "  "),
             "message_id": ("Fictitious free text", 42, None),
+            "parent_message_id": (None, [], {}, True, 42, "", "Fictitious free text", "fixture/id", "x" * 129),
             "history": (
                 None,
                 "Fictitious history",
@@ -111,6 +114,28 @@ class Admission(unittest.TestCase):
         request = _request({**body, "message_id": "fixture-message_42", "history": [{"role": "user", "text": ""}]})
         self.assertEqual(claim(request, sources, IDENTITY), "user")
 
+    def test_parent_id_is_bounded_and_admitted_for_a_user(self) -> None:
+        for parent_id in ("fixture-parent_42", "x" * 128):
+            request = _request({**MESSAGE, "parent_message_id": parent_id})
+            self.assertEqual(request.parent_message_id, parent_id)
+            self.assertEqual(claim(request, ("reader@example.invalid",), IDENTITY), "user")
+            self.assertEqual(settle(request, reranker=True).retrieval_config, RETRIEVAL_CONFIG)
+            self.assertEqual(request.without_token().parent_message_id, parent_id)
+
+    def test_parent_id_is_refused_beside_frozen_evidence(self) -> None:
+        request = _request({**MESSAGE, "parent_message_id": "fixture-parent", "evidence": frozen_evidence_fixture()})
+        self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+        with self.assert_refused("invalid_request", "evidence"):
+            read_evidence(request)
+
+    def test_carry_override_settles_for_eval_and_names_its_invalid_value(self) -> None:
+        for value in ("on", "off"):
+            request = _request({**MESSAGE, "overrides": {"carry.last_answer": value}})
+            self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+            self.assertEqual(settle(request, reranker=True).retrieval_config["carry.last_answer"], value)
+        with self.assert_refused("override_invalid", "carry.last_answer"):
+            settle(_request({**MESSAGE, "overrides": {"carry.last_answer": "fictitious-arm"}}), reranker=True)
+
     def test_parse_keeps_a_generation_name_at_the_length_bound(self) -> None:
         for name in ("?", "Fictitious generation".ljust(_GENERATION_NAME_LIMIT, "x")):
             with self.subTest(length=len(name)):
@@ -146,6 +171,7 @@ class Admission(unittest.TestCase):
         request = _request(MESSAGE)
         self.assertIsNone(request.stop_after)
         self.assertIsNone(request.message_id)
+        self.assertIsNone(request.parent_message_id)
         self.assertIsNone(request.generation)
         self.assertIsNone(request.history)
         self.assertEqual(request.message, MESSAGE["message"])
@@ -297,6 +323,42 @@ class Admission(unittest.TestCase):
                 self.assertEqual(settled.research_config, {**RESEARCH_CONFIG, **overrides})
                 self.assertEqual(request.overrides, overrides)
 
+    def test_release_unit_is_admitted_for_eval_with_live_or_frozen_evidence(self) -> None:
+        for body in (MESSAGE, {**MESSAGE, "evidence": frozen_evidence_fixture()}):
+            baseline = settle(read_evidence(_request(body)), reranker=True)
+            for unit in RELEASE_UNITS:
+                with self.subTest(frozen="evidence" in body, unit=unit):
+                    overrides = {RELEASE_UNIT: unit}
+                    request = _request({**body, "overrides": overrides})
+                    self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                    settled = settle(read_evidence(request), reranker=True)
+                    self.assertEqual(settled.thinking_arm, baseline.thinking_arm)
+                    self.assertEqual(settled.retrieval_config, baseline.retrieval_config)
+                    self.assertEqual(settled.research_config, {**baseline.research_config, **overrides})
+                    self.assertEqual(
+                        turn_hash(settled.retrieval_config, settled.research_config)
+                        == turn_hash(baseline.retrieval_config, baseline.research_config),
+                        unit == RESEARCH_CONFIG[RELEASE_UNIT],
+                    )
+
+    def test_user_claim_cannot_override_release_unit(self) -> None:
+        for unit in RELEASE_UNITS:
+            with self.subTest(unit=unit), self.assert_refused("eval_only_field", "overrides"):
+                claim(_request({**MESSAGE, "overrides": {RELEASE_UNIT: unit}}), ("reader@example.invalid",), IDENTITY)
+
+    def test_release_unit_refuses_invalid_values_and_retrieve_under_its_key(self) -> None:
+        invalid_values: tuple[object, ...] = (None, True, 1, [], "fictitious-unit")
+        cases = [{**MESSAGE, "overrides": {RELEASE_UNIT: value}} for value in invalid_values]
+        cases.extend({**MESSAGE, "stop_after": "retrieve", "overrides": {RELEASE_UNIT: unit}} for unit in RELEASE_UNITS)
+        for body in cases:
+            with self.subTest(body=body):
+                request = _request(body)
+                self.assertEqual(claim(request, (IDENTITY,), IDENTITY), "eval")
+                with self.assertRaises(TurnFailure) as refused:
+                    settle(request, reranker=True)
+                error = refused.exception.to_body()["error"]
+                self.assertEqual((error["code"], error["param"]), ("override_invalid", RELEASE_UNIT))
+
     def test_user_claim_cannot_override_sampling(self) -> None:
         request = _request({**MESSAGE, "overrides": {SAMPLING: "card-instruct@1"}})
         with self.assert_refused("eval_only_field", "overrides"):
@@ -320,7 +382,7 @@ class Admission(unittest.TestCase):
             **MESSAGE, "history": [{"role": "user", "text": "Fictitious earlier question"}], "kb_ids": ["fixture-kb"],
             "session_token": token, "stop_after": "retrieve", "evidence": {"text": "Fictitious evidence"},
             "overrides": {"pool_cap": 5}, "message_id": "fixture-message_42",
-            "generation": "fixture-generation",
+            "generation": "fixture-generation", "parent_message_id": "fixture-parent",
         })
         stripped = request.without_token()
         self.assertIsNot(stripped, request)

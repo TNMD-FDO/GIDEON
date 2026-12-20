@@ -8,7 +8,7 @@ from __future__ import annotations
 import builtins
 from collections import Counter, deque
 from collections.abc import Iterator, Mapping, Sequence, Set
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, get_args
 
 from gideon.turn.tier import AUTHORITY_TIERS, CONTROLLING_TIERS
@@ -42,7 +42,7 @@ class FinalHit:
     rank: int
     stage2_score: float | None
     authority_tier: str
-    seat: Literal["pin", "controlling", "score", "frozen"]
+    seat: Literal["pin", "controlling", "score", "frozen", "carried"]
     object: int | None
     doc_id: str
     tokens: int
@@ -59,6 +59,8 @@ class FinalSet:
     counts: dict[str, object]
     support_level: SupportLevel
     floor_dropped: tuple[str, ...]
+    carried_count: int = 0
+    appended_entries: tuple[PoolEntry, ...] = field(default=(), repr=False)
 
 
 def support_level(size: int, thin_below: int) -> SupportLevel:

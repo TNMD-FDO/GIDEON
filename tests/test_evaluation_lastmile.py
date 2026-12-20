@@ -40,6 +40,7 @@ PIN_CITE = "Fictitious paper opinion at 12"
 CLAIM = "The fictitious court wrote “Keep the yellow receipt.”"
 PROSE = "The fictitious clerk stored it in a dry place."
 REASONS = tuple(get_args(notice.RemovalReason))
+STATUTE_FACTS = notice.StatuteFacts((notice.StatuteSection("18", "9901A"),), year=2099)
 
 
 def wire_parts(parts: Sequence[notice.ClosingPart]) -> tuple[events.ClosingPartPayload, ...]:
@@ -64,6 +65,7 @@ def stream(
     lockfiles: tuple[str, ...] | None = None,
     prose: str = PROSE,
     pincite: str = PIN_CITE,
+    statutes: notice.StatuteFacts | None = None,
 ) -> tuple[bytes, ...]:
     """Encode the same input for both readers, with two chips on generated turns."""
 
@@ -132,6 +134,7 @@ def stream(
         support_level=support, closing_sentence=closing_sentence, overflow=overflow,
         refusal=guardrail.refusal_for(family) if family is not None else None,
         truncated=end == "truncated", removal_reasons=reasons,
+        statutes=statutes,
     )
     return (
         *passages, events.phase("retrieve", retrieval, line="Fictitious retrieval status."), *phases,
@@ -213,6 +216,7 @@ class LastMile(unittest.TestCase):
                 self.assertEqual(row.compared, ("shape", "notice", "source"))
                 self.assertIsNone(row.difference)
                 self.assertFalse(row.reach_only)
+                self.assertEqual(row.statute_alerts, 0)
                 self.assertEqual(sources, [])
 
                 # Change a letter in the second paragraph while preserving the alert.
@@ -242,6 +246,7 @@ class LastMile(unittest.TestCase):
         self.assertIsNone(row.difference)
         self.assertEqual((row.cards, row.prose, row.removal_marks, row.table_rows), (1, 1, 1, 1))
         self.assertEqual((row.treatment_alerts, row.treatment_panels), (1, 1))
+        self.assertEqual(row.statute_alerts, 0)
         self.assertEqual((row.door_removals, row.stored_removals), (2, 2))
         self.assertEqual((row.shared, row.door_only, row.stored_only, row.reordered), (len(sources), 0, 0, False))
 
@@ -252,6 +257,88 @@ class LastMile(unittest.TestCase):
         independent = lastmile.compare(door, lastmile.read_stored(content, sources))
         self.assertIsNone(independent.difference)
         self.assertEqual((independent.door_removals, independent.stored_removals, independent.treatment_panels), (2, 0, 1))
+
+    def test_statute_alerts_are_counted_without_comparing_the_two_turns_text(self) -> None:
+        other = notice.StatuteFacts((notice.StatuteSection("21", "9902"),), year=2098)
+        for door_facts, stored_facts in (
+            (STATUTE_FACTS, STATUTE_FACTS), (STATUTE_FACTS, None), (None, STATUTE_FACTS), (STATUTE_FACTS, other),
+        ):
+            with self.subTest(door_facts=door_facts, stored_facts=stored_facts):
+                door = read_door(stream(statutes=door_facts))
+                content, sources = render_pipe(stream(statutes=stored_facts))
+                stored = lastmile.read_stored(content, sources)
+                row = lastmile.compare(door, stored)
+                self.assertIsNone(row.difference)
+                self.assertEqual(row.compared, ("shape", "source", "reach", "thin-support", "footer", "removals"))
+                self.assertIs("statutes" in door.parts, door_facts is not None)
+                self.assertEqual(row.statute_alerts, int(stored_facts is not None))
+                self.assertEqual(row.metrics()["statute_alerts"], row.statute_alerts)
+                expected_shape: tuple[lastmile.BlockKind, ...] = ("card", "treatment", "prose")
+                if stored_facts is not None:
+                    paragraph = notice.statutes_notice(stored_facts)
+                    self.assertIn(PIPE._alert(PIPE._WARNING, paragraph), content)
+                    (block,) = (block for block in stored.blocks if block.kind == "statutes")
+                    self.assertEqual(block.paragraphs, (paragraph,))
+                    self.assertNotIn(paragraph, repr(block))
+                    expected_shape += ("statutes",)
+                self.assertEqual(row.shape, (*expected_shape, "sources-table", "note", "footer"))
+                self.assertEqual(row.treatment_alerts, 1)
+
+    def test_statutes_without_a_card_are_a_shape_difference_at_the_first_bad_block(self) -> None:
+        door = read_door(stream(statutes=STATUTE_FACTS))
+        cited, _ = render_pipe(stream(statutes=STATUTE_FACTS))
+        paragraph = notice.statutes_notice(STATUTE_FACTS)
+        alert = PIPE._alert(PIPE._WARNING, paragraph)
+        self.assertIn(alert, cited)
+        unknown = "> [!TIP]\n> Fictitious unknown alert."
+
+        uncited, sources = render_pipe(stream(cited=False))
+        for blocks, position in (
+            ((uncited, alert), 2),
+            ((uncited, unknown, alert), 2),
+            ((uncited, alert, unknown), 2),
+        ):
+            with self.subTest(blocks=blocks):
+                row = self.assert_difference(door, "\n\n".join(blocks), sources, "shape", position)
+                self.assertEqual(row.compared, ("shape",))
+                self.assertEqual(row.statute_alerts, 1)
+
+        # Corpus notes alone do not supply a card.
+        noted_door = read_door(stream(statutes=STATUTE_FACTS, closing_sentence="scope"))
+        noted, sources = render_pipe(stream(cited=False, closing_sentence="scope"))
+        stored = lastmile.read_stored(noted, sources)
+        self.assertEqual(stored.owed_form("scope"), "noted")
+        self.assertFalse(stored.cited)
+        self.assert_difference(noted_door, f"{noted}\n\n{alert}", sources, "shape", len(stored.blocks) + 1)
+
+    def test_only_a_matching_single_paragraph_warning_is_a_statutes_block(self) -> None:
+        frames = stream(statutes=STATUTE_FACTS)
+        door = read_door(frames)
+        content, sources = render_pipe(frames)
+        paragraph = notice.statutes_notice(STATUTE_FACTS)
+        alert = PIPE._alert(PIPE._WARNING, paragraph)
+        self.assertIn(alert, content)
+        near_miss = paragraph.replace("Check the statute's", "Check each statute's")
+        self.assertNotEqual(near_miss, paragraph)
+        for replacement in (
+            PIPE._alert(PIPE._WARNING, near_miss),
+            PIPE._alert(PIPE._WARNING, paragraph, "Fictitious extra paragraph."),
+            PIPE._alert(PIPE._CAUTION, paragraph),
+            paragraph,
+        ):
+            with self.subTest(replacement=replacement):
+                row = self.assert_difference(door, content.replace(alert, replacement), sources, "shape", 4)
+                self.assertEqual(row.shape[3], "unknown")
+                self.assertEqual(row.statute_alerts, 0)
+
+        frames = stream("unverified")
+        content, sources = render_pipe(frames)
+        self.assertIn(notice.NOTHING_SURVIVES_NOTICE, content)
+        for replacement in (paragraph, f"{notice.NOTHING_SURVIVES_NOTICE}\n>\n> {paragraph}"):
+            with self.subTest(note=replacement):
+                planted = content.replace(notice.NOTHING_SURVIVES_NOTICE, replacement)
+                row = self.assert_difference(read_door(frames), planted, sources, "shape", 1)
+                self.assertEqual(row.shape, ("unknown",))
 
     def test_parts_names_the_first_planted_difference_by_kind_and_position(self) -> None:
         frames = stream(reasons=REASONS[:2])
@@ -621,7 +708,7 @@ class LastMile(unittest.TestCase):
                 self.assert_difference(door, content.replace(door.parts["removals"], "Legal removed fictitious reasons."), sources, "removals")
 
     def test_reprs_metrics_and_report_lines_carry_facts_without_text(self) -> None:
-        frames = stream(support="thin", reasons=REASONS[:2])
+        frames = stream(support="thin", reasons=REASONS[:2], statutes=STATUTE_FACTS)
         door = read_door(frames)
         content, sources = render_pipe(frames)
         stored = lastmile.read_stored(content, sources)

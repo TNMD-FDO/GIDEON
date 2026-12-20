@@ -1769,6 +1769,115 @@
       "history": "Fictitious Lantern. The fictitious record lists a departure.[1]\n"
     }
   },
+  "statutes": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Beacon [1]",
+        "citation": "Fictitious Beacon, folio 3 [1]",
+        "document": "The fictitious opinion from 2099 cites 18 U.S.C. § 9901A.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Beacon, folio 3",
+        "payload": {
+          "doc_id": "fictitious-beacon",
+          "section_type": "majority",
+          "case": "fictitious-beacon",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious record lists a departure.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 40,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 39,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Beacon, folio 3 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Beacon, folio 3",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious record lists a departure.",
+      "end": "truncated",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 40,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 39,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Beacon, folio 3 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Beacon, folio 3",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": [
+        {
+          "kind": "cut_short",
+          "text": "The fictitious turn reached its length limit."
+        },
+        {
+          "kind": "reach",
+          "text": "The fictitious search covered the pier logs."
+        },
+        {
+          "kind": "statutes",
+          "text": "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. The newest of them that cites it is from 2099. Check the statute's text before you rely on this answer."
+        },
+        {
+          "kind": "footer",
+          "text": "The fictitious records describe the dock only."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious record lists a departure Fictitious Beacon, folio 3 [1]."
+      ],
+      "stored": "The fictitious record lists a departure Fictitious Beacon, folio 3 [1].\n\nThe fictitious search covered the pier logs.\n\nLegal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. The newest of them that cites it is from 2099. Check the statute's text before you rely on this answer.\n\nThe fictitious records describe the dock only.",
+      "history": "The fictitious record lists a departure Fictitious Beacon, folio 3 [1].\n\nThe fictitious search covered the pier logs.\n\nLegal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. The newest of them that cites it is from 2099. Check the statute's text before you rely on this answer.\n\nThe fictitious records describe the dock only."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Beacon\"}\nThe fictitious record lists a departure.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Beacon\"}\nThe fictitious record lists a departure.[1]\n:::\n\n> [!WARNING]\n> The fictitious turn reached its length limit.\n\n> [!WARNING]\n> Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. The newest of them that cites it is from 2099. Check the statute's text before you rely on this answer.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Beacon, folio 3 | Published |\n\n> [!NOTE]\n> The fictitious search covered the pier logs.\n\n> [!IMPORTANT]\n> The fictitious records describe the dock only.",
+      "history": "Fictitious Beacon. The fictitious record lists a departure.[1]\n"
+    }
+  },
   "uncited": {
     "generate": true,
     "passages": [],

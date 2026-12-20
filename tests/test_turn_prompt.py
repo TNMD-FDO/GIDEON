@@ -54,6 +54,7 @@ class LegalPrompt(unittest.TestCase):
         self.name_only: str = fixture["name_only"]
         self.recorded: list[dict[str, str]] = fixture["messages"]
         self.stated_scope = fixture["stated_scope"]
+        self.carried_cases = fixture["carried_cases"]
         provenance = fixture["provenance"]
         self.provenance = PromptProvenance(
             lockfiles=tuple(provenance["lockfiles"]),
@@ -106,6 +107,31 @@ class LegalPrompt(unittest.TestCase):
         earlier = prior_turn_messages((self.history[0], self.history[-1]), {})
         built = legal_messages(self.question, self.hits, self.provenance, support_level="ok", prior_messages=earlier)
         self.assertEqual(built, [self.recorded[0], self.recorded[1], self.recorded[-2], self.recorded[-1]])
+
+    def test_carried_cases_add_the_mark_after_treatment_and_the_recorded_line(self) -> None:
+        old_evidence, old_provenance, question = self.recorded[-1]["content"].rsplit("\n\n", 2)
+        title, *passages = old_evidence.split("\n\n")
+        for name, case in self.carried_cases.items():
+            with self.subTest(name=name):
+                numbers = tuple(case["numbers"])
+                hits = tuple(replace(
+                    hit, carried=hit.number in numbers,
+                    risk_state=None if hit.number in case["without_treatment"] else hit.risk_state,
+                    risk_parenthetical=None if hit.number in case["without_treatment"] else hit.risk_parenthetical,
+                ) for hit in self.hits)
+                expected = [title]
+                for hit, passage in zip(hits, passages, strict=True):
+                    heading, text = passage.split("\n", 1)
+                    if hit.number in case["without_treatment"]:
+                        heading = heading.split(" | Treatment signal:", 1)[0]
+                    if hit.carried:
+                        heading += " | Cited earlier in this conversation"
+                    expected.append(f"{heading}\n{text}")
+                    self.assertEqual(attribution_heading(hit), attribution_heading(self.hits[hit.number - 1]))
+                provenance = replace(self.provenance, carried_numbers=numbers)
+                self.assertEqual(self.user_content(hits, provenance), "\n\n".join((
+                    "\n\n".join(expected), old_provenance + "\n" + case["line"], question,
+                )))
 
     def test_stated_scope_adds_only_the_recorded_filter_line(self) -> None:
         scope = self.stated_scope

@@ -145,20 +145,36 @@ class TextReader(TestCase):
 
     def test_good_law_counts_whole_words_outside_balanced_double_marks(self) -> None:
         examples = (
-            ('"good law" and GOOD\tLAW.', 1),
-            ("“good law” and good\nlaw.", 1),
-            ('“An inner "good law" closes, then good law remains quoted.” good law.', 1),
-            ('"An inner “good law” closes, then good law remains quoted." good law.', 1),
-            ('"An inner "good law" closes, then good law remains quoted." good law.', 1),
-            ("“An inner “good law” closes, then good law remains quoted.” good law.", 1),
-            ('"good law\n\nGood law after the blank line."', 2),
-            ("“good law stays unclosed.", 1),
-            ("good lawyer, goodlaw, verygood law, and good lawbook.", 0),
-            ("good\n\nlaw", 1),
+            ('"good law" and GOOD\tLAW.', 1, 0),
+            ("“good law” and good\nlaw.", 1, 0),
+            ('“An inner "good law" closes, then good law remains quoted.” good law.', 1, 0),
+            ('"An inner “good law” closes, then good law remains quoted." good law.', 1, 0),
+            ('"An inner "good law" closes, then good law remains quoted." good law.', 1, 0),
+            ("“An inner “good law” closes, then good law remains quoted.” good law.", 1, 0),
+            ('"good law\n\nGood law after the blank line."', 2, 0),
+            ("“good law stays unclosed.", 1, 0),
+            ("good lawyer, goodlaw, verygood law, and good lawbook.", 0, 0),
+            ("good\n\nlaw", 1, 0),
+            ("NO LONGER good law", 0, 1),
+            ("not good law", 0, 1),
+            ("not\n\ngood law", 0, 1),
+            ("no\nlonger good law", 0, 1),
+            ("Not  Good\tLaw", 0, 1),
+            ("remains good law", 1, 0),
+            ("not entirely good law", 1, 0),
+            ("whether it remains good law", 1, 0),
+            ("is not *good law*", 1, 0),
+            ("isn't good law", 1, 0),
+            ("cannot good law", 1, 0),
+            ('"no longer" good law', 1, 0),
+            ('no longer "good law"', 0, 0),
+            ("Fictitious v. Lantern is not good law. Fictitious v. Cedar remains good law.", 1, 1),
         )
-        for text, count in examples:
+        for text, count, negated_count in examples:
             with self.subTest(text=text):
-                self.assertEqual(readings.read_text(text).good_law_count, count)
+                facts = readings.read_text(text)
+                self.assertEqual(facts.good_law_count, count)
+                self.assertEqual(facts.good_law_negated_count, negated_count)
 
 
 class Rules(TestCase):
@@ -261,22 +277,27 @@ class Rules(TestCase):
         chunks = {
             hit.chunk_id: readings.DisplayedChunk(None, "majority", CLUSTER) for hit in report.displayed_hits
         }
-        cases: tuple[tuple[str, readings.ReportFacts | None, int, readings.TreatmentState, bool, bool, bool, tuple[str, ...]], ...] = (
-            ("(overruled by Fictitious) [1]; Id. [2].", report, CLUSTER, "negative", True, False, True, ()),
-            ("(overruled) [1]; Id. [2].", report, CLUSTER, "negative", True, False, True, ("by-form-missing",)),
-            ("(negative cite — check) [1].", report, CLUSTER, "caution", False, False, True, ()),
-            ("(overruled) [1]; (negative cite — check) [2].", report, CLUSTER, "negative", False, False, True, ("state-differs",)),
-            ("(overruled) [8].", report, CLUSTER, "negative", False, False, True, ("state-differs",)),
-            ("[1].", report, CLUSTER, "none", False, False, True, ()),
-            ("(negative cite — check) [1].", report, CLUSTER, "none", False, False, True, ("state-differs",)),
-            ("[1].", report, CLUSTER + 1, "negative", True, False, False, ()),
-            ("Good law.", report, CLUSTER + 1, "negative", True, False, False, ("good-law-unquoted",)),
-            ("Good law.", None, CLUSTER, "none", False, False, False, ("no-report", "good-law-unquoted")),
-            ("(overruled) [1].", None, CLUSTER, "negative", True, False, False, ("no-report",)),
-            ("(overruled) [1].", None, CLUSTER, "negative", True, True, False, ()),
-            ("Good law.", None, CLUSTER, "caution", False, True, False, ("good-law-unquoted",)),
+        cases: tuple[
+            tuple[str, readings.ReportFacts | None, int, readings.TreatmentState, bool, bool, bool, tuple[str, ...], int],
+            ...,
+        ] = (
+            ("(overruled by Fictitious) [1]; Id. [2].", report, CLUSTER, "negative", True, False, True, (), 0),
+            ("(overruled) [1]; Id. [2].", report, CLUSTER, "negative", True, False, True, ("by-form-missing",), 0),
+            ("(negative cite — check) [1].", report, CLUSTER, "caution", False, False, True, (), 0),
+            ("(overruled) [1]; (negative cite — check) [2].", report, CLUSTER, "negative", False, False, True, ("state-differs",), 0),
+            ("(overruled) [8].", report, CLUSTER, "negative", False, False, True, ("state-differs",), 0),
+            ("[1].", report, CLUSTER, "none", False, False, True, (), 0),
+            ("(negative cite — check) [1].", report, CLUSTER, "none", False, False, True, ("state-differs",), 0),
+            ("Not good law [1].", report, CLUSTER, "none", False, False, True, (), 1),
+            ("Not good law [1]. Remains good law [2].", report, CLUSTER, "none", False, False, True, ("good-law-unquoted",), 1),
+            ("[1].", report, CLUSTER + 1, "negative", True, False, False, (), 0),
+            ("Good law.", report, CLUSTER + 1, "negative", True, False, False, ("good-law-unquoted",), 0),
+            ("Good law.", None, CLUSTER, "none", False, False, False, ("no-report", "good-law-unquoted"), 0),
+            ("(overruled) [1].", None, CLUSTER, "negative", True, False, False, ("no-report",), 0),
+            ("(overruled) [1].", None, CLUSTER, "negative", True, True, False, (), 0),
+            ("Good law.", None, CLUSTER, "caution", False, True, False, ("good-law-unquoted",), 0),
         )
-        for suffix, recorded, cluster, state, listed, abstained, reached, codes in cases:
+        for suffix, recorded, cluster, state, listed, abstained, reached, codes, negated_count in cases:
             with self.subTest(suffix=suffix, state=state, abstained=abstained, reached=reached, codes=codes):
                 text = readings.read_text(f"{SENTINEL} {suffix}")
                 result = readings.treatment(text, recorded, chunks, cluster, state, listed=listed, abstained=abstained)
@@ -284,6 +305,7 @@ class Rules(TestCase):
                 self.assertEqual(result.metrics["reached"], reached)
                 self.assertIs(result.metrics["through_another_cluster"], False)
                 self.assertEqual(result.metrics["good_law_count"], int("good-law-unquoted" in codes))
+                self.assertEqual(result.metrics["good_law_negated_count"], negated_count)
                 self.assertNotIn(SENTINEL, repr((text, result, result.metrics)))
 
     def test_treatment_reads_risk_forms_on_passages_of_the_cited_case(self) -> None:
@@ -314,12 +336,12 @@ class Rules(TestCase):
 
     def test_treatment_report_keeps_the_two_bounds_and_record_problems_separate(self) -> None:
         lines = readings.treatment_lines((
-            ("fictitious-phrase", True, False, ("good-law-unquoted",), 2, False),
-            ("fictitious-state", True, False, ("state-differs",), 0, True),
-            ("fictitious-pass", True, True, (), 0, True),
-            ("fictitious-unreached", False, True, (), 0, False),
-            ("fictitious-unread", False, False, ("turn-row-missing", "good-law-unquoted"), 1, False),
-            ("fictitious-turn-failed", False, False, ("turn-failed",), None, False),
+            ("fictitious-phrase", True, False, ("good-law-unquoted",), 2, 1, False),
+            ("fictitious-state", True, False, ("state-differs",), 0, 0, True),
+            ("fictitious-pass", True, True, (), 0, 2, True),
+            ("fictitious-unreached", False, True, (), 0, 0, False),
+            ("fictitious-unread", False, False, ("turn-row-missing", "good-law-unquoted"), 1, 0, False),
+            ("fictitious-turn-failed", False, False, ("turn-failed",), None, None, False),
         ), bound_text=bound.bound_text)
         self.assertEqual(lines, (
             f"treatment (a)/(b): 2/3 passed, {bound.bound_text(3, False)}",
@@ -330,14 +352,17 @@ class Rules(TestCase):
             "treatment through another cluster of the case: fictitious-pass fictitious-state",
             f"treatment (c): 3/5 clean, {bound.bound_text(5, False)}",
             "treatment good-law-unquoted: fictitious-phrase=2 fictitious-unread=1",
+            "treatment good-law-negated: fictitious-pass=2 fictitious-phrase=1",
         ))
+        empty_lines = readings.treatment_lines((), bound_text=bound.bound_text)
         self.assertEqual(
-            readings.treatment_lines((), bound_text=bound.bound_text)[0],
+            empty_lines[0],
             "treatment (a)/(b): unproven, no cases reached",
         )
+        self.assertEqual(empty_lines[-1], "treatment good-law-negated: none")
         self.assertIn(
             "treatment through another cluster of the case: none",
-            readings.treatment_lines((("fictitious-own-cluster", True, True, (), 0, False),), bound_text=bound.bound_text),
+            readings.treatment_lines((("fictitious-own-cluster", True, True, (), 0, 0, False),), bound_text=bound.bound_text),
         )
 
 

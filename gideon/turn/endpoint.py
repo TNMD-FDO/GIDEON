@@ -31,6 +31,7 @@ from gideon.api.sse import (
 from gideon.api.upstream import EngineClient
 from gideon.turn import (
     auditlog,
+    carry,
     chip,
     denial,
     dense,
@@ -55,6 +56,7 @@ from gideon.turn import (
     servable,
     snapshot,
     statusline,
+    statutes,
     turnaudit,
 )
 from gideon.turn.admission import claim, parse, read_evidence, settle
@@ -257,6 +259,7 @@ class TurnEndpoint:
         self._read_later_copies = (
             latercopy.read_later_copies if connect is None else partial(latercopy.read_later_copies, connect=connect)
         )
+        self._read_thread = carry.read_thread if connect is None else partial(carry.read_thread, connect=connect)
         self._read_opinions = read_opinions if connect is None else partial(read_opinions, connect=connect)
         self._read_treatment = risk.read_treatment if connect is None else partial(risk.read_treatment, connect=connect)
         self._read_canonical = read_canonical if connect is None else partial(read_canonical, connect=connect)
@@ -347,8 +350,25 @@ class TurnEndpoint:
             nonlocal history_counts, through_rerank_ms
             generation: PinnedGeneration | None = None
             stream = None
-            with suppress(ClientDisconnect):
+            carry_task: asyncio.Task[None] | None = None
+            try:
                 try:
+                    async def read_parent(chat_id: str, parent_message_id: str) -> None:
+                        carry_started = self._clock()
+                        try:
+                            turn_log.thread = await self._read_thread(settings.record, chat_id, parent_message_id)
+                        finally:
+                            turn_log.timings_ms["carry"] = (self._clock() - carry_started) * 1000
+
+                    if frozen is None:
+                        turn_log.timings_ms["carry"] = 0.0
+                        if config["carry.last_answer"] == "off":
+                            turn_log.thread = carry.Thread("off")
+                        elif (chat_id := guardrail.bounded_id(turn_log.chat_id)) is None or turn.parent_message_id is None:
+                            turn_log.thread = carry.Thread("no_parent")
+                        else:
+                            carry_task = asyncio.create_task(read_parent(chat_id, turn.parent_message_id))
+
                     async def pin_generation() -> tuple[float, snapshot.SnapshotDates | None]:
                         nonlocal generation
                         record_started = self._clock()
@@ -454,7 +474,7 @@ class TurnEndpoint:
                             snapshot_dates=snapshot_dates, stated_scope=stated_scope,
                             plan_outcome=plan_outcome, route=route, plan_seconds=plan_seconds,
                             history_counts=history_counts, history_seconds=history_seconds,
-                            every_instance=every_instance,
+                            every_instance=every_instance, carry_task=carry_task,
                         )
                         through_rerank_ms = retrieval.through_rerank_ms
                         final_set = retrieval.final_set
@@ -475,8 +495,8 @@ class TurnEndpoint:
                             lockfiles=facts.lockfiles, named_courts=facts.named_courts,
                             out_of_corpus_courts=facts.out_of_corpus_courts,
                             out_of_corpus_object_count=facts.out_of_corpus_object_count, fallback=facts.fallback,
-                            passage_count=facts.passage_count, budget_emptied=facts.budget_emptied,
-                            scope_emptied=facts.scope_emptied,
+                            passage_count=facts.passage_count, carried_count=facts.carried_count,
+                            budget_emptied=facts.budget_emptied, scope_emptied=facts.scope_emptied,
                             not_searched_count=facts.overflow.past_cap, unseated_count=facts.overflow.unseated,
                         )
                         if final_set.support_level == "none":
@@ -510,14 +530,15 @@ class TurnEndpoint:
                                 request, engine, turn.message, answer_evidence, final_set, retrieval_detail,
                                 started, send_message, turn_log,
                                 lockfiles=lockfiles, generation_id=turn_log.generation_id, frozen=frozen is not None,
-                                extracted=extracted, object_leg=object_leg,
+                                extracted=extracted, question_objects=extraction.objects, object_leg=object_leg,
                                 stated_scope=stated_scope, plan_outcome=plan_outcome,
                                 searched_corpus=searched_corpus,
                                 route=route, every_instance=every_instance,
                                 prior_messages=prior_messages, history=history_entries,
                                 research_config=settled.research_config, thinking_arm=settled.thinking_arm,
                                 mark_generator_reached=mark_generator_reached, retrieve_line=retrieve_line,
-                                generate_line=statusline.generate(facts.passage_count), overflow=facts.overflow,
+                                generate_line=statusline.generate(facts.passage_count + facts.carried_count),
+                                overflow=facts.overflow,
                             )
                 except ClientDisconnect:
                     raise
@@ -539,7 +560,17 @@ class TurnEndpoint:
                 turn_log.failure_state = failure.state
                 turn_log.failure_word = failure.word
                 turn_log.outcome = "failed"
+                if carry_task is not None:
+                    # Keep the first failure, while allowing the parent read to finish under its own deadline.
+                    with suppress(Exception):
+                        await asyncio.shield(carry_task)
                 await JSONResponse(failure.to_body(), status_code=failure.status)(scope, receive, send_message)
+            except ClientDisconnect:
+                pass
+            finally:
+                if carry_task is not None:
+                    with anyio.CancelScope(shield=True):
+                        await _cancel_pending(carry_task)
 
         try:
             await run_with_disconnect(work, receive)
@@ -691,6 +722,7 @@ class TurnEndpoint:
         snapshot_dates: snapshot.SnapshotDates | None, stated_scope: scope.StatedScope | None,
         plan_outcome: plan.PlanOutcome | None, route: plan.PlanIntent | None,
         plan_seconds: float, history_counts: HistoryCounts, history_seconds: float, every_instance: bool,
+        carry_task: asyncio.Task[None] | None,
     ) -> _Retrieval:
         settings = self._settings
         limit = config["leg_limit"]
@@ -902,6 +934,8 @@ class TurnEndpoint:
             for index, results in object_leg.by_object.items() if object_leg.owners[index] == index
         }
         by_chunk_id = {document.chunk_id: document for document in documents}
+        if carry_task is not None:
+            await asyncio.shield(carry_task)
         final_set = finalset.choose(
             ranked.entries, by_chunk_id, config, held_chunk_ids, found_chunk_ids, stage_scored=stage_scored, route=route,
         )
@@ -925,6 +959,33 @@ class TurnEndpoint:
                 scope_courts=scope_courts,
             )
 
+        thread = turn_log.thread
+        assert thread is not None
+        left_out: Mapping[carry.LeftOutReason, int] | None = None
+        if thread.chunk_ids and final_set.support_level != "none":
+            own_ids = {hit.chunk_id for hit in final_set.hits}
+            carry_ids = tuple(chunk_id for chunk_id in thread.chunk_ids if chunk_id not in own_ids)
+            read = passages.PassageRead({}, frozenset())
+            if carry_ids:
+                carry_started = self._clock()
+                try:
+                    read = await passages.fetch_by_id(
+                        clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
+                        generation.stores.lexical_index, carry_ids, word="carry",
+                    )
+                finally:
+                    passage_read_ms = (self._clock() - carry_started) * 1000
+                    turn_log.timings_ms["carry"] = (turn_log.timings_ms.get("carry") or 0.0) + passage_read_ms
+            selection = carry.select(
+                thread, final_set, ranked.entries, read.found, read.missing_ids, courts=courts,
+                tier_for=lambda court, precedential: authority_tier(TURN_COLLECTION, court, precedential, self._jurisdiction),
+                budget=config["context_budget_tokens"],
+            )
+            final_set = selection.final_set
+            left_out = selection.left_out
+            by_chunk_id.update((passage.chunk_id, passage) for passage in selection.passages)
+            turn_log.evidence = final_set.hits
+
         case_cite_outcomes = await self._case_cite_outcomes(
             extracted, object_leg, stated_scope, generation.lockfiles, snapshot_dates, turn_log,
         )
@@ -933,6 +994,7 @@ class TurnEndpoint:
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             later_copies=later_copies,
+            carry=carry.provenance_entry(thread, seated=final_set.carried_count, left_out=left_out),
             sub_queries=[{"source": "message"}] if planned is None else [
                 {"source": "plan", "index": index} for index in query_indices
             ],
@@ -952,6 +1014,7 @@ class TurnEndpoint:
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
                 rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
                 servable=servable_spans, later_copies=later_copies_span,
+                carry=(turn_log.timings_ms.get("carry") or 0.0) / 1000,
             ),
         )
         # A copy: later stages add their timings here, never to the reply's own mapping.
@@ -1074,6 +1137,7 @@ class TurnEndpoint:
                 year=header.year, authority_tier=tier, section_type=passage.section_type, text=passage.text,
                 risk_state=citation_risk.state if citation_risk is not None else None,
                 risk_parenthetical=render_risk(citation_risk) if citation_risk is not None else None,
+                carried=hit.seat == "carried",
             ))
             citation_hits.append(CitationHit(
                 number=hit.number, chunk_id=hit.chunk_id, doc_id=hit.doc_id, case_name=case.case_name,
@@ -1127,6 +1191,7 @@ class TurnEndpoint:
         self, request: Request, engine: EngineClient, question: str, evidence: _AnswerEvidence,
         final_set: finalset.FinalSet, retrieval_detail: dict[str, object], started: float, send: Send, turn_log: TurnLog,
         *, lockfiles: Sequence[str], generation_id: str | None, frozen: bool, extracted: tuple[objects.TurnObject, ...],
+        question_objects: tuple[objects.TurnObject, ...],
         object_leg: objectleg.ObjectLegResult, stated_scope: scope.StatedScope | None,
         searched_corpus: scope.SearchedCorpus,
         plan_outcome: plan.PlanOutcome | None, prior_messages: Sequence[dict[str, str]], history: Sequence[HistoryEntry],
@@ -1194,6 +1259,7 @@ class TurnEndpoint:
                 searched_corpus=searched_corpus, support_level=final_set.support_level,
                 route=route, every_instance=every_instance,
                 retrieve_line=retrieve_line, generate_line=generate_line, overflow=overflow,
+                question_objects=question_objects, citation_hits=evidence.citation_hits,
             )
 
         return work
@@ -1210,6 +1276,7 @@ class TurnEndpoint:
         searched_corpus: scope.SearchedCorpus, support_level: finalset.SupportLevel,
         route: plan.PlanIntent | None, every_instance: bool,
         overflow: notice.OverflowCounts,
+        question_objects: tuple[objects.TurnObject, ...], citation_hits: tuple[CitationHit, ...],
     ) -> None:
         async def send_event(event: bytes) -> None:
             await send({"type": "http.response.body", "body": event, "more_body": True})
@@ -1292,8 +1359,7 @@ class TurnEndpoint:
                     _LOG.warning("judged stream failed: %s", mechanics.failure)
                 await send_text(step.events)
                 if step.outcome in ("finished", "tripped"):
-                    finished = self._clock()
-                    turn_log.timings_ms["generation"] = (finished - generating) * 1000
+                    turn_log.timings_ms["generation"] = (self._clock() - generating) * 1000
                     if (hold := step.pending_hold) is not None:
                         repair_arm = research_config.get(REPAIR_THINKING)
                         if not valid_thinking_budget(repair_arm):
@@ -1320,17 +1386,25 @@ class TurnEndpoint:
                             assert resolved is not None
                             step = AnswerStep.from_hold(resolved, finish_reason=step.finish_reason)
                         await send_text(step.events)
-                        finished = self._clock()
-                    terminal_timings = {
-                        **turn_log.timings_ms, "first_text": turn_log.timings_ms.get("first_text"),
-                        "total": (finished - started) * 1000,
-                    }
+                    statute_facts = None
+                    if step.has_cited_text:
+                        cited = set(step.cited_passages)
+                        statute_facts = statutes.statute_facts(
+                            tuple(obj.exact for obj in question_objects), step.shown_sentences,
+                            tuple(hit for hit in citation_hits if hit.number in cited),
+                        )
                     parts = notice.closing_parts(
                         searched_corpus, lockfiles, checked_text=step.has_checked_text, cited_text=step.has_cited_text,
                         support_level=support_level, refusal=step.refusal,
                         closing_sentence="scope" if route == "existence" else "every_instance" if every_instance else None,
                         truncated=step.end == "truncated", removal_reasons=step.removal_reasons, overflow=overflow,
+                        statutes=statute_facts,
                     )
+                    # The close reads the cited passages, so the total is measured after it.
+                    terminal_timings = {
+                        **turn_log.timings_ms, "first_text": turn_log.timings_ms.get("first_text"),
+                        "total": (self._clock() - started) * 1000,
+                    }
                     terminal = step.answer_event(terminal_timings, parts=parts)
                     assert terminal is not None and step.end is not None
                     break
@@ -1351,7 +1425,7 @@ class TurnEndpoint:
             await send_event(cast(bytes, terminal))
             turn_log.timings_ms = dict(terminal_timings)
             turn_log.outcome = step.end
-            if step.report is not None and (step.end != "tripped" or step.report.paragraphs_released or turn_log.repair is not None):
+            if step.report is not None and (step.end != "tripped" or step.report.sentences_checked or turn_log.repair is not None):
                 turn_log.gate_report = step.report
             if step.end == "tripped":
                 turn_log.trip_family = step.family

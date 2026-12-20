@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import yaml  # type: ignore[import-untyped]
 from regenerate_render_fixtures import fixture_lockfile_inputs
 from test_render import render_templates, trial_inputs
+from test_render_qdrant import assert_read_token
 from test_secrets import FakeHost
 
 from gideon.host.cas import ROOT as CAS_ROOT
@@ -120,11 +121,13 @@ from gideon.host.render.opensearch import (
 )
 from gideon.host.render.owui import (
     GENERAL_MODEL_ID,
+    OWUI_COLLECTION_NAMES,
     owui_environment,
     owui_secret_names,
     webui_origin,
 )
 from gideon.host.render.qdrant import (
+    QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
     QDRANT_SNAPSHOTS_ROOT,
     QDRANT_STORAGE_MOUNT,
@@ -179,6 +182,7 @@ def inputs(**overrides: object) -> RenderInputs:
             "engine_api_key": "fixture-engine",
             "embed_api_key": "fixture-embed",
             "gideon_api_key": "fixture-api",
+            "qdrant_api_key": "fixture-qdrant-main",
             "qdrant_read_only_api_key": "fixture-qdrant-read-only",
         },
         checkout="/opt/gideon",
@@ -326,6 +330,7 @@ class Compose(unittest.TestCase):
         self.assertEqual(frontend["ports"], [f"127.0.0.1:{CI_PORT}:8080"])
 
         qdrant = mapping(services[QDRANT_SERVICE_NAME])
+        self.assertEqual(mapping(qdrant["environment"])["QDRANT__SERVICE__JWT_RBAC"], "true")
         self.assertEqual(qdrant["networks"], [NETWORK_NAME])
         self.assertEqual(qdrant["volumes"], [f"{CI_QDRANT_DATA_ROOT}:{QDRANT_STORAGE_MOUNT}"])
         self.assertNotIn(QDRANT_SNAPSHOTS_ROOT, str(qdrant["volumes"]))
@@ -769,12 +774,16 @@ class Compose(unittest.TestCase):
             self.assertFalse(name.startswith("LDAP_"))
             self.assertFalse(name.startswith("ENABLE_LDAP_"))
 
-    def test_ci_env_has_store_key_without_search_or_directory_settings(self) -> None:
+    def test_ci_env_has_store_token_without_search_or_directory_settings(self) -> None:
         render_inputs = inputs()
         env_text = ci_env_file(render_inputs)
         self.assertNotIn("LDAP_APP_PASSWORD=", env_text)
         self.assertNotIn("ENABLE_WEB_SEARCH=", env_text)
-        self.assertIn("QDRANT_API_KEY=fixture-qdrant-read-only\n", env_text)
+        token = next(
+            line.removeprefix("QDRANT_API_KEY=") for line in env_text.splitlines() if line.startswith("QDRANT_API_KEY=")
+        )
+        assert_read_token(self, token, render_inputs.secrets[QDRANT_SECRET_NAME], OWUI_COLLECTION_NAMES)
+        self.assertNotIn(render_inputs.secrets[QDRANT_SECRET_NAME], env_text)
         self.assertIn("OPENAI_API_KEYS=fixture-api\n", env_text)
 
         manifest_text = ci_manifest(render_inputs)
@@ -788,6 +797,7 @@ class Compose(unittest.TestCase):
 
     def test_secret_names_are_the_env_files_reads_with_the_directory_off(self) -> None:
         self.assertEqual(CI_SECRET_NAMES, owui_secret_names(inputs(), directory=False))
+        self.assertIn(QDRANT_SECRET_NAME, CI_SECRET_NAMES)
 
     def test_top_level_secrets_follow_the_blocks_mounted_names(self) -> None:
         """The shared keys keep production's path even with the sibling's directory selected."""

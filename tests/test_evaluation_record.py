@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import gideon
 from gideon.evaluation import record, span_grounding
+from gideon.evaluation.results import LEFT_OUT_FIX, LEFT_OUT_KEY, WEB_SEARCH_OFF
 from gideon.host import audit, stack, stores
 from gideon.host.report import Problem
 from gideon.host.stack import exec_argv
@@ -466,6 +467,20 @@ class WriteRows(unittest.TestCase):
 
 
 class ReadRows(unittest.TestCase):
+    def test_empty_run_refusal_names_a_stack_with_search_only_for_left_out_cases(self) -> None:
+        run_id = "11111111-2222-4333-8444-555555555555"
+        for overrides, suffix, fix in (
+            ({LEFT_OUT_KEY: {"search-01": WEB_SEARCH_OFF}}, " because every case was left out", LEFT_OUT_FIX),
+            ({}, "", "Use a completed evaluation run with result rows, then retry."),
+        ):
+            with self.subTest(overrides=overrides):
+                host = FakeHost(stdout=json.dumps({"run": {"run_id": run_id, "overrides": overrides}, "results": []}))
+                loaded, problem = record.read_run(host, RENDERED, run_id)
+                self.assertIsNone(loaded)
+                assert problem is not None
+                self.assertEqual(problem.problem, f"evaluation run {run_id} has no results{suffix}")
+                self.assertEqual(problem.fix, fix)
+
     def test_read_uses_the_reader_argv_and_binds_the_run_id(self) -> None:
         run_id = "11111111-2222-4333-8444-555555555555"
         document: dict[str, Any] = {

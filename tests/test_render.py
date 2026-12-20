@@ -115,7 +115,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     opensearch_health_url,
 )
-from gideon.host.render.owui import GENERAL_MODEL_ID
+from gideon.host.render.owui import GENERAL_MODEL_ID, OWUI_COLLECTION_NAMES
 from gideon.host.render.pgbackrest import (
     PGDATA,
     REPOSITORY_PATH,
@@ -130,6 +130,7 @@ from gideon.host.render.prometheus import (
     BlackboxConfigArtifact,
     PrometheusConfigArtifact,
 )
+from gideon.host.render.qdrant import qdrant_read_token
 from gideon.host.render.routeguard import (
     ROUTE_GUARD_MOUNT_DIR,
     ROUTE_GUARD_RENDERED_PATH,
@@ -2658,7 +2659,7 @@ class RenderCommand(unittest.TestCase):
         host = DirHost(checkout_files())
         self.assertEqual(render(host)[0], 0)
         host.files[f"{RENDERED}/applied.yaml"] = host.files[f"{RENDERED}/manifest.yaml"]
-        del host.files["/etc/gideon/secrets/qdrant_read_only_api_key"]
+        del host.files["/etc/gideon/secrets/qdrant_api_key"]
         before = dict(host.files)
         host.writes.clear()
 
@@ -2672,7 +2673,7 @@ class RenderCommand(unittest.TestCase):
         self.assertEqual(lines[lines.index(row) + 1], "  changed rendered files: open-webui")
         self.assertEqual(
             lines[-2],
-            f"  {GENERATED_SECRETS_LABEL}: qdrant_read_only_api_key",
+            f"  {GENERATED_SECRETS_LABEL}: qdrant_api_key",
         )
         self.assertTrue(lines[-1].startswith("Summary:"))
         self.assertTrue(all(path == os.fspath(gpus.GPU_RECORD_PATH) for path in host.writes))
@@ -2681,8 +2682,11 @@ class RenderCommand(unittest.TestCase):
             {path: value for path, value in before.items() if path != os.fspath(gpus.GPU_RECORD_PATH)},
         )
         self.assertNotIn(_GENERATED_SECRET_PLACEHOLDER, out + err)
+        placeholder_token = qdrant_read_token(_GENERATED_SECRET_PLACEHOLDER, OWUI_COLLECTION_NAMES)
+        self.assertNotIn(placeholder_token, out + err)
         for value in host.files.values():
             self.assertNotIn(_GENERATED_SECRET_PLACEHOLDER, value)
+            self.assertNotIn(placeholder_token, value)
 
     def test_diff_previews_a_new_compose_secret_entry(self) -> None:
         """A new secret entry names its mounters beside the changed carrier."""
@@ -2690,25 +2694,25 @@ class RenderCommand(unittest.TestCase):
         host = DirHost(checkout_files())
         self.assertEqual(render(host)[0], 0)
         applied = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
-        applied["top_level_parts"]["secrets"].pop("qdrant_read_only_api_key")
+        applied["top_level_parts"]["secrets"].pop("qdrant_api_key")
         applied["top_level"] = "0" * 64
         host.files[f"{RENDERED}/applied.yaml"] = yaml.safe_dump(applied, sort_keys=False)
-        del host.files["/etc/gideon/secrets/qdrant_read_only_api_key"]
+        del host.files["/etc/gideon/secrets/qdrant_api_key"]
 
         code, out, err = render(host, diff=True)
 
         self.assertEqual((code, err), (0, ""))
         lines = out.splitlines()
-        row = "Services apply would recreate: qdrant, open-webui, gideon-api"
+        row = "Services apply would recreate: qdrant, open-webui, gideon-worker"
         self.assertIn(row, lines)
         self.assertEqual(lines[lines.index(row) + 1], "  changed rendered files: open-webui")
         self.assertEqual(
             lines[lines.index(row) + 2],
-            "  changed compose secrets (qdrant_read_only_api_key): qdrant, gideon-api",
+            "  changed compose secrets (qdrant_api_key): qdrant, gideon-worker",
         )
         self.assertEqual(
             lines[-2],
-            f"  {GENERATED_SECRETS_LABEL}: qdrant_read_only_api_key",
+            f"  {GENERATED_SECRETS_LABEL}: qdrant_api_key",
         )
         self.assertTrue(lines[-1].startswith("Summary:"))
 
@@ -2717,7 +2721,7 @@ class RenderCommand(unittest.TestCase):
 
         cases = (
             ("ldap_bind_password", None, "Place the secret in /etc/gideon/secrets/ldap_bind_password"),
-            ("qdrant_read_only_api_key", "broken\nvalue\n", "Correct the secret file, then retry."),
+            ("qdrant_api_key", "broken\nvalue\n", "Correct the secret file, then retry."),
         )
         for name, value, fix in cases:
             with self.subTest(name=name):
@@ -2741,7 +2745,7 @@ class RenderCommand(unittest.TestCase):
         """One final line lists every substituted name in declared order."""
 
         files = checkout_files()
-        del files["/etc/gideon/secrets/qdrant_read_only_api_key"]
+        del files["/etc/gideon/secrets/qdrant_api_key"]
         del files["/etc/gideon/secrets/searxng_secret_key"]
 
         code, out, err = render(DirHost(files), diff=True)
@@ -2750,7 +2754,7 @@ class RenderCommand(unittest.TestCase):
         lines = out.splitlines()
         self.assertEqual(
             lines[-2],
-            f"  {GENERATED_SECRETS_LABEL}: qdrant_read_only_api_key, searxng_secret_key",
+            f"  {GENERATED_SECRETS_LABEL}: qdrant_api_key, searxng_secret_key",
         )
         self.assertEqual(sum(GENERATED_SECRETS_LABEL in line for line in lines), 1)
         self.assertTrue(lines[-1].startswith("Summary:"))

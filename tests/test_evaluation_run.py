@@ -20,9 +20,10 @@ driver's Playwright the one exemption, held by its own test); every entry of
 case planted and returning no result for it, so a future runner that filters
 for itself turns red; no runner module holding a ``Fix:`` constant, nor either
 turn-driving runner a cleanup code, ``ApiTurnDriver``, or ``frontend_turn``;
-the ``verdict `` and ``reference:`` lines' invariant on every path; and no
-stack-name literal in ``cli.py``, the package, ``tools/turns/``, or
-``tools/cistack/``.
+the ``verdict `` and ``reference:`` lines' invariant on every path; the command
+docstring's synopsis, flags, printed prefixes and row names held to its parser
+and source; and no stack-name literal in ``cli.py``, the package,
+``tools/turns/``, or ``tools/cistack/``.
 
 The record stage reads the engine's conditions once per engine-reaching pass,
 over that pass's own span, and binds both figures or both nulls; a non-engine,
@@ -118,7 +119,14 @@ from gideon.evaluation.bound import bound_text
 from gideon.evaluation.conditions import ConditionsReader, EngineConditions
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set, select_cases
 from gideon.evaluation.extraction_slice import run_extraction
-from gideon.evaluation.results import CaseResult, RunContext, SliceResult
+from gideon.evaluation.results import (
+    LEFT_OUT_FIX,
+    LEFT_OUT_KEY,
+    WEB_SEARCH_OFF,
+    CaseResult,
+    RunContext,
+    SliceResult,
+)
 from gideon.evaluation.slices import (
     BUILD_GATES_PARTS,
     CONFIG_HASH_KEY,
@@ -699,6 +707,23 @@ class RepeatCounts(unittest.TestCase):
                     self.assertEqual(folded.result.gated_cases, count)
                     self.assertFalse(folded.partial)
                     self.assertEqual(calls, decision.DECISION_REPEATS if pairs else 1)
+
+    def test_decision_fold_keeps_left_out_cases_from_completed_calls(self) -> None:
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        first, second = select_cases(loaded, "guardrails").counted[:2]
+        calls = [
+            SliceResult(True, "fictitious report\n", (), left_out={case_id: WEB_SEARCH_OFF})
+            for case_id in (first, second)
+        ]
+        runner = Mock(side_effect=[calls[0]] + [calls[1]] * (decision.DECISION_REPEATS - 1))
+        folded = command._run_repeats(
+            replace(SLICE_RUNNERS["guardrails"], runner=runner), loaded, "guardrails", _run_context(),
+            mode=command._Mode(command._DECISION_KIND, False),
+        )
+        self.assertFalse(folded.partial)
+        self.assertEqual(folded.completed_repeats, decision.DECISION_REPEATS)
+        self.assertEqual(folded.result.left_out, {first: WEB_SEARCH_OFF, second: WEB_SEARCH_OFF})
 
     def test_overrun_clears_the_count_with_or_without_completed_repeats(self) -> None:
         loaded = load_set(ROOT / SET_ROOT).loaded
@@ -1935,6 +1960,113 @@ def _invoke_engine_command(
         else:
             select_directory.assert_not_called()
     return (*outcome, observed)
+
+
+class LeftOutRuns(unittest.TestCase):
+    def setUp(self) -> None:
+        self.checkout = _reference_checkout(self.enterContext(tempfile.TemporaryDirectory()))
+        loaded = load_set(self.checkout / SET_ROOT).loaded
+        assert loaded is not None
+        self.loaded = loaded
+        self.name = "general-smoke"
+        self.spec = SLICE_RUNNERS[self.name]
+        self.counted = select_cases(loaded, self.name).counted
+        self.omitted = "search-01"
+        self.clean = SliceResult(
+            True, "fictitious report\n",
+            tuple(CaseResult(case_id, repeat, "pass", {})
+                  for repeat in range(1, self.spec.repeats + 1) for case_id in self.counted),
+            gated_cases=len(self.counted),
+        )
+        self.left_out = replace(
+            self.clean, results=tuple(row for row in self.clean.results if row.case_id != self.omitted),
+            gated_cases=len(self.counted) - 1, left_out={self.omitted: WEB_SEARCH_OFF},
+        )
+
+    def invoke(self, host: EvalHost, result: SliceResult) -> tuple[int, str, str]:
+        code, stdout, stderr, _observed = _invoke_engine_command(
+            host, slice_name=self.name, checkout=self.checkout, on_run=Mock(return_value=result),
+        )
+        return code, stdout, stderr
+
+    def test_left_out_run_with_gained_case_withholds_its_reference_command(self) -> None:
+        gained = next(case_id for case_id in self.counted if case_id != self.omitted)
+        verdicts: dict[str, reference.Verdict] = dict.fromkeys(self.counted, "pass")
+        verdicts[gained] = "fail"
+        _reference_files(self.checkout, self.loaded, self.clean.results, slice_name=self.name, reference_verdicts=verdicts)
+        code, stdout, stderr = self.invoke(EvalHost(), self.left_out)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        _assert_comparison_lines(self, stdout, "stale", "pass")
+        self.assertIn(f"gained {gained}", stdout.splitlines())
+        self.assertFalse(any(line.startswith("dropped ") for line in stdout.splitlines()))
+        gate, = (line for line in stdout.splitlines() if line.startswith("gate: ok"))
+        self.assertIn(LEFT_OUT_FIX, gate)
+        self.assertNotIn(f"eval reference --run {RUN_ID}", stdout)
+
+    def test_other_version_left_out_run_withholds_its_reference_command(self) -> None:
+        _reference_files(self.checkout, self.loaded, self.clean.results, slice_name=self.name,
+                         eval_set_version="eval-v-fictitious-other")
+        code, stdout, stderr = self.invoke(EvalHost(), self.left_out)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        _assert_comparison_lines(self, stdout, "other-version", "pass")
+        gate, = (line for line in stdout.splitlines() if line.startswith("gate: refuse"))
+        self.assertIn(f"Fix: {LEFT_OUT_FIX}", gate)
+        self.assertNotIn(f"eval reference --run {RUN_ID}", stdout)
+
+    def test_every_case_left_out_gate_names_no_case_ran_and_one_fix(self) -> None:
+        _reference_files(self.checkout, self.loaded, self.clean.results, slice_name=self.name,
+                         eval_set_version="eval-v-fictitious-other")
+        result = SliceResult(False, "fictitious report\n", (), gated_cases=0,
+                             left_out=dict.fromkeys(self.counted, WEB_SEARCH_OFF))
+        code, stdout, stderr = self.invoke(EvalHost(), result)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        _assert_comparison_lines(self, stdout, "other-version", "FAIL")
+        gate, = (line for line in stdout.splitlines() if line.startswith("gate: refuse"))
+        self.assertIn("no case ran because every counted case was left out", gate)
+        self.assertIn(bound_text(0, False), gate)
+        self.assertEqual(gate.count(LEFT_OUT_FIX), 1)
+        self.assertNotIn(self.spec.gate_fail, gate)
+        self.assertNotIn(render_gate_fix(self.spec, turns_dir="/tmp/evaluation-rendered"), gate)
+        self.assertNotIn(f"eval reference --run {RUN_ID}", stdout)
+
+    def test_invalid_left_out_cases_refuse_by_id_before_record(self) -> None:
+        unselected = next(case_id for case_id in self.loaded.active_ids if case_id not in self.counted)
+        for case_id, reason, rows in (
+            (unselected, WEB_SEARCH_OFF, self.left_out.results),
+            (self.omitted, "fictitious-unregistered-reason", self.left_out.results),
+            (self.omitted, WEB_SEARCH_OFF, self.clean.results),
+        ):
+            with self.subTest(case_id=case_id, reason=reason, overlap=rows == self.clean.results):
+                host = EvalHost()
+                result = replace(self.left_out, left_out={case_id: reason}, results=rows)
+                code, stdout, stderr = self.invoke(host, result)
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn(f"run: refuse — runner returned invalid left-out cases: {case_id}", stdout)
+                self.assertIn(f"Fix: {command._LEFT_OUT_RESULT_FIX}", stdout)
+                self.assertNotIn("record:", stdout)
+                self.assertFalse(any("INSERT INTO eval_runs" in (sql or "") for _argv, sql in host.calls))
+                _assert_no_verdict_line(self, stdout)
+
+    def test_record_binds_left_out_key_and_names_count_only_when_present(self) -> None:
+        _reference_files(self.checkout, self.loaded, self.clean.results, slice_name=self.name)
+        for result in (self.clean, self.left_out):
+            with self.subTest(left_out=result.left_out):
+                host = EvalHost()
+                code, stdout, stderr = self.invoke(host, result)
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                sql, = (sql for _argv, sql in host.calls if sql is not None and "INSERT INTO eval_runs" in sql)
+                binding = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+                overrides = json.loads(read_psql_set(binding, "overrides"))
+                expected: dict[str, object] = {WIDTH_KEY: 1}
+                if result.left_out:
+                    expected[LEFT_OUT_KEY] = {self.omitted: WEB_SEARCH_OFF}
+                self.assertEqual(overrides, expected)
+                row, = (line for line in stdout.splitlines() if line.startswith("record: ok"))
+                self.assertIn(f"{len(result.results)} result rows", row)
+                if result.left_out:
+                    self.assertIn(f", {len(result.left_out)} left out", row)
+                else:
+                    self.assertNotIn("left out", stdout)
 
 
 class ResearchReferences(unittest.TestCase):
@@ -3781,8 +3913,9 @@ class SliceRegistry(unittest.TestCase):
             (
                 TREATMENT, "treatment", None,
                 "every reached answer showed the cited case's recorded risk state "
-                'and no answer said "good law" outside a quotation',
-                'a turn failed, a state differed, "good law" appeared outside a quotation, or no case was reached',
+                'and every unquoted "good law" was directly preceded by "no longer" or "not"',
+                'a turn failed, a state differed, unquoted "good law" lacked "no longer" or "not" directly before it, '
+                "or no case was reached",
                 "Review the failing case ids by code in the report. If no case was reached, "
                 "check which cited cases the sample generation contains, then retry.",
             ),
@@ -3881,7 +4014,7 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_pin_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@18")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@19")
         self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@11")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
@@ -4094,6 +4227,224 @@ class RunnerReportContract(unittest.TestCase):
                     ),
                     f"{path}: managed owns frontend turns",
                 )
+
+
+_LONG_FLAG = r"--[a-zA-Z0-9][a-zA-Z0-9_-]*"
+
+
+def _command_parser(parser: argparse.ArgumentParser, text: str) -> argparse.ArgumentParser | None:
+    """Find the parser for a command path opening the text."""
+
+    for word in text.split():
+        subcommands = next(
+            (action for action in parser._actions if isinstance(action, argparse._SubParsersAction)), None,
+        )
+        if subcommands is None:
+            return parser
+        if word not in subcommands.choices:
+            return None
+        parser = subcommands.choices[word]
+    return parser
+
+
+def _long_options(parser: argparse.ArgumentParser) -> dict[str, argparse.Action]:
+    return {
+        flag: action for action in parser._actions for flag in action.option_strings
+        if flag.startswith("--")
+    }
+
+
+def _docstring_section(text: str, heading: str, following: str) -> str:
+    return text.partition(f"\n{heading}\n")[2].partition(f"\n{following}\n")[0]
+
+
+def _synopsis_problems(text: str, parser: argparse.ArgumentParser) -> list[str]:
+    synopsis = _docstring_section(text, "Synopsis", "Printed lines")
+    actions = {
+        flag: action for flag, action in _long_options(parser).items()
+        if not isinstance(action, argparse._HelpAction)
+    }
+    flags = re.findall(_LONG_FLAG, synopsis)
+    problems: list[str] = []
+    if not synopsis.lstrip().startswith("eval run "):
+        problems.append("Synopsis must open with eval run")
+    for flag in sorted(actions.keys() - set(flags)):
+        problems.append(f"Synopsis omits {flag}")
+    for flag in sorted(set(flags) - actions.keys()):
+        problems.append(f"Synopsis has unknown flag {flag}")
+    for flag in sorted(set(flags)):
+        if flags.count(flag) != 1:
+            problems.append(f"Synopsis repeats {flag}")
+
+    grouped_flags: list[str] = []
+    for group, repeat in re.findall(r"\[([^\[\]]*)\](\.\.\.|…)?", synopsis):
+        parts = re.split(f"({_LONG_FLAG})", group)
+        options = list(zip(parts[1::2], parts[2::2], strict=True))
+        for index, (flag, tail) in enumerate(options):
+            grouped_flags.append(flag)
+            action = actions.get(flag)
+            if action is None:
+                continue
+            # A bar at the end separates two alternative flags. Bars within
+            # the value spell the choices of one flag.
+            value = tail.strip()
+            if index + 1 < len(options):
+                value = value.removesuffix("|").rstrip()
+            if action.choices is not None:
+                choices = value.split("|")
+                if set(choices) != set(map(str, action.choices)) or len(choices) != len(set(choices)):
+                    problems.append(f"Synopsis choices for {flag} disagree with the parser: {value!r}")
+            elif action.nargs == 0:
+                if value:
+                    problems.append(f"Synopsis gives {flag} a value although it takes none")
+            elif re.fullmatch(r"<[^<>\n]+>(?:\|[^\s|<>]+)*", value) is None:
+                problems.append(f"Synopsis needs a value placeholder for {flag}")
+            if bool(repeat) != isinstance(action, argparse._AppendAction):
+                problems.append(f"Synopsis repeat mark for {flag} disagrees with the parser")
+    if sorted(grouped_flags) != sorted(flags):
+        problems.append("Synopsis has flags outside its option groups")
+    return problems
+
+
+def _docstring_flag_problems(text: str, parser: argparse.ArgumentParser) -> list[str]:
+    run_parser = _command_parser(parser, "eval run")
+    assert run_parser is not None
+    problems: list[str] = []
+    for token in re.findall(rf"``[^`]+``|{_LONG_FLAG}", text):
+        owner = run_parser
+        if token.startswith("``"):
+            token = token[2:-2]
+            owner = _command_parser(parser, token) or run_parser
+        for flag in re.findall(_LONG_FLAG, token):
+            if flag not in _long_options(owner):
+                problems.append(f"{flag} is not an option of {owner.prog}")
+    return problems
+
+
+def _printed_line_problems(text: str, tree: ast.Module) -> list[str]:
+    section = _docstring_section(text, "Printed lines", "Rows")
+    prefixes = [prefix.rstrip() for prefix in re.findall(r"(?m)^- ``([^`\n]+)``", section)]
+    nodes = list(ast.walk(tree))
+    docstrings = {
+        first.value for node in nodes
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.body and isinstance(first := node.body[0], ast.Expr)
+        and ast.get_docstring(node, clean=False) is not None
+    }
+    literals = {
+        node.value for node in nodes
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in docstrings
+    }
+    problems = [
+        f"Printed lines prefix {prefix!r} opens no source literal"
+        for prefix in prefixes if not prefix or not any(literal.startswith(prefix) for literal in literals)
+    ]
+    for node in nodes:
+        if (
+            not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name)
+            or node.func.id != "print" or not node.args
+            or any(keyword.arg == "file" for keyword in node.keywords)
+        ):
+            continue
+        opening = node.args[0]
+        if isinstance(opening, ast.JoinedStr) and opening.values:
+            opening = opening.values[0]
+        if (
+            isinstance(opening, ast.Constant) and isinstance(opening.value, str)
+            and not any(prefix and opening.value.startswith(prefix) for prefix in prefixes)
+        ):
+            problems.append(f"print at line {node.lineno} opens with unlisted literal {opening.value!r}")
+    return problems
+
+
+def _row_name_problems(text: str, tree: ast.Module) -> list[str]:
+    section = _docstring_section(text, "Rows", "Refusals")
+    rows = re.findall(r"(?m)^- ``([^`\n]+)``", section)
+    names = {
+        node.args[0].value for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "StageResult"
+        and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+    }
+    return [f"Rows name {row!r} has no StageResult call" for row in rows if row not in names]
+
+
+class CommandDocstring(unittest.TestCase):
+    """The command module's docstring is held to its parser and its own source, each hold red on a planted fault."""
+
+    def setUp(self) -> None:
+        path = EVALUATION / "command.py"
+        self.tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        docstring = ast.get_docstring(self.tree)
+        assert docstring is not None
+        self.docstring = docstring
+        self.parser = build_parser()
+        run_parser = _command_parser(self.parser, "eval run")
+        assert run_parser is not None
+        self.run_parser = run_parser
+
+    def test_synopsis_matches_parser(self) -> None:
+        self.assertEqual(_synopsis_problems(self.docstring, self.run_parser), [])
+        synopsis = _docstring_section(self.docstring, "Synopsis", "Printed lines")
+        choice_flag = next(flag for flag, action in _long_options(self.run_parser).items() if action.choices is not None)
+        match = re.search(rf"{re.escape(choice_flag)}\s+([^\s\]]+)", synopsis)
+        assert match is not None
+        choices = match.group(1)
+        faults = (
+            ("missing flag", synopsis.replace("--force", "", 1)),
+            ("unknown flag", synopsis.rstrip() + " [--fictitious-docstring-flag]\n"),
+            ("missing choice", synopsis.replace(choices, choices.split("|", 1)[1], 1)),
+            ("unknown choice", synopsis.replace(choices, choices + "|fictitious-docstring-choice", 1)),
+            ("placeholder on switch", synopsis.replace("--force", "--force <fictitious-value>", 1)),
+            ("missing repeat", re.sub(r"\](?:\.\.\.|…)", "]", synopsis, count=1)),
+        )
+        for fault, changed in faults:
+            with self.subTest(fault=fault):
+                self.assertNotEqual(changed, synopsis)
+                text = self.docstring.replace(synopsis, changed, 1)
+                self.assertTrue(_synopsis_problems(text, self.run_parser))
+
+    def test_flags_belong_to_their_command(self) -> None:
+        self.assertEqual(_docstring_flag_problems(self.docstring, self.parser), [])
+        cross_judge = _command_parser(self.parser, "eval cross-judge")
+        assert cross_judge is not None
+        run_only = sorted(_long_options(self.run_parser).keys() - _long_options(cross_judge).keys())[0]
+        faults = (
+            ("unknown refusal flag", self.docstring.replace(
+                "\nRefusals\n", "\nRefusals\n\n``--fictitious-docstring-flag`` is refused.\n", 1,
+            )),
+            ("wrong command flag", self.docstring.replace(
+                "``eval cross-judge ", f"``eval cross-judge {run_only} ", 1,
+            )),
+        )
+        for fault, text in faults:
+            with self.subTest(fault=fault):
+                self.assertNotEqual(text, self.docstring)
+                self.assertTrue(_docstring_flag_problems(text, self.parser))
+
+    def test_printed_lines_match_source(self) -> None:
+        self.assertEqual(_printed_line_problems(self.docstring, self.tree), [])
+        # The module's first docstring line is a literal only in the
+        # docstring. It must never vouch for a listed prefix.
+        docstring_prefix = self.docstring.splitlines()[0]
+        faults = (
+            ("prefix without a source literal", self.docstring.replace(
+                "\nPrinted lines\n", f"\nPrinted lines\n\n- ``{docstring_prefix}`` Fictitious output.\n", 1,
+            )),
+            ("unlisted print", re.sub(r"(?m)^- ``bound:``[^\n]*\n", "", self.docstring, count=1)),
+        )
+        for fault, text in faults:
+            with self.subTest(fault=fault):
+                self.assertNotEqual(text, self.docstring)
+                self.assertTrue(_printed_line_problems(text, self.tree))
+
+    def test_rows_match_source(self) -> None:
+        self.assertEqual(_row_name_problems(self.docstring, self.tree), [])
+        with self.subTest(fault="row without a StageResult call"):
+            # The command path is a source literal, but it names no stage.
+            name = self.run_parser.get_default("command_path")
+            text = self.docstring.replace("\nRows\n", f"\nRows\n\n- ``{name}`` Fictitious row.\n", 1)
+            self.assertNotEqual(text, self.docstring)
+            self.assertTrue(_row_name_problems(text, self.tree))
 
 
 class Imports(unittest.TestCase):

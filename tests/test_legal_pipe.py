@@ -235,6 +235,22 @@ class Request(unittest.TestCase):
                     self.assertEqual(payload["session_token"], token)
                 self.assertEqual(admission.parse(content).session_token, token)
 
+    def test_parent_message_id_comes_only_from_the_user_message_parent(self) -> None:
+        parent = "fixture-parent-answer"
+        content, _ = PIPE._request(BODY, signed_request(TOKEN), {**METADATA, "user_message": {"parentId": parent}}, USER, KEY)
+        self.assertEqual(json.loads(content)["parent_message_id"], parent)
+        self.assertEqual(admission.parse(content).parent_message_id, parent)
+        invalid_parent_ids: tuple[object, ...] = (None, "", True, [], {}, 1)
+        invalid_messages: tuple[object, ...] = (
+            None, True, [], 1, "Fictitious message", {}, {"parent_id": parent},
+            *({"parentId": value} for value in invalid_parent_ids),
+        )
+        cases: tuple[dict[str, object], ...] = ({}, {"parent_id": parent}, *({"user_message": value} for value in invalid_messages))
+        for metadata in cases:
+            with self.subTest(metadata=metadata):
+                content, _ = PIPE._request(BODY, None, {**METADATA, **metadata}, USER, KEY)
+                self.assertNotIn("parent_message_id", json.loads(content))
+
     def test_request_uses_the_last_user_and_only_earlier_nonempty_chat_messages(self) -> None:
         assistant = f' {notice.ANALYSIS_LABEL} <u>A fictitious detail</u>. <U>Keep</U> <u class="fictitious"> '
         earlier_question = "First question about <u>this</u>."
@@ -279,20 +295,24 @@ class Request(unittest.TestCase):
         plain = ' Fictitious café "detail".\n '
         recent = {"role": "assistant", "content": ' <u>Fictitious café</u> "detail".\n '}
         request = signed_request(TOKEN)
+        parent_id = "fixture-parent-answer"
+        metadata = {**METADATA, "user_message": {"parentId": parent_id}}
         sample_body = {"messages": [{**recent, "content": plain}, *BODY["messages"]]}
-        sample, _ = PIPE._request(sample_body, request, METADATA, USER, KEY)
+        sample, _ = PIPE._request(sample_body, request, metadata, USER, KEY)
         question = QUESTION + "x" * (limit - len(sample))
         older = {"role": "user", "content": "Fictitious older question."}
         content, _ = PIPE._request(
-            {"messages": [older, recent, {"role": "user", "content": question}]}, request, METADATA, USER, KEY,
+            {"messages": [older, recent, {"role": "user", "content": question}]}, request, metadata, USER, KEY,
         )
         self.assertEqual(len(content), limit)
         self.assertEqual(json.loads(content)["history"], [{"role": "assistant", "text": plain}])
         self.assertEqual(admission.parse(content).message, question)
+        self.assertEqual(admission.parse(content).parent_message_id, parent_id)
         shorter_body = {"messages": [recent, {"role": "user", "content": question + "x"}]}
-        content, _ = PIPE._request(shorter_body, request, METADATA, USER, KEY)
+        content, _ = PIPE._request(shorter_body, request, metadata, USER, KEY)
         self.assertLessEqual(len(content), limit)
         self.assertEqual(json.loads(content)["history"], [])
+        self.assertEqual(json.loads(content)["parent_message_id"], parent_id)
 
     def test_body_limit_counts_the_utf8_bytes_sent_not_escaped_json(self) -> None:
         limit = endpoint._BODY_LIMIT_BYTES
@@ -1066,6 +1086,41 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                             self.assertNotRegex(entry["text"], r"(?m)^:::|^> \[!(?:CAUTION|WARNING|NOTE|IMPORTANT)\]|^\| ")
                             self.assertNotRegex(entry["text"], r"\[\d+ sentences? removed\]|</?u>")
 
+    async def test_statutes_are_composed_inline_and_shown_in_their_own_warning_box(self) -> None:
+        case = turn_fixture("answer-looks.json")["statutes"]
+        answer = case["answer"]
+        parts = {part["kind"]: part["text"] for part in answer["parts"]}
+        paragraph = parts["statutes"]
+        self.assertEqual(paragraph, notice.statutes_notice(notice.StatuteFacts(
+            (notice.StatuteSection("18", "9901A"),), year=2099,
+        )))
+        self.assertIsNotNone(re.fullmatch(notice.STATUTES_PATTERN, paragraph))
+        inline, = await self.invoke(*answer_look_frames(case), look="inline")
+        self.assertEqual(inline, events.compose_reply(answer["text"], answer["sentences"], answer["parts"]))
+        self.assertEqual(inline.split("\n\n")[-3:], [parts["reach"], paragraph, parts["footer"]])
+
+        refusal = "The fictitious turn could not continue."
+        tripped = case | {
+            "answer": answer | {
+                "end": "tripped",
+                "parts": [{"kind": "refusal", "text": refusal}, *answer["parts"][1:]],
+            },
+            "texts": [*case["texts"], {"text": refusal, "sentences": []}],
+        }
+        for reply, alert in (
+            (case, f"> [!WARNING]\n> {parts['cut_short']}"),
+            (tripped, f"> [!CAUTION]\n> {refusal}"),
+        ):
+            with self.subTest(end=reply["answer"]["end"]):
+                stored, = await self.invoke(*answer_look_frames(reply), look="cards")
+                blocks = stored.split("\n\n")
+                self.assertEqual(blocks[1:3], [alert, f"> [!WARNING]\n> {paragraph}"])
+                self.assertTrue(blocks[3].startswith(PIPE._table_row(*PIPE._TABLE_HEADER)))
+                self.assertEqual(stored.count(paragraph), 1)
+                history, = PIPE._history([{"role": "assistant", "content": stored}])
+                self.assertEqual(history["text"], case["cards"]["history"])
+                self.assertNotIn(paragraph, history["text"])
+
     async def test_streamed_card_and_next_paragraph_start_after_a_blank_line(self) -> None:
         case = turn_fixture("answer-looks.json")["thin"]
         card, = case["cards"]["streamed"]
@@ -1133,8 +1188,10 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             None, {}, [False], [{}], [{"reason": "fictitious"}], [{"count": 1}], [reason | {"reason": False}],
             *([reason | {"count": count}] for count in (False, 0, -1, 1.0, "1")),
         )
+        malformed_statutes: tuple[object, ...] = (None, [], False)
         for index, parts in enumerate((
             *MALFORMED_CLOSING_PARTS, [removal], *([removal | {"reasons": reasons}] for reasons in malformed_reasons),
+            [{"kind": "statutes"}], *([{"kind": "statutes", "text": value}] for value in malformed_statutes),
         )):
             frame = events.encode("answer", {"text": "Fictitious answer.", "sentences": [], "parts": parts, "end": "complete"})
             for look, streamed in product(LOOKS, (True, False)):

@@ -10,6 +10,7 @@ from typing import Final, cast
 from gideon.evaluation import generation, record, reference
 from gideon.evaluation.command import git_argv, load_set_with_courts
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, print_findings
+from gideon.evaluation.results import LEFT_OUT_FIX, LEFT_OUT_KEY, LEFT_OUT_REASONS
 from gideon.evaluation.slices import SLICE_RUNNERS, SliceSpec, is_plain_run
 from gideon.host import courts
 from gideon.host.render.ci import PRODUCTION_STACK
@@ -79,6 +80,16 @@ def _check(
             _READER_FIX,
         )
     research_reference = slice_spec is not None and slice_spec.research_reference
+    left_out = run.overrides.get(LEFT_OUT_KEY)
+    if isinstance(left_out, Mapping) and left_out and all(
+        isinstance(case_id, str) and case_id
+        and isinstance(reason, str) and reason in LEFT_OUT_REASONS
+        for case_id, reason in left_out.items()
+    ):
+        detail = "; ".join(
+            f"{case_id}: {LEFT_OUT_REASONS[reason]}" for case_id, reason in sorted(left_out.items())
+        )
+        return Problem(f"recorded run left out cases: {detail}", LEFT_OUT_FIX)
     plain = not run.overrides if slice_spec is None else is_plain_run(slice_spec, run.overrides)
     if not plain:
         return Problem("recorded run has overrides", _OVERRIDES_FIX)

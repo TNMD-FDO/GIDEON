@@ -3,7 +3,6 @@
 import fcntl
 import hashlib
 import itertools
-import json
 import logging
 import os
 import re
@@ -19,7 +18,6 @@ import psycopg
 
 import gideon.host.cas
 from gideon.casecite.found import FoundCitation
-from gideon.extraction import grammar
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
 
@@ -27,18 +25,36 @@ from . import (
     anchors,
     chunker,
     citations,
+    documents,
     enbanc,
     fetch,
     opiniontext,
     sectionauthors,
     sections,
-    settings,
     staging,
     treatment,
     volumedates,
 )
+from .documents import ANCHOR_SQL as ANCHOR_SQL
+from .documents import BEGIN_DOCUMENT_SQL as BEGIN_DOCUMENT_SQL
+from .documents import CHUNK_SQL as CHUNK_SQL
+from .documents import CITATION_SQL as CITATION_SQL
+from .documents import FINISH_FAILED_SQL as FINISH_FAILED_SQL
+from .documents import GIVE_BACK_SQL as GIVE_BACK_SQL
+from .documents import RETRY_SQL as RETRY_SQL
+from .documents import SECTION_SQL as SECTION_SQL
+from .documents import NewAnchor as NewAnchor
+from .documents import NewDocument as NewDocument
+from .documents import NewSection as NewSection
 from .pipeline import PIPELINES, VERSION_PATTERN, Pipeline, TokenizerPin
 from .tokens import Counter, TokenizerProblem, load_counter
+
+_section_id = documents.section_id
+_anchor_id = documents.anchor_id
+_section_statements = documents.section_statements
+_anchor_statements = documents.anchor_statements
+_citation_statements = documents.citation_statements
+_chunk_statements = documents.chunk_statements
 
 CASELAW_TASK: Final = "gideon.worker.tasks.caselaw"
 CASELAW_QUEUE: Final = "caselaw"
@@ -99,10 +115,6 @@ PRESENT_SQL: Final = (
     "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
     "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s"
 )
-BEGIN_DOCUMENT_SQL: Final = (
-    "INSERT INTO documents (doc_id, profile, source, source_snapshot, text_source, "
-    "status, attempts, begun_at) VALUES (%s, %s, %s, %s, %s, 'processing', 1, %s)"
-)
 BEGIN_OPINION_SQL: Final = (
     "INSERT INTO opinions (opinion_id, doc_id, court, cluster_id, docket, decided_date, "
     "decided_date_is_approximate, precedential, precedential_raw, reporter_cites, "
@@ -125,42 +137,19 @@ WRITE_DATE_CONTRADICTIONS_SQL: Final = (
     "UPDATE opinions SET decided_date_contradicted = %s WHERE doc_id = ANY(%s)"
 )
 READ_AUTHORED_SECTION_IDS_SQL: Final = "SELECT section_id FROM section_authors WHERE doc_id = %s AND pipeline = %s"
-RETRY_SQL: Final = "UPDATE documents SET attempts = attempts + 1 WHERE doc_id = %s"
-GIVE_BACK_SQL: Final = (
-    "UPDATE documents SET attempts = GREATEST(attempts - 1, 0) WHERE doc_id = %s"
-)
 FINISH_READY_SQL: Final = (
     "UPDATE documents SET status = 'ready', sha256 = %s, canonical_text_sha256 = %s, "
     "ingested_at = %s, anchored_at = %s, citations_parsed_at = %s, "
     "treatment_pattern_set = %s, treated_at = %s, treated_pipeline = %s WHERE doc_id = %s"
 )
-FINISH_FAILED_SQL: Final = (
-    "UPDATE documents SET status = 'failed', failure_reason = %s, sha256 = %s, "
-    "ingested_at = %s WHERE doc_id = %s"
-)
-SECTION_SQL: Final = (
-    "INSERT INTO sections (section_id, doc_id, pipeline, ordinal, section_type, typed_by, "
-    "char_start, char_end, label, ref_offset, parent_section_id) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
-)
 SECTION_AUTHOR_SQL: Final = (
     "INSERT INTO section_authors (section_id, doc_id, pipeline, author, basis) VALUES (%s, %s, %s, %s, %s)"
-)
-ANCHOR_SQL: Final = (
-    "INSERT INTO anchors (anchor_id, doc_id, pipeline, kind, label, char_start, char_end, attrs) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)"
 )
 ANCHORED_SQL: Final = "UPDATE documents SET anchored_at = %s WHERE doc_id = %s"
 READ_SECTIONS_SQL: Final = (
     "SELECT section_id, doc_id, ordinal, section_type, typed_by, char_start, "
     "char_end, label, ref_offset, parent_section_id FROM sections "
     "WHERE doc_id = %s AND pipeline = %s ORDER BY ordinal"
-)
-CITATION_SQL: Final = (
-    "INSERT INTO citations (citation_id, doc_id, pipeline, ordinal, char_start, char_end, "
-    "section_id, section_type, cite_type, cite_form, raw_cite, reporter_cite, "
-    "pincite, key, to_cluster, pattern_id) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 MARK_CITED_SQL: Final = (
     "UPDATE documents SET citations_parsed_at = %s WHERE doc_id = %s"
@@ -176,11 +165,6 @@ SIGNAL_SQL: Final = (
     "no_state_reason, char_start, char_end, found_at, actor_citation_id) "
     "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
     "ON CONFLICT (citation_id, signal_source, pattern_set) DO NOTHING"
-)
-CHUNK_SQL: Final = (
-    "INSERT INTO chunks (chunk_id, doc_id, pipeline, ordinal, section_id, "
-    "section_type, char_start, char_end, content_hash, token_count) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 MARK_TREATED_SQL: Final = (
     "UPDATE documents SET treatment_pattern_set = %s, treated_at = %s, "
@@ -206,6 +190,15 @@ class CaselawFailure(Exception):
         self.table = table
         self.error = error
         super().__init__(reason)
+
+
+@contextmanager
+def _as_caselaw_failure() -> Iterator[None]:
+    # The shared writer's reasons are each one of the job's, with the same meaning.
+    try:
+        yield
+    except documents.DocumentFailure as exc:
+        raise CaselawFailure(exc.reason, error=exc.error) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,18 +233,6 @@ class PresentRow:
 
 
 @dataclass(frozen=True, slots=True)
-class NewDocument:
-    """The state fixed when an opinion begins processing."""
-
-    doc_id: str
-    profile: str
-    source: str
-    source_snapshot: date
-    text_source: str | None
-    begun_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
 class NewOpinion:
     """CourtListener metadata bound to one document."""
 
@@ -271,35 +252,6 @@ class NewOpinion:
     author: str | None = field(repr=False)
     en_banc: bool | None = field(repr=False)
     citation_count: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class NewSection:
-    """A document's typed text span ready for the record."""
-
-    section_id: str
-    doc_id: str
-    ordinal: int
-    section_type: str
-    typed_by: str
-    char_start: int
-    char_end: int
-    label: str | None
-    ref_offset: int | None
-    parent_section_id: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class NewAnchor:
-    """An immutable anchor row ready for the record."""
-
-    anchor_id: str
-    doc_id: str
-    kind: str
-    label: str
-    char_start: int
-    char_end: int
-    attrs: Mapping[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -395,46 +347,6 @@ class DocumentRecord(Protocol):
     def close(self) -> None: ...
 
 
-def _section_statements(
-    doc_id: str, pipeline: str, rows: tuple[NewSection, ...],
-) -> tuple[tuple[str, tuple[object, ...]], ...]:
-    # The parent key is checked per row, and a footnote's parent may follow it.
-    return tuple(
-        (SECTION_SQL, (
-            row.section_id, doc_id, pipeline, row.ordinal, row.section_type, row.typed_by,
-            row.char_start, row.char_end, row.label, row.ref_offset,
-            row.parent_section_id,
-        ))
-        for row in sorted(rows, key=lambda row: row.parent_section_id is not None)
-    )
-
-
-def _anchor_statements(
-    doc_id: str, pipeline: str, rows: tuple[NewAnchor, ...],
-) -> tuple[tuple[str, tuple[object, ...]], ...]:
-    return tuple(
-        (ANCHOR_SQL, (
-            row.anchor_id, doc_id, pipeline, row.kind, row.label, row.char_start, row.char_end,
-            json.dumps(dict(row.attrs), sort_keys=True),
-        ))
-        for row in rows
-    )
-
-
-def _citation_statements(
-    doc_id: str, pipeline: str, rows: tuple[citations.NewCitation, ...],
-) -> tuple[tuple[str, tuple[object, ...]], ...]:
-    return tuple(
-        (CITATION_SQL, (
-            row.citation_id, doc_id, pipeline, row.ordinal, row.char_start, row.char_end,
-            row.section_id, row.section_type, row.cite_type, row.cite_form,
-            row.raw_cite, row.reporter_cite, row.pincite, row.key,
-            row.to_cluster, row.pattern_id,
-        ))
-        for row in rows
-    )
-
-
 def _signal_statements(
     doc_id: str, pipeline: str, rows: tuple[treatment.NewSignal, ...], at: datetime,
 ) -> tuple[tuple[str, tuple[object, ...]], ...]:
@@ -449,59 +361,19 @@ def _signal_statements(
     )
 
 
-def _chunk_statements(
-    doc_id: str, rows: tuple[chunker.NewChunk, ...],
-) -> tuple[tuple[str, tuple[object, ...]], ...]:
-    return tuple(
-        (CHUNK_SQL, (
-            row.chunk_id, doc_id, row.pipeline, row.ordinal, row.section_id,
-            row.section_type, row.char_start, row.char_end, row.content_hash,
-            row.token_count,
-        ))
-        for row in rows
-    )
-
-
-class PsycopgRecord:
+class PsycopgRecord(documents.PsycopgDocumentRecord):
     """Write document transitions and versioned walks in committed transactions."""
 
-    def __init__(
-        self, *, connect: Callable[..., Any] = psycopg.connect,
-        worker_settings: settings.Settings | None = None,
-    ) -> None:
-        self._connect = connect
-        self._settings = worker_settings
-        self._connection: Any | None = None
-
     def _get_connection(self) -> Any:
-        if self._connection is None:
-            try:
-                configuration = self._settings or settings.load_settings()
-                self._connection = self._connect(
-                    **settings.connection_kwargs(configuration), autocommit=False,
-                )
-            except psycopg.Error as exc:
-                raise CaselawFailure("database", error=type(exc).__name__) from exc
-            except settings.WorkerSettingsError as exc:
-                raise CaselawFailure("local", error=type(exc).__name__) from exc
-        return self._connection
+        with _as_caselaw_failure():
+            return super()._get_connection()
 
     def _run(
         self, statements: tuple[tuple[str, tuple[object, ...]], ...],
         *, read: bool = False,
     ) -> list[tuple[Any, ...]]:
-        connection = self._get_connection()
-        try:
-            with connection.cursor() as cursor:
-                for statement, parameters in statements:
-                    cursor.execute(statement, parameters)
-                rows: list[tuple[Any, ...]] = cursor.fetchall() if read else []
-            connection.commit()
-            return rows
-        except psycopg.Error as exc:
-            with suppress(psycopg.Error):
-                connection.rollback()
-            raise CaselawFailure("database", error=type(exc).__name__) from exc
+        with _as_caselaw_failure():
+            return super()._run(statements, read=read)
 
     def present(
         self, source: str, snapshot_date: date, court: str, pipeline: str,
@@ -530,11 +402,7 @@ class PsycopgRecord:
     def begin(self, document: NewDocument, opinion: NewOpinion) -> None:
         """Insert a processing document and its opinion in one transaction."""
 
-        self._run((
-            (BEGIN_DOCUMENT_SQL, (
-                document.doc_id, document.profile, document.source,
-                document.source_snapshot, document.text_source, document.begun_at,
-            )),
+        self.begin_document(document, extra_statements=(
             (BEGIN_OPINION_SQL, (
                 opinion.opinion_id, opinion.doc_id, opinion.court, opinion.cluster_id,
                 opinion.docket, opinion.decided_date, opinion.decided_date_is_approximate,
@@ -630,16 +498,6 @@ class PsycopgRecord:
         if statements:
             self._run(statements)
 
-    def retry(self, doc_id: str) -> None:
-        """Count one more parse attempt for a processing document."""
-
-        self._run(((RETRY_SQL, (doc_id,)),))
-
-    def give_back(self, doc_id: str) -> None:
-        """Undo an attempt counted before a clean job-level refusal."""
-
-        self._run(((GIVE_BACK_SQL, (doc_id,)),))
-
     def finish_ready(
         self, doc_id: str, pipeline: str, sha256: str, canonical_sha256: str, at: datetime,
         sections: tuple[NewSection, ...], anchors: tuple[NewAnchor, ...],
@@ -649,15 +507,15 @@ class PsycopgRecord:
     ) -> None:
         """Commit a ready document and all completed passes together."""
 
-        self._run(((FINISH_READY_SQL, (
-                       sha256, canonical_sha256, at, at, at,
-                       treatment.PATTERN_SET_ID, at, pipeline, doc_id,
-                   )),
-                   *_section_statements(doc_id, pipeline, sections),
-                   *_anchor_statements(doc_id, pipeline, anchors),
-                   *_citation_statements(doc_id, pipeline, citation_rows),
-                   *_signal_statements(doc_id, pipeline, signal_rows, at),
-                   *_chunk_statements(doc_id, chunk_rows)))
+        self.finish_document_ready(
+            doc_id, pipeline, sha256, canonical_sha256, at, sections, anchors, chunk_rows,
+            citation_rows=citation_rows,
+            update=(FINISH_READY_SQL, (
+                sha256, canonical_sha256, at, at, at,
+                treatment.PATTERN_SET_ID, at, pipeline, doc_id,
+            )),
+            extra_statements=_signal_statements(doc_id, pipeline, signal_rows, at),
+        )
 
     def write_walk(
         self, doc_id: str, pipeline: str,
@@ -720,25 +578,11 @@ class PsycopgRecord:
 
         self._run(_chunk_statements(doc_id, chunk_rows))
 
-    def finish_failed(
-        self, doc_id: str, reason: str, at: datetime, sha256: str | None = None,
-    ) -> None:
-        """Finish an accounted-for document with a named failure."""
-
-        self._run(((FINISH_FAILED_SQL, (reason, sha256, at, doc_id)),))
-
     def close(self) -> None:
         """Close the court's connection, if one was opened."""
 
-        if self._connection is not None:
-            try:
-                self._connection.close()
-            except psycopg.Error as exc:
-                with suppress(psycopg.Error):
-                    self._connection.rollback()
-                raise CaselawFailure("database", error=type(exc).__name__) from exc
-            finally:
-                self._connection = None
+        with _as_caselaw_failure():
+            super().close()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1049,14 +893,6 @@ def _document_id(opinion_id: int, snapshot_date: date) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _section_id(doc_id: str, pipeline: str, start: int, end: int) -> str:
-    return hashlib.sha256(f"{doc_id}\n{pipeline}\n{start}\n{end}".encode()).hexdigest()
-
-
-def _anchor_id(doc_id: str, pipeline: str, kind: str, scheme: str, start: int, end: int) -> str:
-    return hashlib.sha256(f"{doc_id}\n{pipeline}\n{kind}\n{scheme}\n{start}\n{end}".encode()).hexdigest()
-
-
 def _section_rows(
     doc_id: str, pipeline: str, parsed: opiniontext.Parsed, *, opinion_type: str,
     per_curiam: bool, column: str,
@@ -1065,18 +901,7 @@ def _section_rows(
         result = sections.segment(
             parsed, opinion_type=opinion_type, per_curiam=per_curiam, column=column,
         )
-        ids = tuple(_section_id(doc_id, pipeline, section.char_start, section.char_end)
-                    for section in result)
-        rows = tuple(
-            NewSection(
-                ids[ordinal], doc_id, ordinal, section.section_type,
-                section.typed_by, section.char_start, section.char_end,
-                section.label, section.ref_offset,
-                ids[section.parent] if section.parent is not None else None,
-            )
-            for ordinal, section in enumerate(result)
-        )
-        return rows, result
+        return documents.section_rows(doc_id, pipeline, result), result
     except Exception as exc:  # any segmenter exception is a defect, filed by class.
         raise CaselawFailure("segmenter", error=type(exc).__name__) from exc
 
@@ -1105,15 +930,7 @@ def _anchor_rows(
 ) -> tuple[tuple[NewAnchor, ...], int, int]:
     try:
         result = anchors.anchor(parsed, section_result)
-        rows = tuple(
-            NewAnchor(
-                _anchor_id(doc_id, pipeline, item.kind, dict(item.attrs)["scheme"],
-                           item.char_start, item.char_end),
-                doc_id, item.kind, item.label, item.char_start, item.char_end,
-                dict(item.attrs),
-            )
-            for item in result.anchors
-        )
+        rows = documents.anchor_rows(doc_id, pipeline, result.anchors)
         return rows, result.pgmap_checked, result.pgmap_disagreeing
     except Exception as exc:  # an anchorer defect is filed by class before this opinion's write.
         raise CaselawFailure("anchors", error=type(exc).__name__) from exc
@@ -1136,11 +953,8 @@ def _cluster_precedential(cluster: _Cluster, level: str, appendix_only: bool) ->
 
 
 def _put(host: RealHost, root: Path, text: str) -> str:
-    stored = gideon.host.cas.put(host, text.encode("utf-8"), root=root)
-    if isinstance(stored, Problem):
-        # The store's problem may contain a path or supplied content.
-        raise CaselawFailure("store")
-    return stored
+    with _as_caselaw_failure():
+        return documents.put(host, root, text)
 
 
 def _citation_rows(
@@ -1148,12 +962,8 @@ def _citation_rows(
     find: Callable[[str], tuple[FoundCitation, ...]],
     resolve: citations.Resolver,
 ) -> tuple[citations.NewCitation, ...]:
-    try:
-        return citations.edges(
-            doc_id, pipeline, text, section_rows, find(text), grammar.extract(text), resolve,
-        )
-    except Exception as exc:  # a citation defect fails the job.
-        raise CaselawFailure("citations", error=type(exc).__name__) from exc
+    with _as_caselaw_failure():
+        return documents.citation_rows(doc_id, pipeline, text, section_rows, find, resolve)
 
 
 def _signal_rows(
@@ -1176,11 +986,8 @@ def _chunk_rows(
     section_rows: tuple[NewSection, ...],
     citation_rows: tuple[citations.NewCitation, ...], count: Counter,
 ) -> tuple[chunker.NewChunk, ...]:
-    try:
-        spans = tuple((row.char_start, row.char_end) for row in citation_rows)
-        return chunker.chunk(doc_id, pipeline, text, section_rows, spans, count)
-    except Exception as exc:  # a chunker defect fails the job, filed by class.
-        raise CaselawFailure("chunker", error=type(exc).__name__) from exc
+    with _as_caselaw_failure():
+        return documents.chunk_rows(doc_id, pipeline, text, section_rows, citation_rows, count)
 
 
 def _parse_opinion(

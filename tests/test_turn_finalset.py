@@ -50,6 +50,18 @@ def found_pins(entries: Sequence[PoolEntry]) -> dict[int, set[str]]:
 
 
 class FinalSet(unittest.TestCase):
+    def test_own_set_defaults_and_carried_fields(self) -> None:
+        config = config_for(stage_scored=False)
+        pool = (entry("fixture-own", 1, None),)
+        own = choose(pool, documents(pool), config, {}, {}, stage_scored=False)
+        self.assertEqual((own.carried_count, own.appended_entries), (0, ()))
+        appended = replace(pool[0], chunk_id="fixture-carried", pool_rank=2, rank=2, carried=True)
+        hit = replace(own.hits[0], number=2, chunk_id=appended.chunk_id, pool_rank=2, rank=2, seat="carried")
+        extended = replace(own, hits=(*own.hits, hit), carried_count=1, appended_entries=(appended,))
+        self.assertEqual(extended.hits[-1].to_wire()["seat"], "carried")
+        self.assertEqual((extended.carried_count, extended.appended_entries), (1, (appended,)))
+        self.assertEqual((extended.counts, extended.support_level, extended.floor_dropped), (own.counts, own.support_level, own.floor_dropped))
+
     def test_support_exemption_by_route_level_and_reason_for_an_empty_set(self) -> None:
         config = config_for({"abstention.floor": 0.5, "abstention.thin_below": 2}, stage_scored=True)
         under_floor = entry("fixture-under-floor", 1, 0.25)

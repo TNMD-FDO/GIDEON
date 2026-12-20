@@ -8,6 +8,7 @@
     "unseated_count": 0,
     "fallback": false,
     "passage_count": 1,
+    "carried_count": 0,
     "budget_emptied": false,
     "scope_emptied": false
   },
@@ -19,6 +20,14 @@
     "several labels and passages": {
       "facts": {"lockfiles": ["corpus-2099-02-01", "corpus-2099-01-01"], "passage_count": 3},
       "expected": "Searched corpus-2099-02-01, corpus-2099-01-01 · 3 passages"
+    },
+    "one carried passage": {
+      "facts": {"carried_count": 1},
+      "expected": "Searched corpus-2099-01-01 · 1 passage · 1 from the last answer"
+    },
+    "several carried passages": {
+      "facts": {"passage_count": 3, "carried_count": 2},
+      "expected": "Searched corpus-2099-01-01 · 3 passages · 2 from the last answer"
     },
     "one named court": {
       "facts": {"named_courts": ["Western Court of Example"]},

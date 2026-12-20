@@ -1,5 +1,9 @@
 """Qdrant's rendered Compose block, secret wrapper, and swap ceiling."""
 
+import base64
+import hashlib
+import hmac
+import json
 import re
 import subprocess
 import sys
@@ -13,6 +17,7 @@ from test_render import EXAMPLE, SECOND, inputs
 from gideon.host.images import parse_registry, reference
 from gideon.host.render.compose import ComposeArtifact, service_blocks
 from gideon.host.render.egress import INTERNAL_NETWORK_NAME
+from gideon.host.render.owui import OWUI_COLLECTION_NAMES
 from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.qdrant import (
     QDRANT_DATA_ROOT,
@@ -27,10 +32,50 @@ from gideon.host.render.qdrant import (
     QDRANT_STORAGE_MOUNT,
     QDRANT_TEMP_PATH,
     qdrant_metrics_target,
+    qdrant_read_token,
     qdrant_rest_url,
 )
 from gideon.host.render.services import MountedSecret, secret_wrapper
 from gideon.host.render.services.qdrant import QdrantService
+
+
+def assert_read_token(
+    test: unittest.TestCase, token: str, main_key: str, collections: tuple[str, ...]
+) -> None:
+    header, payload, signature = token.split(".")
+    for part in (header, payload, signature):
+        test.assertRegex(part, r"^[A-Za-z0-9_-]+$")
+
+    def decode(part: str) -> bytes:
+        return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+    test.assertEqual(decode(header), b'{"alg":"HS256","typ":"JWT"}')
+    claim = {"access": [{"collection": name, "access": "r"} for name in collections]}
+    test.assertEqual(json.loads(decode(payload)), claim)
+    test.assertEqual(decode(payload), json.dumps(claim, separators=(",", ":")).encode("utf-8"))
+    test.assertEqual(
+        decode(signature),
+        hmac.new(main_key.encode("utf-8"), f"{header}.{payload}".encode("ascii"), hashlib.sha256).digest(),
+    )
+
+
+class QdrantReadToken(unittest.TestCase):
+    def test_token_is_deterministic_and_signs_the_whole_read_only_claim(self) -> None:
+        main_key = "fixture-moon-key-☾"
+        token = qdrant_read_token(main_key, OWUI_COLLECTION_NAMES)
+        assert_read_token(self, token, main_key, OWUI_COLLECTION_NAMES)
+        self.assertEqual(qdrant_read_token(main_key, OWUI_COLLECTION_NAMES), token)
+
+    def test_refuses_empty_key_empty_collections_and_repeated_names(self) -> None:
+        main_key = "fixture-moon-key"
+        for key, names, message in (
+            ("", OWUI_COLLECTION_NAMES, "main key is empty"),
+            (main_key, (), "requires collection names"),
+            (main_key, ("moon_library", "moon_library"), "repeated collection names"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message) as raised:
+                qdrant_read_token(key, names)
+            self.assertNotIn(main_key, str(raised.exception))
 
 
 class QdrantRender(unittest.TestCase):
@@ -88,6 +133,7 @@ class QdrantRender(unittest.TestCase):
                     {
                         "QDRANT__TELEMETRY_DISABLED": "true",
                         "QDRANT__SERVICE__ENABLE_STATIC_CONTENT": "false",
+                        "QDRANT__SERVICE__JWT_RBAC": "true",
                         "QDRANT__SERVICE__METRICS_PORT": str(QDRANT_METRICS_PORT),
                         "QDRANT__STORAGE__SNAPSHOTS_PATH": QDRANT_SNAPSHOTS_MOUNT,
                         "QDRANT__STORAGE__TEMP_PATH": QDRANT_TEMP_PATH,

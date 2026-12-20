@@ -44,12 +44,14 @@ from gideon.guardrail.grammar import (
     GUIDELINES_LEVEL_TOTAL,
     GUIDELINES_OPTIONAL_SPACE,
     GUIDELINES_POINT_LIST_EXCLUSION_SOURCE,
+    GUIDELINES_POINT_SCORE_PREFIX,
     GUIDELINES_POINTS_TO_CATEGORY,
     GUIDELINES_RANGE_ASSERTED,
     GUIDELINES_RANGE_ASSERTED_PAST,
     GUIDELINES_RANGE_FORM,
     GUIDELINES_RANGE_OR_PAIR_SOURCE,
     GUIDELINES_REVERSE_FORM,
+    GUIDELINES_SPELLED_BOUND,
     GUIDELINES_STATED_TOTAL_FORM,
     MARK,
     MONTH,
@@ -492,9 +494,9 @@ _GUIDELINES_CATEGORY_ROMANS = {
     "6": "VI",
 }
 _GUIDELINES_POINT_VALUE = re.compile(
-    rf"{MARK}(?P<value>\d{{1,2}}|{_phrases(NUMBER_COMPOUNDS)}|"
+    rf"{MARK}(?:(?P<value>\d{{1,2}}|{_phrases(NUMBER_COMPOUNDS)}|"
     rf"{_phrases(NUMBER_WORDS)})(?:{SP}criminal{SP}history)?"
-    rf"{SP}points?{MARK}",
+    rf"{SP}points?|{GUIDELINES_POINT_SCORE_PREFIX}(?P<score>\d{{1,2}})(?:{SP}points?)?){MARK}",
     re.IGNORECASE,
 )
 
@@ -508,10 +510,11 @@ def _normalised_guidelines_figure(found: str) -> set[str]:
     """The keys of one written figure: a pair keys its two components beside itself."""
 
     if GUIDELINES_RANGE_FORM.fullmatch(found) is not None:
-        numbers = re.findall(r"\d{1,3}", found)
+        numbers = re.findall(rf"\d{{1,3}}|{GUIDELINES_SPELLED_BOUND}", found.lower())
+        bounds = [int(NUMBER_WORD_VALUES.get(number, number)) for number in numbers]
         if "life" in found.lower():
-            return {f"{int(numbers[0])}-life"}
-        return {f"{int(numbers[0])}-{int(numbers[1])}"}
+            return {f"{bounds[0]}-life"}
+        return {f"{bounds[0]}-{bounds[1]}"}
     shorthand = re.fullmatch(
         rf"\s*(\d{{1,2}}){GUIDELINES_OPTIONAL_SPACE}/{GUIDELINES_OPTIONAL_SPACE}"
         rf"(VI|IV|V|III|II|I)\s*",
@@ -543,7 +546,7 @@ def _normalised_guidelines_figure(found: str) -> set[str]:
         return {f"category-{_category_roman(category)}"}
     point_count = _GUIDELINES_POINT_VALUE.fullmatch(found)
     if point_count is not None:
-        number = point_count.group("value")
+        number = point_count.group("value") or point_count.group("score")
         canonical_number = NUMBER_WORD_VALUES.get(number.lower(), number)
         return {f"{canonical_number}-point"}
     return {found}
@@ -610,7 +613,7 @@ GUIDELINES_FAMILY = Family(
         GUIDELINES_LEVEL_TOTAL_PATTERN,
         GUIDELINES_POINTS_TO_CATEGORY_PATTERN,
     ),
-    pattern_set_version=5,
+    pattern_set_version=6,
     figure_form=GUIDELINES_FIGURE,
     reverse_form=GUIDELINES_REVERSE_FORM,
     figures=normalized_figures,

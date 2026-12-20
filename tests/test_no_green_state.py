@@ -18,7 +18,7 @@ from test_turn_chip import recorded_names
 from test_turn_history import fixture_findings
 from test_turn_hold import citation_inputs
 from test_turn_legs import FIXTURES, turn_fixture
-from test_turn_notice import assert_no_green_state
+from test_turn_notice import STATUTES_FORMS, assert_no_green_state
 from test_turn_panel import panel_inputs
 from test_turn_states import sample_failure
 
@@ -185,12 +185,13 @@ class RenderedTurnText(unittest.TestCase):
         for checked, cited in ((False, False), (True, False), (True, True)):
             for support in ("ok", "thin"):
                 for choice in choices:
-                    with self.subTest(checked=checked, cited=cited, support=support, choice=choice):
-                        text = notice.closing_block(
-                            corpus, labels, checked_text=checked, cited_text=cited,
-                            support_level=support, closing_sentence=choice,
-                        )
-                        assert_no_green_state(self, text)
+                    for facts in (None, *(facts for facts, _ in STATUTES_FORMS)) if cited else (None,):
+                        with self.subTest(checked=checked, cited=cited, support=support, choice=choice, statutes=facts):
+                            text = notice.closing_block(
+                                corpus, labels, checked_text=checked, cited_text=cited,
+                                support_level=support, closing_sentence=choice, statutes=facts,
+                            )
+                            assert_no_green_state(self, text)
 
         outside = ("Western Court of Example", "Eastern Court of Example")
         for render in (notice.abstention_notice, notice.empty_result):

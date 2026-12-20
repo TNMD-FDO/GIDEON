@@ -10,6 +10,8 @@ from pathlib import Path
 
 from gideon.host import secrets
 from gideon.host.render.ci import CI_ROOT, CI_SECRETS_DIR, CI_STACK, PRODUCTION_STACK
+from gideon.host.render.searxng import site_search_enabled
+from gideon.host.site import SiteConfig
 from gideon.host.sysio import PathLike
 
 
@@ -42,4 +44,18 @@ def resolve_stack(name: str, production_dir: PathLike) -> StackPaths:
         secrets_dir = Path(CI_SECRETS_DIR)
         secrets.select_directory(secrets_dir)
         return StackPaths(name, Path(CI_ROOT), secrets_dir, flag_fragment(name))
+    raise ValueError(f"unsupported evaluation stack: {name}")
+
+
+def stack_search_enabled(name: str, site: SiteConfig) -> bool:
+    """Whether the stack is meant to have web search.
+
+    The sibling's frontend environment in ``render/ci.py`` always disables
+    search because web search belongs to production alone.
+    """
+
+    if name == PRODUCTION_STACK:
+        return site_search_enabled(site)
+    if name == CI_STACK:
+        return False
     raise ValueError(f"unsupported evaluation stack: {name}")

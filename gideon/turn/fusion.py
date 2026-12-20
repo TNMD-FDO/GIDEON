@@ -45,9 +45,12 @@ class PoolEntry:
     object: int | None = None
     controlling_rank: int | None = None
     stage2_score: float | None = None
+    carried: bool = False
 
     @property
-    def reserved(self) -> Literal["controlling"] | None:
+    def reserved(self) -> Literal["controlling", "carried"] | None:
+        if self.carried:
+            return "carried"
         return "controlling" if self.controlling_rank is not None else None
 
     def to_wire(self) -> dict[str, builtins.object]:

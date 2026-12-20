@@ -7,7 +7,8 @@ under gates while the test reads each checkpoint from the stored chat.
 The answer fixtures exercise both looks and history across a Valve change.
 The evaluation identity also runs a turn through its service-group grant.
 It sends the managed turn's new-chat form, and the stub records the chat id
-the frontend assigns.
+the frontend assigns. The contract also holds the chat ownership check and
+the parent message id forwarded on a follow-up.
 """
 
 import json
@@ -234,7 +235,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         user_id, assistant_id = str(uuid4()), str(uuid4())
         expected = {
             "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
-            "message_id": assistant_id, "history": list(history),
+            "message_id": assistant_id, "parent_message_id": parent_id, "history": list(history),
         }
         name, gates = self._stage_script(groups, expected, refusal=refusal)
 
@@ -450,7 +451,9 @@ class LegalPipeContract(manifest_contract.FrontendContract):
 
     def test_caller_headers_and_message_id_match_the_signed_in_admin(self) -> None:
         turn = self._research_turn()
-        self.assertEqual(turn.verdicts, dict.fromkeys(("email", "user_id", "chat_id", "message_id", "history"), True))
+        self.assertEqual(turn.verdicts, dict.fromkeys((
+            "email", "user_id", "chat_id", "message_id", "parent_message_id", "history",
+        ), True))
 
     def _use_eval_identity(self) -> None:
         account, = (user for user in self.client.users_all() if user.email == EVAL_IDENTITY.email)
@@ -488,7 +491,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         user_id, assistant_id = str(uuid4()), str(uuid4())
         expected: dict[str, object] = {
             "email": self.account.email, "user_id": self.account.id, "chat_id": None,
-            "message_id": assistant_id, "history": [],
+            "message_id": assistant_id, "parent_message_id": None, "history": [],
         }
         name, gates = self._stage_script(self._research_groups(), expected)
         for gate in gates:
@@ -524,7 +527,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             verdict = self.stack.turn_verdicts / f"{name}.json"
             self.assertTrue(verdict.is_file(), "The stub did not write a verdict for this turn.")
             self.assertEqual(json.loads(verdict.read_text(encoding="utf-8")), {
-                "email": True, "user_id": True, "message_id": True, "history": True,
+                "email": True, "user_id": True, "message_id": True, "parent_message_id": True, "history": True,
                 "received_chat_id": [chat_id],
             })
         finally:
@@ -628,13 +631,12 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertEqual(response.status, 400, response.body)
         self.assertEqual(self._read_valves(), {"look": "inline"})
 
-    def test_legal_is_listed_for_a_users_group_member_in_both_looks(self) -> None:
+    def _users_group_member(self, name: str) -> tuple[owui.User, owui.Client]:
         models = self.manifest()["models"]
         assert isinstance(models, list)
         legal, = (row for row in models if row["id"] == LEGAL_PIPE_ID)
         users_group, = (grant["group"] for grant in legal["access_grants"] if grant["group"] != SERVICE_GROUP)
         groups = {group.name: group for group in self.client.groups()}
-        name = "fictitious-legal-group-member"
         password = uuid4().hex
         user = self.client.add_user(name, f"{name}@example.invalid", password, "user")
         self.assertEqual(user.role, "user")
@@ -642,11 +644,48 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertIn(user.id, self.client.group_members(groups[users_group].id))
         self.assertNotIn(user.id, self.client.group_members(groups[SERVICE_GROUP].id))
         token = owuiturn.signin(manifest_contract.client_factory, user.email, password)
-        client = manifest_contract.client_factory(token=token)
+        return user, manifest_contract.client_factory(token=token)
+
+    def test_legal_is_listed_for_a_users_group_member_in_both_looks(self) -> None:
+        _, client = self._users_group_member("fictitious-legal-group-member")
         for look in ("inline", "cards"):
             with self.subTest(look=look):
                 self._set_look(look)
                 self.assertIn(LEGAL_PIPE_ID, owui.list_live_model_ids(client))
+
+    def test_legal_refuses_another_users_chat_before_calling_the_pipe(self) -> None:
+        answer = "Fictitious answer for the chat's owner."
+        group = _Group(events.answer(answer, "complete", {}))
+        with self._new_chat(owuiturn.chat_ids(self.client)) as chat_id:
+            self.assertIn(chat_id, owuiturn.chat_ids(self.client))
+            account, client = self._users_group_member("fictitious-legal-other-chat")
+            self.assertIn(LEGAL_PIPE_ID, owui.list_live_model_ids(client))
+            self.assertNotIn(chat_id, owuiturn.chat_ids(client))
+            user_id, assistant_id = str(uuid4()), str(uuid4())
+            request = {
+                "model": LEGAL_PIPE_ID, "stream": True, "chat_id": chat_id,
+                "id": assistant_id, "parent_id": None, "messages": [{"role": "user", "content": _PROMPT}],
+                "user_message": {
+                    "id": user_id, "role": "user", "content": _PROMPT, "parentId": None,
+                    "childrenIds": [assistant_id], "timestamp": int(time.time()), "models": [LEGAL_PIPE_ID],
+                },
+            }
+            name, gates = self._stage_script((group,), {
+                "email": account.email, "user_id": account.id, "chat_id": chat_id,
+                "message_id": assistant_id, "parent_message_id": None, "history": [],
+            })
+            try:
+                for gate in gates:
+                    gate.touch()
+                response = client.request("POST", owuiturn.COMPLETIONS_PATH, request)
+                self.assertEqual(response.status, 404)
+                self.assertFalse((self.stack.turn_verdicts / f"{name}.json").exists())
+            finally:
+                (self.stack.turn_scripts / "next.json").unlink(missing_ok=True)
+
+        self.client, self.account = client, account
+        turn = self._play(group)
+        self._assert_answer(turn, answer)
 
     def test_bootstrap_restores_the_manifest_functions_and_clears_the_saved_look(self) -> None:
         self.assertEqual(self._read_valves(), {"look": "inline"})

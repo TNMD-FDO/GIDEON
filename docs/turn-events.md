@@ -4,7 +4,7 @@ GIDEON streams the progress and result of a Legal research turn from `POST /turn
 
 ## Order of events
 
-The server sends every `passage` in passage-number order, then the `retrieve` and `generate` stages. It sends `text` events as paragraphs are released. If the server attempts to repair held sentences, it sends a `repair` stage and may release more `text`. The stream ends with exactly one `answer` or `failure`.
+The server sends every `passage` in passage-number order, then the `retrieve` and `generate` stages. It sends `text` events as checked text is released. If the server attempts to repair held sentences, it sends a `repair` stage and may release more `text`. The stream ends with exactly one `answer` or `failure`.
 
 When retrieval finds no support, the stream goes directly from `retrieve` to `answer` without `passage`, `generate`, or `text` events. If the first generation attempt reaches its length limit before producing answer text and the server retries, it sends a second `generate` stage with `attempt` set to `2`. A failure after the stream begins sends `failure` in place of `answer`, after any events already sent.
 
@@ -14,7 +14,7 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 |---|---|---|
 | `number` | Positive integer | The passage number within this turn. Citation entries refer to this number. |
 | `chunk_id` | String | The identifier of the retrieved chunk. |
-| `pool_rank` | Positive integer | The chunk's rank in the retrieval pool before reranking and final selection, or, for a turn answered from evidence supplied with the request, its place in that evidence. |
+| `pool_rank` | Positive integer | The chunk's rank in the retrieval pool before reranking and final selection, or, for a turn answered from evidence supplied with the request, its place in that evidence. A passage cited earlier in the conversation and carried into this turn that the retrieval pool lacks takes a place after the pool's last entry. |
 | `name` | String | The short display name for the passage. |
 | `citation` | String | The server-rendered citation for the passage. An answer's citation entries can use a different form or include a pinpoint reference. |
 | `document` | String | The passage text. |
@@ -50,7 +50,7 @@ The server sends applicable keys in the order shown. A passage can carry at most
 |---|---|---|
 | `stage` | String | `retrieve` |
 | `retrieval` | Object | The retrieval result: the selected passages, their support level, timings, and provenance. A turn that searched also carries the ranked pool; a turn answered from evidence supplied with the request carries none, and its provenance's `evidence` reads `frozen`. |
-| `line` | String | Display text for the retrieval status. |
+| `line` | String | Display text for the retrieval status. When passages are carried from an earlier answer, the count of passages selected for this question is followed by `{count} from the last answer`. |
 
 ### `generate`
 
@@ -72,7 +72,7 @@ The server sends applicable keys in the order shown. A passage can carry at most
 
 | Field | Type | Meaning |
 |---|---|---|
-| `text` | String | The clean text of one or more checked paragraphs, or of a refusal after them. A paragraph that is citations alone can make this an empty string. |
+| `text` | String | The clean text of one or more checked sentences, or of a refusal after them. The release's `paragraph` unit sends whole paragraphs. Under the `sentence` unit, which an evaluation turn can select, an event can end inside a paragraph. Sentences that are citations alone can make this an empty string. |
 | `sentences` | Array of sentence spans | The spans for this release, in order. Their offsets refer to this event's `text`. |
 
 The terminal `answer` carries the same refusal as a closing part.
@@ -93,7 +93,7 @@ The terminal `answer` carries the same refusal as a closing part.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `text` | String | The clean text of any retained answer paragraphs. The string can be empty. |
+| `text` | String | The clean text of any retained part of the answer, which can end inside a paragraph under the `sentence` unit. The string can be empty. |
 | `end` | String | `tripped` |
 | `family` | String | The family of the safety rule that stopped the turn. |
 | `timings_ms` | Object | Durations in milliseconds. An unavailable measurement can be `null`. |
@@ -141,6 +141,7 @@ The server sends the applicable parts in this order.
 | `cut_short` | The end word is `truncated`. | A notice that generation reached its length limit. |
 | `removals` | At least one final span has `shown` set to `removed`. | The number of sentences removed and why they were removed. |
 | `reach` | The answer carries the corpus notes, a reply with no checked sentence has searched courts to list, or there are references not searched or left out for length. | Names references not searched or left out for length by count. A checked answer without corpus notes lists those counts alone. The other forms list searched courts and the case-law date when available. With the corpus notes, the part also describes the limits of the answer and gives any closing sentence. |
+| `statutes` | A shown, checked sentence cites a source, and the question, the shown answer, or a cited passage names a section of the United States Code. | Names up to three sections, and says when there are others. Says the service holds no statutes and Congress may have changed them since the cited opinions were decided, and tells the reader to check the statutes' text. It gives the year of the newest cited opinion that cites any of the sections, the unnamed ones included, unless one of those opinions has no known decision date. |
 | `footer` | The answer carries the corpus notes. | The corpus used for verification and the limits of the treatment signals. |
 
 ### Removal reason entries
@@ -262,7 +263,7 @@ To get the final reply as one text, apply inline composition and then read the c
 
 1. Apply inline composition to `text` and `sentences`.
 2. For `refusal`, append its text. Put a blank line (`\n\n`) before it if the original `text` contains a non-whitespace character or any span lists a citation.
-3. For `thin_support`, `reach`, and `footer`, append a blank line followed by the part's text.
+3. For `thin_support`, `reach`, `statutes`, and `footer`, append a blank line followed by the part's text.
 4. Skip `cut_short`, `removals`, and any unrecognized kind in this composition.
 
 Suppose a truncated answer has `The log lists a hearing.` as its text and a span that places `Fictitious Quay [1]` at offset `23` with one space as `before`. Its `cut_short` part gives the length-limit notice. Its `reach` and `footer` parts supply the two closing paragraphs in the composed reply below.
@@ -301,7 +302,7 @@ The rule reads the words between the outer marks and ignores surrounding whitesp
 
 ## Placeholders and the final answer
 
-Each `text` event's text follows the one before it, so a frontend appends them in order. A `text` event can show a placeholder while the server checks a held sentence. The terminal `answer` carries the complete result with repairs and removal notices applied. Replace the provisional text with the reply composition of the terminal answer so the page reflects those changes.
+Each `text` event's text follows the one before it, so a frontend appends them in order. The next event continues a paragraph the last one left open, and the whitespace in the events' own text is the only separator between them. A `text` event can show a placeholder while the server checks a held sentence. The terminal `answer` carries the complete result with repairs and removal notices applied. Replace the provisional text with the reply composition of the terminal answer so the page reflects those changes.
 
 ## Additional fields
 

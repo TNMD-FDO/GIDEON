@@ -546,6 +546,27 @@ class AnswerGates(unittest.TestCase):
         combined = f"{notice.REMOVAL_NOTICE} {released}\n\n" + "\n\n".join(fixed)
         self.assertEqual(answer_gates.generator_text(combined), released)
 
+    def test_statutes_notice_is_removed_before_the_typed_citation_scan(self) -> None:
+        case_id = "clean-full-short"
+        answer, placed = self._case_answer(case_id)
+        passages, chunks, report = self._case_evidence(case_id)
+        question = self.data["cases"][case_id]["question"]
+        section = notice.StatuteSection("18", "9901A")
+        paragraph = notice.statutes_notice(notice.StatuteFacts((section,), year=2099))
+        closed = f"{answer}\n\n{paragraph}"
+        self.assertEqual(answer_gates.generator_text(closed), answer)
+        before = answer_gates.measure(answer, question, passages, chunks, report=report, placed_citations=placed)
+        after = answer_gates.measure(closed, question, passages, chunks, report=report, placed_citations=placed)
+        self.assertFalse(before.failed)
+        self.assertEqual(after.metrics(), before.metrics())
+
+        typed = f"{answer}\n\nThe fictitious claim cites {section.title} U.S.C. § {section.section}."
+        with_notice = f"{typed}\n\n{paragraph}"
+        self.assertEqual(answer_gates.generator_text(with_notice), typed)
+        reading = answer_gates.measure(with_notice, question, passages, chunks, report=report, placed_citations=placed)
+        self.assertEqual(reading.fabrication.codes, ("free-exact-object",))
+        self.assertEqual(dict(reading.fabrication.finds or ()), {"free-exact-object.both/code+statute/typed/none": 1})
+
     def test_report_lines_cover_clean_failed_and_zero_counted_cases(self) -> None:
         clean_id = "clean-full-short"
         failed_id = "wrong-reporter-cite"

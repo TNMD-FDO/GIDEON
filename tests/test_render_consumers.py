@@ -129,7 +129,7 @@ class ConsumerMap(unittest.TestCase):
             )
             self.assertEqual(
                 consumers["qdrant_read_only_api_key"],
-                SecretConsumers(("qdrant", API_SERVICE_NAME), ("open-webui",)),
+                SecretConsumers(("qdrant", API_SERVICE_NAME), ()),
             )
         self.assertNotIn(TURN_READER_SECRET_NAME, no_gpu)
         self.assertEqual(
@@ -142,8 +142,8 @@ class ConsumerMap(unittest.TestCase):
         self.assertEqual(gpu["ldap_bind_password"], SecretConsumers(("grafana",), ("open-webui",)))
         self.assertEqual(gpu["searxng_secret_key"], SecretConsumers((), ("searxng",)))
         for consumers in (gpu, second, no_gpu):
-            self.assertEqual(consumers["qdrant_api_key"], SecretConsumers(("qdrant", WORKER_SERVICE_NAME), ()))
-        self.assertEqual(no_gpu["qdrant_read_only_api_key"], SecretConsumers(("qdrant",), ("open-webui",)))
+            self.assertEqual(consumers["qdrant_api_key"], SecretConsumers(("qdrant", WORKER_SERVICE_NAME), ("open-webui",)))
+        self.assertEqual(no_gpu["qdrant_read_only_api_key"], SecretConsumers(("qdrant",), ()))
         self.assertEqual(consumers_of(inputs(), "gideon_admin_api_key"), SecretConsumers((), ()))
         self.assertEqual(consumers_of(inputs(), "gideon_eval_api_key"), SecretConsumers((), ()))
 

@@ -1,0 +1,23 @@
+"""Reader signature and the registry of readers available to the service."""
+
+from collections.abc import Callable, Mapping
+from importlib import import_module
+from pathlib import Path
+from types import MappingProxyType
+from typing import Final, cast
+
+from .limits import Limits
+
+Reader = Callable[[Path, Path, Limits], None]
+# Values name a module and callable separated by a colon. A request names a key.
+READERS: Final[Mapping[str, str]] = MappingProxyType({})
+
+
+def load_reader(target: str) -> Reader:
+    module, separator, name = target.partition(":")
+    if not separator or not module or not name:
+        raise ValueError("invalid reader import target")
+    reader = getattr(import_module(module), name)
+    if not callable(reader):
+        raise ValueError("reader must be callable")
+    return cast(Reader, reader)

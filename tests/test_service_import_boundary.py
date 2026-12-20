@@ -283,6 +283,25 @@ class ServiceImportBoundary(unittest.TestCase):
                 self.assertLessEqual(dependencies, imports)
                 self.assertEqual(import_violations(path, source, modules), [])
 
+    def test_carry_is_a_mounted_record_reader_and_provenance_stays_driver_free(self) -> None:
+        path = REPO_ROOT / "gideon/turn/carry.py"
+        modules = api_modules()
+        self.assertIn(module_name(path), modules)
+        source = path.read_text(encoding="utf-8")
+        self.assertEqual(import_violations(path, source, modules), [])
+        dependencies = {
+            name for node, _ in _imports(ast.parse(source))
+            for name in ([alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module])
+        }
+        self.assertLessEqual({"anyio", guardrail.TRIP_DRIVER_MODULE}, dependencies)
+        provenance = REPO_ROOT / "gideon/turn/provenance.py"
+        code = ast.parse(provenance.read_text(encoding="utf-8"))
+        for node, _ in _imports(code):
+            names = {alias.name for alias in node.names}
+            if isinstance(node, ast.ImportFrom):
+                names.add(node.module or "")
+            self.assertTrue(names.isdisjoint({"carry", "gideon.turn.carry", "anyio", guardrail.TRIP_DRIVER_MODULE}))
+
     def test_shared_turn_modules_only_use_standard_library_dependencies(self) -> None:
         for relative in SHARED_TURN_SOURCES:
             path = REPO_ROOT / relative

@@ -1,4 +1,211 @@
-"""Load and run eval slices, optionally keep graded answers, then record and gate."""
+"""Load and run eval slices, optionally keep graded answers, then record and gate.
+
+Synopsis
+
+    eval run [--slice <name>]... [--set <dir>]
+        [--ranked <file> | --baseline off|plan-off|plan-on|rerank-off|floor-0|rescore-off]
+        [--override <KEY=VALUE>]... [--assessed <file>] [--generation <name>]
+        [--stack production|ci] [--kind manual|smoke|nightly|candidate|weekly-off]
+        [--decision --against <run id>] [--challenger] [--unsigned | --tuning]
+        [--thinking-budget <n>|off] [--sampling <id>] [--keep <file>] [--width <n>] [--force]
+
+Printed lines
+
+- ``bound:`` precedes the verdict when the run's ``gated_cases`` is known.
+- ``verdict`` prints once past an ok run row, ``pass`` or ``FAIL`` from the
+  slice's own verdict. A partial run prints ``FAIL``.
+- ``reference:`` prints once for a comparing slice, naming the outcome or
+  ``uncompared``.
+- ``reference reason:`` follows ``reference: uncompared`` for a Research run
+  that fails ``is_plain_run`` or a ``research_reference`` slice whose valid
+  reference for this set version names another generation.
+- ``prior candidate:`` follows a candidate's generation mismatch when the run
+  has a resolved generation. It prints ``unread`` with the read's problem,
+  ``none``, or the prior run's id and start date.
+- ``reference tag`` names the reference's tag after the comparison outcome
+  when reference files were loaded.
+- ``reference version`` names the reference's set version in the same case.
+- ``regressed`` lists the regressed case ids, space-separated, when present.
+- ``gained`` lists the gained case ids, space-separated, when present.
+- ``new`` lists the new case ids, space-separated, when present.
+- ``dropped`` lists the dropped case ids, space-separated, when present.
+- ``ceiling`` lists the ceiling case ids, space-separated, when present.
+- ``waiting for the engine lock`` names the holder (and its start time when
+  known), the poll interval and the deadline when a nightly or weekly run
+  waits on the lock from ``gideon/host/backuplock.py``.
+
+The case-id lists follow the comparison outcome and any identity lines. The
+slice's report prints before the bound, including the per-repeat headings of
+a decision run. Runners may also print progress through the run context. A
+weekly paired reading may print further lines after the beside row.
+
+Flag refusals go to stderr in ``gideon/host/report.py``'s refusal shape.
+Set, ranked-file, assessed-file and reference findings go to stderr one per
+line through ``print_findings`` before their failed row or the
+``reference: malformed`` line. The committed challenger's findings print to
+stderr through ``challenger.render_findings`` before its failed row.
+
+Rows
+
+- ``ranked`` under ``--ranked`` gives the query and passage counts and the
+  file's SHA-256. Its fixes omit the supplied path.
+- ``assessed`` under ``--assessed`` gives the query and line counts, prompt,
+  model and file's SHA-256. Its fixes omit the supplied path.
+- ``comparand`` identifies the recorded run named by ``--against``, any run
+  of the same slice and set version: its slice, set version, repeat count
+  (with completion if partial), result count and whether the set digest
+  agrees.
+- ``decision`` prints the paired statistic and its verdict after the run's
+  report and any reference comparison. The ``run`` row before it counts the
+  ``DECISION_REPEATS`` requested and the repeats completed.
+- ``span-grounding`` gives the report-only paired support reading for a
+  decision slice with a support prompt.
+- ``admission`` prints once for a list kind selecting at least one
+  engine-reaching suite, before any pass, with the window's judgement and
+  deadline, and for a candidate the engine lock taken. A list with only
+  engine-free suites goes straight to its suites.
+- ``suite`` identifies each pass of a list kind or a multi-slice nightly by
+  its position, slice and run id, with the arm's label for a weekly arm.
+- ``skip`` is ok for an unnamed list member absent from the loaded set, a
+  nightly or weekly pass on production finding no live generation without a
+  named one, or a weekly arm whose expected hash equals the shipped one.
+- ``beside`` prints a weekly arm's paired reading when the arm was recorded
+  whole, or reports that the reading is unavailable.
+- ``challenger`` identifies the committed experiment, subject, slice and
+  both values, or prints an ok skip when none is set.
+- ``side`` identifies the release or challenger pass by run id and value,
+  with the release id on the challenger's row.
+- ``record`` identifies the recorded run and count of result rows, one per
+  returned case and repeat, and names the left-out count when any were left out.
+  An engine-reaching run's row names its effective width beside the
+  conditions. Wide slices use ``--width`` or
+  ``engine.EVAL_WIDTH``, and other slices use width 1.
+  A supplied set prints an ok skipped record row.
+- ``run`` names the count of left-out cases when the runner leaves any out.
+- ``gate`` has three forms.
+
+  * A slice keeping no reference prints its pass or fail text, with the
+    bound when ``gated_cases`` is known and the slice's fix on a failure.
+    A partial run prints only the partial detail and the window's fix.
+  * A comparing slice prints its slice's detail (with the bound when known)
+    followed by the reference detail. The fix joins any failed bounds' fix
+    with the reference's fix. ``malformed`` and ``other-version`` references
+    fail the gate, and regressions fail it according to the slice's
+    ``regression_fails_gate`` policy. A partial run prints only the partial
+    detail and the window's fix.
+  * A decision run prints the slice detail (with the bound if known and
+    whole), the reference detail or a clause saying the slice keeps no
+    reference, the decision's verdict word and a partial clause when
+    partial. Its fix belongs to the first failing half, in order of bounds,
+    reference, a losing decision, then partial completion.
+
+  The reference detail offers ``eval reference --run <run id>`` for an
+  ``uncompared`` generation mismatch on a recorded, whole run of production's
+  live generation from a clean checkout, and for a recorded run with a
+  ``stale`` outcome. The reference fix offers the same command for a recorded
+  ``other-version`` run, or the record's root fix if no run was written.
+  Where a run left cases out, the comparing gate counts them, and those
+  offers give the shared left-out fix.
+  When every counted case was left out, the comparing gate names that reason
+  and gives the same fix for the failed bounds.
+  Malformed references carry the reference repair fix, and gated regressions
+  carry the regression fix. On a partial comparing run the window's fix and
+  detail stand alone. A decision run with failed bounds carries the slice's
+  fix first and alone.
+
+Refusals
+
+Flag refusals before any row include the following.
+
+- A missing slice outside the list kinds and challenger mode, a repeated
+  slice name, or multiple names outside the nightly and list kinds.
+- ``--decision`` without ``--against``, its converse, or a decision with
+  a ``--kind`` other than manual. The selected slice must have a decision
+  metric.
+- A name outside a list kind's list in ``runlists.py``. Either list kind
+  refuses ``--baseline``, ``--override``, ``--set``, ``--ranked`` and
+  ``--assessed``. A candidate requires ``--stack ci``.
+- ``--challenger`` requires ``--stack ci`` and kind manual or nightly. It
+  refuses ``--slice``, ``--set``, ``--ranked``, ``--assessed``, ``--baseline``,
+  ``--override``, ``--decision``, ``--against``, ``--unsigned``, ``--tuning``,
+  ``--thinking-budget``, ``--sampling``, ``--keep`` and ``--width``.
+- An arm (``--baseline`` or ``--override``) with ``--ranked``, or on any
+  selected slice lacking ``research_reference``. Smoke runs as shipped.
+  The merge refuses repeated keys, keys set by both the baseline and an
+  explicit override, or overrides rejected by the retrieval whitelist.
+  A conflict with a slice's or composite part's required overrides is also
+  refused. These arm checks cover the whole nightly selection.
+- ``--width`` must be an integer from 1 to
+  ``engine.CONCURRENT_SESSIONS_CEILING``, and at least one selected slice
+  must be wide.
+- ``--unsigned`` and ``--tuning`` are mutually exclusive and each requires
+  one manual run of one slice accepting selection, excluding decision and
+  challenger runs.
+- ``--thinking-budget`` and ``--sampling`` each require a named single slice
+  admitting that arm and kind manual. Both refuse ``--ranked``,
+  ``--baseline``, ``--override``, ``--decision``, ``--challenger`` and each
+  other. A budget must be a positive integer up to the research
+  configuration's ``max_tokens`` or ``off``.
+  Sampling requires a member of ``SAMPLING_IDS`` and a whole-turn slice with
+  ``accepts_sampling``.
+- ``--keep`` requires exactly one named ``research-qa-synthesis`` slice, an
+  absolute path and kind manual or candidate (on the sibling). It refuses
+  ``--set``, ``--decision`` and ``--challenger``.
+- ``--force`` on a list kind with no engine-reaching suites.
+
+The per-slice flag check also refuses ``--force`` on an engine-free slice
+outside the list kinds and ``--generation`` on a slice reading no generation.
+For a single slice these refusals precede load. A list checks its passes before
+admission, while a multi-slice nightly or a configured challenger checks each
+pass after its suite or side row. A multi-slice nightly's ``--against``
+without ``--decision`` likewise prints its refusal after each pass's suite
+row; ``--decision`` turns the run into a decision run, whose several slices
+are refused before any row.
+
+Stage refusals are reported by row.
+
+- ``load`` refuses findings, a set that did not load, or a slice absent from
+  the loaded set. An unnamed list member missing from the set skips instead.
+- ``run`` refuses a slice that the set holds but no runner serves, after an
+  ok load row. It also refuses, by case id, any unsigned case returned
+  without all of ``--unsigned``, the slice's unsigned selection and the row's
+  unsigned mark, or any held-out case returned under ``--tuning``, before
+  record. Each left-out id must be a counted case with a registered reason
+  and no result row.
+- ``ranked`` and ``assessed`` refuse files for a slice that disallows them
+  or files that fail their reader's checks against the active ids. An empty
+  ranked path is refused too.
+- ``preconditions`` refuses missing root privileges, the no-GPU marker for
+  an engine-reaching slice, a bad site file, an invalid kept-file path, or
+  a failed service image resolution or presence check. An engine-reaching
+  single-slice run outside its window needs ``--force`` unless the any-hour
+  allowance applies (manual or smoke). A decision run inside its weekend
+  needs no force. An engine-free nightly pass outside its night fails here
+  too. Other holders of the engine lock refuse the pass, with nightly and
+  weekly runs waiting until their deadline. A sibling engine or stores run
+  can refuse a live index job. The engine target, judge's held generator, sibling Compose
+  file, eval password and frontend door, and generation read each have
+  their own refusals. Research checks the no-GPU marker, the live state of
+  production's default generation, the expected config hash for the
+  profile's reranker on both stacks, and ``research_door.probe``. Git
+  provenance and the record writer's connection probe can refuse a run of
+  the release set.
+- ``admission`` refuses a list reaching the engine if the caller lacks root,
+  the site file is invalid, the start is outside the window without
+  ``--force``, or, for a candidate, another holder has the engine lock.
+- ``comparand`` refuses an unreadable run or a run of another slice or set
+  version. A differing digest is reported on an ok row.
+- ``challenger`` refuses off the build box or on findings in the committed
+  challenger.
+- ``suite`` refuses a list pass that did not start before its shared deadline.
+- ``side`` refuses the challenger pass if its release pass was unrecorded or
+  partial.
+- ``keep`` refuses a failing write. The record stage still follows, without
+  a kept pin, and the pass fails.
+- ``record`` refuses a failed write. A kept file linked before that failure
+  stays in place, with the fix naming
+  ``eval cross-judge --close --rehearsal --run <run id> --kept <file>``.
+"""
 
 import argparse
 import signal
@@ -54,6 +261,9 @@ from gideon.evaluation.evalset import (
 from gideon.evaluation.generation import GenerationAccess
 from gideon.evaluation.kept_answers import KeptPin
 from gideon.evaluation.results import (
+    LEFT_OUT_FIX,
+    LEFT_OUT_KEY,
+    LEFT_OUT_REASONS,
     CaseResult,
     ImageAccess,
     JSONValue,
@@ -124,6 +334,9 @@ _WEEKLY_KEY: Final[str] = "weekly"
 _NO_GPU_FIX: Final[str] = "Run the evaluation on a GPU host, then retry."
 _UNSIGNED_RESULT_FIX: Final[str] = "The runner must select through the loader, then retry."
 _TUNING_RESULT_FIX: Final[str] = "The runner must select through the loader's tuning_cases, then retry."
+_LEFT_OUT_RESULT_FIX: Final[str] = (
+    "Correct the runner to leave out only counted cases with registered reasons and no result rows, then retry."
+)
 _WINDOW_START_FIX: Final[str] = "Start the run at the window's opening, then retry."
 _LOSES_FIX: Final[str] = "A change that loses is not adopted; keep the default."
 _PARTIAL_DETAIL: Final[str] = "partial: aborted at the window's end, nothing kept"
@@ -409,6 +622,7 @@ class _Prepared:
     override_keys: tuple[str, ...] = ()
     part_facts: Mapping[str, PartRunFacts] = field(default_factory=dict)
     keep_path: Path | None = None
+    web_search_enabled: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,6 +752,11 @@ def _run_repeats(
                 report="".join(report_lines),
                 results=tuple(kept_results),
                 gated_cases=completed[0].gated_cases if completed and overrun is None else None,
+                left_out={
+                    case_id: reason
+                    for repeat in completed
+                    for case_id, reason in repeat.left_out.items()
+                },
             ),
             requested,
             len(completed),
@@ -620,12 +839,14 @@ def _compare_reference(
     Returns the comparison, the reference's set version (empty when absent),
     and whether a generation mismatch skipped comparison. Verdicts are folded
     by case and repeat, with the registry's ceiling cases counted separately.
+    Every outcome carries the runner's left-out ids for the gate row.
     """
 
+    left_out = tuple(sorted(slice_result.left_out))
     if slice_spec.door_facts_key is not None and not is_plain_run(slice_spec, prepared.overrides):
         print("reference: uncompared")
         print(f"reference reason: {_reference_arm_reason(request)}")
-        return reference.UNCOMPARED, "", False
+        return replace(reference.UNCOMPARED, left_out=left_out), "", False
 
     reference_result = reference.read_reference(
         checkout,
@@ -648,7 +869,7 @@ def _compare_reference(
     run_generation = None if prepared.generation is None else prepared.generation.name
     if reference_result.findings:
         print_findings(reference_result.findings)
-        comparison = reference.Comparison("malformed", None, (), (), (), (), False)
+        comparison = reference.Comparison("malformed", None, (), (), (), (), False, left_out=left_out)
     elif reference_generation is not None and reference_generation != run_generation:
         print("reference: uncompared")
         print(f"reference reason: reference generation {reference_generation} differs from the run generation")
@@ -663,7 +884,7 @@ def _compare_reference(
                 print("prior candidate: none")
             else:
                 print(f"prior candidate: {prior.run_id}, started {prior.started_at.date().isoformat()}")
-        return reference.UNCOMPARED, reference_version, True
+        return replace(reference.UNCOMPARED, left_out=left_out), reference_version, True
     else:
         current = reference.fold_repeats(
             tuple(
@@ -679,6 +900,7 @@ def _compare_reference(
                 slice_spec.ceiling_cases(loaded, slice_name)
                 if slice_spec.ceiling_cases is not None else ()
             ),
+            left_out=left_out,
         )
 
     print(f"reference: {comparison.outcome}")
@@ -726,19 +948,19 @@ def _reference_detail(
         return f"reference is for {reference_version}, not {set_version}"
     if comparison.outcome == "uncompared":
         detail = "reference uncompared"
-        if rerecord_generation and written:
-            detail += f"; re-record with {_reference_command(run_id)}"
-        return detail
-    if comparison.regressed:
+        offer_rerecord = rerecord_generation
+    elif comparison.regressed:
         count = len(comparison.regressed)
         noun = "regression" if count == 1 else "regressions"
         detail = f"{count} {noun} against {comparison.tag}"
         if not regression_fails_gate:
             detail += "; regressions are reported and not gated"
         return detail
-    detail = f"no regression against {comparison.tag}"
-    if comparison.outcome == "stale" and written:
-        detail += f"; re-record with {_reference_command(run_id)}"
+    else:
+        detail = f"no regression against {comparison.tag}"
+        offer_rerecord = comparison.outcome == "stale"
+    if offer_rerecord and written:
+        detail += f"; {LEFT_OUT_FIX}" if comparison.left_out else f"; re-record with {_reference_command(run_id)}"
     return detail
 
 
@@ -756,6 +978,8 @@ def _reference_fix(
         return reference.REGRESSION_FIX
     if comparison.outcome == "other-version":
         if written:
+            if comparison.left_out:
+                return LEFT_OUT_FIX
             return f"Run {_reference_command(run_id)} as root with the stack up, then retry."
         return record_root_fix
     if comparison.outcome == "malformed":
@@ -794,7 +1018,13 @@ def _reference_gate(
         slice_spec.regression_fails_gate and comparison.regressed
     )
 
+    all_left_out = bool(comparison.left_out) and slice_result.gated_cases == 0
     bounds_detail = slice_spec.gate_pass if bounds_ok else slice_spec.gate_fail
+    if all_left_out:
+        bounds_detail = "no case ran because every counted case was left out"
+    elif comparison.left_out:
+        # The spec's text speaks of every case, so the row says how many never ran.
+        bounds_detail += f"; {len(comparison.left_out)} left out and not run"
     if slice_result.gated_cases is not None:
         bounds_detail += f"; {bound_text(slice_result.gated_cases, bounds_ok)}"
     reference_detail = _reference_detail(
@@ -809,7 +1039,7 @@ def _reference_gate(
     )
     fixes: list[str] = []
     if not bounds_ok:
-        fixes.append(render_gate_fix(slice_spec, turns_dir=turns_dir))
+        fixes.append(LEFT_OUT_FIX if all_left_out else render_gate_fix(slice_spec, turns_dir=turns_dir))
     reference_fix = _reference_fix(
         comparison,
         run_id=run_id,
@@ -817,7 +1047,7 @@ def _reference_gate(
         record_root_fix=record_root_fix,
         regression_fails_gate=slice_spec.regression_fails_gate,
     )
-    if reference_fix:
+    if reference_fix and reference_fix not in fixes:
         fixes.append(reference_fix)
 
     print_stage(
@@ -1824,6 +2054,7 @@ def _prepare_on_box(
     if isinstance(config, Problem):
         print_stage(StageResult("preconditions", False, config.problem, config.fix))
         return None
+    web_search_enabled = stacks.stack_search_enabled(request.paths.name, config)
     keep_path: Path | None = None
     if request.keep_path is not None:
         checked = keeping.new_kept_path(seams.host, Path(request.keep_path), seams.checkout)
@@ -1928,6 +2159,7 @@ def _prepare_on_box(
             override_keys=override_keys,
             part_facts=part_facts,
             keep_path=keep_path,
+            web_search_enabled=web_search_enabled,
         )
     judgement = request.admission
     if judgement is None:
@@ -2218,6 +2450,7 @@ def _prepare_on_box(
         override_keys=override_keys,
         part_facts=part_facts,
         keep_path=keep_path,
+        web_search_enabled=web_search_enabled,
     )
 
 
@@ -2409,6 +2642,9 @@ def _record(
         if CallSurface.ENGINE in request.run_surfaces(slice_spec)
         else None
     )
+    overrides = prepared.overrides
+    if slice_result.left_out:
+        overrides = {**overrides, LEFT_OUT_KEY: dict(slice_result.left_out)}
     run = record.RunRow(
         run_id=pass_value.run_id,
         started_at=prepared.started,
@@ -2423,7 +2659,7 @@ def _record(
         generation_id=None if prepared.generation is None else prepared.generation.name,
         kind=request.mode.kind,
         slice=cast(str, request.slice_name),
-        overrides=prepared.overrides,
+        overrides=overrides,
         repeats=requested_repeats,
         git_sha=facts.git_sha,
         git_dirty=facts.git_dirty,
@@ -2470,8 +2706,10 @@ def _record(
         )
         return _RecordOutcome(False, False)
     detail = f"run {pass_value.run_id} recorded (1 run row, {len(results)} result rows)"
-    if WIDTH_KEY in prepared.overrides:
-        detail += f", width {prepared.overrides[WIDTH_KEY]}"
+    if slice_result.left_out:
+        detail += f", {len(slice_result.left_out)} left out"
+    if WIDTH_KEY in overrides:
+        detail += f", width {overrides[WIDTH_KEY]}"
     if engine_conditions is not None:
         detail += "; " + describe(engine_conditions)
     print_stage(
@@ -2621,6 +2859,7 @@ def _run_body(
         support_prompt_id=prepared.support_prompt_id,
         repeats=slice_spec.repeats,
         width=request.effective_width(slice_spec),
+        web_search_enabled=prepared.web_search_enabled,
         progress=print,
         ranked=prepared.ranked,
         turn_overrides=prepared.turn_overrides,
@@ -2682,6 +2921,20 @@ def _run_body(
                 _TUNING_RESULT_FIX,
             ))
             return _RunBodyOutcome(1)
+    if slice_result.left_out:
+        counted_ids = set(selection.counted)
+        result_ids = {result.case_id for result in slice_result.results}
+        invalid_left_out = [
+            case_id for case_id, reason in slice_result.left_out.items()
+            if case_id not in counted_ids or case_id in result_ids
+            or not isinstance(reason, str) or reason not in LEFT_OUT_REASONS
+        ]
+        if invalid_left_out:
+            print_stage(StageResult(
+                "run", False, f"runner returned invalid left-out cases: {' '.join(invalid_left_out)}",
+                _LEFT_OUT_RESULT_FIX,
+            ))
+            return _RunBodyOutcome(1)
     if request.mode.pairs or run_result.partial:
         cases = len({result.case_id for result in slice_result.results})
         run_detail = (
@@ -2708,6 +2961,8 @@ def _run_body(
         run_detail += f", {unsigned_rows} unsigned run and marked"
     elif selection.takes_signoff:
         run_detail += f", {len(selection.unsigned)} unsigned excluded"
+    if slice_result.left_out:
+        run_detail += f", {len(slice_result.left_out)} left out"
     if request.tuning:
         run_detail += "; tuning run read the tuning cases and no held-out case"
     print_stage(StageResult("run", True, run_detail, ""))

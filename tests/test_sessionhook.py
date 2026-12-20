@@ -26,7 +26,7 @@ from gideon.host.render.services import all_service_names
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import PostgresService
 from gideon.host.steps import command as command_step
-from gideon.host.steps import services, site_dirs
+from gideon.host.steps import devwrappers, services, site_dirs
 from gideon.improvement import candidatesfile, packet, review
 
 SOURCE = Path(sessionhook.__file__)
@@ -371,6 +371,19 @@ class DecisionTests(unittest.TestCase):
             call("Write", {"file_path": f"{table}.sql", "content": f"psql -c 'SELECT id FROM {table}'"}),
         ])
 
+    def test_table_read_wrapper_counts_as_database_access(self) -> None:
+        name = sessionhook.TABLES_READ_WRAPPER
+        path = devwrappers.WRAPPER_HOME / name
+        table = keptturns.KEPT_TURNS_TABLE
+        for invocation in (str(path), name, f"sudo {path}", f"sh -c 'sudo {path}'", f"timeout 5 sudo {path}", f"env A=1 {path}"):
+            with self.subTest(invocation=invocation):
+                self.check_rule("kept-turns", refused=[command(f"{invocation} <<< 'SELECT id FROM {table}'")],
+                                allowed=[command(f"{invocation} <<< 'SELECT id FROM audit_log'"),
+                                         command(f"{invocation} < fictitious.sql")])
+        self.check_rule("kept-turns", refused=[command(f'''sh -c 'sudo {path} <<< "SELECT id FROM {table}"' ''')],
+                        allowed=[command(f'''sh -c 'sudo {path} <<< "SELECT id FROM audit_log"' '''),
+                                 command(f"sh -c 'sudo {path} < fictitious.sql'")])
+
     def test_protected_container_access_and_opaque_targets(self) -> None:
         pg = compose.container_name(POSTGRES)
         frontend = compose.container_name(FRONTEND)
@@ -598,6 +611,10 @@ class OwnerTests(unittest.TestCase):
     def test_kept_turns_table_name_matches_its_owner(self) -> None:
         self.assertEqual(sessionhook.KEPT_TURNS_TABLE, keptturns.KEPT_TURNS_TABLE)
 
+    def test_table_read_wrapper_name_matches_the_spec(self) -> None:
+        spec, = (spec for spec in devwrappers.WRAPPERS if spec.command == ("tables", "read"))
+        self.assertEqual(sessionhook.TABLES_READ_WRAPPER, spec.name)
+
     def test_ci_production_secret_mounts(self) -> None:
         sibling = ci.ci_compose_document(ci_inputs())
         names = mapping(sibling["secrets"]).keys() | {entry.name for entry in secrets.SECRET_REGISTRY}
@@ -741,7 +758,7 @@ class EntrypointTests(unittest.TestCase):
                 str(journal),
             )
             self.assertIn("a person's read, made by a CSA outside the session", stderr)
-            self.assertIn("gideon tables read", stderr)
+            self.assertIn(f"sudo {devwrappers.WRAPPER_HOME / sessionhook.TABLES_READ_WRAPPER}", stderr)
             self.assertIn("never re-spelled", stderr)
             self.assertNotIn("docs/", stderr)
             self.assertNotIn("journal line was not written", stderr)

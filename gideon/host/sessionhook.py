@@ -105,6 +105,7 @@ _PACKET_WORD = re.compile(rf"(?<![\w.+-]){_PACKET_NAME}(?![\w.+-])")
 # gideon/improvement/review.py owns the review command's path.
 REVIEW_COMMAND: Final = ("feedback", "review")
 KEPT_TURNS_TABLE: Final = "kept_turns"
+TABLES_READ_WRAPPER: Final = "gideon-dev-tables-read"
 _KEPT_TURNS_WORD = re.compile(rf"\b{re.escape(KEPT_TURNS_TABLE)}\b", re.IGNORECASE)
 
 # Compose identities and document locations follow render.compose, render.drill, and render.ci.
@@ -322,7 +323,7 @@ _REFUSALS = {
 _FIX = (
     "Answer it as it stands, never re-spelled: this is a person's read, made by a CSA outside "
     "the session, who gives the session ids and counts. For GIDEON's own tables, use "
-    "gideon tables read."
+    f"sudo /usr/local/sbin/{TABLES_READ_WRAPPER}."
 )
 # exempt: a display bound on a diagnostic line, deciding no behaviour
 _DISPLAY_LIMIT: Final = 200
@@ -1090,6 +1091,8 @@ def _has_database_word(
         return True
     for words in _segments(command):
         if ("tables", "read") in zip(words, words[1:], strict=False):
+            return True
+        if any(posixpath.basename(word) == TABLES_READ_WRAPPER for word in words):
             return True
         docker = _docker_call(words, cwd, resolve)
         if docker is not None and docker.accesses_container():

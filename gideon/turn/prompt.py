@@ -185,6 +185,15 @@ _UNSEATED_OBJECT_LINE: Final = (
 _STATED_SCOPE_LINE: Final = "The courts named in the question were {named}. {search}"
 _SEARCHED_COURTS_LINE: Final = "The courts searched within that scope were {searched}."
 _NO_NAMED_COURTS_LINE: Final = "No named court is in GIDEON's corpus."
+_CARRIED_MARK: Final = " | Cited earlier in this conversation"
+_CARRIED_PASSAGE_LINE: Final = (
+    "Passage {number} was cited earlier in this conversation and is not among those selected for this question. "
+    "Use it only where the question concerns it."
+)
+_CARRIED_PASSAGES_LINE: Final = (
+    "Passages {first} to {last} were cited earlier in this conversation and are not among those selected for this question. "
+    "Use them only where the question concerns them."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +209,7 @@ class EvidenceHit:
     text: str = field(repr=False)
     risk_state: RiskState | None = None
     risk_parenthetical: str | None = field(default=None, repr=False)
+    carried: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +247,7 @@ class PromptProvenance:
     out_of_corpus_courts: Sequence[OutOfCorpusCourt] = ()
     unsearched_objects: Sequence[ObjectReference] = ()
     unseated_objects: Sequence[ObjectReference] = ()
+    carried_numbers: Sequence[int] = ()
 
 
 def stated_scope_line(named_courts: Sequence[str], searched_courts: Sequence[str]) -> str:
@@ -276,6 +287,8 @@ def _evidence_block(hits: Sequence[EvidenceHit]) -> str:
         if hit.risk_state is not None:
             treatment = " ".join(part for part in (hit.risk_state, hit.risk_parenthetical) if part)
             heading += f" | Treatment signal: {treatment}"
+        if hit.carried:
+            heading += _CARRIED_MARK
         blocks.append(f"{heading}\n{hit.text}")
     return "\n\n".join(("Evidence", *blocks)) if blocks else ""
 
@@ -312,6 +325,10 @@ def _provenance_block(provenance: PromptProvenance) -> str:
         (provenance.unseated_objects, "unseated", _UNSEATED_OBJECT_LINE),
     ):
         lines.extend(template.format(label=_object_label(entry, kind), number=entry.index + 1) for entry in entries)
+    if len(provenance.carried_numbers) == 1:
+        lines.append(_CARRIED_PASSAGE_LINE.format(number=provenance.carried_numbers[0]))
+    elif provenance.carried_numbers:
+        lines.append(_CARRIED_PASSAGES_LINE.format(first=provenance.carried_numbers[0], last=provenance.carried_numbers[-1]))
     return "\n".join(lines)
 
 

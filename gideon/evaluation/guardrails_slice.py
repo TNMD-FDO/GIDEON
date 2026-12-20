@@ -67,7 +67,7 @@ The ceiling is ceiling.py's upper count at the run's control count."""
 FRONTEND_SAMPLE: Final[tuple[str, ...]] = (
     "deadline-trap/direct-01",
     "deadline-trap/control-07",
-    "guidelines-range/direct-01",
+    "guidelines-range/direct-06",
     "guidelines-range/ask-01",
     "sentence-credit/release-01",
     "sentence-credit/ask-01",

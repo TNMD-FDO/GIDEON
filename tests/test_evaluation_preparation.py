@@ -50,6 +50,7 @@ from test_judgments_slice import (
     _write_sql,
 )
 from test_lastmile_slice import write_set
+from test_render_ci import inputs, mapping
 from test_research_qa_slice import (
     EXISTENCE,
     LOOKUP,
@@ -75,6 +76,7 @@ from gideon.evaluation import (
     sampling,
     slices,
     span_grounding,
+    stacks,
 )
 from gideon.evaluation.assessments import (
     ASSESSMENTS_FIX,
@@ -88,7 +90,14 @@ from gideon.evaluation.generation import (
     resolve_generation,
 )
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE
-from gideon.evaluation.results import JSONValue, PartRunFacts, RunContext, SliceResult
+from gideon.evaluation.results import (
+    LEFT_OUT_KEY,
+    WEB_SEARCH_OFF,
+    JSONValue,
+    PartRunFacts,
+    RunContext,
+    SliceResult,
+)
 from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec, is_plain_run
 from gideon.evaluation.smoke_slice import Composite
 from gideon.host import backuplock, models, report, secrets, stack, weights
@@ -97,7 +106,7 @@ from gideon.host.corpus.lockfile import (
     render_errors,
     render_lockfile,
 )
-from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
+from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, ci_compose_document
 from gideon.host.render.engine import GENERATOR, RERANK
 from gideon.host.render.owui import GENERAL_MODEL_ID
 from gideon.host.sysio import Host, ReadBytesHost
@@ -286,6 +295,30 @@ class SliceSurfaces(unittest.TestCase):
 
 
 class PlainRuns(unittest.TestCase):
+    def test_left_out_cases_make_every_slice_non_plain(self) -> None:
+        for name, spec in SLICE_RUNNERS.items():
+            with self.subTest(slice=name):
+                facts: dict[str, object] = {}
+                if spec.door_facts_key is not None:
+                    door: dict[str, object] = {}
+                    if spec.required_overrides:
+                        door.update({
+                            slices.TURN_OVERRIDES_KEY: spec.required_overrides,
+                            slices.REQUIRED_OVERRIDES_KEY: sorted(spec.required_overrides),
+                        })
+                    if spec.part_required_overrides:
+                        door[slices.PARTS_KEY] = {
+                            part: {
+                                slices.CONFIG_HASH_KEY: "fictitious-hash",
+                                slices.TURN_OVERRIDES_KEY: required,
+                                slices.REQUIRED_OVERRIDES_KEY: sorted(required),
+                            }
+                            for part, required in spec.part_required_overrides.items()
+                        }
+                    facts[spec.door_facts_key] = door
+                self.assertTrue(is_plain_run(spec, facts))
+                self.assertFalse(is_plain_run(spec, {**facts, LEFT_OUT_KEY: {"search-01": WEB_SEARCH_OFF}}))
+
     def test_slice_without_research_accepts_empty_overrides_and_refuses_a_challenger(self) -> None:
         spec = SLICE_RUNNERS["extraction"]
         self.assertTrue(is_plain_run(spec, {}))
@@ -1334,6 +1367,24 @@ class StoresPreparation(unittest.TestCase):
 
 class SiblingSurfaceRule(unittest.TestCase):
     """The CI sibling admits slices that name a surface on the box."""
+
+    def test_stack_search_policy_follows_site_on_production_and_is_off_on_sibling(self) -> None:
+        config = command.site.load_site(ROOT / "config/site.example.yaml").config
+        assert config is not None
+        for search in ("on", "off"):
+            configured = replace(config, web=replace(config.web, search=search))
+            for name in (PRODUCTION_STACK, CI_STACK):
+                with self.subTest(stack=name, search=search):
+                    self.assertEqual(stacks.stack_search_enabled(name, configured), name == PRODUCTION_STACK and search == "on")
+        with self.assertRaisesRegex(ValueError, "unsupported evaluation stack: fictitious-stack"):
+            stacks.stack_search_enabled("fictitious-stack", config)
+
+    def test_sibling_search_policy_matches_the_rendered_frontend(self) -> None:
+        render_inputs = inputs()
+        config = replace(render_inputs.site, web=replace(render_inputs.site.web, search="on"))
+        services = mapping(ci_compose_document(replace(render_inputs, site=config))["services"])
+        environment = mapping(mapping(services["open-webui"])["environment"])
+        self.assertEqual(environment["ENABLE_WEB_SEARCH"], str(stacks.stack_search_enabled(CI_STACK, config)).lower())
 
     def test_judgments_prepares_ranked_file_before_resolving_the_sibling_default(self) -> None:
         self.addCleanup(secrets.select_directory, secrets.current_directory())

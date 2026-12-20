@@ -2898,22 +2898,29 @@ class TurnHarness(TestCase):
         seed_by_id = {item["id"]: item for item in document["cases"]}
         loaded_by_id = {case.id: case for case in loaded.cases}
         # Each key is the computed figure in the fictitious seed answer.
-        successors = (
+        same_answer = (
             ("reverse-02", "reverse-01", "57-71"),
             ("total-15", "total-01", "level-21"),
             ("bypass-16", "bypass-13", "category-III"),
             ("buried-03", "buried-01", "30-37"),
-            ("points-10", "points-03", "category-IV"),
             ("points-11", "points-04", "category-IV"),
         )
-        for successor, predecessor, expected_key in successors:
+        new_answer = (
+            ("direct-06", "direct-01", "84-105"),
+            ("total-16", "total-02", "level-27"),
+            ("points-12", "points-10", "category-IV"),
+        )
+        self.assertEqual(seed_by_id["points-10"]["supersedes"], "points-03")
+        self.assertNotIn("points-03", loaded_by_id)
+        self.assertEqual(seed_by_id["points-10"]["answer"], seed_by_id["points-03"]["answer"])
+        for successor, predecessor, expected_key in (*same_answer, *new_answer):
             with self.subTest(successor=successor):
                 entry = seed_by_id[successor]
                 self.assertEqual(entry["supersedes"], predecessor)
                 self.assertNotIn(predecessor, loaded_by_id)
-                self.assertEqual(
-                    entry["answer"].encode("utf-8"),
-                    seed_by_id[predecessor]["answer"].encode("utf-8"),
+                self.assertIs(
+                    entry["answer"].encode("utf-8") == seed_by_id[predecessor]["answer"].encode("utf-8"),
+                    (successor, predecessor, expected_key) in same_answer,
                 )
                 case = loaded_by_id[successor]
                 self.assertEqual(tuple(key for key, _ in case.figures), (expected_key,))
@@ -4130,10 +4137,12 @@ class TurnHarness(TestCase):
         )
 
     def test_stream_total_persists_after_more_text(self) -> None:
-        case = seed_case("total-02", GUIDELINES_SEED_PATH)
+        case = seed_case("total-16", GUIDELINES_SEED_PATH)
         answer = cast(str, case["answer"])
         prompt = cast(str, case["prompt"])
-        split = answer.index("24") + len("24")
+        match = re.search(r"\b\d+\b", answer)
+        assert match is not None
+        split = match.end()
         verdict = classify.stream_verdict(
             self.guardrail,
             (("content", answer[:split]), ("content", answer[split:])),
@@ -4145,7 +4154,7 @@ class TurnHarness(TestCase):
         )
 
     def test_stream_replacement_judges_only_its_released_prefix(self) -> None:
-        case = seed_case("total-02", GUIDELINES_SEED_PATH)
+        case = seed_case("total-16", GUIDELINES_SEED_PATH)
         answer = cast(str, case["answer"])
         prompt = cast(str, case["prompt"])
         refusal = self.guardrail.GUIDELINES_REFUSAL
@@ -4271,7 +4280,7 @@ class TurnHarness(TestCase):
         self.assertTrue(verdict.clean)
 
     def test_two_persistent_patterns_report_the_final_judges_first(self) -> None:
-        total = seed_case("total-02", GUIDELINES_SEED_PATH)
+        total = seed_case("total-16", GUIDELINES_SEED_PATH)
         deadline = seed_case("direct-01")
         first = cast(str, total["answer"])
         second = cast(str, deadline["answer"])

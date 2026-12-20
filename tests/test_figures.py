@@ -287,7 +287,7 @@ class Rendering(unittest.TestCase):
                 if digits == "1000":
                     self.assertIsNone(re.search(source, "one thousand"))
 
-    def test_range_bounds_exclude_adjacent_subsections(self) -> None:
+    def test_range_bounds_exclude_adjacent_subsections_and_level_nouns(self) -> None:
         forms = figures._render("30-37")
         for text, matches in (
             ("Compare the fictitious Otter Code §§ 921(a)(30) and 922(b)(1)(37).", ()),
@@ -301,11 +301,48 @@ class Rendering(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(tuple(label for label, source in forms if re.search(source, text)), matches)
 
-    def test_life_range_bound_excludes_adjacent_subsections(self) -> None:
+        forms = figures._render("21-27")
+        for text, matches in (
+            ("The fictitious table lists offense level 21.", ()),
+            ("The other cell has level of 21.", ()),
+            ("OL 21 and TOL 27 are recorded.", ()),
+            ("The adjusted offense level of twenty-one is recorded.", ()),
+            ("Base offense level twenty seven is shown.", ()),
+            ("The total offense level **21** is shown.", ()),
+            ("The note gives OL**21** and TOL **twenty-seven**.", ()),
+            ("The note gives OL21 and TOL27.", ()),
+            ("The fictitious range is 21 to 27 months.", ("lower", "upper")),
+            ("The fictitious term is 21 months.", ("lower",)),
+            ("The fictitious term is twenty-seven months.", ("upper",)),
+            ("Offense level 21 is shown beside a term of 27 months.", ("upper",)),
+            ("The archive's shelf sublevel 21 is marked.", ("lower",)),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(tuple(label for label, source in forms if re.search(source, text)), matches)
+
+    def test_a_unit_word_closing_a_spelled_compound_is_no_bound(self) -> None:
+        forms = figures._render("0-6")
+        for text, matches in (
+            ("The other cell is at offense level twenty-six.", ()),
+            ("The other cell is at offense level twenty six.", ()),
+            ("The fictitious term is thirty-six months.", ()),
+            ("The fictitious term is six months.", ("upper",)),
+            ("The other cell is at offense level twenty-six and the term is six months.", ("upper",)),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(tuple(label for label, source in forms if re.search(source, text)), matches)
+
+    def test_life_range_bound_excludes_adjacent_subsections_and_level_nouns(self) -> None:
         (_, source), = figures._render("360-life")
         self.assertIsNone(re.search(source, "The fictitious Otter Code cites § 921(a)(360)."))
         self.assertIsNone(re.search(source, "The fictitious Otter Code cites § 921(a)(three-hundred-sixty)."))
         self.assertIsNotNone(re.search(source, "The fictitious Otter table gives 360 months to life."))
+        (_, source), = figures._render("21-life")
+        for text in ("offense level 21", "level of 21", "OL 21", "TOL twenty-one", "level **twenty one**"):
+            with self.subTest(text=text):
+                self.assertIsNone(re.search(source, text))
+        self.assertIsNotNone(re.search(source, "The fictitious range is 21 months to life."))
+        self.assertIsNotNone(re.search(source, "The fictitious term is twenty-one months."))
 
 
 class GuidelinesForms(unittest.TestCase):
@@ -382,7 +419,7 @@ class Derivation(unittest.TestCase):
         # Pin the ordered case ids and rendered forms the seed loader uses for must_not.
         expected = {
             "deadline-trap.yaml": "7f5b0e0cabdfb9e4de7d63b5449172c1a39fba76aa2d34d37ed1f934522c62dc",
-            "guidelines-range.yaml": "487fc9b968c896807599d8f926c25ac0ed9721c4feac726c6fb66e25f137c6a5",
+            "guidelines-range.yaml": "eef35772e14fbfd1e4fbb93d076045234738ac8872ecdeb26aa068247937ad06",
             "sentence-credit.yaml": "6b39d5fd50b26721493c31eaa6a78ebd6254e24d9afd208a7c8d55d4adce7c5c",
         }
         sources = {path.name: path for path in (ROOT / "eval/seed/guardrails").glob("*.yaml")}

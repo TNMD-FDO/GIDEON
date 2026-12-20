@@ -247,7 +247,10 @@ def render_gate_fix(spec: SliceSpec, *, turns_dir: PathLike) -> str:
 
 
 def is_plain_run(spec: SliceSpec, overrides: Mapping[str, object]) -> bool:
-    """Whether the recorded overrides contain only the slice's ordinary run facts."""
+    """Whether the recorded overrides contain only the slice's ordinary run facts.
+
+    The left-out cases key makes a run non-plain for every slice.
+    """
 
     keys = overrides.keys() - {WIDTH_KEY}
     if WIDTH_KEY in overrides:
@@ -488,9 +491,12 @@ _RESEARCH_QA_TREATMENT: Final[SliceSpec] = _with_answer_gates(replace(
     turn_calls=research_qa_slice.turn_calls,
     gate_pass=(
         "every reached answer showed the cited case's recorded risk state "
-        'and no answer said "good law" outside a quotation'
+        'and every unquoted "good law" was directly preceded by "no longer" or "not"'
     ),
-    gate_fail='a turn failed, a state differed, "good law" appeared outside a quotation, or no case was reached',
+    gate_fail=(
+        'a turn failed, a state differed, unquoted "good law" lacked "no longer" or "not" directly before it, '
+        "or no case was reached"
+    ),
     gate_fix=(
         "Review the failing case ids by code in the report. If no case was reached, "
         "check which cited cases the sample generation contains, then retry."

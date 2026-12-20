@@ -9,8 +9,9 @@ consumes ``/page/<n>``. The Legal Pipe consumes ``POST /turn``. Every request
 is logged without its query string before the first response byte.
 
 Stage one turn by writing ``scripts/next.json`` with a unique ``name`` and
-``expect`` fields for ``email``, ``user_id``, ``chat_id``, ``message_id``, and
-``history``. Give it either a list of SSE strings in ``groups`` or a ``refusal``
+``expect`` fields for ``email``, ``user_id``, ``chat_id``, ``message_id``,
+``parent_message_id``, and ``history``. Set ``parent_message_id`` to null for
+a request that must omit the field. Give it either a list of SSE strings in ``groups`` or a ``refusal``
 with a ``status`` and JSON ``body``. A gate named ``<name>.<number>.gate`` in
 ``scripts`` releases each group, numbered from one. The stub writes the
 boolean request verdicts to ``verdicts/<name>.json`` before responding.
@@ -158,7 +159,12 @@ class StubHandler(BaseHTTPRequestHandler):
                     verdicts["received_chat_id"] = received or []
                 else:
                     verdicts[field] = received == [expected_value]
-            verdicts.update({field: body.get(field) == expected[field] for field in ("message_id", "history")})
+            verdicts["message_id"] = body.get("message_id") == expected["message_id"]
+            parent_id = expected["parent_message_id"]
+            verdicts["parent_message_id"] = (
+                "parent_message_id" not in body if parent_id is None else body.get("parent_message_id") == parent_id
+            )
+            verdicts["history"] = body.get("history") == expected["history"]
             if "refusal" in script:
                 refusal = script["refusal"]
                 status = refusal["status"]

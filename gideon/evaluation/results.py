@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
 from gideon.evaluation.rankmetrics import Coordinates
@@ -20,6 +20,16 @@ if TYPE_CHECKING:
     from gideon.evaluation.turns.access import TurnAccess
 
 type JSONValue = None | bool | int | float | str | list[JSONValue] | Mapping[str, JSONValue]
+
+WEB_SEARCH_OFF: Final[str] = "web-search-off"
+LEFT_OUT_REASONS: Final[Mapping[str, str]] = {
+    WEB_SEARCH_OFF: "web search is off on this stack",
+}
+"""Each reason a runner may leave a case out, its code mapped to its report phrase."""
+LEFT_OUT_KEY: Final[str] = "left_out"
+"""The run's overrides key for the mapping of left-out case ids to reason codes."""
+LEFT_OUT_FIX: Final[str] = "Run this slice on a stack with web search."
+"""The fix of every refusal a left-out case causes: only a run that sent every case answers it."""
 
 
 class CallSurface(Enum):
@@ -89,12 +99,16 @@ class SliceResult:
     ``gated_cases`` counts the cases the zero-tolerance verdict read, each one
     a case whose single failure fails the gate. It is ``None`` for a slice
     whose gate is not zero-tolerance.
+    ``left_out`` maps case ids to registered reason codes. Each left-out case
+    has no ``CaseResult``, contributes to neither ``gated_cases`` nor the
+    bound, and never counts as a pass.
     """
 
     verdict: bool
     report: str
     results: tuple[CaseResult, ...]
     gated_cases: int | None = field(default=None, kw_only=True)
+    left_out: Mapping[str, str] = field(default_factory=dict, kw_only=True)
 
 
 def no_checkpoint() -> None:
@@ -155,6 +169,8 @@ class RunContext:
     bounds a runner that never calls it; the default is a no-op.
     ``width`` is the number of cases a wide runner may work at once, set by
     the command. The default is one.
+    ``web_search_enabled`` says whether the stack is meant to have web search.
+    The command sets it so a runner can read the policy directly.
     ``unsigned`` opts in to unsigned cases and ``tuning`` selects tuning cases.
     Runners that read neither flag are unchanged. ``message_id_factory`` mints
     a message id per call, a random UUID as text by default.
@@ -174,6 +190,7 @@ class RunContext:
     turns: TurnAccess | None = None
     checkpoint: Callable[[], None] = no_checkpoint
     width: int = field(default=1, kw_only=True)
+    web_search_enabled: bool = field(default=True, kw_only=True)
     checkout: PathLike | None = None
     image: ImageAccess | None = None
     generation: GenerationAccess | None = None

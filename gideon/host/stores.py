@@ -1,8 +1,9 @@
 """Postgres roles, databases, and forward-only migration convergence.
 
 Each pass clears any password set by a passwordless role, restores its past
-password validity, revokes PUBLIC's CONNECT where the database spec requires it,
-and revokes PUBLIC's large-object constructors in GIDEON's database.
+password validity, grants the database specs' named roles CONNECT and TEMPORARY,
+revokes both from PUBLIC on every database, and revokes PUBLIC's large-object
+constructors in GIDEON's database.
 
 Every statement reaches the server through ``docker compose exec`` over the
 container's unix socket, which the official image trusts for every role, so no
@@ -53,11 +54,12 @@ class RoleSpec:
 
 @dataclass(frozen=True, slots=True)
 class DatabaseSpec:
-    """One application database, its owner, and whether PUBLIC keeps CONNECT."""
+    """One application database, its owner, and roles granted CONNECT and TEMPORARY."""
 
     name: str
     owner: str
-    public_connect: bool = True
+    connect_roles: tuple[str, ...] = ()
+    temporary_roles: tuple[str, ...] = ()
 
 
 ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
@@ -72,8 +74,17 @@ ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
     RoleSpec("gideon_keeper", "postgres_gideon_keeper_password"),
 )
 DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
-    DatabaseSpec("openwebui", "openwebui", public_connect=False),
-    DatabaseSpec("gideon", "gideon"),
+    DatabaseSpec("openwebui", "openwebui"),
+    # Removing a role from either tuple requires an explicit revoke in that
+    # change, since converge reasserts named grants and revokes only from PUBLIC.
+    DatabaseSpec(
+        "gideon", "gideon",
+        connect_roles=(
+            "gideon_audit", "gideon_ro_metrics", "gideon_eval", "gideon_worker",
+            "gideon_ro_turn", "gideon_ro_session", "gideon_keeper",
+        ),
+        temporary_roles=("gideon_worker",),
+    ),
 )
 
 
@@ -364,8 +375,9 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
     lets a login set its own password, so every pass, as the superuser, nulls
     it and restores the past validity the role cannot move. ``CREATE
     DATABASE`` cannot share a transaction, so every creation is its own
-    autocommit statement, followed by the PUBLIC CONNECT revokes and, in
-    GIDEON's database, the PUBLIC large-object constructors' revoke.
+    autocommit statement, followed by the named CONNECT and TEMPORARY grants
+    before both privileges are revoked from PUBLIC on every database, and,
+    in GIDEON's database, the PUBLIC large-object constructors' revoke.
     """
 
     checkout = Path(__file__).parents[2] if root is None else Path(root)
@@ -454,18 +466,45 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
         report = replace(report, created_databases=report.created_databases + (database.name,))
 
     for database in DATABASE_SPECS:
-        if database.public_connect:
-            continue
-        error = _statement(
-            io,
-            rendered_dir,
-            role=_SUPERUSER,
-            database=_ADMIN_DATABASE,
-            sql=f"REVOKE CONNECT ON DATABASE {database.name} FROM PUBLIC;\n",
-            action=f"REVOKE CONNECT ON DATABASE {database.name} FROM PUBLIC",
-        )
-        if error is not None:
-            return replace(report, problem=error, fix=_logs_fix(rendered_dir))
+        for privilege, roles in (
+            ("CONNECT", database.connect_roles),
+            ("TEMPORARY", database.temporary_roles),
+        ):
+            if not roles:
+                continue
+            action = f"GRANT {privilege} ON DATABASE {database.name} TO {', '.join(roles)}"
+            error = _statement(
+                io,
+                rendered_dir,
+                role=_SUPERUSER,
+                database=_ADMIN_DATABASE,
+                sql=f"{action};\n",
+                action=action,
+            )
+            if error is not None:
+                return replace(report, problem=error, fix=_logs_fix(rendered_dir))
+
+    # Grant first so every service keeps its access throughout convergence.
+    # The server quotes catalogue names, including databases the release did not create.
+    error = _statement(
+        io,
+        rendered_dir,
+        role=_SUPERUSER,
+        database=_ADMIN_DATABASE,
+        sql=(
+            "DO $$\n"
+            "DECLARE database_name name;\n"
+            "BEGIN\n"
+            "    FOR database_name IN SELECT datname FROM pg_database LOOP\n"
+            "        EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', database_name);\n"
+            "    END LOOP;\n"
+            "END;\n"
+            "$$;\n"
+        ),
+        action="REVOKE CONNECT, TEMPORARY ON every database FROM PUBLIC",
+    )
+    if error is not None:
+        return replace(report, problem=error, fix=_logs_fix(rendered_dir))
 
     # A read-only role must persist nothing, and PUBLIC may create large
     # objects by default; no GIDEON role uses them. A function's privileges

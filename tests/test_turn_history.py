@@ -14,6 +14,8 @@ from test_turn_notice import (
     SCOPE_NOTICE_CLOSING,
     SCOPE_NOTICE_HOLDINGS,
     SCOPE_NOTICE_OPENINGS,
+    STATUTES_FORMS,
+    STATUTES_NEAR_MISSES,
 )
 
 from gideon.casecite.found import CITE_FORMS, CiteForm, CiteKind, FoundCitation
@@ -115,6 +117,31 @@ class TurnHistory(unittest.TestCase):
                 prior = f"{opening}\n\nSearched: case law as of {labels}.\n\n{ending}"
                 result = counted_name_only(prior, ())
                 self.assertEqual(result.text, f"{opening}\n\n{ending}")
+                self.assertEqual(result.citations_removed, 0)
+
+    def test_all_statutes_forms_are_stripped_with_the_other_closing_notes(self) -> None:
+        answer = "Fictitious harbor ruling in Kestrel, 999 F.3d 246 (2098) [1]."
+        finding = finding_at(answer, "999 F.3d 246", "full")
+        expected = counted_name_only(answer, (finding,))
+        self.assertEqual(expected.citations_removed, 1)
+        corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
+        labels = ("corpus-2099-09-30",)
+        for (facts, paragraph), support in product(STATUTES_FORMS, ("ok", "thin")):
+            with self.subTest(facts=facts, support=support):
+                block = notice.closing_block(
+                    corpus, labels, checked_text=True, cited_text=True, support_level=support, statutes=facts,
+                )
+                self.assertIn(paragraph, block.split("\n\n"))
+                stored = f"{answer}\n\n{block}"
+                law = finding_at(stored, "18 U.S.C. § 9901A", "full", kind="law", after=len(answer))
+                self.assertEqual(counted_name_only(stored, (finding, law)), expected)
+
+    def test_statutes_near_misses_stay_in_history(self) -> None:
+        for paragraph in STATUTES_NEAR_MISSES:
+            with self.subTest(paragraph=paragraph):
+                text = f"Fictitious answer.\n\n{paragraph}"
+                result = counted_name_only(text, ())
+                self.assertEqual(result.text, text)
                 self.assertEqual(result.citations_removed, 0)
 
     def test_empty_result_loses_the_searched_sentence_and_keeps_its_scope_sentence(self) -> None:

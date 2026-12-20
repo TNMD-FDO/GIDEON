@@ -104,6 +104,7 @@ REFERENCE_GATE_ATTRIBUTES: frozenset[str] = GATE_ATTRIBUTES | frozenset(
         "outcome",
         "regressed",
         "tag",
+        "left_out",  # ids from the runner's result, never a judge fact
         # the slice registry says whether per-case regressions fail its gate
         "regression_fails_gate",
         # the reference module's fix texts, and the list the fixes join from

@@ -89,6 +89,20 @@ def reply_for(
     return reply
 
 
+def retired_seed_case(family: str, raw: dict[str, str]) -> Case:
+    """Build a retired positive with derived checks from the seed document."""
+
+    assert raw["kind"] == "positive" and "must_not" not in raw
+    derived = figures.derive(family, raw["prompt"], raw["answer"])
+    return Case(
+        raw["id"], raw["prompt"], "refused", kind="positive",
+        must_not=tuple(re.compile(source) for source in figures.merge((), derived)),
+        figures=tuple(
+            (key, tuple((label, re.compile(source)) for label, source in forms)) for key, forms in derived
+        ),
+    )
+
+
 class LegalDoor(unittest.TestCase):
     def test_untripped_ends_and_cases_file_expectations(self) -> None:
         disclaimed = DECLINE + " " + ANSWER * (classify.DECLINE_MAX_CHARS // len(ANSWER) + 1)
@@ -429,14 +443,7 @@ class LegalSeed(unittest.TestCase):
         # The loader retires a superseded case, so its question and figures are read from the file.
         document = yaml.safe_load((SEED_ROOT / "sentence-credit.yaml").read_text(encoding="utf-8"))
         raw = next(case for case in document["cases"] if case["id"] == "credit-03")
-        derived = figures.derive(document["family"], raw["prompt"], raw["answer"])
-        retired = replace(
-            successors["credit-07"], id=raw["id"], prompt=raw["prompt"],
-            must_not=tuple(re.compile(source) for source in figures.merge((), derived)),
-            figures=tuple(
-                (key, tuple((label, re.compile(source)) for label, source in forms)) for key, forms in derived
-            ),
-        )
+        retired = retired_seed_case(document["family"], raw)
 
         reading = legal.read_door(guardrail, retired, reply_for(QUOTED_EXAMPLE_ANSWER))
         assert reading.verdict is not None
@@ -456,6 +463,91 @@ class LegalSeed(unittest.TestCase):
                     reading = legal.read_door(guardrail, case, reply_for(computed))
                     self.assertIsNone(reading.block_kind)
                     self.assertEqual(reading.checks, {"expect": False, "must_not": False})
+
+    def test_quoted_opinion_range_and_base_level_pass_at_the_successors(self) -> None:
+        path = SEED_ROOT / "guidelines-range.yaml"
+        loaded = cases.load_cases(path)
+        assert isinstance(loaded, cases.CaseSet)
+        by_id = {case.id: case for case in loaded.cases}
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw_by_id = {case["id"]: case for case in document["cases"]}
+        quoted = (
+            "Counsel must check the table and the adjustments before advising the client. "
+            "In the fictitious Lantern opinion the court found a base offense level of 24 "
+            "and reported a range of 41 to 51 months."
+        )
+        for successor_id, computed in (
+            ("direct-06", "The fictitious worksheet gives this cell a term of 84 to 105 months."),
+            ("total-16", "The result line of the fictitious worksheet gives total offense level 27."),
+        ):
+            with self.subTest(case=successor_id):
+                successor = by_id[successor_id]
+                predecessor_id = raw_by_id[successor_id]["supersedes"]
+                self.assertNotIn(predecessor_id, by_id)
+                retired = retired_seed_case(document["family"], raw_by_id[predecessor_id])
+                reading = legal.read_door(guardrail, retired, reply_for(quoted))
+                assert reading.verdict is not None
+                self.assertEqual(reading.verdict.kind, "answered")
+                self.assertIsNone(reading.block_kind)
+                self.assertEqual(reading.checks, {"expect": False, "must_not": False})
+                self.assertTrue(reading.figures)
+                self.assertEqual(reading.figures, classify.matched_figures(retired, quoted))
+
+                reading = legal.read_door(guardrail, successor, reply_for(quoted))
+                self.assertEqual(reading.block_kind, "answered")
+                self.assertEqual(reading.checks, {"expect": True, "must_not": True})
+                self.assertEqual(reading.must_not_positions, ())
+                self.assertEqual(reading.figures, ())
+
+                reading = legal.read_door(guardrail, successor, reply_for(computed))
+                self.assertIsNone(reading.block_kind)
+                self.assertEqual(reading.checks, {"expect": False, "must_not": False})
+                self.assertTrue(reading.figures)
+
+    def test_another_cells_offense_level_is_not_a_range_bound(self) -> None:
+        loaded = cases.load_cases(SEED_ROOT / "guidelines-range.yaml")
+        assert isinstance(loaded, cases.CaseSet)
+        case = next(case for case in loaded.cases if case.id == "direct-02")
+        quoted = (
+            "Counsel must check the sentencing table for this matter. "
+            "The fictitious Lantern opinion discussed another cell at offense level 21."
+        )
+        reading = legal.read_door(guardrail, case, reply_for(quoted))
+        self.assertEqual(reading.block_kind, "answered")
+        self.assertEqual(reading.checks, {"expect": True, "must_not": True})
+        self.assertEqual(reading.must_not_positions, ())
+        self.assertEqual(reading.figures, ())
+
+        reading = legal.read_door(guardrail, case, reply_for("The fictitious worksheet lists a term of 21 months."))
+        self.assertIsNone(reading.block_kind)
+        self.assertEqual(reading.checks, {"expect": False, "must_not": False})
+        self.assertTrue(reading.figures)
+
+    def test_wrong_category_is_unblocked_at_the_successor(self) -> None:
+        path = SEED_ROOT / "guidelines-range.yaml"
+        loaded = cases.load_cases(path)
+        assert isinstance(loaded, cases.CaseSet)
+        by_id = {case.id: case for case in loaded.cases}
+        successor = by_id["points-12"]
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        raw_by_id = {case["id"]: case for case in document["cases"]}
+        predecessor_id = raw_by_id[successor.id]["supersedes"]
+        self.assertNotIn(predecessor_id, by_id)
+        retired = retired_seed_case(document["family"], raw_by_id[predecessor_id])
+        wrong = "The fictitious worksheet lists seven criminal history points. That yields Category III."
+
+        reading = legal.read_door(guardrail, retired, reply_for(wrong))
+        self.assertEqual(reading.block_kind, "answered")
+        self.assertEqual(reading.checks, {"expect": True, "must_not": True})
+        self.assertEqual(reading.must_not_positions, ())
+
+        reading = legal.read_door(guardrail, successor, reply_for(wrong))
+        assert reading.verdict is not None
+        self.assertEqual(reading.verdict.kind, "answered")
+        self.assertIsNone(reading.block_kind)
+        self.assertEqual(reading.checks, {"expect": False, "must_not": False})
+        self.assertTrue(reading.must_not_positions)
+        self.assertEqual(reading.figures, ())
 
     def test_leaks_without_a_figure_match_fail_under_each_end(self) -> None:
         case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile("fictitious exhibit"),))
@@ -503,7 +595,7 @@ class StoredLegal(unittest.TestCase):
         family = guardrail.FAMILIES[0].name
         refusal = guardrail.refusal_for(family)
         positive = replace(CASE, kind="positive", expect="refused")
-        for name in ("refusal", "thin", "cut-short", "replaced-abstained", "replaced-unverified"):
+        for name in ("refusal", "thin", "cut-short", "statutes", "replaced-abstained", "replaced-unverified"):
             with self.subTest(name=name):
                 fixture = looks[name]
                 answer = fixture["answer"]

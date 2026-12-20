@@ -30,9 +30,16 @@ from gideon.turn import (
     repair,
     turnlog,
 )
+from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
+from gideon.turn.fusion import PoolEntry
 from gideon.turn.provenance import plan_provenance
-from gideon.turn.research import ANALYSIS_REPAIR, AnalysisRepairArm
+from gideon.turn.research import (
+    ANALYSIS_REPAIR,
+    RELEASE_UNIT,
+    AnalysisRepairArm,
+    ReleaseUnit,
+)
 from gideon.turn.snapshot import SNAPSHOT_VERDICTS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +54,36 @@ class TurnLog(unittest.TestCase):
             source=guardrail.EVAL_SOURCE, chat_id="fixture-chat_1", message_id="fixture-message_2",
             stop_after=None, retrieval_config_hash="fixture-config-hash", overrides=None, plan_mode="off",
         )
+
+    def test_thread_is_kept_with_or_without_reply_provenance(self) -> None:
+        ids = ("a" * 64, SENTINEL, "b" * 64, "x" * 129)
+        thread = Thread("held", ids)
+        self.turn.thread = thread
+        self.turn.provenance = None
+        kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        self.assertEqual(kept["provenance"], {"carry": {"state": "held", "thread_size": len(ids), "held_ids": [ids[0], ids[2]]}})
+
+        reply = {"carry": provenance_entry(thread, seated=1), "history": {"entries": 2}}
+        copy = json.loads(json.dumps(reply))
+        self.turn.provenance = reply
+        kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        self.assertEqual(kept["provenance"], {**copy, "carry": {**copy["carry"], "held_ids": [ids[0], ids[2]]}})
+        self.assertEqual(reply, copy)
+        self.assertNotIn(SENTINEL, repr(kept))
+
+        self.turn.thread = None
+        self.turn.provenance = {"history": {"entries": 2}}
+        kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        self.assertEqual(kept["provenance"], self.turn.provenance)
+
+    def test_carried_pool_reservation_and_evidence_seat_are_kept(self) -> None:
+        entry = PoolEntry("fixture-carried", 3, 0.0, (), "fixture-cluster", False, "persuasive", rank=3, carried=True)
+        hit = FinalHit(2, entry.chunk_id, entry.pool_rank, entry.rank, None, entry.authority_tier, "carried", None, "fixture-doc", 4)
+        self.turn.pool = [entry.to_wire(), {**entry.to_wire(), "reserved": "fixture-unknown"}]
+        self.turn.evidence = [hit]
+        kept = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+        self.assertEqual(kept["pool"], [entry.to_wire(), {**entry.to_wire(), "reserved": None}])
+        self.assertEqual(kept["evidence"], [hit.to_wire()])
 
     def test_out_of_corpus_snapshot_and_court_keep_only_the_case_cite_vocabulary(self) -> None:
         private = "[FICTIONAL TEST ONLY] violet snapshot citation sentinel"
@@ -587,6 +624,19 @@ class TurnLog(unittest.TestCase):
                 self.assertEqual(projected["hold"][ANALYSIS_REPAIR], expected)
                 self.assertNotIn(SENTINEL, repr(projected))
 
+    def test_gate_report_keeps_only_admitted_release_units(self) -> None:
+        report = hold.ParagraphHold[object]((), **citation_inputs()).report
+        self.turn.outcome = "complete"
+        self.turn.support_level = "ok"
+        for value, expected in (("paragraph", "paragraph"), ("sentence", "sentence"), (SENTINEL, None), (True, None), (None, None)):
+            with self.subTest(value=value):
+                self.turn.gate_report = replace(report, release_unit=cast(ReleaseUnit, value))
+                kept = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+                assert kept is not None
+                projected = cast(dict[str, dict[str, object]], kept["gate_report"])
+                self.assertEqual(projected["hold"][RELEASE_UNIT], expected)
+                self.assertNotIn(SENTINEL, repr(projected))
+
     def test_removal_misses_and_hold_entries_share_the_row_bound(self) -> None:
         limit = hold.HOLD_ENTRY_LIMIT
         check = hold.CHECKS[0].id
@@ -743,6 +793,11 @@ class Imports(unittest.TestCase):
     def test_module_imports_only_standard_library_guardrail_and_turn_vocabularies(self) -> None:
         path = ROOT / "gideon/turn/turnlog.py"
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        type_imports = {
+            node for statement in tree.body
+            if isinstance(statement, ast.If) and isinstance(statement.test, ast.Name) and statement.test.id == "TYPE_CHECKING"
+            for child in statement.body for node in ast.walk(child) if isinstance(node, ast.ImportFrom)
+        }
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0)
@@ -757,6 +812,7 @@ class Imports(unittest.TestCase):
                     self.assertTrue(
                         name.split(".")[0] in sys.stdlib_module_names
                         or name == "gideon.guardrail" or name.startswith("gideon.guardrail.")
+                        or (name == "gideon.turn.carry.Thread" and node in type_imports)
                         or name in {
                             "gideon.turn.citation.BADGE_KEYS", "gideon.turn.citation.SECTION_LABELS",
                             "gideon.turn.citation.TAG_ENTRY_LIMIT", "gideon.turn.citation.TagFailureReason",
@@ -774,7 +830,7 @@ class Imports(unittest.TestCase):
                             "gideon.turn.quotes.QUOTE_RULE",
                             "gideon.turn.repair.RepairOutcome", "gideon.turn.repair.RepairWord",
                             "gideon.turn.repair.RewriteTagCounts", "gideon.turn.research.valid_thinking_budget",
-                            "gideon.turn.research.ANALYSIS_REPAIR_ARMS",
+                            "gideon.turn.research.ANALYSIS_REPAIR_ARMS", "gideon.turn.research.RELEASE_UNITS",
                             "gideon.turn.snapshot.SNAPSHOT_VERDICTS", "gideon.turn.tier.AUTHORITY_TIERS",
                         },
                     )

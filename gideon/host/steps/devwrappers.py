@@ -1,0 +1,392 @@
+"""Install fixed read wrappers and the root-owned release copy they run."""
+
+import contextlib
+import shlex
+import stat
+import subprocess
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from os import stat_result
+from pathlib import Path
+from typing import Final, Literal, cast
+
+from gideon.host import releasetag, report
+from gideon.host.steps import (
+    CheckResult,
+    Disposition,
+    ProvisionContext,
+    Step,
+    StepFailure,
+    owned_file_check,
+)
+from gideon.host.steps.command import INSTALL_HOME
+from gideon.host.sysio import Host, LstatHost
+
+SNAPSHOT_HOME: Final = Path("/usr/local/lib/gideon-dev")
+WRAPPER_HOME: Final = Path("/usr/local/sbin")
+MARKER: Final = ".gideon-release"
+_MODE: Final = 0o755
+_PATH: Final = "/usr/sbin:/usr/bin:/sbin:/bin"
+_WRAPPER_FIX: Final = "Run sudo python3 -m gideon host provision --only dev-wrappers from the checkout."
+LOCK_PATHS: Final = ("/run/gideon/backup.lock", "/run/gideon/engine.lock", "/run/gideon/corpus.lock")
+LOCK_RECORD_LIMIT: Final = 4096  # exempt: the bounded record read shared with the lock lister
+_HEADER: Final = "# Owned by gideon host provision, which rewrites it at every run: an edit does not survive.\n"
+
+
+@dataclass(frozen=True, slots=True)
+class WrapperSpec:
+    name: str
+    purpose: str
+    command: tuple[str, ...]
+    grammar: Literal["tables-read", "window-show", "logs", "locks"]
+    passes_stdin: bool
+
+
+WRAPPERS: Final = (
+    WrapperSpec("gideon-dev-tables-read", "read tables as the session reader", ("tables", "read"), "tables-read", True),
+    WrapperSpec("gideon-dev-window-show", "read the maintenance window", ("window", "show"), "window-show", False),
+    WrapperSpec("gideon-dev-logs", "scheduled job and sibling log reader", ("logs",), "logs", False),
+    WrapperSpec("gideon-dev-locks", "read bounded lock records", (), "locks", False),
+)
+_GRAMMARS: Final = {
+    "tables-read": ('''\
+check_arguments() {
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] && [ "$1" = --set ] || return 1
+        case "$2" in
+            -*) return 1 ;;
+            *=*) ;;
+            *) return 1 ;;
+        esac
+        shift 2
+    done
+    return 0
+}
+check_arguments "$@"''', " [--set NAME=VALUE ...]"),
+    "window-show": ('[ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --note ]; }', " [--note]"),
+    "logs": ('''\
+check_arguments() {
+    [ "$#" -gt 0 ] || return 1
+    case "$1" in -*) return 1 ;; esac
+    scheduled=yes
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -*) break ;;
+            ''|*/*) return 1 ;;
+        esac
+        @SCHEDULED@
+        shift
+    done
+    since=no; grep=no; sibling=no
+    while [ "$#" -gt 0 ]; do
+        [ "$#" -ge 2 ] || return 1
+        case "$2" in ''|-*) return 1 ;; esac
+        case "$1" in
+            --since) [ "$since" = no ] || return 1; since=yes ;;
+            --grep) [ "$grep" = no ] || return 1; grep=yes ;;
+            --stack) [ "$sibling" = no ] && [ "$2" = ci ] || return 1; sibling=yes ;;
+            *) return 1 ;;
+        esac
+        shift 2
+    done
+    [ "$sibling" = yes ] || [ "$scheduled" = yes ]
+}
+check_arguments "$@"''', " NAME [NAME ...] [--since WORD] [--grep WORD] [--stack ci]"),
+}
+
+
+def _scheduled_check() -> str:
+    # The log reader imports the step package, so its names are read when a text is built.
+    from gideon.host.logs import source_names
+
+    _, units = source_names()
+    patterns = [shlex.quote(name) for name, files in units.items() if any(file.endswith(".timer") for file in files)]
+    if not patterns:
+        return "scheduled=no"
+    return f'case "$1" in {"|".join(patterns)}) ;; *) scheduled=no ;; esac'
+
+
+def locks_text(spec: WrapperSpec, *, paths: tuple[str, ...] = LOCK_PATHS) -> str:
+    """Build the isolated reader of the fixed lock files."""
+
+    fix = f"Run sudo {WRAPPER_HOME / spec.name}."
+    return f'''#!/usr/bin/python3 -I
+{_HEADER}import json
+import os
+import sys
+
+
+def refuse(problem, fix, code):
+    print(f"{spec.name}: {{problem}} Fix: {{fix}}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+if os.geteuid() != 0:
+    refuse("caller is not root.", {fix!r}, 2)
+if len(sys.argv) != 1:
+    refuse("arguments are outside the permitted grammar.", {fix!r}, 2)
+
+documents = []
+for path in {paths!r}:
+    try:
+        with open(path, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            text = stream.read({LOCK_RECORD_LIMIT}).decode("utf-8", "replace")
+    except FileNotFoundError:
+        document = {{"path": path, "missing": True}}
+    except OSError:
+        refuse(f"cannot read {{path}}.", f"Repair read access to {{path}}, then run sudo {WRAPPER_HOME / spec.name}.", 1)
+    else:
+        document = {{"path": path, "major": os.major(info.st_dev),
+                    "minor": os.minor(info.st_dev), "inode": info.st_ino, "text": text}}
+    documents.append(document)
+for document in documents:
+    print(json.dumps(document))
+'''
+
+
+def wrapper_text(
+    spec: WrapperSpec, *, copy: Path = SNAPSHOT_HOME / "current", id_tool: Path = Path("/usr/bin/id"),
+    env_tool: Path = Path("/usr/bin/env"), python: Path = Path("/usr/bin/python3"),
+) -> str:
+    """Build the standalone text for one fixed wrapper."""
+
+    if spec.grammar == "locks":
+        return locks_text(spec)
+
+    def refuse(problem: str, fix: str) -> str:
+        return f"{{ printf '%s\\n' {shlex.quote(f'{spec.name}: {problem} Fix: {fix}')} >&2; exit 2; }}"
+
+    missing = refuse(f"the release copy at {copy} is unavailable.", _WRAPPER_FIX)
+    root = refuse("caller is not root.", f"Run sudo {WRAPPER_HOME / spec.name}.")
+    grammar, usage = _GRAMMARS[spec.grammar]
+    if spec.grammar == "logs":
+        grammar = grammar.replace("@SCHEDULED@", _scheduled_check())
+    arguments = refuse("arguments are outside the permitted grammar.", f"Run sudo {WRAPPER_HOME / spec.name}{usage}.")
+    input_redirect = "" if spec.passes_stdin else " </dev/null"
+    return (
+        "#!/bin/sh\n"
+        f"{_HEADER}"
+        f"export PATH={shlex.quote(_PATH)}\n"
+        f'if ! uid=$({shlex.quote(str(id_tool))} -u) || [ "$uid" != 0 ]; then {root}; fi\n'
+        f"{grammar} || {arguments}\n"
+        f"[ -f {shlex.quote(str(copy / 'gideon/__main__.py'))} ] || {missing}\n"
+        f"cd {shlex.quote(str(copy))} || {missing}\n"
+        f"exec {shlex.quote(str(env_tool))} -i PATH={_PATH} HOME=/root LANG=C.UTF-8 "
+        f'{shlex.quote(str(python))} -B -s -m gideon {shlex.join(spec.command)} "$@"{input_redirect}\n'
+    )
+
+
+def _fix(action: str) -> str:
+    return f"{action}, then re-run {report.command('host provision --only dev-wrappers')}."
+
+
+def _release(host: Host) -> tuple[releasetag.CheckoutOwner, str, str]:
+    owner = releasetag.checkout_owner(host, INSTALL_HOME)
+    if isinstance(owner, str):
+        raise StepFailure(owner, _fix(f"Restore the checkout at {INSTALL_HOME} with a resolvable owner"))
+    head = releasetag.tag_at_head(host, INSTALL_HOME, owner)
+    tag_fix = _fix(f"Repair Git access and check out exactly one signed release tag in {INSTALL_HOME} as {owner.name}")
+    if isinstance(head, str):
+        raise StepFailure(head, tag_fix)
+    if head.tag is None:
+        raise StepFailure(f"{INSTALL_HOME} is not at an annotated release tag", tag_fix)
+    clean = releasetag.tracked_clean(host, INSTALL_HOME, owner)
+    if isinstance(clean, str):
+        raise StepFailure(clean, _fix(f"Repair Git status in {INSTALL_HOME} as {owner.name}"))
+    if not clean:
+        raise StepFailure("tracked checkout is dirty", _fix(f"Commit or stash the tracked changes in {INSTALL_HOME} as {owner.name}"))
+    signature = releasetag.verify_tag(host, INSTALL_HOME, owner, head.tag)
+    if signature.status != "verified":
+        fix = tag_fix
+        if signature.status == "missing-signers":
+            fix = _fix(f"Restore {INSTALL_HOME / releasetag.RELEASE_SIGNERS} from the installed release")
+        elif signature.status == "unavailable":
+            fix = _fix(f"Repair the signature verifier in {INSTALL_HOME} as {owner.name}")
+        raise StepFailure(f"cannot verify {head.tag}: {signature.detail}", fix)
+    return owner, head.tag, head.commit
+
+
+def _lstat(host: LstatHost, path: Path) -> stat_result | None:
+    try:
+        return host.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _root_mode(details: stat_result, mode: int) -> bool:
+    return (details.st_uid, details.st_gid, stat.S_IMODE(details.st_mode)) == (0, 0, mode)
+
+
+def _has_entrypoint(host: LstatHost, copy: Path) -> bool:
+    package = _lstat(host, copy / "gideon")
+    if package is None or not stat.S_ISDIR(package.st_mode):
+        return False
+    entrypoint = _lstat(host, copy / "gideon/__main__.py")
+    return entrypoint is not None and stat.S_ISREG(entrypoint.st_mode)
+
+
+def _closed_to_others(host: Host, copy: Path) -> bool:
+    """Whether the copy is only files and directories that are root's and that only root can write."""
+
+    # A release ships no link, and one could lead a root reader to a file outside the copy.
+    return not _run(host, ("/usr/bin/find", str(copy), "(", "!", "-type", "f", "!", "-type", "d", "-o",
+                           "!", "-uid", "0", "-o", "!", "-gid", "0", "-o", "-perm", "/022", ")", "-print", "-quit"))
+
+
+@dataclass(frozen=True, slots=True)
+class _State:
+    owner: releasetag.CheckoutOwner
+    tag: str
+    commit: str
+    home_drift: bool
+    current: Path | None
+    copy_drift: bool
+    leftovers: tuple[Path, ...]
+    repairs: tuple[tuple[Path, str, CheckResult], ...]
+
+
+def _success(result: subprocess.CompletedProcess[str], command: str) -> None:
+    if result.returncode != 0:
+        raise StepFailure(f"{command} failed: {report.command_detail(result)}", _fix(f"Correct the {command} failure"))
+
+
+def _run(host: Host, arguments: Sequence[str]) -> str:
+    result = host.run(arguments)
+    _success(result, Path(arguments[0]).name)
+    return result.stdout
+
+
+def _inspect(host: LstatHost) -> _State:
+    owner, tag, commit = _release(host)
+    home = _lstat(host, SNAPSHOT_HOME)
+    foreign_fix = _fix(f"Inspect {SNAPSHOT_HOME} and move foreign entries out by hand")
+    if home is not None and not stat.S_ISDIR(home.st_mode):
+        raise StepFailure(f"{SNAPSHOT_HOME} is not a real directory", foreign_fix)
+    directories: dict[Path, stat_result] = {}
+    current = SNAPSHOT_HOME / "current"
+    target = None
+    for name in sorted(host.listdir(SNAPSHOT_HOME)) if home is not None else ():
+        path = SNAPSHOT_HOME / name
+        details = host.lstat(path)
+        if stat.S_ISDIR(details.st_mode):
+            directories[path] = details
+        elif path == current and stat.S_ISLNK(details.st_mode):
+            link = _run(host, ("/usr/bin/readlink", "--", str(path))).removesuffix("\n")
+            name = link.removeprefix(f"{SNAPSHOT_HOME}/")
+            if name not in {"", ".", ".."} and "/" not in name:
+                target = SNAPSHOT_HOME / name
+        else:
+            raise StepFailure(f"foreign entry {path}", foreign_fix)
+    if target not in directories:
+        target = None
+    copy_drift = True
+    if target is not None and _root_mode(directories[target], _MODE):
+        marker = _lstat(host, target / MARKER)
+        if marker is not None and stat.S_ISREG(marker.st_mode) and _root_mode(marker, 0o644):
+            with contextlib.suppress(FileNotFoundError, UnicodeError):
+                copy_drift = (host.read_text(target / MARKER) != f"{tag}\n{commit}\n"
+                              or not _has_entrypoint(host, target) or not _closed_to_others(host, target))
+    repairs = []
+    for spec in WRAPPERS:
+        path = WRAPPER_HOME / spec.name
+        text = wrapper_text(spec)
+        fix = _fix(f"Repair {path}")
+        wrapper = _lstat(host, path)
+        finding: CheckResult | None
+        if wrapper is not None and stat.S_ISLNK(wrapper.st_mode):
+            finding = CheckResult(Disposition.DRIFT, f"{path} is a link", fix)
+        elif wrapper is not None and not stat.S_ISREG(wrapper.st_mode):
+            raise StepFailure(f"{path} is not a regular file", fix)
+        else:
+            finding = owned_file_check(host, path, text, _MODE, fix, kind="wrapper")
+        if finding is not None:
+            if finding.disposition is Disposition.UNFIXABLE:
+                raise StepFailure(finding.detail, finding.fix)
+            repairs.append((path, text, finding))
+    return _State(owner, tag, commit, home is None or not _root_mode(home, _MODE), target, copy_drift,
+                  tuple(path for path in directories if path != target), tuple(repairs))
+
+
+def _remove_directory(host: LstatHost, path: Path) -> None:
+    if path.parent != SNAPSHOT_HOME or not stat.S_ISDIR(host.lstat(path).st_mode):
+        raise StepFailure(f"refusing to remove {path}", _fix(f"Inspect {SNAPSHOT_HOME} by hand"))
+    _run(host, ("/usr/bin/rm", "-rf", "--", str(path)))
+
+
+def _export(host: LstatHost, state: _State) -> None:
+    nonce = uuid.uuid4().hex
+    staging = SNAPSHOT_HOME / f".export-{nonce}"
+    copy = SNAPSHOT_HOME / f"release-{nonce}"
+    host.mkdir(staging, mode=0o700)
+    host.chmod(staging, 0o700)
+    archive = staging / "release.tar"
+    _success(releasetag.archive_commit(host, INSTALL_HOME, state.owner, state.commit, archive), "git archive")
+    host.mkdir(copy, mode=0o700)
+    _run(host, ("/usr/bin/tar", "--extract", "--file", str(archive), "--directory", str(copy),
+                "--no-same-owner", "--no-same-permissions"))
+    if _lstat(host, copy / MARKER) is not None or not _has_entrypoint(host, copy):
+        raise StepFailure("release archive has an invalid layout", _fix(f"Repair the release at {INSTALL_HOME}"))
+    _run(host, ("/usr/bin/chown", "-hR", "-P", "root:root", "--", str(copy)))
+    _run(host, ("/usr/bin/chmod", "-R", "u=rwX,go=rX", "--", str(copy)))
+    if not _closed_to_others(host, copy):
+        raise StepFailure("release archive holds a link or an entry that is not root's alone",
+                          _fix(f"Repair the release at {INSTALL_HOME}"))
+    host.write_text(copy / MARKER, f"{state.tag}\n{state.commit}\n", mode=0o644)
+    host.chown(copy / MARKER, 0, 0)
+    _run(host, ("/usr/bin/ln", "-s", "--", copy.name, str(staging / "current")))
+    _run(host, ("/usr/bin/mv", "-T", "--", str(staging / "current"), str(SNAPSHOT_HOME / "current")))
+    _remove_directory(host, staging)
+
+
+class DevWrappersStep(Step):
+    name = "dev-wrappers"
+    summary = "install fixed read wrappers from a root-owned copy of the installed release"
+    build_box_only = True
+    requires = ("session-hook",)
+
+    def check(self, context: ProvisionContext) -> CheckResult:
+        try:
+            state = _inspect(cast(LstatHost, context.host))
+        except StepFailure as exc:
+            return CheckResult(Disposition.UNFIXABLE, exc.detail, exc.fix)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            return CheckResult(Disposition.UNFIXABLE, f"cannot inspect the wrappers: {exc}",
+                               _fix(f"Repair access to {SNAPSHOT_HOME} and {WRAPPER_HOME}"))
+        fix = f"Run {report.command('host provision --only dev-wrappers')}."
+        if state.home_drift:
+            return CheckResult(Disposition.DRIFT, f"{SNAPSHOT_HOME} is missing or has incorrect ownership or mode", fix)
+        if state.copy_drift:
+            return CheckResult(Disposition.DRIFT, f"{SNAPSHOT_HOME}/current does not name a valid copy of {state.tag}", fix)
+        if state.leftovers:
+            return CheckResult(Disposition.DRIFT, f"leftover directory {state.leftovers[0]}", fix)
+        if state.repairs:
+            return state.repairs[0][2]
+        return CheckResult(Disposition.CONVERGED, f"{state.tag} and its wrappers match the release", "")
+
+    def apply(self, context: ProvisionContext) -> str | None:
+        host = cast(LstatHost, context.host)
+        try:
+            state = _inspect(host)
+            if not (state.home_drift or state.copy_drift or state.leftovers or state.repairs):
+                return None
+            if state.home_drift:
+                host.mkdir(SNAPSHOT_HOME, mode=_MODE, parents=True, exist_ok=True)
+                host.chown(SNAPSHOT_HOME, 0, 0)
+                host.chmod(SNAPSHOT_HOME, _MODE)
+            for path in state.leftovers:
+                _remove_directory(host, path)
+            if state.copy_drift:
+                _export(host, state)
+            for path, text, _ in state.repairs:
+                host.mkdir(path.parent, mode=_MODE, parents=True, exist_ok=True)
+                host.write_text(path, text, mode=_MODE)
+                host.chmod(path, _MODE)
+                host.chown(path, 0, 0)
+            if state.copy_drift and state.current is not None:
+                _remove_directory(host, state.current)
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            raise StepFailure(f"cannot install the wrappers: {exc}",
+                              _fix(f"Repair access to {SNAPSHOT_HOME} and {WRAPPER_HOME} and the failed tool")) from exc
+        return f"Installed release {state.tag} for the wrappers in {WRAPPER_HOME}."

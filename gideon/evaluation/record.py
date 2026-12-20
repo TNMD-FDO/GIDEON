@@ -10,6 +10,7 @@ from typing import Final, NamedTuple
 from uuid import UUID
 
 from gideon.evaluation import span_grounding
+from gideon.evaluation.results import LEFT_OUT_FIX, LEFT_OUT_KEY
 from gideon.host import report, stack
 from gideon.host.report import Problem
 from gideon.host.staging import DIGEST_PATTERN
@@ -562,6 +563,7 @@ def _reader_payload(
 
     *fix* answers a malformed document; an absent run and a run with no
     results answer with the id to use instead, whichever command read it.
+    If every case was left out, the empty-run refusal names the shared fix.
     """
 
     try:
@@ -586,6 +588,13 @@ def _reader_payload(
     if not isinstance(raw_results, list):
         raise _ReadRefusal(Problem("eval reader returned invalid results", fix))
     if not raw_results:
+        overrides = run.get("overrides")
+        left_out = overrides.get(LEFT_OUT_KEY) if isinstance(overrides, Mapping) else None
+        if isinstance(left_out, Mapping) and left_out:
+            raise _ReadRefusal(Problem(
+                f"evaluation run {run_id} has no results because every case was left out",
+                LEFT_OUT_FIX,
+            ))
         raise _ReadRefusal(
             Problem(
                 f"evaluation run {run_id} has no results",

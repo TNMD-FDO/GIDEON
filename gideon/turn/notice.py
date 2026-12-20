@@ -1,8 +1,9 @@
 """Build Legal's fixed notices and the text that closes a searched answer.
 
 The service composes this product text from fixed sentences, the search word
-bound, the pinned generation's lockfile labels, the court file's names, and the
-gate's removal reasons and counts, never from the message or a model's output.
+bound, the pinned generation's lockfile labels, the court file's names, the
+gate's removal reasons and counts, the statute sections read from the turn, and their
+cited opinions' year. No other word comes from the message or a model's output.
 The closing paragraphs are labelled parts, so a reader can show each apart from the answer.
 The corpus notes close a checked answer that shows an authority or has a closing sentence.
 """
@@ -31,6 +32,17 @@ _THIN_SUPPORT: Final = (
 _CUT_SHORT: Final = (
     "This answer reached Legal's length limit and was cut short. A narrower question may get a complete answer."
 )
+_STATUTE_SECTION: Final = "{title} U.S.C. § {section}"
+_STATUTES_OTHERS: Final = "others"
+_STATUTES_OPENING: Final = (
+    "Legal holds no statutes. Congress may have changed {sections} since the opinions cited here were decided."
+)
+_STATUTES_YEAR_ONE: Final = "The newest of them that cites it is from {year}."
+_STATUTES_YEAR_MANY: Final = "The newest of them that cites any of them is from {year}."
+_STATUTES_CHECK_ONE: Final = "Check the statute's text before you rely on this answer."
+_STATUTES_CHECK_MANY: Final = "Check each statute's text before you rely on this answer."
+# exempt: display bound for the statute notice.
+STATUTE_SECTION_CAP: Final = 3
 _FOOTER: Final = (
     "Quotes and pincites verified against GIDEON's corpus text ({labels}). "
     "Treatment signals come from explicit negative language in GIDEON's own corpus and detect nothing else — "
@@ -102,6 +114,13 @@ _MONTHS: Final = (
     "July", "August", "September", "October", "November", "December",
 )
 
+
+def _join_names(names: Sequence[str]) -> str:
+    if len(names) <= 2:
+        return " and ".join(names)
+    return ", ".join(names[:-1]) + f", and {names[-1]}"
+
+
 _LOCKFILE_LABEL_PATTERN = r"corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}"
 LOCKFILE_LABELS_PATTERN: Final = rf"{_LOCKFILE_LABEL_PATTERN}(?:, {_LOCKFILE_LABEL_PATTERN})*"
 _DATE_PATTERN = rf"(?:{'|'.join(_MONTHS)}) (?:[1-9]|[12][0-9]|3[01]), [0-9]{{4}}"
@@ -130,11 +149,35 @@ REACH_PATTERN: Final = "(?:" + "|".join(
     for index, first in enumerate(_REACH_SENTENCE_PATTERNS)
 ) + ")"
 THIN_SUPPORT_PATTERN: Final = re.escape(_THIN_SUPPORT)
+_STATUTE_TITLE_PATTERN = r"[0-9]{1,3}"
+# Match the extraction grammar's case-insensitive letters and either range dash.
+_STATUTE_ATOM_PATTERN = r"[0-9]{1,6}(?i:[a-z]{0,2})"
+_STATUTE_NUMBER_PATTERN = rf"{_STATUTE_ATOM_PATTERN}(?:[-–]{_STATUTE_ATOM_PATTERN})?"
+_STATUTE_SECTION_PATTERN = (
+    re.escape(_STATUTE_SECTION)
+    .replace(re.escape("{title}"), _STATUTE_TITLE_PATTERN)
+    .replace(re.escape("{section}"), _STATUTE_NUMBER_PATTERN)
+)
+_STATUTES_MANY_PATTERN = "(?:" + "|".join((
+    *(_join_names((_STATUTE_SECTION_PATTERN,) * count) for count in range(2, STATUTE_SECTION_CAP + 1)),
+    _join_names((*(_STATUTE_SECTION_PATTERN,) * STATUTE_SECTION_CAP, re.escape(_STATUTES_OTHERS))),
+)) + ")"
+_STATUTES_YEAR_PATTERN = r"(?!0000)[0-9]{4}"
+STATUTES_PATTERN: Final = "(?:" + "|".join(
+    re.escape(_STATUTES_OPENING).replace(re.escape("{sections}"), sections)
+    + rf"(?: {re.escape(year).replace(re.escape('{year}'), _STATUTES_YEAR_PATTERN)})?"
+    + " " + re.escape(check)
+    for sections, year, check in (
+        (_STATUTE_SECTION_PATTERN, _STATUTES_YEAR_ONE, _STATUTES_CHECK_ONE),
+        (_STATUTES_MANY_PATTERN, _STATUTES_YEAR_MANY, _STATUTES_CHECK_MANY),
+    )
+) + ")"
 FOOTER_PATTERN: Final = re.escape(_FOOTER).replace(re.escape("{labels}"), LOCKFILE_LABELS_PATTERN)
 _OUT_OF_CORPUS_COURT_PATTERN = re.escape(_OUT_OF_CORPUS_COURT).replace(re.escape("{court}"), r"[^\r\n]+")
 FIXED_PARAGRAPH_PATTERN: Final = "|".join((
     THIN_SUPPORT_PATTERN,
     REACH_PATTERN,
+    STATUTES_PATTERN,
     FOOTER_PATTERN,
     _OUT_OF_CORPUS_COURT_PATTERN,
     _OUT_OF_CORPUS_COURT_PATTERN + re.escape(f" {_SCOPE_REASON_ONE}"),
@@ -168,10 +211,42 @@ _NO_OVERFLOW: Final = OverflowCounts()
 
 
 @dataclass(frozen=True, slots=True)
+class StatuteSection:
+    """A United States Code title and section as displayed."""
+
+    title: str
+    section: str
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.title, str) or not re.fullmatch(_STATUTE_TITLE_PATTERN, self.title)
+            or not isinstance(self.section, str) or not re.fullmatch(_STATUTE_NUMBER_PATTERN, self.section)
+        ):
+            raise ValueError("invalid statute title or section")
+
+
+@dataclass(frozen=True, slots=True)
+class StatuteFacts:
+    """Sections in display order and the newest standing year of their cited opinions."""
+
+    sections: tuple[StatuteSection, ...]
+    others: bool = False
+    year: int | None = None
+
+    def __post_init__(self) -> None:
+        if not 1 <= len(self.sections) <= STATUTE_SECTION_CAP:
+            raise ValueError("invalid number of statute sections")
+        if self.others and len(self.sections) != STATUTE_SECTION_CAP:
+            raise ValueError("other statutes require a full list")
+        if self.year is not None and (type(self.year) is not int or not date.min.year <= self.year <= date.max.year):
+            raise ValueError("invalid statute opinion year")
+
+
+@dataclass(frozen=True, slots=True)
 class ClosingPart:
     """One labelled paragraph of an answer's close."""
 
-    kind: Literal["refusal", "thin_support", "cut_short", "removals", "reach", "footer"]
+    kind: Literal["refusal", "thin_support", "cut_short", "removals", "reach", "statutes", "footer"]
     text: str = field(repr=False)
     counts: tuple[tuple[RemovalReason, int], ...] = ()
 
@@ -212,18 +287,12 @@ def render_case_law_date(iso_date: str) -> str:
     return f"{_MONTHS[parsed.month - 1]} {parsed.day}, {parsed.year:04d}"
 
 
-def _join_court_names(court_names: Sequence[str]) -> str:
-    if len(court_names) <= 2:
-        return " and ".join(court_names)
-    return ", ".join(court_names[:-1]) + f", and {court_names[-1]}"
-
-
 def searched_sentence(court_names: Sequence[str], case_law_date: str) -> str:
     """Name the courts searched in display order and the date of their case law."""
 
     if not court_names:
         raise ValueError("at least one searched court is required")
-    return _SEARCHED.format(courts=_join_court_names(court_names), case_law_date=render_case_law_date(case_law_date))
+    return _SEARCHED.format(courts=_join_names(court_names), case_law_date=render_case_law_date(case_law_date))
 
 
 def _past_cap_sentence(overflow: OverflowCounts) -> str:
@@ -240,15 +309,31 @@ def _unseated_sentence(overflow: OverflowCounts) -> str:
     return _UNSEATED.format(references=references)
 
 
+def statutes_notice(facts: StatuteFacts) -> str:
+    """Name the collected sections and advise checking their text."""
+
+    sections = [_STATUTE_SECTION.format(title=section.title, section=section.section) for section in facts.sections]
+    if facts.others:
+        sections.append(_STATUTES_OTHERS)
+    sentences = [_STATUTES_OPENING.format(sections=_join_names(sections))]
+    plural = len(sections) > 1
+    if facts.year is not None:
+        template = _STATUTES_YEAR_MANY if plural else _STATUTES_YEAR_ONE
+        sentences.append(template.format(year=f"{facts.year:04d}"))
+    sentences.append(_STATUTES_CHECK_MANY if plural else _STATUTES_CHECK_ONE)
+    return " ".join(sentences)
+
+
 def closing_block(
     corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, cited_text: bool, support_level: str,
     closing_sentence: Literal["scope", "every_instance"] | None = None, overflow: OverflowCounts = _NO_OVERFLOW,
+    statutes: StatuteFacts | None = None,
 ) -> str:
     """Build the closing paragraphs for the search and any displayed checked text."""
 
     return "\n\n".join(part.text for part in closing_parts(
         corpus, lockfiles, checked_text=checked_text, cited_text=cited_text, support_level=support_level,
-        closing_sentence=closing_sentence, overflow=overflow,
+        closing_sentence=closing_sentence, overflow=overflow, statutes=statutes,
     ))
 
 
@@ -256,12 +341,14 @@ def closing_parts(
     corpus: _SearchedCorpus, lockfiles: Sequence[str], *, checked_text: bool, cited_text: bool, support_level: str,
     closing_sentence: Literal["scope", "every_instance"] | None = None, refusal: str | None = None,
     truncated: bool = False, removal_reasons: Sequence[RemovalReason] = (),
-    overflow: OverflowCounts = _NO_OVERFLOW,
+    overflow: OverflowCounts = _NO_OVERFLOW, statutes: StatuteFacts | None = None,
 ) -> tuple[ClosingPart, ...]:
     """Label the closing paragraphs in display order."""
 
     if cited_text and not checked_text:
         raise ValueError("cited text requires checked text")
+    if statutes is not None and not cited_text:
+        raise ValueError("statutes require cited text")
 
     carries_notes = checked_text and (cited_text or closing_sentence is not None)
     parts = [ClosingPart("refusal", refusal)] if refusal is not None else []
@@ -286,10 +373,10 @@ def closing_parts(
     elif closing_sentence == "every_instance":
         reach.append(_EVERY_INSTANCE)
 
-    parts.extend((
-        ClosingPart("reach", " ".join(reach)),
-        ClosingPart("footer", _FOOTER.format(labels=", ".join(lockfiles))),
-    ))
+    parts.append(ClosingPart("reach", " ".join(reach)))
+    if statutes is not None:
+        parts.append(ClosingPart("statutes", statutes_notice(statutes)))
+    parts.append(ClosingPart("footer", _FOOTER.format(labels=", ".join(lockfiles))))
     return tuple(parts)
 
 
@@ -332,10 +419,10 @@ def scope_notice(corpus: _SearchedCorpus, out_of_corpus_courts: Sequence[str]) -
     if len(out_of_corpus_courts) == 1:
         reason = f"{_OUT_OF_CORPUS_COURT.format(court=out_of_corpus_courts[0])} {_SCOPE_REASON_ONE}"
     else:
-        named = _join_court_names(out_of_corpus_courts)
+        named = _join_names(out_of_corpus_courts)
         reason = f"{_OUT_OF_CORPUS_COURTS.format(courts=named)} {_SCOPE_REASON_MANY}"
     holdings = _SCOPE_HOLDINGS.format(
-        courts=_join_court_names(corpus.court_names), case_law_date=render_case_law_date(corpus.case_law_date),
+        courts=_join_names(corpus.court_names), case_law_date=render_case_law_date(corpus.case_law_date),
     )
     return "\n\n".join((reason, holdings, _SCOPE_CLOSING))
 

@@ -1,10 +1,11 @@
-"""Check Legal answer sentences and hold their paragraphs until a source claim passes."""
+"""Check Legal answer sentences and release by paragraph or sentence once a source claim passes."""
 
 import re
-from collections import Counter
+from collections import ChainMap, Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, field, replace
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import Final, Literal, get_args
 
@@ -61,9 +62,12 @@ from gideon.turn.quotes import (
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
     ANALYSIS_REPAIR_ARMS,
+    RELEASE_UNIT,
     RESEARCH_CONFIG,
     AnalysisRepairArm,
+    ReleaseUnit,
     valid_analysis_repair,
+    valid_release_unit,
 )
 
 SENTENCE_RULE: Final = 3
@@ -144,11 +148,15 @@ class Sentence:
         return "".join(piece.text for piece in self.pieces)
 
 
-def _abbreviated(line: str, mark: int) -> bool:
+def _preceding_word(line: str, mark: int) -> str:
     start = mark
     while start and (line[start - 1].isalpha() or line[start - 1] == "."):
         start -= 1
-    word = line[start:mark].lstrip(".").casefold()
+    return line[start:mark].lstrip(".").casefold()
+
+
+def _abbreviated(line: str, mark: int) -> bool:
+    word = _preceding_word(line, mark)
     if word in _MONTHS:
         day = _MONTH_CONTINUES.match(line, mark + 1)
         # A number that opens a citation the extraction grammar reads is its title, never the month's day.
@@ -190,9 +198,13 @@ def _whole_quotation(words: str) -> bool:
     return False
 
 
-def _boundaries(atoms: list[_Atom]) -> Iterator[int]:
+def _opaque_atoms(atoms: Sequence[_Atom]) -> str:
     # Tags occupy one position each, regardless of the punctuation or whitespace they contain.
-    line = "".join(atom if isinstance(atom, str) else "\0" for atom in atoms)
+    return "".join(atom if isinstance(atom, str) else "\0" for atom in atoms)
+
+
+def _boundaries(atoms: list[_Atom]) -> Iterator[int]:
+    line = _opaque_atoms(atoms)
     list_marker = _LIST_MARKER.match(line)
     pairs = ((start, end) for start, end, closed in quotation_ranges(line) if closed)
     pair = next(pairs, None)
@@ -272,6 +284,20 @@ class _LineReader:
                 self._atoms.append(piece)
         if finish and self._atoms:
             yield self._close()
+
+    def provisional(self, pieces: Iterable[Piece]) -> tuple[list[_Atom], int, bool]:
+        """Read through the next line end, retaining the number of atoms already received."""
+
+        reader = copy(self)
+        reader._atoms = self._atoms.copy()
+        closed = next(reader.feed(pieces), None)
+        return (reader._atoms if closed is None else closed), len(self._atoms), closed is not None
+
+    @property
+    def atoms(self) -> Sequence[_Atom]:
+        """The received atoms of the open line."""
+
+        return self._atoms
 
 
 def _blank_line(atoms: list[_Atom]) -> bool:
@@ -559,6 +585,69 @@ class CheckedSentence:
     lean: LeanShape | None = None
 
 
+type _LineReading = tuple[CheckedSentence, _ReleaseState]
+
+
+class LineReadDisagreement(ValueError):
+    """A closing line read disagrees with a sentence already released."""
+
+
+def _quotations_settled(line: str, end: int, pairs: Sequence[tuple[int, int, bool]]) -> bool:
+    # A final mark may be read differently once its following character arrives.
+    if line.endswith(('"', "“", "”")):
+        return False
+    for start, stop, closed in pairs:
+        if start >= end:
+            break
+        if not closed or stop > end:
+            return False
+        if line[start] == '"' and not any(char in '\0"“”' for char in line[stop:]):
+            return False
+    return True
+
+
+def _months_settled(line: str, start: int, end: int) -> bool:
+    # A month's period may be reclassified when more of the line is available.
+    return not any(_preceding_word(line, mark) in _MONTHS for mark in range(start, end) if line[mark] == ".")
+
+
+def _settled_cut(atoms: list[_Atom], received: int, closed: bool) -> tuple[tuple[Piece, ...], ...]:
+    """Cut candidates wholly in the received atoms, with a stable break or a complete line."""
+
+    if sum(len(atom if isinstance(atom, str) else atom.text) for atom in atoms) > freeform.READ_CHAR_LIMIT:
+        return ()
+    line = _opaque_atoms(atoms)
+    pairs = tuple(quotation_ranges(line))
+    candidates: list[tuple[Piece, ...]] = []
+    start = 0
+    for end in _boundaries(atoms):
+        if end > received:
+            break
+        if not closed and (
+            end == len(atoms) or not _quotations_settled(line, end, pairs) or not _months_settled(line, start, end)
+        ):
+            break
+        candidates.append(_pieces(atoms[start:end]))
+        start = end
+    return tuple(candidates)
+
+
+def _citation_break_settled(checked: CheckedSentence, following: CheckedSentence | None) -> bool:
+    reading = checked.reading
+    length = len(checked.sentence.text)
+    if reading.cut_citation or any(finding.end >= length for finding in reading.findings) or any(
+        end >= length for _, end in reading.nested_captions
+    ):
+        return False
+    if following is None:
+        return True
+    opening = _leading_space(following.sentence.text)
+    return not (
+        any(finding.start <= opening for finding in following.reading.findings)
+        or any(start <= opening for start, _ in following.reading.nested_captions)
+    )
+
+
 def _case_names(evidence: Evidence) -> tuple[str, ...]:
     return tuple(hit.case_name for hit in evidence.hits.values() if hit.case_name is not None)
 
@@ -690,7 +779,7 @@ class HoldReport:
     equivalence_list: int = field(default=details.EQUIVALENCE_LIST, kw_only=True)
     lean_rule: int = field(default=LEAN_RULE, kw_only=True)
     lean: LeanCounts = field(default=LeanCounts(), kw_only=True)
-    release_unit: Literal["paragraph"]
+    release_unit: ReleaseUnit
     analysis_repair: AnalysisRepairArm = field(default=ANALYSIS_REPAIR_ARMS[0], kw_only=True)
     paragraphs_released: int
     sentences_checked: int
@@ -707,7 +796,7 @@ class HoldReport:
 
 class _Progress:
     def __init__(
-        self, release_unit: Literal["paragraph"], hits: Mapping[int, CitationHit], *, analysis_repair: AnalysisRepairArm,
+        self, release_unit: ReleaseUnit, hits: Mapping[int, CitationHit], *, analysis_repair: AnalysisRepairArm,
     ) -> None:
         self.release_unit = release_unit
         self.analysis_repair = analysis_repair
@@ -955,7 +1044,7 @@ def _screened_rewrite(sentences: Iterable[tuple[Piece, ...]]) -> str:
 
 def _spliced_text(
     paragraphs: Iterable[_Paragraph], replacement: Callable[[CheckedSentence], str | None], *, screened: bool,
-    states: Mapping[Position, _ReleaseState | _FinalState],
+    states: Mapping[Position, _ReleaseState | _FinalState], ends: list[int] | None = None,
 ) -> str:
     parts: list[str] = []
     for paragraph in paragraphs:
@@ -969,6 +1058,8 @@ def _spliced_text(
             else:
                 parts.append(sentence.text)
         parts.append(paragraph.tail)
+    if ends is not None:
+        ends.extend(accumulate(map(len, parts)))
     return "".join(parts)
 
 
@@ -1011,16 +1102,42 @@ def _render_rewrite(
     return _Rendered(text, tuple(_offset_spans(spans, offset))), tuple(citations)
 
 
+@dataclass(frozen=True, slots=True)
+class OpenScreen:
+    """How text is judged while more is still coming.
+
+    The lag is the text a release needs after it, and the context is the furthest a match's verdict reads forward.
+    The judge records nothing. It returns the ranges of a form that no release may split, or None when the form
+    would be refused.
+    """
+
+    lag: int
+    context: int
+    judge: Callable[[str, int], tuple[tuple[int, int], ...] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Projection:
+    text: str = field(repr=False)
+    ends: Mapping[Position, int]
+    # Where the sentences whose display state is settled end and text with no state begins.
+    settled: int
+
+
 class ParagraphHold[RefusalToken]:
-    """Release checked paragraphs and resolve held sentences at the end of one answer attempt."""
+    """Release checked paragraphs or sentences and resolve held sentences at the end of an answer attempt."""
 
     def __init__(
         self, hits: Iterable[CitationHit], config: Mapping[str, object] = RESEARCH_CONFIG,
         *, citation_evidence: freeform.CitationEvidence, finder: freeform.Finder,
-        screen: Callable[[str], RefusalToken | None] | None = None,
+        screen: Callable[[str, int], RefusalToken | None] | None = None,
+        open_screen: OpenScreen | None = None,
     ) -> None:
-        if config.get("release_unit") != "paragraph":
+        release_unit = config.get(RELEASE_UNIT)
+        if not valid_release_unit(release_unit):
             raise ValueError("unsupported release_unit")
+        if release_unit == "sentence" and open_screen is None:
+            raise ValueError("sentence release requires the open screen")
         if config.get("analysis_marker") != "on":
             raise ValueError("unsupported analysis_marker")
         if config.get("nested_citations") != "strict":
@@ -1032,7 +1149,7 @@ class ParagraphHold[RefusalToken]:
         self._evidence = Evidence(
             MappingProxyType({hit.number: hit for hit in hits}), citation_evidence, finder,
         )
-        self._delivery = _Progress("paragraph", self._evidence.hits, analysis_repair=analysis_repair)
+        self._delivery = _Progress(release_unit, self._evidence.hits, analysis_repair=analysis_repair)
         self._lines = _LineReader()
         self._lean_reader = LeanReader()
         self._leading = ""
@@ -1040,15 +1157,20 @@ class ParagraphHold[RefusalToken]:
         self._draft: list[CheckedSentence] = []
         self._paragraphs: list[_Paragraph] = []
         self._release_states: dict[Position, _ReleaseState] = {}
+        self._early: dict[Position, _LineReading] = {}
+        self._early_waiting: Position | None = None
         self._held: dict[Position, CheckedSentence] = {}
         self._checked_rewrites: dict[Position, _Rewrite] = {}
         self._lines_read = 0
         self._shown: dict[Position, tuple[RenderedSentence, tuple[QuotationSpan, ...]]] = {}
         self._screen = screen
+        self._open_screen = open_screen if release_unit == "sentence" else None
         self._displayed = ""
         self._displayed_removed = ""
+        self._judged = 0
+        self._judged_removed = 0
         self._refusal: RefusalToken | None = None
-        self._released = 0
+        self._released = Position(1, 1)
         self._has_source_claim = False
         self._latch = False
         self._state: Literal["open", "finished", "tripped"] = "open"
@@ -1090,29 +1212,33 @@ class ParagraphHold[RefusalToken]:
 
         return self._refusal
 
-    def feed(self, pieces: Iterable[Piece]) -> tuple[Release, ...]:
-        """Check closed sentences and release waiting paragraphs once the latch opens."""
+    def feed(self, pieces: Iterable[Piece], *, ahead: tuple[Piece, ...] = ()) -> tuple[Release, ...]:
+        """Check closed lines and release waiting text once the latch opens."""
 
         if self._state != "open":
             raise ValueError("hold already finished")
-        return tuple(self._read_lines(self._lines.feed(pieces)))
+        releases = tuple(self._read_lines(self._lines.feed(pieces)))
+        if self._delivery.release_unit == "sentence" and self.refusal is None:
+            return releases + self._release_step(self._early_read(ahead), ahead=ahead)
+        return releases
 
-    def finish(self) -> tuple[Release, ...]:
+    def finish(self, pieces: Iterable[Piece] = ()) -> tuple[Release, ...]:
         """Close the tail, releasing untagged answers whole and leaving held sentences pending."""
 
         if self._state != "open" or self.refusal is not None:
             return ()
         self._state = "finished"
-        releases = list(self._read_lines(self._lines.feed((), finish=True)))
+        releases = list(self._read_lines(self._lines.feed(pieces, finish=True)))
         if self.refusal is not None:
             return tuple(releases)
         if self._draft or self._leading:
             self._close_paragraph(self._leading)
             self._leading = ""
-        if self._latch:
-            releases.extend(self._publish())
-        elif not self._held and not self._has_source_claim:
-            releases.extend(self._publish(whole=True))
+        untagged = not self._held and not self._has_source_claim
+        if self._delivery.release_unit == "sentence":
+            releases.extend(self._release_step(unlatched=untagged))
+        elif self._latch or untagged:
+            releases.extend(self._publish(Position(len(self._paragraphs) + 1, 1), whole=not self._latch))
         return tuple(releases)
 
     def model_text(self, rewrites: Mapping[Position, str] | None = None, *, screened: bool = False) -> str:
@@ -1245,7 +1371,7 @@ class ParagraphHold[RefusalToken]:
             displayed = (
                 _spliced_text(self._paragraphs, splice, screened=True, states=states) if survives else NOTHING_SURVIVES_NOTICE
             )
-            self._refusal = self._screen(displayed)
+            self._refusal = self._screen(displayed, 0)
             if self.refusal is not None:
                 return None
 
@@ -1257,7 +1383,7 @@ class ParagraphHold[RefusalToken]:
         for paragraph in self._paragraphs:
             rendered = self._render(paragraph, progress, states, visible=survives, rewrites=replacements)
             paragraphs.append(rendered)
-            if not self._released and has_shown_content(rendered):
+            if self._released == Position(1, 1) and has_shown_content(rendered):
                 releases.append(Release(rendered.text, progress.snapshot(), rendered.sentences))
         final = _joined(paragraphs)
         return HoldResult(
@@ -1265,16 +1391,20 @@ class ParagraphHold[RefusalToken]:
             "complete" if survives else "unverified", progress.snapshot(), tuple(releases), final.sentences,
         )
 
-    def _final_states(self, rewrites: Mapping[Position, object]) -> tuple[dict[Position, _FinalState], set[Position]]:
+    def _final_states(
+        self, rewrites: Mapping[Position, object], *, release_states: Mapping[Position, _ReleaseState] | None = None,
+    ) -> tuple[dict[Position, _FinalState], set[Position]]:
         """Walk the original sentences in model order and identify removals that follow their antecedents."""
 
+        if release_states is None:
+            release_states = self._release_states
         states: dict[Position, _FinalState] = {}
         lean_removed: set[Position] = set()
         previous: _FinalState | None = None
         for paragraph in self._paragraphs:
             for checked in paragraph.sentences:
                 position = checked.sentence.position
-                release = self._release_states[position]
+                release = release_states[position]
                 if checked.lean is not None and previous == "removed":
                     lean_removed.add(position)
                     state: _FinalState = "removed"
@@ -1346,7 +1476,14 @@ class ParagraphHold[RefusalToken]:
         """Keep the released prefix and stream the refusal after it."""
 
         self._state = "tripped"
-        del self._paragraphs[self._released:]
+        closed = self._released.paragraph - 1
+        partial = self._released.sentence > 1
+        if partial:
+            sentences = self._paragraphs[closed].sentences if closed < len(self._paragraphs) else self._open_sentences()
+            prefix_paragraph = _Paragraph(sentences[:self._released.sentence - 1], "")
+        del self._paragraphs[closed:]
+        if partial:
+            self._paragraphs.append(prefix_paragraph)
         self._draft.clear()
         self._lines = _LineReader()
         self._leading = ""
@@ -1356,8 +1493,13 @@ class ParagraphHold[RefusalToken]:
         progress = _Progress(
             self._delivery.release_unit, self._evidence.hits, analysis_repair=self._delivery.analysis_repair,
         )
-        states, _ = self._final_states({})
-        prefix = _joined(self._render(paragraph, progress, states, rewrites={}) for paragraph in self._paragraphs)
+        states, _ = self._final_states({}, release_states=self._states_for_release())
+        self._early.clear()
+        self._early_waiting = None
+        prefix = _joined(
+            self._render(paragraph, progress, states, rewrites={}, complete=number <= closed)
+            for number, paragraph in enumerate(self._paragraphs, 1)
+        )
         displayed_refusal = separator + refusal if has_shown_content(prefix) else refusal
         return HoldResult(
             prefix.text, "tripped", progress.snapshot(),
@@ -1380,32 +1522,31 @@ class ParagraphHold[RefusalToken]:
                 self._leading += blank
                 return ()
             self._close_paragraph(blank)
-            return self._publish() if self._latch else ()
+            if self._delivery.release_unit == "paragraph" and self._latch:
+                return self._publish(Position(len(self._paragraphs) + 1, 1))
+            return ()
 
         if self._leading:
             atoms[:0] = list(self._leading)
-            self._leading = ""
-        self._lines_read += 1
-        sentences = _classify_line(
-            atoms, len(self._paragraphs) + 1, len(self._draft) + 1, self._evidence, self._quote_open,
-            analysis_repair=self._analysis_repair,
+        lean_reader = copy(self._lean_reader)
+        readings = self._read_line(
+            atoms, position=Position(len(self._paragraphs) + 1, len(self._draft) + 1),
+            line=self._lines_read + 1, quote_open=self._quote_open, lean_reader=lean_reader,
+            previous=next(reversed(self._release_states.values()), None),
         )
-        for index, checked in enumerate(sentences):
-            shape = self._lean_reader.read(
-                opaque_sentence_text(checked.sentence.pieces), opens_line=index == 0, opens_paragraph=not self._draft,
-            )
-            checked = replace(checked, line=self._lines_read, lean=shape)
+        if self._early:
+            for position, reading in self._early.items():
+                if position.paragraph == self._released.paragraph and position.sentence < self._released.sentence:
+                    index = position.sentence - len(self._draft) - 1
+                    if index >= len(readings) or readings[index] != reading:
+                        raise LineReadDisagreement("closing line read differs from released sentence")
+        self._early.clear()
+        self._early_waiting = None
+        self._leading = ""
+        self._lines_read += 1
+        self._lean_reader = lean_reader
+        for checked, state in readings:
             position = checked.sentence.position
-            previous = next(reversed(self._release_states.values()), None)
-            state: _ReleaseState
-            if (shape is not None and previous == "removed") or checked.failure_end == "remove":
-                state = "removed"
-            elif checked.failure_end == "repair":
-                state = "held"
-            elif shape is not None and previous in ("held", "waiting"):
-                state = "waiting"
-            else:
-                state = "shown"
             self._release_states[position] = state
             self._quote_open = checked.quote_end
             self._draft.append(checked)
@@ -1417,54 +1558,266 @@ class ParagraphHold[RefusalToken]:
                     self._latch = True
         return ()
 
+    def _read_line(
+        self, atoms: list[_Atom], *, position: Position, line: int, quote_open: bool,
+        lean_reader: LeanReader, previous: _ReleaseState | None,
+    ) -> tuple[_LineReading, ...]:
+        """Read a line against the supplied position and state, advancing only its lean reader."""
+
+        sentences = _classify_line(
+            atoms, position.paragraph, position.sentence, self._evidence, quote_open,
+            analysis_repair=self._analysis_repair,
+        )
+        readings: list[_LineReading] = []
+        for index, checked in enumerate(sentences):
+            shape = lean_reader.read(
+                opaque_sentence_text(checked.sentence.pieces), opens_line=index == 0,
+                opens_paragraph=position.sentence == 1 and index == 0,
+            )
+            checked = replace(checked, line=line, lean=shape)
+            state: _ReleaseState
+            if (shape is not None and previous == "removed") or checked.failure_end == "remove":
+                state = "removed"
+            elif checked.failure_end == "repair":
+                state = "held"
+            elif shape is not None and previous in ("held", "waiting"):
+                state = "waiting"
+            else:
+                state = "shown"
+            readings.append((checked, state))
+            previous = state
+        return tuple(readings)
+
+    def _early_read(self, ahead: tuple[Piece, ...]) -> tuple[CheckedSentence, ...]:
+        """Cut the provisional line and read newly settled candidates together."""
+
+        atoms, received, closed = self._lines.provisional(ahead)
+        if _blank_line(atoms):
+            return ()
+        atoms[:0] = list(self._leading)
+        received += len(self._leading)
+        candidates = _settled_cut(atoms, received, closed)
+
+        position = Position(len(self._paragraphs) + 1, len(self._draft) + 1)
+        settled: list[CheckedSentence] = []
+        for pieces, (checked, _) in zip(candidates, self._early.values(), strict=False):
+            if checked.sentence.position == self._early_waiting or pieces != checked.sentence.pieces:
+                return tuple(settled)
+            settled.append(checked)
+        if len(candidates) <= len(self._early):
+            return tuple(settled)
+
+        readings = self._read_line(
+            atoms, position=position, line=self._lines_read + 1, quote_open=self._quote_open,
+            lean_reader=copy(self._lean_reader), previous=next(reversed(self._release_states.values()), None),
+        )
+        for index in range(len(self._early), len(candidates)):
+            checked, state = readings[index]
+            following = readings[index + 1][0] if index + 1 < len(readings) else None
+            self._early[checked.sentence.position] = (checked, state)
+            if not closed and not _citation_break_settled(checked, following):
+                self._early_waiting = checked.sentence.position
+                break
+            settled.append(checked)
+        return tuple(settled)
+
+    def _open_sentences(self) -> tuple[CheckedSentence, ...]:
+        return (*self._draft, *(checked for checked, _ in self._early.values()))
+
+    def _states_for_release(self) -> Mapping[Position, _ReleaseState]:
+        if not self._early:
+            return self._release_states
+        return ChainMap(self._release_states, {position: state for position, (_, state) in self._early.items()})
+
     def _close_paragraph(self, tail: str) -> None:
         self._paragraphs.append(_Paragraph(tuple(self._draft), tail))
         self._draft.clear()
         self._quote_open = False
 
-    def _publish(self, *, whole: bool = False) -> tuple[Release, ...]:
-        pending = self._paragraphs[self._released:]
-        if not pending:
+    def _project_forms(
+        self, ahead: tuple[Piece, ...], states: Mapping[Position, _ReleaseState],
+    ) -> tuple[_Projection, _Projection]:
+        """Project the two display forms from the release position through the text read ahead."""
+
+        start = self._released
+        # A sentence waiting for its line can still change state, so it stands with the text that has none.
+        early = [checked for checked, _ in self._early.values() if checked.sentence.position != self._early_waiting]
+        pending = [*self._paragraphs[start.paragraph - 1:], _Paragraph((*self._draft, *early), "")]
+        if start.sentence > 1:
+            pending[0] = replace(pending[0], sentences=pending[0].sentences[start.sentence - 1:])
+        positions: list[Position] = []
+        for number, paragraph in enumerate(pending, start.paragraph):
+            positions.extend(Position(number, checked.sentence.position.sentence + 1) for checked in paragraph.sentences)
+            positions.append(Position(number + 1, 1))
+        known_atoms = sum(
+            len(piece.text) if isinstance(piece, TextPiece) else 1
+            for checked in early for piece in checked.sentence.pieces
+        )
+        atoms = [*self._leading, *self._lines.atoms]
+        unknown = _screened_text((*_pieces(atoms[known_atoms:]), *ahead))
+
+        def project(notice: str) -> _Projection:
+            ends: list[int] = []
+            text = _spliced_text(
+                pending, lambda checked: _notice_for(checked, states[checked.sentence.position], notice),
+                screened=True, states=states, ends=ends,
+            )
+            return _Projection(text + unknown, dict(zip(positions, ends, strict=True)), len(text))
+
+        return project(VERIFYING_PLACEHOLDER), project(REMOVAL_NOTICE)
+
+    def _release_step(
+        self, early: Sequence[CheckedSentence] = (), *, ahead: tuple[Piece, ...] = (), unlatched: bool = False,
+    ) -> tuple[Release, ...]:
+        """Walk settled sentences in order, opening the first release with a shown source claim."""
+
+        if self.refusal is not None:
             return ()
-        if self._screen is not None:
-            # A trip later shows the released paragraphs with removal notices in place,
+        start = self._released
+        can_release = unlatched or start != Position(1, 1)
+        states = self._states_for_release()
+        paragraphs = [*self._paragraphs[start.paragraph - 1:], _Paragraph((*self._draft, *early), "")]
+        ends: list[Position] = []
+        for number, paragraph in enumerate(paragraphs, start.paragraph):
+            first = start.sentence if number == start.paragraph else 1
+            for checked in paragraph.sentences[first - 1:]:
+                position = checked.sentence.position
+                can_release |= checked.kind == "source_claim" and states[position] == "shown"
+                if can_release:
+                    ends.append(Position(number, position.sentence + 1))
+            if can_release and number <= len(self._paragraphs):
+                ends.append(Position(number + 1, 1))
+        if not ends:
+            return ()
+        end: Position | None = ends[-1]
+        projections: tuple[_Projection, _Projection] | None = None
+        if self._state == "open":
+            projections = self._project_forms(ahead, states)
+            end = self._screened_end(ends, projections)
+        if end is None:
+            return ()
+        releases = self._publish(end, whole=True, projections=projections)
+        if releases and not unlatched:
+            self._latch = True
+        return releases
+
+    def _screened_end(self, ends: Sequence[Position], projections: tuple[_Projection, _Projection]) -> Position | None:
+        """Choose the last end both forms allow, keeping together what the screen does not let a release split."""
+
+        assert self._open_screen is not None
+        allowed: list[Position] = []
+        for end in ends:
+            # A paragraph's tail is whitespace, so it leaves with the sentence before it.
+            if end.sentence > 1 and any(len(form.text) - form.ends[end] < self._open_screen.lag for form in projections):
+                break
+            allowed.append(end)
+        if not allowed:
+            return None
+
+        placeholders, removals = projections
+        seen: set[tuple[str, int]] = set()
+        for shown, form, judged in (
+            (self._displayed, placeholders, self._judged), (self._displayed_removed, removals, self._judged_removed),
+        ):
+            # With no held or removed sentence the two forms are one text.
+            if (shown + form.text, judged) in seen:
+                continue
+            seen.add((shown + form.text, judged))
+            ranges = self._open_screen.judge(shown + form.text, judged)
+            if ranges is None:
+                # Only text whose display is settled can refuse the answer. A match that needs later text waits for it.
+                if self._screen is not None:
+                    self._refusal = self._screen(shown + form.text[:form.settled], judged)
+                return None
+            allowed = [
+                end for end in allowed
+                if not any(left < len(shown) + form.ends[end] < right for left, right in ranges)
+            ]
+        return allowed[-1] if allowed else None
+
+    def _publish(
+        self, end: Position, *, whole: bool = False, projections: tuple[_Projection, _Projection] | None = None,
+    ) -> tuple[Release, ...]:
+        start = self._released
+        if start == end:
+            return ()
+        pending = self._paragraphs[start.paragraph - 1:end.paragraph - 1]
+        if end.sentence > 1:
+            sentences = (
+                self._paragraphs[end.paragraph - 1].sentences
+                if end.paragraph <= len(self._paragraphs) else self._open_sentences()
+            )
+            pending.append(_Paragraph(sentences[:end.sentence - 1], ""))
+        states = self._states_for_release()
+        if projections is not None:
+            # Both forms were judged with the text after this release.
+            placeholder_form, removal_form = projections
+            self._displayed += placeholder_form.text[:placeholder_form.ends[end]]
+            self._displayed_removed += removal_form.text[:removal_form.ends[end]]
+        elif self._screen is not None:
+            # A trip later shows the released sentences with removal notices in place,
             # so both forms of the released text must pass before either is shown.
+            screened = pending
+            if start.sentence > 1:
+                screened = [replace(pending[0], sentences=pending[0].sentences[start.sentence - 1:]), *pending[1:]]
             placeholders = self._displayed + _spliced_text(
-                pending,
-                lambda checked: _notice_for(checked, self._release_states[checked.sentence.position], VERIFYING_PLACEHOLDER),
-                screened=True, states=self._release_states,
+                screened,
+                lambda checked: _notice_for(checked, states[checked.sentence.position], VERIFYING_PLACEHOLDER),
+                screened=True, states=states,
             )
             removals = self._displayed_removed + _spliced_text(
-                pending,
-                lambda checked: _notice_for(checked, self._release_states[checked.sentence.position], REMOVAL_NOTICE),
-                screened=True, states=self._release_states,
+                screened,
+                lambda checked: _notice_for(checked, states[checked.sentence.position], REMOVAL_NOTICE),
+                screened=True, states=states,
             )
-            for form in dict.fromkeys((placeholders, removals)):
-                self._refusal = self._screen(form)
+            for form, judged in dict.fromkeys(((placeholders, self._judged), (removals, self._judged_removed))):
+                self._refusal = self._screen(form, judged)
                 if self.refusal is not None:
                     return ()
             self._displayed, self._displayed_removed = placeholders, removals
+        if self._open_screen is not None:
+            self._judged = max(0, len(self._displayed) - self._open_screen.context)
+            self._judged_removed = max(0, len(self._displayed_removed) - self._open_screen.context)
 
         releases: list[Release] = []
         paragraphs: list[_Rendered] = []
-        for paragraph in pending:
-            rendered = self._render(paragraph, self._delivery, self._release_states)
+        for number, paragraph in enumerate(pending, start.paragraph):
+            rendered = self._render(
+                paragraph, self._delivery, states,
+                first_sentence=start.sentence if number == start.paragraph else 1,
+                complete=number < end.paragraph,
+            )
             if whole:
                 paragraphs.append(rendered)
             else:
                 releases.append(Release(rendered.text, self.report, rendered.sentences))
-        self._released = len(self._paragraphs)
+        self._released = end
         if paragraphs:
             rendered = _joined(paragraphs)
-            releases.append(Release(rendered.text, self.report, rendered.sentences))
+            if rendered.text or rendered.sentences or self._delivery.release_unit == "paragraph":
+                releases.append(Release(rendered.text, self.report, rendered.sentences))
         return tuple(releases)
 
     def _render(
         self, paragraph: _Paragraph, progress: _Progress, states: Mapping[Position, _ReleaseState | _FinalState], *,
         visible: bool = True, rewrites: Mapping[Position, _Rewrite] | None = None,
+        first_sentence: int = 1, complete: bool = True,
+    ) -> _Rendered:
+        rendered = self._render_sentences(
+            paragraph.sentences[first_sentence - 1:], progress, states, visible=visible, rewrites=rewrites,
+        )
+        if not visible or not complete:
+            return rendered
+        progress.paragraphs += bool(paragraph.sentences)
+        return _Rendered(rendered.text + paragraph.tail, rendered.sentences)
+
+    def _render_sentences(
+        self, sentences: Sequence[CheckedSentence], progress: _Progress,
+        states: Mapping[Position, _ReleaseState | _FinalState], *,
+        visible: bool, rewrites: Mapping[Position, _Rewrite] | None,
     ) -> _Rendered:
         parts: list[_Rendered] = []
-        for checked in paragraph.sentences:
+        for checked in sentences:
             sentence = checked.sentence
             state = states[sentence.position]
             removed_for_lean = state == "removed" and not checked.failures
@@ -1507,7 +1860,4 @@ class ParagraphHold[RefusalToken]:
                 removed_for_lean=removed_for_lean,
             )
             parts.append(part)
-        if not visible:
-            return _Rendered("")
-        progress.paragraphs += bool(paragraph.sentences)
-        return _joined((*parts, _Rendered(paragraph.tail)))
+        return _joined(parts) if visible else _Rendered("")

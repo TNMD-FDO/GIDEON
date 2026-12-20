@@ -62,14 +62,16 @@ class QdrantService(ServiceDefinition):
             "environment": {
                 "QDRANT__TELEMETRY_DISABLED": "true",
                 "QDRANT__SERVICE__ENABLE_STATIC_CONTENT": "false",
+                "QDRANT__SERVICE__JWT_RBAC": "true",
                 "QDRANT__SERVICE__METRICS_PORT": str(QDRANT_METRICS_PORT),
                 "QDRANT__STORAGE__SNAPSHOTS_PATH": QDRANT_SNAPSHOTS_MOUNT,
                 "QDRANT__STORAGE__TEMP_PATH": QDRANT_TEMP_PATH,
                 "TZ": inputs.site.office.timezone,
             },
             # The server reads an empty read-only key as unset, which would
-            # leave the frontend refused on every request; the guard refuses
-            # the start instead, as it does for the main key.
+            # leave gideon-api refused on every request; the guard refuses
+            # the start instead, as it does for the main key that signs the
+            # frontend's token.
             "entrypoint": secret_wrapper(
                 (
                     MountedSecret(

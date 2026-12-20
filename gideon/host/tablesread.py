@@ -17,6 +17,42 @@ from gideon.host.sysio import Host, PathLike, RealHost
 _COMMAND: Final = "tables read"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
 _SESSION_ROLE: Final = "gideon_ro_session"
+# An entry holds ids, counts, times, states, or the public corpus's text, never a user's or a
+# matter's text. eval_results also holds the judge's reasons, written over the eval set's questions.
+READABLE_TABLES: Final = (
+    "anchors",
+    "audit_log",
+    "build_reports",
+    "chunk_embeddings",
+    "chunks",
+    "citation_signals",
+    "citations",
+    "cluster_treatment",
+    "corpus_lockfiles",
+    "documents",
+    "dupe_clusters",
+    "dupe_later_copies",
+    "dupe_members",
+    "eval_results",
+    "eval_runs",
+    "generation_documents",
+    "generation_gold",
+    "guardrail_trips",
+    "index_generations",
+    "known_overruled",
+    "lockfile_sources",
+    "maintenance_window_events",
+    "opinions",
+    "panel_claims",
+    "panel_grades",
+    "search_turns",
+    "section_authors",
+    "sections",
+    "source_snapshots",
+    "stage_counts",
+    "turn_log",
+    "upstream_observations",
+)
 # exempt: operational starting value. End a statement within a typical tool call.
 # Revisit if a legitimate diagnostic query hits this limit.
 _STATEMENT_TIMEOUT: Final = 60
@@ -140,7 +176,7 @@ def _read_failure(status: int, stderr: str) -> Problem:
     if state in {"42P01", "42501", "3F000"}:
         return Problem(
             f"the script named a relation the read-only role cannot see or read (SQLSTATE {state}).",
-            "Check the table name against the tables the read-only role can read. "
+            f"Check the table name against the tables the read-only role can read: {', '.join(READABLE_TABLES)}. "
             f"If this release should grant access, run {report.command('apply')}, then retry.",
         )
     if state is not None:

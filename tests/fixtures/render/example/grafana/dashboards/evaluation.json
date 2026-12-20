@@ -342,7 +342,7 @@
       "type": "table"
     },
     {
-      "description": "M17 shows p95 user-turn latency and the number of answered turns in eval hours and normal hours. An eval hour is a clock hour that any eval run's start-to-finish span overlaps on either stack. Every other hour is normal. Each turn counts once. Higher latency in eval hours can signal contention for the engine. The panel is empty when the selected range has no answered user turns with a recorded total. See docs/runbooks/observability.md §3.",
+      "description": "M17 shows p95 user-turn latency and the number of answered turns in eval hours and normal hours. An eval hour is a clock hour that any eval run's start-to-finish span overlaps on either stack. Every other hour is normal. Each turn counts once. Higher latency in eval hours can signal contention for the engine. The figures pool every release in the range, and User-turn pace by release shows each release separately. The panel is empty when the selected range has no answered user turns with a recorded total. See docs/runbooks/observability.md §3.",
       "datasource": {"type": "postgres", "uid": "gideon-rows"},
       "fieldConfig": {
         "defaults": {"unit": "none", "decimals": 0},
@@ -378,6 +378,33 @@
       "type": "stat"
     },
     {
+      "description": "Version identifies the release. Turns is the count of answered user turns with a recorded total in the selected range, including eval hours. A release that began before the range counts only its turns within it. First text p50 is the median wait for first text in seconds. Whole turn p50 is the median whole-turn time in seconds, and Slowest is the longest whole-turn time in seconds. Turns without a recorded first text still count toward the whole-turn figures, and the first-text cell is empty if none of the release's turns has a recorded first text. A median over a few turns can move with a single question, so read it with the turn count. M36's starting target is first text within 6 s at the median for one release. The target pages nobody. An empty panel means no answered user turn with a recorded total in the range. See docs/runbooks/observability.md §3.",
+      "datasource": {"type": "postgres", "uid": "gideon-rows"},
+      "fieldConfig": {
+        "defaults": {"unit": "none", "decimals": 0},
+        "overrides": [
+          {"matcher": {"id": "byName", "options": "product_version"}, "properties": [{"id": "displayName", "value": "Version"}, {"id": "custom.width", "value": 120}]},
+          {"matcher": {"id": "byName", "options": "turns"}, "properties": [{"id": "displayName", "value": "Turns"}, {"id": "custom.width", "value": 85}]},
+          {"matcher": {"id": "byName", "options": "first_text_p50_seconds"}, "properties": [{"id": "displayName", "value": "First text p50"}, {"id": "custom.width", "value": 145}, {"id": "unit", "value": "s"}, {"id": "decimals", "value": 1}]},
+          {"matcher": {"id": "byName", "options": "whole_turn_p50_seconds"}, "properties": [{"id": "displayName", "value": "Whole turn p50"}, {"id": "custom.width", "value": 155}, {"id": "unit", "value": "s"}, {"id": "decimals", "value": 1}]},
+          {"matcher": {"id": "byName", "options": "slowest_seconds"}, "properties": [{"id": "displayName", "value": "Slowest"}, {"id": "custom.width", "value": 120}, {"id": "unit", "value": "s"}, {"id": "decimals", "value": 1}]}
+        ]
+      },
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 67},
+      "options": {"enablePagination": true},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "gideon-rows"},
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT t.product_version,\n       count(*) AS turns,\n       percentile_cont(0.5) WITHIN GROUP (ORDER BY (t.timings_ms->>'first_text')::double precision) / 1000.0 AS first_text_p50_seconds,\n       percentile_cont(0.5) WITHIN GROUP (ORDER BY (t.timings_ms->>'total')::double precision) / 1000.0 AS whole_turn_p50_seconds,\n       max((t.timings_ms->>'total')::double precision) / 1000.0 AS slowest_seconds\nFROM turn_log AS t\nWHERE $__timeFilter(t.at)\n  AND t.source = 'user'\n  AND t.outcome IN ('complete', 'truncated', 'tripped', 'unverified')\n  AND t.timings_ms->>'total' IS NOT NULL\nGROUP BY t.product_version\nORDER BY regexp_match(product_version, '^([0-9]+)[.]([0-9]+)[.]([0-9]+)$')::numeric[] DESC NULLS LAST, product_version DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "User-turn pace by release",
+      "type": "table"
+    },
+    {
       "description": "M18 is the random part's share of disagreements on whether an answer is right. M18 low and M18 high give its 95% Wilson interval. Each release's newest recorded sitting stands. Version identifies the release. Sat on gives the reading date and Stack names the run's stack. Both parts show their item count, disagreement count, and disagreement share. Enr. labels the failure-enriched part, which never enters M18. Differing counts grades that differ by any amount and 2+ counts grades two or more points apart in each part. Superseded counts older sittings for the release. An empty panel means no sitting is recorded. See docs/runbooks/observability.md §3.",
       "datasource": {"type": "postgres", "uid": "gideon-rows"},
       "fieldConfig": {
@@ -401,7 +428,7 @@
           {"matcher": {"id": "byName", "options": "superseded"}, "properties": [{"id": "displayName", "value": "Superseded"}, {"id": "custom.width", "value": 103}]}
         ]
       },
-      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 67},
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 77},
       "options": {"enablePagination": true},
       "targets": [
         {

@@ -275,6 +275,7 @@ class TurnRouteTests(unittest.TestCase):
             "user_id": "fictitious-user",
             "chat_id": "fictitious-chat",
             "message_id": "fictitious-message",
+            "parent_message_id": None,
             "history": self.history,
         }
         self.headers = {
@@ -373,8 +374,23 @@ class TurnRouteTests(unittest.TestCase):
         self.assertEqual(log, "POST /turn status=200 sentinel=no\n")
         self.assertEqual(list(self.verdict.parent.iterdir()), [self.verdict])
         self.assertEqual(json.loads(self.verdict.read_text()), {
-            "email": False, "user_id": True, "chat_id": True, "message_id": False, "history": False,
+            "email": False, "user_id": True, "chat_id": True, "message_id": False, "parent_message_id": True, "history": False,
         })
+
+    def test_parent_verdict_distinguishes_absent_null_and_matching_id(self) -> None:
+        parent = "fictitious-parent-answer"
+        for expected, supplied, verdict in (
+            (None, {}, True), (None, {"parent_message_id": None}, False),
+            (None, {"parent_message_id": parent}, False), (parent, {}, False),
+            (parent, {"parent_message_id": parent}, True), (parent, {"parent_message_id": "fictitious-other"}, False),
+        ):
+            with self.subTest(expected=expected, supplied=supplied):
+                self.stage(expect={**self.expected, "parent_message_id": expected}, groups=[])
+                self.body.pop("parent_message_id", None)
+                self.body.update(supplied)
+                headers, _, _ = self.post(self.handler())
+                self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
+                self.assertEqual(json.loads(self.verdict.read_text())["parent_message_id"], verdict)
 
     def test_refusal_script_sends_json_before_any_stream(self) -> None:
         refusal = {"error": {"message": "Fictitious refusal."}}
@@ -409,6 +425,7 @@ class TurnRouteTests(unittest.TestCase):
             "email": True,
             "user_id": True,
             "message_id": True,
+            "parent_message_id": True,
             "history": True,
             "received_chat_id": chat_ids,
         })

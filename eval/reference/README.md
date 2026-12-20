@@ -53,6 +53,10 @@ from another eval-set version is reported as `other-version` and is replaced
 only by the deliberate reference command. A malformed or partial reference
 is a refusal, never an absence.
 
+A case the runner left out because the stack is meant to have no web search is
+on none of the lists, so leaving it out never makes a reference stale. A case
+missing for any other reason is still `dropped`.
+
 Cases a slice's ceiling counts — named by its registry entry, the guardrail
 families' controls today — leave `regressed` and `gained` because their ceiling
 gates them by count. They stay in `new` and `dropped`. Those whose folded
@@ -82,7 +86,9 @@ read-only metrics role, checks its clean tagged provenance and set identity,
 then writes one file per id list. A list with no evaluated case still gets an
 empty `cases` object. The command reports gained, new, dropped, and ceiling
 counts and whether the files were `written` or `unchanged`; it refuses to
-write over a regression among cases outside the slice's ceiling set.
+write over a regression among cases outside the slice's ceiling set. It also
+refuses a run that left a case out, since the files it wrote would drop that
+case; a run on a stack with web search records them.
 
 ## Research references
 

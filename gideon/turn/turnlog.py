@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from math import isfinite
 from pathlib import Path
-from typing import Final, Literal, Protocol, TypedDict, get_args
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypedDict, get_args
 
 from gideon import guardrail
 from gideon.turn.citation import (
@@ -37,9 +37,16 @@ from gideon.turn.lean import LEAN_SHAPES
 from gideon.turn.pincite import PINCITE_RULE
 from gideon.turn.quotes import QUOTE_RULE
 from gideon.turn.repair import RepairOutcome, RepairWord, RewriteTagCounts
-from gideon.turn.research import ANALYSIS_REPAIR_ARMS, valid_thinking_budget
+from gideon.turn.research import (
+    ANALYSIS_REPAIR_ARMS,
+    RELEASE_UNITS,
+    valid_thinking_budget,
+)
 from gideon.turn.snapshot import SNAPSHOT_VERDICTS
 from gideon.turn.tier import AUTHORITY_TIERS
+
+if TYPE_CHECKING:
+    from gideon.turn.carry import Thread
 
 TURN_LOG_TABLE: Final[str] = "turn_log"
 TURN_LOG_PARTITION_FUNCTION: Final[str] = "turn_log_ensure_partition"
@@ -193,6 +200,7 @@ class TurnLog:
     miss: AbstentionMiss | None = None
     sent_count: int = 0
     snapshot_volumes_ms: float | None = field(default=None, repr=False)
+    thread: "Thread | None" = None
 
 
 def product_version() -> str:
@@ -264,7 +272,7 @@ def _pool_entry(entry: Mapping[str, object]) -> dict[str, object]:
         "authority_tier": _authority_tier(entry.get("authority_tier")),
         "pinned": pinned if isinstance(pinned, bool) else None,
         "object": _nonnegative_int(entry.get("object")),
-        "reserved": "controlling" if entry.get("reserved") == "controlling" else None,
+        "reserved": _word(entry.get("reserved"), ("controlling", "carried")),
         "controlling_rank": _positive_int(entry.get("controlling_rank")),
     }
 
@@ -278,7 +286,7 @@ def _evidence_entry(hit: _EvidenceHit) -> dict[str, object]:
         "rank": _nonnegative_int(hit.rank),
         "stage2_score": _stage2_score(hit.stage2_score),
         "authority_tier": _authority_tier(hit.authority_tier),
-        "seat": seat if isinstance(seat, str) and seat in ("pin", "controlling", "score", "frozen") else None,
+        "seat": seat if isinstance(seat, str) and seat in ("pin", "controlling", "score", "frozen", "carried") else None,
         "object": _nonnegative_int(hit.object),
         "doc_id": guardrail.bounded_id(hit.doc_id),
         "tokens": _positive_int(hit.tokens),
@@ -443,7 +451,7 @@ def _gate_report(
         "detail_rule": _positive_int(report.detail_rule),
         "equivalence_list": _positive_int(report.equivalence_list),
         "hold": {
-            "release_unit": _word(report.release_unit, ("paragraph",)),
+            "release_unit": _word(report.release_unit, RELEASE_UNITS),
             "analysis_repair": _word(report.analysis_repair, ANALYSIS_REPAIR_ARMS),
             "lean_rule": _positive_int(report.lean_rule),
             "lean": {
@@ -517,6 +525,17 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
         timings["total"] = elapsed_ms()
 
     provenance = dict(turn.provenance) if turn.provenance is not None else None
+    if turn.thread is not None:
+        if provenance is None:
+            provenance = {}
+        carry = provenance.get("carry")
+        entry = dict(carry) if isinstance(carry, Mapping) else {
+            "state": turn.thread.state, "thread_size": len(turn.thread.chunk_ids),
+        }
+        entry["held_ids"] = [
+            identifier for chunk_id in turn.thread.chunk_ids if (identifier := guardrail.bounded_id(chunk_id)) is not None
+        ]
+        provenance["carry"] = entry
     objects = _out_of_corpus(provenance.pop("out_of_corpus_objects", None)) if provenance is not None else None
     report = None if outcome in ("abstained", "reply") or turn.support_level == "none" else turn.gate_report
     hold_entries = [_hold_entry(entry) for entry in report.entries[:HOLD_ENTRY_LIMIT]] if report is not None else []

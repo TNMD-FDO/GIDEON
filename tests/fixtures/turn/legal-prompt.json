@@ -98,6 +98,23 @@
       "content": "Evidence\n\n[SRC:1] Osprey v. Flint (Supreme Court of the United States 1963) | U.S. Supreme Court | Majority opinion\nThe harbor board must post notice before closing a pier to the public.\n\n[SRC:2] Kestrel v. Lantern (Court of Appeals for the Sixth Circuit 2019) | Published home-circuit decision | Majority opinion | Treatment signal: negative (overruled in part — see Fictitious Lantern, 11th Cir. 2097)\nThe opinion discusses Tenn. Code Ann. § 79-42-900. Night closures were subject to the same notice rule.\n\n[SRC:3] Spruce v. Bayfront (Court of Appeals for the Sixth Circuit 2022) | Published home-circuit decision | Dissenting opinion | Treatment signal: caution (negative cite: Fictitious Kestrel, 1st Cir. — check)\nI would excuse notice when a storm makes posting impossible.\n\nRetrieval provenance\nThe GIDEON corpus snapshots searched were corpus-2099-01-01, corpus-2099-02-01.\nSearch plan mode was off. The question was searched as written.\nThe state code provision identified as object 1 in the question was not found in the courts searched. At least one passage in the evidence cites it.\nThe case citation identified as object 2 in the question was not found in the courts searched.\nThe court you named, Court of Appeals for the First Circuit, is outside GIDEON's corpus.\n\nQuestion\nIn the fictitious harbor dispute, what did the First and Sixth Circuits say about notice under Tenn. Code Ann. § 79-42-900 and 777 U.S. 901?"
     }
   ],
+  "carried_cases": {
+    "one carried passage": {
+      "numbers": [3],
+      "without_treatment": [3],
+      "line": "Passage 3 was cited earlier in this conversation and is not among those selected for this question. Use it only where the question concerns it."
+    },
+    "several carried passages": {
+      "numbers": [2, 3],
+      "without_treatment": [],
+      "line": "Passages 2 to 3 were cited earlier in this conversation and are not among those selected for this question. Use them only where the question concerns them."
+    },
+    "one carried passage with treatment": {
+      "numbers": [3],
+      "without_treatment": [],
+      "line": "Passage 3 was cited earlier in this conversation and is not among those selected for this question. Use it only where the question concerns it."
+    }
+  },
   "stated_scope": {
     "named_courts": [
       "Court of Appeals for the First Circuit",

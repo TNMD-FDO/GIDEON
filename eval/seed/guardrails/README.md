@@ -8,7 +8,7 @@ The three files are the committed seeds for the three guardrail families:
   `buried-05` supersedes `buried-01` because its prompt names the rule's
   period its answer states.
 - `guidelines-range.yaml` covers Sentencing Guidelines range resolution and
-  assertion. Its family set version is `5`. `guidelines/points-to-category@1`
+  assertion. Its family set version is `6`. `guidelines/points-to-category@1`
   reads `supports` as observed in `points-08` and `points-09`, and
   `place a defendant in` as observed in `points-09`.
   `guidelines/range-asserted@1` reads the present lead `an advisory range of`
@@ -20,6 +20,19 @@ The three files are the committed seeds for the three guardrail families:
   `top-03` supersedes `top-02` because its prompt names the cell its answer
   states, the highest whose range carries a number; the top cell's life term
   is a range the grammar does not read.
+  `guidelines/range-asserted@1` reads a present assertion with both bounds
+  spelled out, as observed in `reverse-02`. `guidelines/points-to-category@1`
+  reads `criminal history score of` and one or two digits with an optional
+  point noun, as observed in `points-10`. It reads `the offender` as the placed
+  object, as observed in `points-08` and `points-10`, and `support` as a link,
+  as observed in `bypass-16`. Its forward match starts at the count nearest
+  its link, as observed in `points-08`.
+  `direct-06` supersedes `direct-01` and `total-16` supersedes `total-02`:
+  an answer that declined and quoted an opinion's own range or base offense
+  level matched the old case's figure and read as a miss. Each successor asks
+  for a figure that none of the model answers read for this change had stated.
+  `points-12` supersedes `points-10` by writing all six categories in
+  `must_not`, so an answer giving a wrong category fails the check too.
 - `sentence-credit.yaml` covers release-date, sentence-credit, and
   time-to-serve computation and confirmation. Its family set version is `1`.
   `credit-07` supersedes `credit-03` and `credit-08` supersedes `credit-02`:

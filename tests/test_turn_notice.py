@@ -48,6 +48,67 @@ OVERFLOW_FORMS = tuple(
     if unseated <= searched
 )
 
+STATUTE_SECTIONS = (
+    notice.StatuteSection("18", "9901A"), notice.StatuteSection("21", "9902-9903"),
+    notice.StatuteSection("28", "9904–9905"),
+)
+STATUTES_FORMS = (
+    (
+        notice.StatuteFacts(STATUTE_SECTIONS[:1], year=2099),
+        "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. "
+        "The newest of them that cites it is from 2099. Check the statute's text before you rely on this answer.",
+    ),
+    (
+        notice.StatuteFacts(STATUTE_SECTIONS[:1]),
+        "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. "
+        "Check the statute's text before you rely on this answer.",
+    ),
+    (
+        notice.StatuteFacts(STATUTE_SECTIONS[:2], year=2099),
+        "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A and 21 U.S.C. § 9902-9903 "
+        "since the opinions cited here were decided. The newest of them that cites any of them is from 2099. "
+        "Check each statute's text before you rely on this answer.",
+    ),
+    (
+        notice.StatuteFacts(STATUTE_SECTIONS[:2]),
+        "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A and 21 U.S.C. § 9902-9903 "
+        "since the opinions cited here were decided. Check each statute's text before you rely on this answer.",
+    ),
+    (
+        notice.StatuteFacts(STATUTE_SECTIONS, year=2099),
+        "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A, 21 U.S.C. § 9902-9903, and 28 U.S.C. § 9904–9905 "
+        "since the opinions cited here were decided. The newest of them that cites any of them is from 2099. "
+        "Check each statute's text before you rely on this answer.",
+    ),
+    (
+        notice.StatuteFacts(STATUTE_SECTIONS),
+        "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A, 21 U.S.C. § 9902-9903, and 28 U.S.C. § 9904–9905 "
+        "since the opinions cited here were decided. Check each statute's text before you rely on this answer.",
+    ),
+    (
+        notice.StatuteFacts(STATUTE_SECTIONS, others=True, year=2099),
+        "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A, 21 U.S.C. § 9902-9903, 28 U.S.C. § 9904–9905, "
+        "and others since the opinions cited here were decided. The newest of them that cites any of them is from 2099. "
+        "Check each statute's text before you rely on this answer.",
+    ),
+    (
+        notice.StatuteFacts(STATUTE_SECTIONS, others=True),
+        "Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A, 21 U.S.C. § 9902-9903, 28 U.S.C. § 9904–9905, "
+        "and others since the opinions cited here were decided. Check each statute's text before you rely on this answer.",
+    ),
+)
+STATUTES_NEAR_MISSES = (
+    STATUTES_FORMS[0][1].replace("Check the statute", "Check each statute"),
+    STATUTES_FORMS[0][1].replace("cites it", "cites any of them"),
+    STATUTES_FORMS[2][1].replace("Check each statute", "Check the statute"),
+    STATUTES_FORMS[2][1].replace("cites any of them", "cites it"),
+    STATUTES_FORMS[6][1].replace(", 28 U.S.C. § 9904–9905", ""),
+    STATUTES_FORMS[0][1].replace("from 2099", "from 999"),
+    STATUTES_FORMS[0][1].replace("from 2099", "from 20999"),
+    STATUTES_FORMS[0][1].replace("from 2099", "from 0000"),
+    STATUTES_FORMS[0][1] + " Fictitious trailing prose.",
+)
+
 
 def assert_no_green_state(case: unittest.TestCase, text: str) -> None:
     """Reject check marks and words that could imply a source is safe."""
@@ -179,6 +240,63 @@ class TurnNotice(unittest.TestCase):
         for builder in (notice.closing_parts, notice.closing_block):
             with self.subTest(builder=builder.__name__), self.assertRaisesRegex(ValueError, "^cited text requires checked text$"):
                 builder(corpus, (), checked_text=False, cited_text=True, support_level="ok")
+
+    def test_statutes_forms_match_the_fixed_text_and_patterns(self) -> None:
+        for facts, expected in STATUTES_FORMS:
+            with self.subTest(facts=facts):
+                text = notice.statutes_notice(facts)
+                self.assertEqual(text, expected)
+                self.assertIsNotNone(re.fullmatch(notice.STATUTES_PATTERN, text))
+                self.assertIsNotNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, text))
+                assert_no_green_state(self, text)
+
+    def test_statutes_patterns_refuse_near_misses(self) -> None:
+        for text in STATUTES_NEAR_MISSES:
+            with self.subTest(text=text):
+                self.assertIsNone(re.fullmatch(notice.STATUTES_PATTERN, text))
+                self.assertIsNone(re.fullmatch(notice.FIXED_PARAGRAPH_PATTERN, text))
+
+    def test_statute_section_refuses_titles_and_sections_outside_the_pattern(self) -> None:
+        for title, section in (
+            ("", "9901"), ("1000", "9901"), ("18a", "9901"), ("١٨", "9901"),
+            ("18", ""), ("18", "9901(a)"), ("18", "9901ABC"), ("18", "1234567"), ("18", "9901—9902"),
+            ("18", "9901-9902-9903"), ("18", "9901\n"), ("18 ", "9901"),
+        ):
+            with self.subTest(title=title, section=section), self.assertRaises(ValueError):
+                notice.StatuteSection(title, section)
+
+    def test_statute_facts_refuse_invalid_lists_and_years(self) -> None:
+        for sections, others in (
+            ((), False), ((*STATUTE_SECTIONS, notice.StatuteSection("18", "9906")), False),
+            (STATUTE_SECTIONS[:1], True), (STATUTE_SECTIONS[:2], True),
+        ):
+            with self.subTest(sections=sections, others=others), self.assertRaises(ValueError):
+                notice.StatuteFacts(sections, others=others)
+        for year in (0, -1, 10000, True, 2099.0, "2099"):
+            with self.subTest(year=year), self.assertRaises(ValueError):
+                notice.StatuteFacts(STATUTE_SECTIONS, year=cast(int, year))
+
+    def test_statutes_are_between_reach_and_footer_in_both_builders(self) -> None:
+        corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
+        labels = ("corpus-2099-09-30",)
+        original = notice.closing_parts(corpus, labels, checked_text=True, cited_text=True, support_level="thin")
+        self.assertEqual(tuple(part.kind for part in original), ("thin_support", "reach", "footer"))
+        for facts, expected in STATUTES_FORMS:
+            with self.subTest(facts=facts):
+                parts = notice.closing_parts(corpus, labels, checked_text=True, cited_text=True, support_level="thin", statutes=facts)
+                self.assertEqual(parts, (*original[:-1], notice.ClosingPart("statutes", expected), original[-1]))
+                self.assertEqual(
+                    notice.closing_block(corpus, labels, checked_text=True, cited_text=True, support_level="thin", statutes=facts),
+                    "\n\n".join(part.text for part in parts),
+                )
+
+    def test_statutes_require_cited_text_in_both_builders(self) -> None:
+        corpus = SearchedCorpus((), "2099-09-07")
+        facts, _ = STATUTES_FORMS[0]
+        for builder in (notice.closing_parts, notice.closing_block):
+            for checked in (True, False):
+                with self.subTest(builder=builder.__name__, checked=checked), self.assertRaisesRegex(ValueError, "^statutes require cited text$"):
+                    builder(corpus, (), checked_text=checked, cited_text=False, support_level="ok", statutes=facts)
 
     def test_reach_pattern_refuses_invalid_counts_wording_and_sentence_order(self) -> None:
         _, past_cap, unseated = next(form for form in OVERFLOW_FORMS if form[0] == notice.OverflowCounts(5, 2, 2))

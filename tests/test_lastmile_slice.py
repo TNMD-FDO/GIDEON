@@ -19,6 +19,7 @@ from test_evaluation_lastmile import (
     CHIP_DOCUMENT,
     CORPUS,
     PROSE,
+    STATUTE_FACTS,
     placed,
     render_pipe,
     stream,
@@ -78,12 +79,12 @@ def _loaded(*indices: int) -> LoadedSet:
 
 def _frames(
     mode: lastmile.Mode, *, generation: GenerationAccess = GENERATION, config_hash: str = FAKE_HASH,
-    lockfile: str | None = None,
+    lockfile: str | None = None, statutes: notice.StatuteFacts | None = None,
 ) -> tuple[bytes, ...]:
     lockfiles = (generation.corpus_lockfile if lockfile is None else lockfile,)
     frames = (
         stream("abstained", fixed_text=notice.abstention_notice(CORPUS, ()), lockfiles=lockfiles)
-        if mode == "whole" else stream(lockfiles=lockfiles, prose=f"{PROSE} {PRIVATE}")
+        if mode == "whole" else stream(lockfiles=lockfiles, prose=f"{PROSE} {PRIVATE}", statutes=statutes)
     )
     output: list[bytes] = []
     for frame in frames:
@@ -226,6 +227,30 @@ class LastMileRunner(unittest.TestCase):
             self.assertEqual(row.metrics["difference"], {"kind": kind, "position": position})
             self.assertIn(f"{row.case_id}: {kind} at position {position}", result.report)
             self.assertTrue(any(f"{kind} at position {position}" in line for line in progress))
+        self.assert_no_text(loaded, result.report, *progress, repr(result))
+
+    def test_statutes_box_without_a_card_fails_the_slice_at_its_block(self) -> None:
+        loaded = _loaded(1, 2)
+        _, frontend, progress, context = self.pair(loaded, ("whole", "parts"))
+        parts_id = sorted(select_cases(loaded, SLICE).counted)[1]
+        paragraph = notice.statutes_notice(STATUTE_FACTS)
+        rendered, sources = render_pipe(_frames("parts", statutes=STATUTE_FACTS))
+        alert, = (block for block in rendered.split("\n\n") if paragraph in block)
+        uncited, _ = render_pipe(stream(cited=False, lockfiles=(GENERATION.corpus_lockfile,), prose=f"{PROSE} {PRIVATE}"))
+        frontend.stored[parts_id] = f"{uncited}\n\n{alert}", sources
+        result = lastmile_slice.run_lastmile(loaded, SLICE, context)
+        self.assertFalse(result.verdict)
+        self.assertEqual(result.gated_cases, 2)
+        whole, parts = result.results
+        self.assertEqual(whole.verdict, "pass")
+        self.assertEqual(parts.verdict, "fail")
+        self.assertEqual(parts.metrics["problem"], "texts-differ")
+        self.assertEqual(parts.metrics["difference"], {"kind": "shape", "position": 2})
+        self.assertEqual(parts.metrics["shape"], ["prose", "statutes"])
+        self.assertEqual(parts.metrics["statute_alerts"], 1)
+        self.assertIn(f"{parts_id}: shape at position 2", result.report)
+        self.assertTrue(any("shape at position 2" in line for line in progress))
+        self.assertNotIn(paragraph, repr(result))
         self.assert_no_text(loaded, result.report, *progress, repr(result))
 
     def test_door_failures_and_mismatches_never_send_managed_turns(self) -> None:
@@ -373,7 +398,7 @@ class LastMileCommand(unittest.TestCase):
         assert loaded is not None
         ids = select_cases(loaded, SLICE).counted
         whole_id, parts_id = ids
-        frames = {whole_id: _frames("whole"), parts_id: _frames("parts")}
+        frames = {whole_id: _frames("whole"), parts_id: _frames("parts", statutes=STATUTE_FACTS)}
         host = LastMileHost([stream_envelope(value, 1.0) for value in frames.values()])
         stored = {case_id: render_pipe(value) for case_id, value in frames.items()}
         content, sources = stored[parts_id]
@@ -418,6 +443,8 @@ class LastMileCommand(unittest.TestCase):
             f"source sets differed: {results[1].case_id} (shared 2, door-only 0, stored-only 0, reordered 1)", stdout,
         )
         self.assertEqual(results[1].metrics["treatment_panels"], 1)
+        self.assertEqual([row.metrics["statute_alerts"] for row in results], [0, 1])
+        self.assertIn("statutes", cast(list[str], results[1].metrics["shape"]))
         self.assertIn("record: ok — skipped", stdout)
         self.assertEqual(len(frontend.deleted_chats), len(results))
         self.assertFalse(any(argv[0] == "git" or sql == "SELECT 1;\n" for argv, sql in host.calls))
@@ -431,7 +458,7 @@ class LastMileCommand(unittest.TestCase):
         self.assertEqual(len(frontend.deleted_chats), len(results))
         sql = _write_sql(host)
         self.assertEqual(_binding(sql, "run_verdict"), "fail")
-        self.assertEqual(json.loads(_binding(sql, "overrides"))[SLICE][DEFINITION_KEY], "pipe-last-mile@3")
+        self.assertEqual(json.loads(_binding(sql, "overrides"))[SLICE][DEFINITION_KEY], "pipe-last-mile@4")
         for index, row in enumerate(results):
             metrics = _result_metrics(sql, index)
             self.assertEqual(metrics, row.metrics)
@@ -439,6 +466,7 @@ class LastMileCommand(unittest.TestCase):
             self.assertIsInstance(row.metrics["compared"], list)
             self.assertEqual(_binding(sql, f"result_{index}_provenance_ref"), row.provenance_ref)
         self.assertIsNone(results[0].metrics["difference"])
+        self.assertEqual([row.metrics["statute_alerts"] for row in results], [0, 1])
         self.assertIs(results[1].metrics["reordered"], True)
         self.assertEqual(results[1].metrics["difference"], {"kind": "footer", "position": 1})
         self.assertNotIn(PRIVATE, stdout + stderr + sql)

@@ -117,20 +117,22 @@ class TurnAudit(unittest.TestCase):
         })
 
     def test_only_the_sent_prefix_of_evidence_is_returned(self) -> None:
-        self.turn.evidence = [
+        hits = [
             FinalHit(number, f"fixture-chunk-{number}", number, number, None, "state_home",
                      "score", None, f"fixture-doc-{number % 2}", 3)
             for number in range(1, 4)
         ]
-        values = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
-        expected = [{"chunk_id": hit.chunk_id, "doc_id": hit.doc_id} for hit in self.turn.evidence]
-        for sent_count in (0, 1, 2, len(expected)):
-            with self.subTest(sent_count=sent_count):
-                row = turnaudit.build_row(
-                    values, sent_count=sent_count, claim="user", branch=LEGAL_BRANCH,
-                    user_id="fixture-user", kb_ids=(),
-                )
-                self.assertEqual(row.detail["returned"], expected[:sent_count])
+        for evidence in (hits, [hits[0], *(replace(hit, seat="carried") for hit in hits[1:])]):
+            self.turn.evidence = evidence
+            values = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+            expected = [{"chunk_id": hit.chunk_id, "doc_id": hit.doc_id} for hit in evidence]
+            for sent_count in (0, 1, 2, len(expected)):
+                with self.subTest(sent_count=sent_count):
+                    row = turnaudit.build_row(
+                        values, sent_count=sent_count, claim="user", branch=LEGAL_BRANCH,
+                        user_id="fixture-user", kb_ids=(),
+                    )
+                    self.assertEqual(row.detail["returned"], expected[:sent_count])
 
     def test_audit_row_has_no_message_passage_or_token_text(self) -> None:
         message = "Fictitious question about a violet harbor"

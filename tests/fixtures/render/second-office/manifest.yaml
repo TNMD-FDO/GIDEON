@@ -15,7 +15,7 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "c1065c1470d82a5e09e40396b9ac3703e3584f24e03875a4e1239c7d321354d6"
+    sha256: "c45fde89f720ab9f6e318c80c22c1221cea557e58232b725059c156a441e1f23"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -94,7 +94,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/evaluation.json":
-    sha256: "61d4e1fd65abcc57bad8c5136e5d6ed6d18b1d765ea0517313b43dce6fe069e5"
+    sha256: "943c1541f262aa48f1e4d7a05317076165bc778d24962df9cc9e06c5baa8475c"
     mode: "0644"
     owners:
       - "grafana"
@@ -124,12 +124,12 @@ files:
     owners:
       - "caddy"
   "open-webui/env":
-    sha256: "3e315dbde0ee8aad98e950cf765d526e7fba5eae11b82957437f18468138875d"
+    sha256: "a6f03fceb21a11d017e4df591a01450b98067b4147ef16c9662df1cef860672a"
     mode: "0600"
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "8b11f5b2db6cb3e2bd5fea23c1f0e21af392c069072ade0b293ff437b3e5a15b"
+    sha256: "7fbc725887f3b4f7e9498f7cb7a6c33d19113883453a827974c068ee26aa1b86"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -293,7 +293,7 @@ services:
   node-exporter: "7f9146a6a278a8cf789d879c8a9cce0540da04f2f69bbc19d3dd0b1d7e8fdd83"
   grafana: "5f3f9704025e0dce6382deca8c2183437197139a006935ef39477d683cb26fad"
   postgres: "b29e1ed62a66c8086ef3b186a10dfa9824725b07467f28c3a5de87403dc570de"
-  qdrant: "46b503ebd02fc1440e97937b83c10f7ab893c707cc2ca51f063e6e62c5c0a8f9"
+  qdrant: "4391b6a4c17e525269c221e563f99a39ac542bcf4a6a7355475d5a661fb2ea2a"
   opensearch: "1fc19743fed0e2b426dd61178edd024f732d84e5948eb0db826c76b5aec762b0"
   open-webui: "ff010bc258d0978c6564eeb723ccdaf6f6fefe9f54d4f635aebabcea4383c400"
   gideon-generator: "8cdb38ca9883e9689053bb4962d060c856c461d02048d210167c53f8eb4a79b0"

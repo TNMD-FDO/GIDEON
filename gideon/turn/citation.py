@@ -3,6 +3,7 @@
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import date
 from itertools import groupby, pairwise, repeat
@@ -1148,6 +1149,11 @@ class TagReader:
         self._held = ""
         self._after_tag = False
         return (TextPiece(held),) if held else ()
+
+    def look_ahead(self, text: str) -> tuple[Piece, ...]:
+        """Read complete pieces ahead without advancing the reader."""
+
+        return copy(self).feed(text)
 
     def _complete_candidate(self) -> ResolvedTag | FailedTag:
         candidate = self._held

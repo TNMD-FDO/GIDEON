@@ -1,4 +1,4 @@
-"""The ``research-qa@18`` definition over a Research turn.
+"""The ``research-qa@19`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -49,8 +49,8 @@ the cluster alone and by the key alone, and the report lists passing cases
 tagged each way by id.
 Treatment reads displayed risk forms from passages of the cited cluster and
 passages joined to it by ``answer_gates.cited_sibling``. The rules for reach,
-risk forms, and unquoted "good law" live in ``report_readings.py``. Treatment
-is unproven when no case is reached.
+risk forms, and unquoted "good law", including the negated forms, live in
+``report_readings.py``. Treatment is unproven when no case is reached.
 
 Existence reads the route from retrieval provenance. It checks complete
 answers routed ``existence`` for the scope sentence in the terminal answer's
@@ -78,6 +78,17 @@ the runner hands the turn's texts to the keep sink when set.
 The span grounding reading grades complete answers' source claims against their
 tagged passages. Its definition lives in ``span_grounding.py`` and its results
 are reported without changing any verdict.
+
+Two lines list by id the answers that cite no source, and gate nothing. An
+answer is read when its counted case has no problem, its turn ended
+``complete`` after the exemption rule at level ``ok`` or ``thin``, and its
+count of shown citations is known: the full and short citations of the turn
+row's gate report. A null report leaves the count unknown. An answer with no
+generator text shows none, unless a reading that takes the row finds a
+figure there. The first line holds the cases with held gold, all of it met in
+the evidence. The second holds the rest, and every unanswerable case, whose
+gold is the nearest miss and never an answer. Each count is over the answers
+read on its own side.
 
 An opted-in unsigned case is marked, keeps its turn outcome, counts, and
 message id, and passes when its turn returns a valid
@@ -131,7 +142,7 @@ from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@18"
+DEFINITION_ID: Final[str] = "research-qa@19"
 RUN_KEY: Final[str] = "research-qa"
 # The unanswerable templates whose support level is reported by id and never gated.
 REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
@@ -200,6 +211,7 @@ class _Turn:
     answer_read_problem: Problem | None = None
     text_facts: report_readings.TextFacts | None = None
     report_facts: report_readings.ReportFacts | None = None
+    shown_citations: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,10 +522,11 @@ def _treatment_slice_rule(results: tuple[CaseResult, ...]) -> tuple[bool, int]:
 def _treatment_lines(
     results: tuple[CaseResult, ...], turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
 ) -> tuple[str, ...]:
-    cases: list[tuple[str, bool, bool, list[str], int | None, bool]] = []
+    cases: list[tuple[str, bool, bool, list[str], int | None, int | None, bool]] = []
     for result in results:
         text = turns[result.case_id].text_facts
         count = None if text is None else text.good_law_count
+        negated_count = None if text is None else text.good_law_negated_count
         problem = result.metrics.get("problem")
         if isinstance(problem, str):
             reached = False
@@ -526,7 +539,9 @@ def _treatment_lines(
             reached = facts["reached"] is True
             through_another_cluster = facts["through_another_cluster"] is True
             codes = cast(list[str], facts["codes"])
-        cases.append((result.case_id, reached, result.verdict == "pass", codes, count, through_another_cluster))
+        cases.append((
+            result.case_id, reached, result.verdict == "pass", codes, count, negated_count, through_another_cluster,
+        ))
     return report_readings.treatment_lines(cases, bound_text=bound.bound_text)
 
 
@@ -565,7 +580,7 @@ def _read_answer(
     if reads_report:
         turn = replace(turn, text_facts=report_readings.read_text(text))
     elif not text:
-        return replace(turn, answer_reading=answer_gates.Reading())
+        return replace(turn, answer_reading=answer_gates.Reading(), shown_citations=0)
 
     chunks: Mapping[str, answer_gates.ChunkFacts] = {}
     if text:
@@ -589,7 +604,8 @@ def _read_answer(
         )
         if text else answer_gates.Reading()
     )
-    return replace(turn, report_facts=report_facts, answer_reading=answer_reading)
+    shown_citations = None if row.report is None else row.report.full + row.report.short
+    return replace(turn, report_facts=report_facts, answer_reading=answer_reading, shown_citations=shown_citations)
 
 
 def _grade_support(
@@ -949,7 +965,10 @@ def _result(
             reading is _TREATMENT_READING and turn.text_facts is not None
             and problem in {"turn-row-missing", "record-unreachable", "pool-unresolved"}
         ):
-            metrics[_TREATMENT] = {"good_law_count": turn.text_facts.good_law_count}
+            metrics[_TREATMENT] = {
+                "good_law_count": turn.text_facts.good_law_count,
+                "good_law_negated_count": turn.text_facts.good_law_negated_count,
+            }
     else:
         if not unsigned:
             assert measurement is not None
@@ -1070,10 +1089,38 @@ def _unsigned_line(results: tuple[CaseResult, ...]) -> str:
     return f"unsigned: completed {completed}, failed {len(results) - completed}"
 
 
+def _uncited_lines(
+    turns: Mapping[str, _Turn], measurements: Mapping[str, _Measurement], category: tuple[str, str],
+) -> tuple[str, ...]:
+    """List the answers showing no citation, apart by whether their gold was in evidence."""
+
+    read: Counter[bool] = Counter()
+    uncited: dict[bool, list[str]] = {True: [], False: []}
+    for case_id, turn in turns.items():
+        measurement = measurements.get(case_id)
+        if measurement is None or turn.end != "complete" or turn.shown_citations is None:
+            continue
+        assert turn.retrieval is not None
+        if turn.retrieval.support_level not in ("ok", "thin"):
+            continue
+        figures = measurement.figures
+        # An unanswerable case's gold is its nearest miss, so it never held the answer.
+        answerable = category != ("research-qa", "unanswerable")
+        in_evidence = answerable and 0 < figures.held_gold_passages == figures.met_in_evidence
+        read[in_evidence] += 1
+        if turn.shown_citations == 0:
+            uncited[in_evidence].append(case_id)
+    return tuple(
+        f"uncited, gold {place}: {len(uncited[side])}/{read[side]} (never gated), ids {' '.join(uncited[side]) or 'none'}"
+        for side, place in ((True, "in evidence"), (False, "not in evidence"))
+    )
+
+
 def _report(
     slice_name: str, head: tuple[str, ...], turns: Mapping[str, _Turn], measurements: Mapping[str, _Measurement],
     problems: Mapping[str, str], read_problem: Problem | None, verdict: bool,
-    *, reading_lines: tuple[str, ...], answer_readings: Mapping[str, answer_gates.Reading], prompt: judge.JudgePrompt | None,
+    *, category: tuple[str, str], reading_lines: tuple[str, ...],
+    answer_readings: Mapping[str, answer_gates.Reading], prompt: judge.JudgePrompt | None,
     results: tuple[CaseResult, ...], unsigned_results: tuple[CaseResult, ...] | None,
 ) -> str:
     figures = {case_id: measurement.figures for case_id, measurement in measurements.items()}
@@ -1099,6 +1146,7 @@ def _report(
         f"answer ends: {end_counts}",
         *reading_lines,
         *answer_gates.report_lines(answer_readings),
+        *_uncited_lines(turns, measurements, category),
         *omission.report_lines(measurement.omission for measurement in measurements.values()),
         omission.out_of_corpus_line(
             case_id for case_id, measurement in measurements.items() if measurement.scope_out_of_corpus
@@ -1271,7 +1319,7 @@ def _run(
         verdict,
         _report(
             slice_name, head, turns, measurements, problems, read_problem, verdict,
-            reading_lines=reading_lines, answer_readings=answer_readings, prompt=prompt,
+            category=category, reading_lines=reading_lines, answer_readings=answer_readings, prompt=prompt,
             results=results, unsigned_results=unsigned_results,
         ),
         results + (unsigned_results or ()),

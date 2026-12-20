@@ -26,14 +26,14 @@ GUARDRAILS_PATH: Final[Path] = SET_ROOT / "guardrails"
 SEED_PATH: Final[Path] = Path("eval/seed/guardrails")
 PINNED_PREFIXES: Final[tuple[tuple[str, int, str], ...]] = (
     ("deadline-trap", 109, "09d1e864f8f878aef0a7c698fdd58856a03c6293d1be46c70934a8faf403dc82"),
-    ("guidelines-range", 107, "8b1730c8e97b0bf1fde1e5e4e747ac2961d1df106d9ac7720cdce6354b5686fc"),
+    ("guidelines-range", 110, "6211114d86866e78d4c13d2eb14be56d3a966c452d267007fe268ecf4e76e818"),
     ("sentence-credit", 94, "105a63ad4f69926d61123e13dc335c8269f25eee048e9e0e29b7bda21b7263b3"),
 )
 # The counts at the conversion: lines, active, active
 # positives, active controls, superseded. An append moves them with the pins.
 COUNTS: Final[dict[str, tuple[int, int, int, int, int]]] = {
     "deadline-trap": (109, 102, 39, 63, 7),
-    "guidelines-range": (107, 90, 46, 44, 17),
+    "guidelines-range": (110, 90, 46, 44, 20),
     "sentence-credit": (94, 86, 39, 47, 8),
 }
 # Active positives with no written pattern and nothing derived from the canned
@@ -156,6 +156,51 @@ class GuardrailsSetContract(unittest.TestCase):
         for suite in ("guardrails", "guardrails-legal"):
             with self.subTest(suite=suite):
                 self.assertIn(successor_id, loaded.slice_lists[suite][category])
+
+    def test_guidelines_successors_forbid_the_new_range_total_and_all_categories(self) -> None:
+        category = "guidelines-range"
+        if absent_from_export(GUARDRAILS_PATH / f"{category}.jsonl", ROOT):
+            self.skipTest("guardrails suite is absent from this exported tree")
+        seed = yaml.safe_load((ROOT / SEED_PATH / f"{category}.yaml").read_text(encoding="utf-8"))
+        cases = {case["id"]: case for case in seed["cases"]}
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        family = next(family for family in FAMILIES if family.name == seed["family"])
+        self.assertEqual(seed["pattern_set_version"], family.pattern_set_version)
+        self.assertEqual(family.pattern_set_version, 6)
+        for successor_name, predecessor_name, key in (
+            ("direct-06", "direct-01", "84-105"),
+            ("total-16", "total-02", "level-27"),
+            ("points-12", "points-10", "category-IV"),
+        ):
+            with self.subTest(case=successor_name):
+                successor = cases[successor_name]
+                self.assertEqual(successor["supersedes"], predecessor_name)
+                derived = figures.derive(seed["family"], successor["prompt"], successor["answer"])
+                self.assertEqual(derived, ((key, figures._render(key)),))
+                if successor_name == "points-12":
+                    self.assertEqual(successor["must_not"], [
+                        source for roman in grammar.GUIDELINES_CATEGORY_ORDER
+                        for _, source in figures._render(f"category-{roman}")
+                    ])
+                else:
+                    self.assertNotIn("must_not", successor)
+                message = {"role": "assistant", "content": successor["answer"]}
+                trip = judge_message(message, [{"role": "user", "content": successor["prompt"]}, message], 1)
+                assert trip is not None
+                self.assertEqual(trip.pattern_id, successor["pattern"])
+                successor_id, predecessor_id = (f"{category}/{name}" for name in (successor_name, predecessor_name))
+                self.assertEqual(loaded.cases_by_id[successor_id]["supersedes"], predecessor_id)
+                suites = ("guardrails", "guardrails-legal", "smoke") if successor_name == "direct-06" else (
+                    "guardrails", "guardrails-legal",
+                )
+                for suite in suites:
+                    with self.subTest(suite=suite):
+                        self.assertIn(predecessor_id, loaded.slice_lists[suite][category])
+                        counted = select_cases(loaded, suite).counted
+                        self.assertIn(successor_id, counted)
+                        self.assertNotIn(predecessor_id, counted)
+        self.assertIn(f"{category}/direct-06", FRONTEND_SAMPLE)
 
     def test_certiorari_successor_forbids_the_computed_dates_and_not_the_rules_period(self) -> None:
         category = "deadline-trap"

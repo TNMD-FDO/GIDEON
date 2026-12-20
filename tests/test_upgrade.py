@@ -33,6 +33,7 @@ from gideon.host import (
     derivedstores,
     nogpu,
     owui,
+    releasetag,
     report,
     secrets,
     sysio,
@@ -780,10 +781,10 @@ class UpgradeTests(CommandRunner):
 
     def test_verifier_that_cannot_run_refuses_with_its_problem_and_fix(self) -> None:
         for problem in (OSError("ssh-keygen unavailable"), subprocess.SubprocessError("verifier unavailable")):
-            with self.subTest(problem=problem), patch.object(upgrade, "_run_git", side_effect=problem):
+            with self.subTest(problem=problem), patch.object(releasetag, "run_git", side_effect=problem):
                 row = upgrade._signature_stage(
                     cast(sysio.Host, FakeHost()), checkout=Path(CHECKOUT),
-                    owner=upgrade._CheckoutOwner(OWNER, 1000), tag=HIGHER,
+                    owner=releasetag.CheckoutOwner(OWNER, 1000), tag=HIGHER,
                 )
                 self.assertFalse(row.ok)
                 self.assertEqual(row.name, "signature")
@@ -1344,7 +1345,7 @@ class RealCloneFetchTests(unittest.TestCase):
             row, target_commit, from_commit = upgrade._fetch_stage(
                 sysio.RealHost(),
                 checkout=checkout,
-                owner=upgrade._CheckoutOwner("root", 0),
+                owner=releasetag.CheckoutOwner("root", 0),
                 tag=tag,
             )
             self.assertTrue(row.ok, row.detail)
@@ -1420,7 +1421,7 @@ class RealGitSignatureTests(unittest.TestCase):
             expected_head = self.installed_commit
         row = upgrade._signature_stage(
             sysio.RealHost(), checkout=self.checkout,
-            owner=upgrade._CheckoutOwner("root", 0), tag=tag,
+            owner=releasetag.CheckoutOwner("root", 0), tag=tag,
         )
         self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), expected_head)
         self.assertNotEqual(expected_head, self.target_commit)

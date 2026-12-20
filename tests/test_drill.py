@@ -485,7 +485,7 @@ class FakeHost:
             return completed(command, stdout="\t0/3000000\t000000010000000000000002\t16777216\n")
         if "FROM pg_roles" in sql:
             return completed(command, stdout="".join(f"{role.name}\n" for role in stores.ROLE_SPECS))
-        if "FROM pg_database" in sql:
+        if sql.startswith("SELECT datname FROM pg_database"):
             return completed(command, stdout="".join(f"{database.name}\n" for database in stores.DATABASE_SPECS))
         if "FROM schema_migrations" in sql:
             return completed(command, stdout=GENERATION_MIGRATION.stem + "\n" if self.has_index_generations else "")
@@ -493,7 +493,7 @@ class FakeHost:
             assert GENERATION_MIGRATION.stem in sql
             self.has_index_generations = True
             return completed(command)
-        if sql.startswith(("CREATE TABLE IF NOT EXISTS schema_migrations", "GRANT ", "ALTER ROLE ", "REVOKE ")):
+        if sql.startswith(("CREATE TABLE IF NOT EXISTS schema_migrations", "GRANT ", "ALTER ROLE ", "REVOKE ", "DO $$")):
             return completed(command)
         if "FROM public.index_generations" in sql and "ORDER BY gen_id;" in sql:
             assert "WHERE collection = 'caselaw' AND state = 'live'" in sql

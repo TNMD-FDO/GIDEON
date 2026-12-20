@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 
 from gideon.turn.config import OverrideRefusal, effective_config
-from gideon.turn.fusion import LegHit, PinnedHit, fuse
+from gideon.turn.fusion import LegHit, PinnedHit, PoolEntry, fuse
 from gideon.turn.latercopy import LaterCopy, substitute
 from gideon.turn.tier import Jurisdiction, authority_tier
 
@@ -27,6 +27,15 @@ def tier_for(hit: LegHit) -> str:
 
 
 class Fusion(unittest.TestCase):
+    def test_carried_reservation_is_a_word_without_a_new_wire_key(self) -> None:
+        entry = PoolEntry("fixture-chunk", 1, 0.0, (), "fixture-cluster", False, "persuasive", rank=1)
+        self.assertFalse(entry.carried)
+        self.assertIsNone(entry.reserved)
+        self.assertEqual(replace(entry, controlling_rank=2).reserved, "controlling")
+        carried = replace(entry, carried=True)
+        self.assertEqual(carried.reserved, "carried")
+        self.assertEqual(carried.to_wire(), entry.to_wire() | {"reserved": "carried"})
+
     def test_release_pool_keeps_all_pins_at_the_object_cap_and_all_controlling_seats(self) -> None:
         config = effective_config(reranker=True)
         assert not isinstance(config, OverrideRefusal)

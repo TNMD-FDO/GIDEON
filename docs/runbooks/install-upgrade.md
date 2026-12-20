@@ -113,7 +113,7 @@ Every step can be re-run. A refusal prints its fix and exits non-zero; make the 
 
    The same command rotates `webui_secret_key`, recreating the frontend once and ending every signed-in session. For `searxng_secret_key`, it recreates SearXNG through the recreate rule. With search off, nothing consumes that key, and the command says so and writes nothing.
 
-   Rotating `qdrant_api_key` recreates the vector store in seconds. Nothing else consumes that key yet. A `qdrant_read_only_api_key` rotation recreates the store and `gideon-api` in seconds, then the frontend. Signed-in sessions stay because the session key does not move.
+   Rotating `qdrant_api_key` recreates the vector store and `gideon-worker` in seconds, then the frontend, whose store token that key signs. Until the frontend is back, a file deleted answers as it does while the store is down. A `qdrant_read_only_api_key` rotation recreates the store and `gideon-api` in seconds and leaves the frontend running. Signed-in sessions stay because the session key does not move.
 
    On the build box, the `gideon-ci` sibling mounts four of production's files by path: the engine key, the embedding key, and the metrics-reader and turn-reader passwords. Where the hardware profile pins the reranker it mounts a fifth, the reranker key. A file secret is a bind mount, and `tools.cistack up` recreates nothing that stands, so after rotating any of these keys run `sudo python3 -m tools.cistack down`, then `sudo python3 -m tools.cistack up`.
 
@@ -154,7 +154,7 @@ To leave the mode, remove the marker, then re-run provision. The next apply rend
 
 After a card change, remove the file as root with `sudo rm /etc/gideon/gpus.yaml`, then run `gideon render --diff` to re-record the cards. Inspect what moves before applying. The record is not carried in a backup set.
 
-**Build box.** The KVM, registry, runner, and archive-tools steps (`kvm`, `registry`, `gh-runner`, and `archive-tools`) converge only on TNMD's box. Declare it once with `gideon host provision --build-box`, which writes `/etc/gideon/build-box`. Every other host skips those steps. A no-GPU host cannot be declared the build box, nor the build box a no-GPU host. The marker is not carried in a backup set.
+**Build box.** The KVM, registry, runner, archive-tools, session-hook, and read-wrapper steps (`kvm`, `registry`, `gh-runner`, `archive-tools`, `session-hook`, and `dev-wrappers`) converge only on TNMD's box. Declare it once with `gideon host provision --build-box`, which writes `/etc/gideon/build-box`. Every other host skips those steps. A no-GPU host cannot be declared the build box, nor the build box a no-GPU host. The marker is not carried in a backup set.
 
 When a host already runs the three units as it crosses `v0.1.68`, run `gideon upgrade <tag>`. Its provision skips the three with a reason naming the declaration, leaving their units running. Its apply renders the host-unit rule and the runner's unit pattern away. Then run `gideon host provision --build-box`, which reports the three `ok`, followed by `gideon apply`, which renders the rule and the pattern back. Keep the transcript as §2 says. TNMD's box was declared on 2026-09-16, at `v0.1.71`'s release, before any upgrade. Its crossing was recorded with the marker removed to leave the mode, then the three commands.
 

@@ -1,4 +1,4 @@
-"""The ``pipe-last-mile@3`` comparison of the Research door and Legal's stored reply.
+"""The ``pipe-last-mile@4`` comparison of the Research door and Legal's stored reply.
 
 This docstring is the definition's home. A change to a released rule takes the next ``@N``.
 
@@ -7,10 +7,15 @@ must be one exact note alert over the door's released paragraphs and reach
 line, with no stored sources. A generated door turn uses parts mode even
 when either answer ends with a fixed note because nothing was verified.
 
-Parts mode first requires known cards-look blocks. It checks stored sources
-in stored order for malformed entries and repeated chunk ids. An entry is
-malformed unless it has a name and two or three non-empty documents. The
-first is the Citation label, a citation paragraph, and a notes paragraph.
+Parts mode first requires known cards-look blocks. A statutes block is a
+one-paragraph WARNING alert whose text matches the service's statute notice
+in full, and a note holding that notice is unknown. An unknown block is a
+shape difference, as is a statutes block in a reply with no card. The first
+such block sets the position.
+The comparison checks stored sources in stored order for malformed entries
+and repeated chunk ids. An entry is malformed unless it has a name and two
+or three non-empty documents. The first is the Citation label, a citation
+paragraph, and a notes paragraph.
 The second is the Passage label and the passage body. An optional third
 counts as a treatment panel. Each document has metadata with the same
 digest-shaped chunk id. The door and stored sources must share at least one
@@ -22,8 +27,8 @@ in the citation and notes are replaced by spaces. A closing marker on the
 name or fallback citation is read as the stored entry's own place. Rows
 count shared, door-only, and stored-only chunks and flag changes to the
 shared chips' relative order.
-Card and prose blocks, table rows, removal marks, and treatment alerts are
-tallied. Their wording and tallies can vary across turns.
+Card and prose blocks, table rows, removal marks, treatment alerts, and
+statute alerts are tallied. Their wording and tallies can vary across turns.
 
 A door reply with a footer is noted.
 A door reply with a shown sentence and an end other than unverified is uncited
@@ -72,14 +77,14 @@ from gideon import guardrail
 from gideon.evaluation.evalset import SHA256_PATTERN
 from gideon.turn import events, notice, reach
 
-DEFINITION_ID: Final = "pipe-last-mile@3"
+DEFINITION_ID: Final = "pipe-last-mile@4"
 
 type Mode = Literal["whole", "parts"]
 type Form = Literal["noted", "uncited", "unchecked"]
 type ClosingSentence = Literal["scope", "every_instance"]
 type Element = Literal["shape", "source", "notice", "reach", "thin-support", "footer", "removals"]
 type BlockKind = Literal[
-    "note", "thin-support", "footer", "treatment", "refusal", "cut-short",
+    "note", "thin-support", "footer", "treatment", "refusal", "cut-short", "statutes",
     "card", "sources-table", "prose", "removal-mark", "unknown",
 ]
 
@@ -112,6 +117,7 @@ _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _REACH = re.compile(notice.REACH_PATTERN)
 _SEARCHED = re.compile(rf"^{notice.SEARCHED_PATTERN}(?: |\Z)")
 _THIN_SUPPORT = re.compile(notice.THIN_SUPPORT_PATTERN)
+_STATUTES = re.compile(notice.STATUTES_PATTERN)
 _FOOTER = re.compile(notice.FOOTER_PATTERN)
 _FIXED_PARAGRAPH = re.compile(notice.FIXED_PARAGRAPH_PATTERN)
 
@@ -314,6 +320,7 @@ class Row:
     removal_marks: int
     table_rows: int
     treatment_alerts: int
+    statute_alerts: int
     treatment_panels: int
     shared: int
     door_only: int
@@ -408,7 +415,7 @@ def _alert_block(lines: Sequence[str]) -> _Block:
     paragraphs = tuple("\n".join(line[2:] for line in body).split("\n\n"))
     paragraph, *more = paragraphs
     if header == _NOTE:
-        return _Block("note", paragraphs)
+        return _Block("unknown") if any(map(_STATUTES.fullmatch, paragraphs)) else _Block("note", paragraphs)
     if not more:
         if header == _WARNING and _THIN_SUPPORT.fullmatch(paragraph):
             return _Block("thin-support", paragraphs)
@@ -418,6 +425,8 @@ def _alert_block(lines: Sequence[str]) -> _Block:
             return _Block("refusal", paragraphs)
         if header == _WARNING and paragraph == _CUT_SHORT:
             return _Block("cut-short", paragraphs)
+        if header == _WARNING and _STATUTES.fullmatch(paragraph):
+            return _Block("statutes", paragraphs)
     if header in (_WARNING, _CAUTION) and all(_TREATMENT_SIGNAL.fullmatch(text) for text in paragraphs):
         return _Block("treatment", paragraphs)
     return _Block("unknown")
@@ -622,7 +631,11 @@ def _noted_parts(door: DoorReading) -> Mapping[str, str]:
 def _parts_checks(
     door: DoorReading, stored: StoredReading, stored_form: Form, source_position: int | None,
 ) -> Iterator[tuple[Element, int | None]]:
-    shape = next((index for index, block in enumerate(stored.blocks, 1) if block.kind == "unknown"), None)
+    cited = stored.cited
+    shape = next((
+        index for index, block in enumerate(stored.blocks, 1)
+        if block.kind == "unknown" or (block.kind == "statutes" and not cited)
+    ), None)
     yield "shape", shape
     yield "source", source_position
 
@@ -683,6 +696,7 @@ def compare(door: DoorReading, stored: StoredReading) -> Row:
         stored_removals=stored.removed_sentences,
         cards=counts["card"], prose=counts["prose"], removal_marks=sum(len(block.marks) for block in stored.blocks),
         table_rows=sum(block.table_rows for block in stored.blocks), treatment_alerts=counts["treatment"],
+        statute_alerts=counts["statutes"],
         treatment_panels=sum(source.treatment_panel for source in stored.sources if source is not None),
         shared=sources.shared, door_only=sources.door_only, stored_only=sources.stored_only, reordered=sources.reordered,
     )

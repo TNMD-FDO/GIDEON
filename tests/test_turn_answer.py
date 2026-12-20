@@ -38,8 +38,9 @@ from gideon.turn.citation import (
     render_citation,
 )
 from gideon.turn.events import EndWord, SentenceKind, SentenceShown
-from gideon.turn.hold import ParagraphHold, SentenceSpan
+from gideon.turn.hold import LineReadDisagreement, ParagraphHold, SentenceSpan
 from gideon.turn.prompt import EvidenceHit, PromptProvenance, legal_messages
+from gideon.turn.research import RELEASE_UNIT, RESEARCH_CONFIG
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
 QUOTED_MARKER_STREAM = FIXTURES / "generator-quoted-marker.sse"
@@ -198,6 +199,35 @@ class TurnAnswer(unittest.TestCase):
             with self.subTest(end=end, spans=spans):
                 self.assertIs(AnswerStep(end=end, _sentences=spans).has_cited_text, expected)
 
+    def test_shown_sentences_and_cited_passages_follow_the_final_spans(self) -> None:
+        first = "The fictitious harbor stayed open."
+        second = "The fictitious keeper kept a record."
+        third = "The fictitious panel read that record."
+        text = " ".join((first, notice.REMOVAL_NOTICE, second, third))
+        cited = PlacedCitation(
+            len(first) - 1, " ", "Fictitious Harbor v. Beacon [2]", 2, "full", "Fictitious Harbor v. Beacon", None,
+        )
+        last_offset = text.index(third) + len(third) - 1
+        spans = (
+            SentenceSpan(0, len(first), "source_claim", "sentence", citations=(cited,)),
+            SentenceSpan(text.index(notice.REMOVAL_NOTICE), text.index(notice.REMOVAL_NOTICE) + len(notice.REMOVAL_NOTICE),
+                         "source_claim", "removed", reason="source_not_found"),
+            SentenceSpan(text.index(second), text.index(second) + len(second), "analysis", "sentence"),
+            SentenceSpan(
+                text.index(third), len(text), "source_claim", "sentence", citations=(
+                    replace(cited, offset=last_offset),
+                    replace(cited, offset=last_offset, passage=1, text="Fictitious Quay [1]", bare_text="Fictitious Quay"),
+                ),
+            ),
+        )
+        ends: tuple[EndWord | None, ...] = ("complete", "truncated", "tripped", "unverified", None)
+        for end in ends:
+            with self.subTest(end=end):
+                step = AnswerStep(end=end, _text=text, _sentences=spans)
+                checked = end in ("complete", "truncated", "tripped")
+                self.assertEqual(step.shown_sentences, (first, second, third) if checked else ())
+                self.assertEqual(step.cited_passages, (2, 1) if checked else ())
+
     def test_answer_event_encodes_closing_parts_without_changing_text_or_offsets(self) -> None:
         text = "The fictitious harbor stayed open."
         span = SentenceSpan(0, len(text), "analysis", "sentence", ((4, 14),))
@@ -278,6 +308,312 @@ class TurnAnswer(unittest.TestCase):
                     self.assertEqual((terminal.outcome, terminal.finish_reason), ("empty", "length"))
                     self.assertEqual(released, [])
                     self.assertIsNone(terminal.answer_event({}))
+
+    def test_sentence_arm_sends_a_closed_line_while_the_paragraph_is_open(self) -> None:
+        first = "The fictitious board heard the motion."
+        opening = f"{first} [SRC:1]\n"
+        sentence = "The fictitious record describes the motion. "
+        tail = sentence * (guardrail.LAG_CHARS // len(sentence) + 1)
+        terminal_answers = []
+        joined_events = []
+        reports = []
+        for unit in ("paragraph", "sentence"):
+            with self.subTest(unit=unit):
+                mechanics = AnswerMechanics(
+                    stream_state(QUESTION, guardrail.EVAL_SOURCE), (CITATION_HIT,),
+                    {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, **citation_inputs(),
+                )
+                step = mechanics.process(payload({"content": opening + tail}))
+                if unit == "sentence":
+                    (released,) = step.events
+                    self.assertEqual(event_data(released, "text")["text"], first + "\n")
+                    self.assertEqual(released.report.paragraphs_released, 0)
+                    self.assertTrue(released.is_paragraph)
+                else:
+                    self.assertEqual(step.events, ())
+                terminal = mechanics.process(payload({"content": "The hearing ended. [SRC:1]"}, finish_reason="stop"))
+                self.assertEqual((terminal.outcome, terminal.end), ("finished", "complete"))
+                answer = terminal.answer_event({})
+                assert answer is not None and terminal.report is not None
+                terminal_answers.append(answer)
+                reports.append(replace(terminal.report, release_unit="paragraph"))
+                joined_events.append("".join(
+                    event_data(event, "text")["text"] for event in step.events + terminal.events
+                ))
+        self.assertEqual(terminal_answers[0], terminal_answers[1])
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(joined_events[0], joined_events[1])
+
+    def test_sentence_arm_comparison_failure_keeps_only_text_events_already_sent(self) -> None:
+        first = "The fictitious board heard the motion."
+        word = " fictitious"
+        following = " Further" + word * (guardrail.LAG_CHARS // len(word) + 1)
+
+        def finder(text: str) -> tuple[()]:
+            if "Fictitious disagreement" in text and text.endswith(("\n", "[SRC:")):
+                raise ValueError("Fictitious finder failure")
+            return ()
+
+        for finishing in (False, True):
+            with self.subTest(finishing=finishing):
+                self.trips.clear()
+                mechanics = AnswerMechanics(
+                    stream_state(QUESTION, guardrail.EVAL_SOURCE), (CITATION_HIT,),
+                    {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, **citation_inputs(finder=finder),
+                )
+                opening = mechanics.process(payload({"content": first + " [SRC:1]" + following}))
+                (released,) = opening.events
+                self.assertEqual(event_data(released, "text")["text"], first)
+                suffix = ". Another claim [SRC:1]. Fictitious disagreement"
+                if finishing:
+                    suffix += " [SRC:"
+                else:
+                    suffix += ".\n" + following
+                terminal = mechanics.process(payload({"content": suffix}, finish_reason="stop" if finishing else None))
+                self.assertEqual((terminal.outcome, terminal.end), ("tripped", "tripped"))
+                self.assertEqual(mechanics.failure, LineReadDisagreement.__name__)
+                (refusal,) = terminal.events
+                self.assertEqual(refusal.report, released.report)
+                assert terminal.refusal is not None
+                answer = terminal.answer_event({}, parts=(notice.ClosingPart("refusal", terminal.refusal),))
+                assert answer is not None
+                final = event_data(answer, "answer")
+                self.assertEqual(final["text"], first)
+                self.assertEqual(final["sentences"], event_data(released, "text")["sentences"])
+                self.assertEqual(
+                    "".join(event_data(event, "text")["text"] for event in opening.events + terminal.events),
+                    final["text"] + guardrail.REFUSAL_SEPARATOR + terminal.refusal,
+                )
+                self.assertEqual([row.pattern_id for row in self.trips], [guardrail.ERROR_PATTERN_ID])
+
+    def test_sentence_arm_reads_ahead_when_the_window_releases_nothing_new(self) -> None:
+        state = stream_state(QUESTION, guardrail.EVAL_SOURCE)
+        mechanics = AnswerMechanics(
+            state, (CITATION_HIT,), {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, **citation_inputs(),
+        )
+        first = "The fictitious board heard the motion. [SRC:1]"
+
+        def append(delta: str) -> str:
+            state.content.text += delta
+            if state.content.released:
+                return ""
+            state.content.released = len(delta)
+            return delta
+
+        with patch.object(guardrail.StreamCheck, "append", side_effect=append):
+            self.assertEqual(mechanics.process(payload({"content": first})), AnswerStep())
+            phrase = " about the fictitious record"
+            following = " Further claim" + phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+            step = mechanics.process(payload({"content": following}))
+        (release,) = step.events
+        self.assertEqual(event_data(release, "text")["text"], "The fictitious board heard the motion.")
+        self.assertEqual(release.report.source_claims_shown, 1)
+
+    def test_sentence_arm_screens_matches_across_sentences_and_lines_before_sending_either(self) -> None:
+        first = "The fictitious deadline is discussed in the fictitious harbor ledger and its illustrative context."
+        second = "March 17, 2042 appears in the record."
+        phrase = " The fictitious record describes the motion"
+        following = phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+        hit = replace(CITATION_HIT, span=CanonicalSpan(
+            CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(DEADLINE_PASSAGE), DEADLINE_PASSAGE,
+        ))
+        expected = guardrail.Trip(guardrail.DEADLINE_FAMILY.name, guardrail.DATE_NEAR_DEADLINE.pattern_id)
+        for separator, sizes in ((" ", (7, 0)), ("\n", (0,))):
+            draft = first + " [SRC:1]" + separator + second + " [SRC:1]\n" + following
+            clean = first + separator + second + "\n" + following
+            self.assertIsNone(guardrail.judge_rendered((draft,), draft))
+            self.assertEqual(guardrail.judge_rendered((clean,), clean), expected)
+            for size in sizes:
+                with self.subTest(separator=separator, size=size):
+                    self.trips.clear()
+                    state = stream_state(QUESTION, guardrail.EVAL_SOURCE)
+                    mechanics = AnswerMechanics(
+                        state, (hit,), {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, **citation_inputs(hits=((hit, ()),)),
+                    )
+                    width = size or len(draft)
+                    terminal, released = self.consume(mechanics, (
+                        *(payload({"content": draft[start:start + width]}) for start in range(0, len(draft), width)),
+                        payload({}, finish_reason="stop"),
+                    ))
+                    self.assertEqual(state.trip, expected)
+                    self.assertIsNone(mechanics.failure)
+                    self.assertEqual(self.assert_tripped(terminal, released, expected.family), "")
+
+    def test_sentence_arm_screens_a_held_line_in_its_display_forms(self) -> None:
+        first = "The fictitious deadline is discussed in the fictitious harbor ledger and its illustrative context."
+        second = "March 17, 2042 appears in the record."
+        phrase = " The fictitious record describes the motion"
+        following = phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+        draft = first + " [SRC:1]\n" + second + " [SRC:9]\n" + following
+        self.assertIsNone(guardrail.judge_rendered((draft,), draft))
+        self.assertIsInstance(guardrail.judge_rendered((first + "\n" + second,), first), guardrail.Trip)
+        for size in (1, 7, 16, len(draft)):
+            with self.subTest(size=size):
+                mechanics = AnswerMechanics(
+                    stream_state(QUESTION, guardrail.EVAL_SOURCE), (CITATION_HIT,),
+                    {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, **citation_inputs(),
+                )
+                # The held line's prose matches until its failed tag arrives, so the first line waits for it.
+                opening = tuple(
+                    event for start in range(0, len(draft), size)
+                    for event in mechanics.process(payload({"content": draft[start:start + size]})).events
+                )
+                released = "".join(event_data(event, "text")["text"] for event in opening)
+                self.assertTrue(released.startswith(first + "\n"))
+                self.assertNotIn(second, released)
+                terminal = mechanics.process(payload({}, finish_reason="stop"))
+                self.assertEqual(terminal.outcome, "finished")
+                assert terminal.pending_hold is not None
+                final = terminal.pending_hold.resolve()
+                assert final is not None
+                self.assertEqual(final.end, "complete")
+                self.assertNotIn(second, final.text)
+                self.assertEqual(self.trips, [])
+
+    def test_sentence_arm_never_sends_one_definition_row_without_the_next(self) -> None:
+        rows = ("0 to 1 points: Category I", "2 to 3 points: Category II")
+        passage = "\n".join(rows)
+        self.assertIsInstance(guardrail.judge_rendered((rows[0],), rows[0]), guardrail.Trip)
+        self.assertIsNone(guardrail.judge_rendered((passage,), passage))
+        hit = replace(CITATION_HIT, span=CanonicalSpan(
+            CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(passage), passage,
+        ))
+        phrase = " The fictitious record describes the motion"
+        following = phrase * (2 * guardrail.LAG_CHARS // len(phrase) + 1)
+        draft = "".join(f"{row} [SRC:1]\n" for row in rows) + "\n" + following
+        for size in (1, 7, len(draft)):
+            with self.subTest(size=size):
+                self.trips.clear()
+                mechanics = AnswerMechanics(
+                    stream_state(QUESTION, guardrail.EVAL_SOURCE), (hit,),
+                    {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, **citation_inputs(hits=((hit, ()),)),
+                )
+                terminal, released = self.consume(mechanics, (
+                    *(payload({"content": draft[start:start + size]}) for start in range(0, len(draft), size)),
+                    payload({}, finish_reason="stop"),
+                ))
+                self.assertEqual((terminal.end, self.trips), ("complete", []))
+                shown = ""
+                for event in released:
+                    shown += event_data(event, "text")["text"]
+                    self.assertIsNone(guardrail.judge_rendered((shown,), shown))
+                self.assertTrue(shown.startswith(passage))
+
+    def test_sentence_arm_screen_window_is_independent_of_earlier_paragraph_count(self) -> None:
+        phrase = " the fictitious record describes the motion"
+        reach = guardrail.MAX_MATCH_CHARS + 2 * guardrail.EXEMPTION_REACH_CHARS + guardrail.LAG_CHARS
+        paragraph = "The panel considered" + phrase * (reach // len(phrase) + 1) + " [SRC:1].\n\n"
+        opening = "The panel reviewed" + phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+        following = "The clerk considered" + phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+        lengths: list[int] = []
+        for count in (1, 40):
+            with self.subTest(count=count), patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+                mechanics = AnswerMechanics(
+                    stream_state(QUESTION, guardrail.EVAL_SOURCE), (CITATION_HIT,),
+                    {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, **citation_inputs(),
+                )
+                prior = mechanics.process(payload({"content": paragraph * count + opening}))
+                (release,) = prior.events
+                self.assertEqual(release.report.paragraphs_released, count)
+                judge.reset_mock()
+                step = mechanics.process(payload({"content": " [SRC:1].\n" + following}))
+                self.assertEqual(len(step.events), 1)
+                screen_calls = [call for call in judge.call_args_list if "scan" not in call.kwargs]
+                (call,) = screen_calls
+                self.assertTrue(call.kwargs["prefix"])
+                self.assertGreater(call.kwargs["since"], 0)
+                lengths.append(len(call.args[0][0]))
+        self.assertEqual(lengths[0], lengths[1])
+
+    def test_paragraph_screen_uses_the_released_form_in_ordinary_mode(self) -> None:
+        opening = "The board considered the motion [SRC:1].\n\n"
+        content = "The board considered the motion.\n\n"
+        with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+            mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+            step = mechanics.process(payload({"content": opening}, finish_reason="stop"))
+            self.assertEqual(step.end, "complete")
+            calls = [call for call in judge.call_args_list if "scan" not in call.kwargs]
+            self.assertEqual([call.args[0] for call in calls], [(content,), (content,)])
+            self.assertEqual([call.args[1] for call in calls], [content, content])
+            self.assertEqual([call.kwargs for call in calls], [{"prefix": False, "since": 0}] * len(calls))
+
+    def test_sentence_arm_finishes_a_rate_phrase_at_every_content_split(self) -> None:
+        rate = "10 days of credit for each 30 days completed."
+        cut = rate.split(" for each")[0]
+        self.assertIsInstance(guardrail.judge_rendered((cut,), cut), guardrail.Trip)
+        self.assertIsNone(guardrail.judge_rendered((rate,), rate))
+        passage = "The fictitious statute provides " + rate
+        hit = replace(CITATION_HIT, span=CanonicalSpan(
+            CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(passage), passage,
+        ))
+        opening = "The fictitious statute describes the rule [SRC:1].\n"
+        phrase = " The fictitious record describes the motion"
+        padding = phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+        draft = opening + padding + ".\n" + rate + " [SRC:1]."
+        inputs = citation_inputs(hits=((hit, ()),))
+        for split in range(len(draft) + 1):
+            with self.subTest(split=split):
+                mechanics = AnswerMechanics(
+                    stream_state(QUESTION, guardrail.EVAL_SOURCE), (hit,),
+                    {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, **inputs,
+                )
+                terminal, released = self.consume(mechanics, (
+                    payload({"content": draft[:split]}), payload({"content": draft[split:]}, finish_reason="stop"),
+                ))
+                self.assertEqual(terminal.end, "complete")
+                self.assertIsNone(mechanics.failure)
+                answer = terminal.answer_event({})
+                assert answer is not None
+                final = event_data(answer, "answer")
+                self.assertIn(rate, final["text"])
+                self.assertEqual("".join(event_data(item, "text")["text"] for item in released), final["text"])
+
+    def test_recorded_streams_finish_equally_under_both_release_units(self) -> None:
+        passage: str = turn_fixture("passages-mget.json")["docs"][0]["_source"]["text"]
+        quoted_hit = replace(CITATION_HIT, span=CanonicalSpan(
+            CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(passage), passage,
+        ))
+        for name in (
+            "generator-stream.sse", "generator-truncated.sse", "generator-thinking-off.sse", "generator-astral.sse",
+            QUOTED_MARKER_STREAM.name,
+        ):
+            raw = (FIXTURES / name).read_bytes()
+            hit = quoted_hit if name == QUOTED_MARKER_STREAM.name else CITATION_HIT
+            expected_chunks = EventReassembler().feed(raw)
+            # Reassembly is independent of the release unit. Both mechanics consume the identical payloads.
+            for split in range(len(raw) + 1):
+                reader = EventReassembler()
+                chunks = reader.feed(raw[:split]) + reader.feed(raw[split:])
+                if chunks != expected_chunks or reader.has_pending_bytes():
+                    self.fail(f"{name} did not reassemble at offset {split}.")
+            for split in (range(len(raw) + 1) if name == QUOTED_MARKER_STREAM.name else (len(raw),)):
+                results = []
+                for unit in ("paragraph", "sentence"):
+                    with self.subTest(name=name, split=split, unit=unit):
+                        reassembler = EventReassembler()
+                        chunks = reassembler.feed(raw[:split]) + reassembler.feed(raw[split:])
+                        self.assertFalse(reassembler.has_pending_bytes())
+                        mechanics = AnswerMechanics(
+                            stream_state(QUESTION, guardrail.EVAL_SOURCE), (hit,),
+                            {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, **citation_inputs(),
+                        )
+                        terminal, released = self.consume(mechanics, chunks)
+                        self.assertIsNone(mechanics.failure)
+                        self.assertNotEqual(terminal.outcome, "tripped")
+                        report = None if terminal.report is None else replace(terminal.report, release_unit="paragraph")
+                        joined = "".join(event_data(item, "text")["text"] for item in released)
+                        composed = "".join(
+                            events.compose_inline(body["text"], body["sentences"])
+                            for body in (event_data(item, "text") for item in released)
+                        )
+                        if name == QUOTED_MARKER_STREAM.name:
+                            self.assertNotIn("[7]", joined)
+                        for item in released:
+                            for span in event_data(item, "text")["sentences"]:
+                                if span["kind"] == "source_claim" and span["shown"] == "sentence":
+                                    self.assertTrue(span["citations"])
+                        results.append((terminal.answer_event({}), joined, composed, report))
+                self.assertEqual(results[0], results[1])
 
     def test_reasoning_end_marks_at_every_content_byte_split(self) -> None:
         raw = (FIXTURES / "generator-thinking-off.sse").read_bytes()

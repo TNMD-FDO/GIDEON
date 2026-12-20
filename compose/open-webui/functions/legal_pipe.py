@@ -275,6 +275,11 @@ def _request(
         payload["session_token"] = token
     if (message_id := metadata.get("message_id")) is not None:
         payload["message_id"] = message_id
+    user_message = metadata.get("user_message")
+    if isinstance(user_message, Mapping):
+        parent_id = user_message.get("parentId")
+        if isinstance(parent_id, str) and parent_id:
+            payload["parent_message_id"] = parent_id
     while True:
         # The service bounds the UTF-8 bytes sent, so measure exactly those.
         encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
@@ -477,7 +482,7 @@ def _compose_reply(payload: dict[str, Any]) -> str:
     for kind, paragraph in _closing_parts(payload):
         if kind == "refusal":
             reply.append("\n\n" + paragraph if shown else paragraph)
-        elif kind in ("thin_support", "reach", "footer"):
+        elif kind in ("thin_support", "reach", "statutes", "footer"):
             reply.extend(("\n\n", paragraph))
     return "".join(reply)
 
@@ -763,6 +768,7 @@ def _cards_answer(
         _alert(_WARNING, parts.get("thin_support", "")),
         body,
         closing,
+        _alert(_WARNING, parts.get("statutes", "")),
         _sources_table(spans, passages, names),
         _alert(_NOTE, parts.get("removals", ""), parts.get("reach", "")),
         _alert(_IMPORTANT, parts.get("footer", "")),

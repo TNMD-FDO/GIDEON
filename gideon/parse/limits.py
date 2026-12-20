@@ -1,0 +1,99 @@
+"""Resource bounds and the closed vocabulary of parse failures."""
+
+import math
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Final
+
+# E73 starting value: headroom over a published 6.2 GB peak; one page measured 1.98 GB.
+MEMORY_BYTES: Final = 8_000_000_000
+# E73 starting value: leave five minutes for chunking, embedding and indexing.
+WALL_SECONDS: Final = 1_500
+# E73 starting value: the wall bound at four CPU threads.
+CPU_SECONDS: Final = 6_000
+# E73 starting value: twice the census's 1 GiB decoded PDF bound, for input and output.
+SCRATCH_BYTES: Final = 2 * 1024**3
+# E73 starting value: four times the scratch bound, allowing reuse of the space.
+WRITTEN_BYTES: Final = 8 * 1024**3
+# E73 starting value: room for sequential OCR helpers and their parent.
+# Threads are counted separately.
+PROCESSES: Final = 8
+# E73 starting value: 1.5 pages per second over the wall bound, rounded down.
+PAGES: Final = 2_000
+# E73 starting value: an attachment in a message in a mailbox in an archive.
+NESTING_DEPTH: Final = 4
+
+# exempt: ten readings per second give the watchdog a bounded polling interval.
+WATCH_SECONDS: Final = 0.1
+# exempt: an idle local socket must release the parse slot after this interval.
+STALL_SECONDS: Final = 15.0
+# exempt: a separate entry ceiling bounds the work of walking even empty files.
+SCRATCH_ENTRIES: Final = 10_000
+# exempt: open connections beyond this wait in the kernel's backlog, so idle
+# callers cannot spend the server's descriptors.
+PEER_CEILING: Final = 32
+# exempt: a stop gives the connected caller this long to take its cancellation.
+STOP_DRAIN_SECONDS: Final = 2.0
+
+# Zero is reserved for a successful wire answer. Existing codes are stable.
+REASON_CODES: Final = MappingProxyType(
+    {
+        "memory": 1,
+        "cpu": 2,
+        "wall": 3,
+        "written": 4,
+        "scratch": 5,
+        "processes": 6,
+        "busy": 7,
+        "cancelled": 8,
+        "pages": 9,
+        "nesting": 10,
+        "invalid": 11,
+        "reader": 12,
+        "local": 13,
+    }
+)
+READER_LIMIT_REASONS: Final = frozenset({"pages", "nesting", "written"})
+
+
+@dataclass(frozen=True)
+class Limits:
+    memory_bytes: int = MEMORY_BYTES
+    wall_seconds: float = WALL_SECONDS
+    cpu_seconds: float = CPU_SECONDS
+    scratch_bytes: int = SCRATCH_BYTES
+    written_bytes: int = WRITTEN_BYTES
+    processes: int = PROCESSES
+    pages: int = PAGES
+    nesting_depth: int = NESTING_DEPTH
+
+    def __post_init__(self) -> None:
+        for value in (
+            self.memory_bytes,
+            self.scratch_bytes,
+            self.written_bytes,
+            self.processes,
+            self.pages,
+            self.nesting_depth,
+        ):
+            if type(value) is not int or value < 0:
+                raise ValueError(
+                    "parse byte and count bounds must be non-negative integers"
+                )
+        for seconds in (self.wall_seconds, self.cpu_seconds):
+            if (
+                type(seconds) not in (int, float)
+                or not math.isfinite(seconds)
+                or seconds < 0
+            ):
+                raise ValueError("parse time bounds must be finite and non-negative")
+
+
+class LimitExceeded(Exception):
+    """A reader reached a bound that it measures itself."""
+
+    def __init__(self, reason: str) -> None:
+        if reason not in READER_LIMIT_REASONS:
+            raise ValueError("unknown reader limit reason")
+        self.reason = reason
+        super().__init__(reason)

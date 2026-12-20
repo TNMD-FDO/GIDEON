@@ -33,6 +33,7 @@ from gideon.host.render.api import (
 )
 from gideon.host.render.owui import EVAL_IDENTITY
 from gideon.turn import events, notice, plan
+from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.config import (
     RETRIEVAL_CONFIG,
     OverrideRefusal,
@@ -786,6 +787,22 @@ class FullResearchTurn(unittest.TestCase):
                         self.assertNotIn(sentinel, repr(reply))
                     if refusal is not None:
                         self.assertNotIn(refusal, repr(reply))
+
+    def test_full_reply_accepts_carry_provenance_and_preserves_carry_timing(self) -> None:
+        original = self.send(stream_envelope((*self.prefix, events.answer(self.answer, "complete", self.timings)), self.elapsed))
+        assert isinstance(original, research_door.FullReply)
+        entry = provenance_entry(Thread("no_parent"), seated=0)
+        retrieval = {
+            **self.retrieval,
+            "provenance": {**self.retrieval["provenance"], "carry": entry},
+            "timings_ms": {**self.retrieval["timings_ms"], "carry": 0.0},
+        }
+        timings = {**self.timings, "carry": 0.0}
+        changed = self.send(stream_envelope((
+            *self.passages, events.phase("retrieve", retrieval, line=self.retrieve_line), self.generate,
+            events.answer(self.answer, "complete", timings),
+        ), self.elapsed))
+        self.assertEqual(changed, replace(original, timings_ms=timings))
 
     def test_text_views_keep_inline_citations_only_in_displayed_text(self) -> None:
         clause = "The fictitious 🪧 stood at the quay"

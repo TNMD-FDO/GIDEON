@@ -34,6 +34,11 @@ The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
 until reconvergence clears it.
 
+Database access lists carry no PUBLIC privileges, connections outside the
+roles' databases are refused, and the worker alone among the non-owner
+application roles can create a temporary table. Reconvergence preserves the
+access lists.
+
 Environment: ``GIDEON_CONTRACT_REGISTRY`` (default ``127.0.0.1:5000``),
 ``GIDEON_CONTRACT_PORT`` (default ``18081``), and ``GIDEON_CONTRACT_LOCK_WAIT``
 (seconds, default 900). The caller needs Docker access.
@@ -1308,6 +1313,51 @@ class ApplyManifestContract(FrontendContract):
         )
         self.assertEqual(password_state.returncode, 0, password_state.stderr)
         self.assertEqual(password_state.stdout.strip(), "t|t")
+
+    def test_database_access_is_explicit_and_idempotent(self) -> None:
+        psql = ("exec", "-T", "postgres", "psql", "-X", "-v", "ON_ERROR_STOP=1")
+        admin_query = (*psql, "-U", "postgres", "-d", "postgres", "-tA", "-f", "-")
+        # A null ACL would still confer the default PUBLIC privileges.
+        public_access = self.stack.compose(
+            *admin_query,
+            input=(
+                "SELECT datname FROM pg_database WHERE datacl IS NULL OR EXISTS ("
+                "SELECT 1 FROM unnest(datacl) AS acl(entry) WHERE entry::text LIKE '=%');\n"
+            ),
+        )
+        self.assertEqual(public_access.returncode, 0, public_access.stderr)
+        self.assertEqual(public_access.stdout.strip(), "")
+
+        for role, database in (("openwebui", "gideon"), ("gideon_ro_turn", "postgres")):
+            with self.subTest(role=role, database=database):
+                refused = self.stack.compose(
+                    *psql, "-U", role, "-d", database, "-f", "-", input="SELECT 1;\n",
+                )
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn(f'permission denied for database "{database}"', refused.stderr)
+
+        # The reader may query GIDEON, while only the worker needs temporary
+        # tables for duplicate clustering.
+        temporary_table = "BEGIN;\nCREATE TEMPORARY TABLE contract_temp (id int);\nROLLBACK;\n"
+        reader = self.stack.compose(
+            *psql, "-U", "gideon_ro_turn", "-d", "gideon", "-v", "VERBOSITY=sqlstate", "-f", "-",
+            input=temporary_table,
+        )
+        self.assertNotEqual(reader.returncode, 0)
+        self.assertIn("42501", reader.stderr)
+        worker = self.stack.compose(
+            *psql, "-U", "gideon_worker", "-d", "gideon", "-f", "-", input=temporary_table,
+        )
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+
+        access_query = "SELECT datname, datacl FROM pg_database ORDER BY datname;\n"
+        before = self.stack.compose(*admin_query, input=access_query)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        again = stores.converge(ContractHost(), self.stack.directory, root=ROOT)
+        self.assertEqual(again, stores.ConvergeReport())
+        after = self.stack.compose(*admin_query, input=access_query)
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertEqual(after.stdout, before.stdout)
 
     def test_store_convergence_is_idempotent_and_the_audit_role_is_insert_only(self) -> None:
         again = stores.converge(ContractHost(), self.stack.directory, root=ROOT)

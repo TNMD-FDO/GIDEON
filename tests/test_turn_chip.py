@@ -67,6 +67,22 @@ class SourceChips(unittest.TestCase):
             with self.subTest(form=form):
                 self.assertEqual(chip.render_name(hit), expected)
 
+    def test_carried_and_own_passages_of_the_same_case_have_distinct_chips(self) -> None:
+        hit, passage, citation_hit = self.hits[0], self.passages[0], self.citation_hits[0]
+        carried = replace(hit, number=hit.number + 1, chunk_id="fixture-carried-chunk", pool_rank=9, rank=9,
+                          stage2_score=None, seat="carried")
+        carried_passage = replace(passage, chunk_id=carried.chunk_id, pool_rank=carried.pool_rank, text="Fictitious carried passage.")
+        carried_citation = replace(citation_hit, number=carried.number, chunk_id=carried.chunk_id)
+        first, second = chip.build_chips(
+            (hit, carried), (passage, carried_passage), (citation_hit, carried_citation), (None, None), research.RESEARCH_CONFIG,
+        )
+        self.assertNotEqual(first.name, second.name)
+        self.assertEqual(first.payload["case"], second.payload["case"])
+        self.assertEqual(first.payload["seat"], hit.seat)
+        self.assertEqual(second.payload["seat"], "carried")
+        self.assertEqual(second.payload["pool_rank"], carried.pool_rank)
+        self.assertEqual(second.document, carried_passage.text)
+
     def test_chips_carry_names_full_citations_passage_text_and_wire_payloads(self) -> None:
         expected_parts = json.loads(FIXTURE.with_name("citation-pieces.json").read_text(encoding="utf-8"))
         self.assertEqual(expected_parts["citation_format"], citation.CITATION_FORMAT)

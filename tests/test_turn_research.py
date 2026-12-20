@@ -7,6 +7,8 @@ from gideon.turn.config import RETRIEVAL_CONFIG, config_hash
 from gideon.turn.research import (
     ADMITTED_VALUES,
     ANALYSIS_REPAIR,
+    RELEASE_UNIT,
+    RELEASE_UNITS,
     REPAIR_THINKING,
     RESEARCH_CONFIG,
     SAMPLING,
@@ -17,6 +19,7 @@ from gideon.turn.research import (
     thinking_arm,
     turn_hash,
     valid_analysis_repair,
+    valid_release_unit,
     valid_sampling,
     valid_thinking_budget,
 )
@@ -38,7 +41,7 @@ class TurnResearch(unittest.TestCase):
             with self.subTest(key=key):
                 value = RESEARCH_CONFIG[key]
                 if callable(admitted):
-                    self.assertIn(key, {"max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING})
+                    self.assertIn(key, {"max_tokens", THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING, RELEASE_UNIT})
                     self.assertTrue(admitted(value))
                 else:
                     self.assertEqual(admitted, (value,))
@@ -155,6 +158,33 @@ class TurnResearch(unittest.TestCase):
         self.assertEqual(
             effective_research_config("off", repair_thinking=1, analysis_repair="on"),
             {**RESEARCH_CONFIG, THINKING_BUDGET: "off", REPAIR_THINKING: 1, ANALYSIS_REPAIR: "on"},
+        )
+
+    def test_release_unit_ships_paragraph_and_admits_both_units(self) -> None:
+        self.assertEqual(RESEARCH_CONFIG[RELEASE_UNIT], "paragraph")
+        self.assertEqual(RELEASE_UNITS, ("paragraph", "sentence"))
+        for unit in RELEASE_UNITS:
+            with self.subTest(unit=unit):
+                self.assertTrue(valid_release_unit(unit))
+                self.assertIsNone(check_research_config({**RESEARCH_CONFIG, RELEASE_UNIT: unit}))
+        invalid_values: tuple[object, ...] = (None, True, 1, [], "", "fictitious-unit")
+        for invalid in invalid_values:
+            with self.subTest(value=invalid):
+                self.assertFalse(valid_release_unit(invalid))
+                self.assertEqual(check_research_config({**RESEARCH_CONFIG, RELEASE_UNIT: invalid}), RELEASE_UNIT)
+
+    def test_release_unit_merges_with_the_other_overrides_and_moves_the_hash(self) -> None:
+        baseline = turn_hash(RETRIEVAL_CONFIG)
+        for unit in RELEASE_UNITS:
+            with self.subTest(unit=unit):
+                effective = effective_research_config(None, release_unit=unit)
+                self.assertEqual(effective, {**RESEARCH_CONFIG, RELEASE_UNIT: unit})
+                self.assertEqual(turn_hash(RETRIEVAL_CONFIG, effective) == baseline, unit == RESEARCH_CONFIG[RELEASE_UNIT])
+        sampling = SAMPLING_IDS[-1]
+        self.assertEqual(
+            effective_research_config(1, repair_thinking=1, analysis_repair="on", sampling=sampling, release_unit="sentence"),
+            {**RESEARCH_CONFIG, THINKING_BUDGET: 1, REPAIR_THINKING: 1, ANALYSIS_REPAIR: "on", SAMPLING: sampling,
+             RELEASE_UNIT: "sentence"},
         )
 
     def test_turn_hash_covers_both_artifacts_and_each_research_key(self) -> None:

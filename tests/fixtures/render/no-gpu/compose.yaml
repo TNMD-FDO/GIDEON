@@ -163,6 +163,7 @@ services:
     environment:
       QDRANT__TELEMETRY_DISABLED: "true"
       QDRANT__SERVICE__ENABLE_STATIC_CONTENT: "false"
+      QDRANT__SERVICE__JWT_RBAC: "true"
       QDRANT__SERVICE__METRICS_PORT: "6336"
       QDRANT__STORAGE__SNAPSHOTS_PATH: "/qdrant/snapshots"
       QDRANT__STORAGE__TEMP_PATH: "/qdrant/snapshots"

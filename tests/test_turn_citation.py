@@ -888,6 +888,21 @@ class TagPieces(unittest.TestCase):
         self.assertEqual(reader.finish(), (citation.TextPiece("[SRC:"),))
         self.assertEqual(reader.finish(), ())
 
+    def test_look_ahead_matches_the_later_feed_without_advancing_the_reader(self) -> None:
+        for suffix in ("", "[", "[SR", "[SRC:1", "[SRC:1]"):
+            text = "Fictitious [Note] [SRC:1] \t[SRC:1][SRC:9][SRC:?] " + suffix
+            for split in range(len(text) + 1):
+                with self.subTest(suffix=suffix, split=split):
+                    reader = citation.TagReader((self.hit,))
+                    prefix = reader.feed(text[:split])
+                    ahead = reader.look_ahead(text[split:])
+                    self.assertEqual(reader.look_ahead(text[split:]), ahead)
+                    actual = reader.feed(text[split:])
+                    self.assertEqual(actual, ahead)
+                    whole = citation.TagReader((self.hit,))
+                    self.assertEqual(_coalesce(prefix + actual), _coalesce(whole.feed(text)))
+                    self.assertEqual(reader.finish(), whole.finish())
+
 
 class SeparatorRuns(unittest.TestCase):
     def test_classifier_reads_only_the_closed_separator_vocabulary(self) -> None:

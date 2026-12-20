@@ -33,6 +33,7 @@ from gideon.host import (
     derivedstores,
     owui,
     preflight,
+    releasetag,
     report,
     site,
     stack,
@@ -72,7 +73,6 @@ ROLLBACK_STAGES: Final = (
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
 _SYSTEMD_DIR: Final = Path("/etc/systemd/system")
-_RELEASE_SIGNERS: Final = Path("config/release-signers")
 _PREFLIGHT_FOLD = style.Fold(preflight.SUMMARY_LABEL, "preflight")
 
 
@@ -91,12 +91,6 @@ def _tag_fix() -> str:
 _TAG_GRAMMAR_FIX: Final = (
     "Use a tag matching v<major>.<minor>.<patch> with an optional pre-release suffix, "
     "then retry."
-)
-_VERSION_RE: Final = re.compile(
-    r"^(?P<prefix>v?)(?P<major>0|[1-9][0-9]*)\."
-    r"(?P<minor>0|[1-9][0-9]*)\."
-    r"(?P<patch>0|[1-9][0-9]*)"
-    r"(?:-(?P<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
 _VERSION_ASSIGNMENT_RE: Final = re.compile(
     r"^\s*__version__\s*=\s*([\"'])([^\"']+)\1\s*$", re.MULTILINE
@@ -117,7 +111,7 @@ def _signature_fix(tag: str) -> str:
     return (
         "The tag was not installed. Confirm the tag on the project's tags page and "
         f"release note, then re-run {_upgrade()} {tag}. If it was signed by a newer "
-        f"key, first run {_upgrade()} <tag> for the release whose config/release-signers "
+        f"key, first run {_upgrade()} <tag> for the release whose {releasetag.RELEASE_SIGNERS} "
         "carries it. See docs/runbooks/install-upgrade.md §2."
     )
 
@@ -244,32 +238,13 @@ class Version:
     def parse(cls, value: str) -> "Version":
         """Parse a version string with an optional ``v`` tag prefix."""
 
-        if not isinstance(value, str):
-            raise TypeError("version must be a string")
-        match = _VERSION_RE.fullmatch(value)
-        if match is None:
-            raise ValueError(f"invalid SemVer version: {value}")
-        prerelease_text = match.group("pre")
-        prerelease = () if prerelease_text is None else tuple(prerelease_text.split("."))
-        for identifier in prerelease:
-            if identifier.isdigit() and len(identifier) > 1 and identifier[0] == "0":
-                raise ValueError(
-                    f"numeric pre-release identifier has leading zero: {identifier}"
-                )
-        return cls(
-            int(match.group("major")),
-            int(match.group("minor")),
-            int(match.group("patch")),
-            prerelease,
-        )
+        return cls(*releasetag.version_parts(value))
 
     @classmethod
     def from_tag(cls, value: str) -> "Version":
         """Parse a release tag, which must carry the ``v`` prefix."""
 
-        if not isinstance(value, str) or not value.startswith("v"):
-            raise ValueError("release tag must start with v")
-        return cls.parse(value)
+        return cls(*releasetag.version_parts(value, require_tag=True))
 
     def __str__(self) -> str:
         core = f"{self.major}.{self.minor}.{self.patch}"
@@ -315,17 +290,11 @@ class UpgradePlan:
 
 
 @dataclass(frozen=True, slots=True)
-class _CheckoutOwner:
-    name: str
-    uid: int
-
-
-@dataclass(frozen=True, slots=True)
 class _RollbackPlan:
     """Facts selected before rollback mutates the checkout or the stack."""
 
     checkout: Path
-    owner: _CheckoutOwner
+    owner: releasetag.CheckoutOwner
     current_version: Version
     target_version: Version
     target_release: str
@@ -422,42 +391,9 @@ def _refuse(problem: str, fix: str) -> int:
     return 1
 
 
-def _run_git(
-    io: Host,
-    checkout: Path,
-    owner: _CheckoutOwner,
-    arguments: Sequence[str],
-) -> subprocess.CompletedProcess[str]:
-    argv = ["git", *arguments]
-    if owner.uid != 0:
-        argv = ["sudo", "-u", owner.name, *argv]
-    return io.run(argv, cwd=checkout)
-
-
-def _owner(io: Host, checkout: Path) -> _CheckoutOwner | None:
-    try:
-        uid = io.stat(checkout).st_uid
-        result = io.run(["getent", "passwd", str(uid)])
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    for line in result.stdout.splitlines():
-        fields = line.split(":")
-        if len(fields) < 7 or not fields[0]:
-            continue
-        try:
-            entry_uid = int(fields[2])
-        except ValueError:
-            continue
-        if entry_uid == uid:
-            return _CheckoutOwner(fields[0], uid)
-    return None
-
-
 def _preconditions(
     io: Host, *, checkout: Path, retry: str
-) -> tuple[StageResult, _CheckoutOwner | None]:
+) -> tuple[StageResult, releasetag.CheckoutOwner | None]:
     """Docker Compose answers and the checkout is a clean work tree with a known owner."""
 
     docker_fix = f"Run {report.command('host provision --only docker-engine')}, then re-run {retry}."
@@ -481,14 +417,14 @@ def _preconditions(
             None,
         )
 
-    owner = _owner(io, checkout)
-    if owner is None:
+    owner = releasetag.checkout_owner(io, checkout)
+    if isinstance(owner, str):
         return (
             StageResult("preconditions", False, "checkout owner could not be resolved", owner_fix),
             None,
         )
     try:
-        work_tree = _run_git(io, checkout, owner, ("rev-parse", "--is-inside-work-tree"))
+        work_tree = releasetag.run_git(io, checkout, owner, ("rev-parse", "--is-inside-work-tree"))
     except (OSError, subprocess.SubprocessError) as exc:
         return (
             StageResult("preconditions", False, f"checkout is not a Git work tree: {exc}", worktree_fix),
@@ -499,22 +435,13 @@ def _preconditions(
             StageResult("preconditions", False, "checkout is not a Git work tree", worktree_fix),
             owner,
         )
-    try:
-        # Untracked files — an operator's transcript being written by tee into
-        # the checkout — are no obstacle to a checkout; only changes to tracked
-        # files could be carried or lost.
-        status = _run_git(io, checkout, owner, ("status", "--porcelain", "--untracked-files=no"))
-    except (OSError, subprocess.SubprocessError) as exc:
+    clean = releasetag.tracked_clean(io, checkout, owner)
+    if isinstance(clean, str):
         return (
-            StageResult("preconditions", False, f"checkout status failed: {exc}", worktree_fix),
+            StageResult("preconditions", False, f"checkout status failed: {clean}", worktree_fix),
             owner,
         )
-    if status.returncode != 0:
-        return (
-            StageResult("preconditions", False, f"checkout status failed: {command_detail(status)}", worktree_fix),
-            owner,
-        )
-    if status.stdout.strip():
+    if not clean:
         return (
             StageResult(
                 "preconditions",
@@ -528,10 +455,10 @@ def _preconditions(
 
 
 def _resolve_tag(
-    io: Host, checkout: Path, owner: _CheckoutOwner, tag: str
+    io: Host, checkout: Path, owner: releasetag.CheckoutOwner, tag: str
 ) -> tuple[str | None, str | None]:
     try:
-        result = _run_git(io, checkout, owner, ("rev-parse", f"{tag}^{{commit}}"))
+        result = releasetag.run_git(io, checkout, owner, ("rev-parse", f"{tag}^{{commit}}"))
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
     if result.returncode != 0:
@@ -540,7 +467,7 @@ def _resolve_tag(
     return commit, None if commit is not None else "git rev-parse returned no commit"
 
 
-def _manual_fetch_fix(checkout: Path, owner: _CheckoutOwner, tag: str) -> str:
+def _manual_fetch_fix(checkout: Path, owner: releasetag.CheckoutOwner, tag: str) -> str:
     return (
         f"Run git fetch --tags --force origin in {checkout} as {owner.name}, then re-run "
         f"{_upgrade()} {tag}."
@@ -551,12 +478,12 @@ def _fetch_stage(
     io: Host,
     *,
     checkout: Path,
-    owner: _CheckoutOwner,
+    owner: releasetag.CheckoutOwner,
     tag: str,
 ) -> tuple[StageResult, str | None, str | None]:
     before, _ = _resolve_tag(io, checkout, owner, tag)
     try:
-        fetched = _run_git(io, checkout, owner, ("fetch", "--tags", "--force", "origin"))
+        fetched = releasetag.run_git(io, checkout, owner, ("fetch", "--tags", "--force", "origin"))
     except (OSError, subprocess.SubprocessError) as exc:
         fetched = subprocess.CompletedProcess([], 1, "", str(exc))
     target_commit, resolve_problem = _resolve_tag(io, checkout, owner, tag)
@@ -583,7 +510,7 @@ def _fetch_stage(
             None,
         )
     try:
-        head = _run_git(io, checkout, owner, ("rev-parse", "HEAD"))
+        head = releasetag.run_git(io, checkout, owner, ("rev-parse", "HEAD"))
     except (OSError, subprocess.SubprocessError) as exc:
         return (
             StageResult("fetch", False, f"current commit could not be read: {exc}", _before_new_tree_fix(tag)),
@@ -621,45 +548,37 @@ def _signature_stage(
     io: Host,
     *,
     checkout: Path,
-    owner: _CheckoutOwner,
+    owner: releasetag.CheckoutOwner,
     tag: str,
 ) -> StageResult:
-    signers = checkout / _RELEASE_SIGNERS
-    if not io.exists(signers):
+    verification = releasetag.verify_tag(io, checkout, owner, tag)
+    if verification.status == "missing-signers":
+        signers = checkout / releasetag.RELEASE_SIGNERS
         return StageResult(
             "signature",
             False,
-            f"release signers file {signers} is missing",
+            verification.detail,
             f"Restore {signers} from the installed release tag as {owner.name}, then "
             f"re-run {_upgrade()} {tag}. See docs/runbooks/release-files.md §12.",
         )
-    try:
-        result = _run_git(
-            io,
-            checkout,
-            owner,
-            ("-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-tag", tag),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        result = subprocess.CompletedProcess([], 1, "", str(exc))
-    if result.returncode != 0:
+    if verification.status != "verified":
         return StageResult(
             "signature",
             False,
-            f"tag {tag} is not signed by the release key: {command_detail(result)}",
+            f"tag {tag} is not signed by the release key: {verification.detail}",
             _signature_fix(tag),
         )
     detail = f"tag {tag} is signed by the release key"
-    if result.stdout.strip() or result.stderr.strip():
-        detail += f": {command_detail(result)}"
+    if verification.detail:
+        detail += f": {verification.detail}"
     return StageResult("signature", True, detail, "")
 
 
 def _tree_version(
-    io: Host, checkout: Path, owner: _CheckoutOwner, tag: str
+    io: Host, checkout: Path, owner: releasetag.CheckoutOwner, tag: str
 ) -> tuple[Version | None, str | None]:
     try:
-        result = _run_git(io, checkout, owner, ("show", f"{tag}:gideon/__init__.py"))
+        result = releasetag.run_git(io, checkout, owner, ("show", f"{tag}:gideon/__init__.py"))
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
     if result.returncode != 0:
@@ -677,7 +596,7 @@ def _breaking_text(
     io: Host,
     *,
     checkout: Path,
-    owner: _CheckoutOwner,
+    owner: releasetag.CheckoutOwner,
     current: Version,
     tag: str,
     version: Version,
@@ -699,7 +618,7 @@ def _breaking_text(
     sections: list[str] = []
     for note_version in note_versions:
         try:
-            shown = _run_git(
+            shown = releasetag.run_git(
                 io,
                 checkout,
                 owner,
@@ -728,7 +647,7 @@ def _version_stage(
     io: Host,
     *,
     checkout: Path,
-    owner: _CheckoutOwner,
+    owner: releasetag.CheckoutOwner,
     tag: str,
     target_commit: str,
     acknowledge_breaking: bool,
@@ -1055,12 +974,12 @@ def _child_stage(
     return StageResult(name, True, f"{command_path} completed", "")
 
 
-def _checkout_stage(io: Host, plan: UpgradePlan, owner: _CheckoutOwner) -> StageResult:
+def _checkout_stage(io: Host, plan: UpgradePlan, owner: releasetag.CheckoutOwner) -> StageResult:
     if plan.from_commit == plan.target_commit:
         return StageResult("checkout", True, f"checkout already at {plan.tag}", "")
     fix = _before_new_tree_fix(plan.tag)
     try:
-        result = _run_git(io, plan.checkout, owner, ("checkout", "--detach", plan.tag))
+        result = releasetag.run_git(io, plan.checkout, owner, ("checkout", "--detach", plan.tag))
     except (OSError, subprocess.SubprocessError) as exc:
         return StageResult("checkout", False, f"git checkout failed: {exc}", fix)
     if result.returncode != 0:
@@ -1201,7 +1120,7 @@ def _rollback_select_stage(
     *,
     checkout: Path,
     rendered_dir: PathLike,
-    owner: _CheckoutOwner,
+    owner: releasetag.CheckoutOwner,
     current_version: Version,
     tag: str | None,
     marker: _Marker | None,
@@ -1233,7 +1152,7 @@ def _rollback_select_stage(
 
     selected, _, manifest = max(candidates, key=lambda item: item[2].finished)
     try:
-        commit = _run_git(
+        commit = releasetag.run_git(
             io,
             checkout,
             owner,
@@ -1497,7 +1416,7 @@ def _rollback_identity_stage(io: Host, plan: _RollbackPlan) -> StageResult:
 
 def _rollback_checkout_stage(io: Host, plan: _RollbackPlan) -> StageResult:
     try:
-        head = _run_git(io, plan.checkout, plan.owner, ("rev-parse", "HEAD"))
+        head = releasetag.run_git(io, plan.checkout, plan.owner, ("rev-parse", "HEAD"))
     except (OSError, subprocess.SubprocessError) as exc:
         return StageResult("checkout", False, f"current commit could not be read: {exc}", _rollback_fix())
     if head.returncode != 0:
@@ -1506,7 +1425,7 @@ def _rollback_checkout_stage(io: Host, plan: _RollbackPlan) -> StageResult:
     if current_commit == plan.target_commit:
         return StageResult("checkout", True, f"checkout already at {plan.target_commit}", "")
     try:
-        tags = _run_git(
+        tags = releasetag.run_git(
             io,
             plan.checkout,
             plan.owner,
@@ -1522,7 +1441,7 @@ def _rollback_checkout_stage(io: Host, plan: _RollbackPlan) -> StageResult:
     )
     ref = ref.strip()
     try:
-        result = _run_git(io, plan.checkout, plan.owner, ("checkout", "--detach", ref))
+        result = releasetag.run_git(io, plan.checkout, plan.owner, ("checkout", "--detach", ref))
     except (OSError, subprocess.SubprocessError) as exc:
         return StageResult("checkout", False, f"git checkout failed: {exc}", _rollback_fix())
     if result.returncode != 0:

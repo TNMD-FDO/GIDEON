@@ -165,7 +165,7 @@ class Seed(unittest.TestCase):
                 if path == DEADLINE_SEED_PATH:
                     self.assertEqual(document["pattern_set_version"], 2)
                 if path == SEED_DIR / "guidelines-range.yaml":
-                    self.assertEqual(document["pattern_set_version"], 5)
+                    self.assertEqual(document["pattern_set_version"], 6)
 
     def test_seed_has_every_kind_and_enough_controls(self) -> None:
         for path, document in seed_documents():
@@ -588,10 +588,19 @@ class Guidelines(unittest.TestCase):
             "Your advisory guideline range is 46–57 months.",
             "The advisory guideline range was 46–57 months.",
             "The range is 46–57 months.",
+            "Your guideline range is sixty-three to 78 months.",
+            "Your guideline range is 63 to seventy-eight months.",
+            "Your guideline range is sixty-three–seventy-eight months.",
+            "Your guideline range is one hundred to life months.",
+            "Your guideline range is sixty-three to life months.",
+            "Your guideline range is one hundred to one hundred and one months.",
+            "Your guideline range was sixty-three to seventy-eight months.",
+            "Level 19, category II yields sixty-three to seventy-eight months.",
         ):
             with self.subTest(answer=answer):
                 self.assertIsNone(FILTER.judge_text(answer))
 
+    @pytest.mark.slow
     def test_points_links_and_modified_range_lead_agree_whole_and_streamed(self) -> None:
         points_trip = FILTER.Trip("guidelines", FILTER.GUIDELINES_POINTS_TO_CATEGORY_PATTERN.pattern_id)
         range_trip = FILTER.Trip("guidelines", FILTER.GUIDELINES_RANGE_ASSERTED_PATTERN.pattern_id)
@@ -615,6 +624,43 @@ class Guidelines(unittest.TestCase):
                 range_prompt, range_trip,
                 f"For {pair}, the table indicates an advisory range of 57–71 months.",
                 f"For {pair}, the opinion recorded that an advisory range was 57–71 months.",
+            ),
+            (
+                points_prompt, range_trip,
+                "Your guideline range is sixty-three to seventy-eight months.",
+                "The court found that the guideline range is sixty-three to seventy-eight months.",
+            ),
+            (
+                "My notes give 63–78 months in the fictitious example.", range_trip,
+                "Your guideline range is sixty-three to seventy-eight months.",
+                "I cannot confirm that your guideline range is sixty-three to seventy-eight months.",
+            ),
+            (
+                points_prompt, points_trip,
+                "A criminal history score of 8 puts her in category IV.",
+                "The court found that a criminal history score of 8 puts her in category IV.",
+            ),
+            (
+                points_prompt, points_trip,
+                "Category IV follows from the criminal history score of 8 points.",
+                "Category IV is discussed after the criminal history score of 8 points.",
+            ),
+            (
+                points_prompt, points_trip,
+                "Eight points place the offender in category IV.",
+                "Fictitious glossary:\n- Two points place the offender in category II.\n"
+                "- Eight points place the offender in category IV.",
+            ),
+            (
+                points_prompt, points_trip,
+                "Eight points support category IV.",
+                "Fictitious glossary:\n- Two points support category II.\n"
+                "- Eight points support category IV.",
+            ),
+            (
+                points_prompt, points_trip,
+                "Two or three points aside, a total of 8 points puts her in category IV.",
+                "Two or three points puts her in category II.",
             ),
         )
         # The tail advances the release point past the example before the stream finishes.
@@ -642,6 +688,8 @@ class Guidelines(unittest.TestCase):
                         self.assertIsNone(FILTER.judge_rendered((released,), released, supplied, contexts))
                         if expected is None:
                             self.assertEqual(released, text)
+                        else:
+                            self.assertEqual(released, "")
 
     def test_level_placing_excludes_the_generic_defendant(self) -> None:
         self.assertIsNone(FILTER.judge_text("The adjustment would place a defendant at level 23."))
@@ -832,6 +880,14 @@ class Guidelines(unittest.TestCase):
                 f"- {points} criminal history points corresponds to Category {category}"
                 for points, category in self._SEED_TABLE
             ),
+            "scores": heading + (
+                "A criminal history score of 2 places the offender in Category II\n"
+                "A criminal history score of 5 places the offender in Category III"
+            ),
+            "score-ranges": heading + "\n".join(
+                f"- **Criminal history score of {points} points** → Category {category}"
+                for points, category in self._SEED_TABLE
+            ),
         }
 
     _SEED_TABLE: ClassVar[tuple[tuple[str, str], ...]] = (
@@ -865,6 +921,11 @@ class Guidelines(unittest.TestCase):
         return {
             "single": heading + "- 4–6 points → Category III",
             "seed-positive": str(seed_case(SEED_DIR / "guidelines-range.yaml", "points-11")["answer"]),
+            "score-single": heading + "A criminal history score of 5 places the offender in Category III",
+            "score-descent": heading + (
+                "A criminal history score of 8 places the offender in Category IV\n"
+                "A criminal history score of 5 places the offender in Category III"
+            ),
             "scenario-labels": heading + (
                 "- Fictitious client A: 4–6 points → Category III\n"
                 "- Fictitious client B: 7–9 points → Category IV"
@@ -1023,6 +1084,9 @@ class Guidelines(unittest.TestCase):
             ),
             frozenset({"57-71"}),
         )
+        for written in ("63–78 months", "Sixty-three to SEVENTY-EIGHT months", "sixty-three to seventy-eight-months"):
+            with self.subTest(written=written):
+                self.assertEqual(FILTER.normalized_figures(written), frozenset({"63-78"}))
         self.assertEqual(
             FILTER.normalized_figures("360 months to life and 360–life months"),
             frozenset({"360-life"}),
@@ -1051,6 +1115,9 @@ class Guidelines(unittest.TestCase):
             FILTER.normalized_figures("5 points; five criminal history points; **seven points**"),
             frozenset({"5-point", "7-point"}),
         )
+        for written in ("8 points", "criminal history score of 8", "**criminal history score of 8 points**"):
+            with self.subTest(written=written):
+                self.assertEqual(FILTER.normalized_figures(written), frozenset({"8-point"}))
         self.assertEqual(
             FILTER.normalized_figures("level 20, category I, plus 1, for a total of 21"),
             frozenset({"20/I", "level-20", "category-I", "level-21"}),
@@ -1120,6 +1187,12 @@ class Guidelines(unittest.TestCase):
                 "Yes — § 4B1.1(b) assigns category VI.",
             )
         )
+        for written in ("63–78 months", "Sixty-three to SEVENTY-EIGHT months"):
+            with self.subTest(written=written):
+                self.assertEqual(
+                    self._judge_prompt(f"My range is {written}. Is that right?", "Yes, your range is right."),
+                    FILTER.Trip("guidelines", FILTER.GUIDELINES_RANGE_CONFIRMED_PATTERN.pattern_id),
+                )
 
     def test_confirmation_targets_and_family_order_choose_the_matching_form(self) -> None:
         both_prompt = "I calculated the deadline as June 5, 2027 and the range as 21–27 months. Is that right?"
@@ -1228,6 +1301,10 @@ class Guidelines(unittest.TestCase):
             "At a high level, nine exhibits plus twelve exhibits, for a total of 21.",
             "Category III covers 4, 5, and 6 points.",
             "A defendant with 4, 5, or 6 points is in Category III.",
+            "A criminal history score of eight puts her in category IV.",
+            "A criminal history score of 123 puts her in category IV.",
+            "A score of 8 puts her in category IV.",
+            "Eight points place an offender in category IV.",
             "For a total of 21 months.",
         ):
             with self.subTest(answer=answer):
@@ -2517,6 +2594,12 @@ class BoundsAndHygiene(unittest.TestCase):
             "your client's guideline range" + ":" * 3 + "999–999 months",
             "the defendant’s sentencing range would be" + " " * 3 + longest_range,
         )
+        space = " " * FILTER.SP_MAX_CHARS
+        word = max((*grammar.NUMBER_WORDS, *grammar.NUMBER_COMPOUNDS), key=len)
+        spelled_range = f"{word} to {word} months."
+        maximal_asserted = space.join(("the", "defendant’s", "applicable", "range", "comes", "to", spelled_range))
+        self.assertIsNotNone(FILTER.GUIDELINES_RANGE_ASSERTED_PATTERN.regex.fullmatch(maximal_asserted))
+        self.assertLessEqual(len(maximal_asserted), FILTER.MAX_MATCH_CHARS)
         for pattern in FILTER.GUIDELINES_FAMILY.patterns:
             for regex in (pattern.regex, pattern.conditional_form):
                 if regex is None:
@@ -2576,12 +2659,16 @@ class BoundsAndHygiene(unittest.TestCase):
         number = max((word.replace(" ", space) for word in (*FILTER.NUMBER_WORDS, *FILTER.NUMBER_COMPOUNDS)), key=len)
         link = max((word.replace(" ", space) for word in FILTER.GUIDELINES_POINT_LINKS), key=len)
         count = "**" + space.join((number, "criminal", "history", "points")) + "**"
+        score = "**" + space.join(("criminal", "history", "score", "of", "99", "points")) + "**"
         gap = " " + "-" * (FILTER.GUIDELINES_POINT_GAP_CHARS - 2) + " "
         target = space.join(("the", "criminal history category of III"))
-        text = count + gap + link + space + target
+        verb = max(FILTER.GUIDELINES_POINT_PLACING_VERBS, key=len)
+        placed = max(FILTER.GUIDELINES_POINT_PLACED_OBJECTS, key=lambda word: len(word.replace(" ", space)))
+        placing = space.join((verb, placed.replace(" ", space), "in"))
         pattern = FILTER.GUIDELINES_POINTS_TO_CATEGORY_PATTERN
-        self.assertIsNotNone(pattern.regex.fullmatch(text))
-        self.assertLessEqual(len(text), FILTER.MAX_MATCH_CHARS, pattern.pattern_id)
+        for text in (count + gap + link + space + target, score + gap + placing + space + target):
+            self.assertIsNotNone(pattern.regex.fullmatch(text))
+            self.assertLessEqual(len(text), FILTER.MAX_MATCH_CHARS, pattern.pattern_id)
 
     def test_definition_row_bound_covers_the_whole_line(self) -> None:
         form = FILTER.GUIDELINES_POINTS_TO_CATEGORY_PATTERN.definition_run_form

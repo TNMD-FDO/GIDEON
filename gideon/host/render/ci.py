@@ -55,7 +55,7 @@ from gideon.host.render.owui import (
     owui_secret_environment,
 )
 from gideon.host.render.qdrant import (
-    QDRANT_READ_ONLY_SECRET_NAME,
+    QDRANT_SECRET_NAME,
     QDRANT_STORAGE_MOUNT,
 )
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
@@ -149,7 +149,7 @@ CI_SECRET_NAMES: Final[tuple[str, ...]] = (
     "postgres_openwebui_password",
     "gideon_admin_password",
     API_SECRET_NAME,
-    QDRANT_READ_ONLY_SECRET_NAME,
+    QDRANT_SECRET_NAME,
 )
 # The sibling mints its own lexical-store password and transport pair. It
 # skips the three model-server keys, which it mounts from production by path,

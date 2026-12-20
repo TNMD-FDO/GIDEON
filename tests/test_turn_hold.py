@@ -3,7 +3,7 @@
 import json
 import re
 import unittest
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -26,7 +26,26 @@ from gideon.turn.answer import _sentence_payloads
 from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
 from gideon.turn.prompt import repair_messages
-from gideon.turn.research import ANALYSIS_REPAIR, RESEARCH_CONFIG
+from gideon.turn.research import ANALYSIS_REPAIR, RELEASE_UNIT, RESEARCH_CONFIG
+
+
+def open_screen(screen: Callable[[str, int], object] | None = None) -> hold.OpenScreen:
+    """Judge an open form as a fixture screen does, with no range to keep together."""
+
+    return hold.OpenScreen(
+        guardrail.LAG_CHARS,
+        max(guardrail.RESTATEMENT_LOOKAHEAD_CHARS, guardrail.EXCLUSION_REACH_CHARS, guardrail.EXEMPTION_REACH_CHARS),
+        lambda form, judged: () if screen is None or screen(form, judged) is None else None,
+    )
+
+
+def paragraph_screen[T](case: unittest.TestCase, screen: Callable[[str], T]) -> Callable[[str, int], T]:
+    def check(text: str, judged: int) -> T:
+        case.assertEqual(judged, 0)
+        return screen(text)
+
+    return check
+
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "sentence-rule.json"
 TREATMENT = citation.RiskSignal("negative", "pattern", "overruled", "in_part", "Fictitious Lantern v. Quay", None, None)
@@ -725,7 +744,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(split=split):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 first, waiting, last = self.feed(draft[:split]) + self.feed(draft[split:]) + self.finish()
                 self.assertEqual(screened, [opening, placeholder, removal, placeholder + support, removal + support])
                 self.assertEqual(screened[0], first.text)
@@ -968,7 +987,7 @@ class ParagraphHold(unittest.TestCase):
             inputs.append(text)
             return "fixture release refusal" if text == attempted else None
 
-        self.hold = hold.ParagraphHold(self.hits, screen=screen, **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screen), **citation_inputs())
         (shown,) = self.feed(opening + "Fictitious failed claim [SRC:?]. Fictitious second claim [SRC:1].\n\n"
                              + "Fictitious later paragraph [SRC:1].\n\n")
         self.assertEqual(inputs, [screened_opening, attempted])
@@ -989,7 +1008,7 @@ class ParagraphHold(unittest.TestCase):
         opening = "Fictitious opening [SRC:1].\n\n"
         removed = f"Fictitious opening.\n\n{notice.REMOVAL_NOTICE} Fictitious second claim.\n\n"
         self.hold = hold.ParagraphHold(
-            self.hits, screen=lambda displayed: "fixture removal refusal" if displayed == removed else None,
+            self.hits, screen=paragraph_screen(self, lambda displayed: "fixture removal refusal" if displayed == removed else None),
             **citation_inputs(),
         )
         (shown,) = self.feed(opening + "Fictitious failed claim [SRC:?]. Fictitious second claim [SRC:1].\n\n")
@@ -1002,7 +1021,7 @@ class ParagraphHold(unittest.TestCase):
     def test_screen_can_refuse_the_whole_untagged_release(self) -> None:
         text = "Fictitious opening.\n\nFictitious ending."
         self.hold = hold.ParagraphHold(
-            self.hits, screen=lambda displayed: "fixture refusal" if displayed == text else None, **citation_inputs(),
+            self.hits, screen=paragraph_screen(self, lambda displayed: "fixture refusal" if displayed == text else None), **citation_inputs(),
         )
         self.assertEqual(self.feed(text), ())
         self.assertEqual(self.finish(), ())
@@ -1020,7 +1039,7 @@ class ParagraphHold(unittest.TestCase):
             inputs.append(text)
             return "fixture resolution refusal" if text == attempted else None
 
-        self.hold = hold.ParagraphHold(self.hits, screen=screen, **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screen), **citation_inputs())
         (first,) = self.feed(opening + "Fictitious first claim [SRC:9]. Fictitious second claim [SRC:?].\n")
         (second,) = self.finish()
         self.assertEqual(self.hold.report, second.report)
@@ -1063,7 +1082,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(end=end):
                 self.reader = citation.TagReader(self.hits)
                 self.hold = hold.ParagraphHold(
-                    self.hits, screen=lambda text: refusal if "Fictitious discarded claim" in text else None,
+                    self.hits, screen=paragraph_screen(self, lambda text: refusal if "Fictitious discarded claim" in text else None),
                     **citation_inputs(),
                 )
                 (released,) = self.feed(opening)
@@ -1176,7 +1195,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 self.assertEqual(self.feed(broken[:offset]) + self.feed(broken[offset:]), ())
                 self.assertEqual(screened, [])
                 self.assertEqual(self.hold.held_sentences, ())
@@ -1200,7 +1219,7 @@ class ParagraphHold(unittest.TestCase):
     def test_untagged_answer_releases_whole_with_its_immediate_removals(self) -> None:
         reasoning = "That might explain the delay.\n\n"
         screened: list[str] = []
-        self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
         self.assertEqual(self.feed(reasoning + "There were 19 unused lanterns."), ())
         (release,) = self.finish()
         expected = reasoning + notice.REMOVAL_NOTICE
@@ -1225,7 +1244,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 first, second = self.feed(draft[:offset]) + self.feed(draft[offset:])
                 self.assertEqual(first.text, f"{removed}\n\n")
                 self.assertEqual(second.text, f"{removed}\n{notice.VERIFYING_PLACEHOLDER}\n{shown}")
@@ -1288,7 +1307,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
                 self.assertEqual(self.finish(), ())
                 self.assertEqual(self.hold.held_sentences, ())
@@ -1316,7 +1335,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 (release,) = self.feed(draft[:offset]) + self.feed(draft[offset:])
                 self.assertEqual(release.text, pending + shown_support)
                 self.assertEqual(screened, [pending + screened_support, gone + screened_support])
@@ -1380,7 +1399,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs(messages=(question,)))
+                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs(messages=(question,)))
                 self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
                 self.assertEqual(self.finish(), ())
                 self.assertEqual(screened, [])
@@ -1763,7 +1782,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(source=source):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=screened.append, **citation_inputs(messages=(question,)))
+                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs(messages=(question,)))
                 (first,) = self.feed(opening)
                 self.assertEqual(self.feed(source), ())
                 (release,) = self.finish()
@@ -1926,6 +1945,494 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(final.sentences[-1], hold.SentenceSpan(start, start + len(stripped), "user_fact", "sentence"))
 
 
+class SentenceRelease(unittest.TestCase):
+    def setUp(self) -> None:
+        self.hits = (fictitious_hit(),)
+        self.reader = citation.TagReader(self.hits)
+        phrase = " about the fictitious record"
+        self.following = " Further claim" + phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+        self.hold = hold.ParagraphHold[str](
+            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(), **citation_inputs(),
+        )
+
+    def feed(self, text: str, *, ahead: str = "") -> tuple[hold.Release, ...]:
+        return self.hold.feed(self.reader.feed(text), ahead=self.reader.look_ahead(ahead))
+
+    def drive_with_lag(
+        self, gate: hold.ParagraphHold[str], draft: str, split: int, lag: int,
+    ) -> tuple[hold.Release, ...]:
+        reader = citation.TagReader(self.hits)
+        releases: list[hold.Release] = []
+        received = 0
+        for typed in (draft[:split], draft):
+            end = max(0, len(typed) - lag)
+            releases.extend(gate.feed(reader.feed(typed[received:end]), ahead=reader.look_ahead(typed[end:])))
+            received = end
+        releases.extend(gate.finish(reader.feed(draft[received:]) + reader.finish()))
+        return tuple(releases)
+
+    def test_settled_sentences_match_the_closing_reads_at_every_split_and_lag(self) -> None:
+        words = "The pier opened. The lantern glowed."
+        hit = self.hits[0]
+        self.hits = (replace(hit, span=citation.CanonicalSpan(hit.chunk_id, hit.doc_id, 0, len(words), words)),)
+        cite = "999 S. Ct. 246"
+
+        def finder(text: str) -> tuple[FoundCitation, ...]:
+            return (finding_at(text, cite, "full"),) if cite in text else ()
+
+        drafts = (
+            f'She wrote “{words}” [SRC:1]. Further claim [SRC:1].',
+            'She wrote "The pier opened." The lantern glowed." [SRC:1]. Further claim [SRC:1].',
+            f"See {cite} [SRC:1]. Further claim [SRC:1].",
+            "Held lead-in [SRC:9]:\r\n- The pier opened [SRC:1]. Further claim [SRC:1].",
+            "Held [SRC:9]. In other words, the pier opened [SRC:1]. Further claim [SRC:1].",
+        )
+        inputs = citation_inputs(finder=finder)
+        for opening in drafts:
+            draft = opening + self.following
+            released_before_finish = 0
+            for lag in (0, 3, 13):
+                for split in range(len(draft) + 1):
+                    with self.subTest(draft=draft, lag=lag, split=split):
+                        baseline = hold.ParagraphHold[str](self.hits, **inputs)
+                        baseline_releases = self.drive_with_lag(baseline, draft, split, lag)
+                        expected = baseline.resolve()
+                        assert expected is not None
+                        gate = hold.ParagraphHold[str](
+                            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(), **inputs,
+                        )
+                        releases = self.drive_with_lag(gate, draft, split, lag)
+                        # The finish makes at most one release, so a second one left while the line was open.
+                        released_before_finish += len(releases) > 1
+                        self.assertIsNone(gate.refusal)
+                        final = gate.resolve()
+                        assert final is not None
+                        self.assertEqual(replace(final, report=replace(final.report, release_unit="paragraph")), expected)
+                        self.assertEqual(
+                            "".join(release.text for release in releases + final.releases),
+                            "".join(release.text for release in baseline_releases + expected.releases),
+                        )
+                        self.assertEqual(
+                            "".join(composed_text(release) for release in releases + final.releases),
+                            "".join(composed_text(release) for release in baseline_releases + expected.releases),
+                        )
+                        shown = [
+                            (release.text[span.start:span.end], tuple(cite.text for cite in span.citations))
+                            for release in releases + final.releases for span in release.sentences
+                            if span.kind == "source_claim" and span.shown == "sentence"
+                        ]
+                        self.assertEqual(shown, [
+                            (expected.text[span.start:span.end], tuple(cite.text for cite in span.citations))
+                            for span in expected.sentences if span.kind == "source_claim" and span.shown == "sentence"
+                        ])
+                        self.assertEqual(gate.model_text(), draft)
+            # A citation the break cuts keeps every sentence of its line until the line closes.
+            self.assertEqual(released_before_finish > 0, cite not in draft)
+
+    def test_late_tag_releases_with_the_introduction_once_the_tag_passes(self) -> None:
+        intro = "Fictitious background. "
+        claim = "The pier opened."
+        tag = " [SRC:1]"
+        following = self.following
+        self.assertEqual(self.hold.feed(self.reader.feed(intro + claim), ahead=self.reader.look_ahead(tag + following)), ())
+        self.assertEqual(self.hold.feed(self.reader.feed(tag[:-1]), ahead=self.reader.look_ahead(tag[-1:] + following)), ())
+        (release,) = self.hold.feed(self.reader.feed(tag[-1:]), ahead=self.reader.look_ahead(following))
+        self.assertEqual(release.text, intro + claim)
+        self.assertEqual([span.kind for span in release.sentences], ["analysis", "source_claim"])
+        self.assertEqual(release.report.source_claims_shown, 1)
+        self.assertEqual(self.hold.held_sentences, ())
+        self.assertEqual(self.hold.feed((), ahead=self.reader.look_ahead(following)), ())
+        self.hold.finish(self.reader.feed(following) + self.reader.finish())
+        self.assertIsNotNone(self.hold.resolve())
+
+    def test_month_abbreviation_and_undecided_double_mark_wait_for_the_line(self) -> None:
+        cases = (
+            ("The record cites Mar. [SRC:1]", self.following),
+            ("The pier opened [SRC:1].", self.following + ' "'),
+        )
+        for received, ahead in cases:
+            with self.subTest(received=received):
+                reader = citation.TagReader(self.hits)
+                gate = hold.ParagraphHold[str](
+                    self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(), **citation_inputs(),
+                )
+                self.assertEqual(gate.feed(reader.feed(received), ahead=reader.look_ahead(ahead)), ())
+                self.assertEqual(gate.report.sentences_checked, 0)
+                gate.finish(reader.feed(ahead) + reader.finish())
+                self.assertIsNotNone(gate.resolve())
+
+    def test_read_ahead_distinguishes_a_carriage_return_from_a_complete_line(self) -> None:
+        draft = "The pier opened [SRC:1].\r"
+        for newline in ("", "\n"):
+            with self.subTest(newline=newline):
+                reader = citation.TagReader(self.hits)
+                gate = hold.ParagraphHold[str](
+                    self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(), **citation_inputs(),
+                )
+                following = newline + self.following.lstrip()
+                self.assertEqual(gate.feed(reader.feed(draft)), ())
+                early = gate.feed((), ahead=reader.look_ahead(following))
+                if newline:
+                    self.assertEqual(early, ())
+                else:
+                    (first,) = early
+                    self.assertEqual(first.text, "The pier opened.\r")
+                releases = early + gate.feed(reader.feed(following)) + gate.finish(reader.finish())
+                final = gate.resolve()
+                assert final is not None
+                self.assertEqual(final.text, "".join(release.text for release in releases))
+                self.assertEqual(gate.model_text(), draft + following)
+
+    def test_candidates_share_a_read_and_an_unread_candidate_waits_for_its_line(self) -> None:
+        first = "The pier opened [SRC:1]. Another claim [SRC:1]."
+        following = self.following
+        for unread in (False, True):
+            with self.subTest(unread=unread):
+                reader = citation.TagReader(self.hits)
+                finder = Mock(return_value=(), side_effect=ValueError("Fictitious failure") if unread else None)
+                gate = hold.ParagraphHold[str](
+                    self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(), **citation_inputs(finder=finder),
+                )
+                releases = gate.feed(reader.feed(first), ahead=reader.look_ahead(following))
+                finder.assert_called_once()
+                if unread:
+                    self.assertEqual(releases, ())
+                else:
+                    (release,) = releases
+                    self.assertEqual(release.report.source_claims_shown, 2)
+                finder.side_effect = None
+                self.assertEqual(gate.feed((), ahead=reader.look_ahead(following + " grew")), ())
+                finder.assert_called_once()
+                gate.finish(reader.feed(following + " grew") + reader.finish())
+                self.assertEqual(finder.call_count, 2)
+                self.assertIsNotNone(gate.resolve())
+
+    def test_early_read_is_kept_and_a_closing_disagreement_preserves_the_release(self) -> None:
+        text = "The pier opened [SRC:1]."
+        following = self.following
+        finder = Mock(return_value=())
+        gate = hold.ParagraphHold[str](
+            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(), **citation_inputs(finder=finder),
+        )
+        (first,) = gate.feed(self.reader.feed(text), ahead=self.reader.look_ahead(following))
+        self.assertEqual(first.text, "The pier opened.")
+        finder.assert_called_once()
+        self.assertEqual(gate.feed((), ahead=self.reader.look_ahead(following + " grew")), ())
+        finder.assert_called_once()
+        finder.side_effect = ValueError("Fictitious finder failure")
+        with self.assertRaises(hold.LineReadDisagreement) as refused:
+            gate.feed(self.reader.feed(following + " grew.\n"))
+        self.assertNotIn(text, repr(refused.exception))
+        self.assertEqual(gate.held_sentences, ())
+        final = gate.trip("Fictitious refusal.", separator="\n")
+        self.assertEqual((final.text, final.sentences), (first.text, first.sentences))
+        self.assertEqual(final.releases[0].report, first.report)
+
+    def test_line_outgrowing_the_read_bound_trips_only_the_sentence_arm(self) -> None:
+        first = "The pier opened [SRC:1]."
+        following = self.following
+        tail = following + "x" * freeform.READ_CHAR_LIMIT
+        reader = citation.TagReader(self.hits)
+        (release,) = self.hold.feed(reader.feed(first), ahead=reader.look_ahead(following))
+        self.assertEqual(release.report.source_claims_shown, 1)
+        self.assertEqual(self.hold.feed(reader.feed(tail)), ())
+        with self.assertRaises(hold.LineReadDisagreement):
+            self.hold.finish(reader.finish())
+        final = self.hold.trip("Fictitious refusal.", separator="\n")
+        self.assertEqual(final.text, release.text)
+
+        paragraph = hold.ParagraphHold[str](self.hits, **citation_inputs())
+        reader = citation.TagReader(self.hits)
+        self.assertEqual(paragraph.finish(reader.feed(first + tail) + reader.finish()), ())
+        self.assertTrue(paragraph.held_sentences)
+        self.assertTrue(all(
+            any(failure.reason == "unread" for failure in checked.failures.get("free_citation", ()))
+            for checked in paragraph.held_sentences
+        ))
+        self.assertEqual(paragraph.report.source_claims_shown, 0)
+
+    def test_first_release_waits_for_the_claim_and_includes_all_preceding_sentences(self) -> None:
+        self.assertEqual(self.feed("Fictitious background.\n\nHeld [SRC:9].\n"), ())
+        self.assertEqual(self.feed("Supported [SRC:1]."), ())
+        further = "Further claim [SRC:1]."
+        (first,) = self.feed(" Another claim [SRC:1].\n", ahead=further + "\n\n" + self.following)
+        self.assertEqual(first.text, f"Fictitious background.\n\n{notice.VERIFYING_PLACEHOLDER}\nSupported. Another claim.\n")
+        self.assertEqual([span.shown for span in first.sentences], ["sentence", "placeholder", "sentence", "sentence"])
+        self.assertEqual([cite.form for span in first.sentences for cite in span.citations], ["full", "short"])
+        self.assertEqual(first.report.paragraphs_released, 1)
+        self.assertEqual(first.report.sentences_checked, 4)
+        self.assertEqual(self.feed(further, ahead="\n\n" + self.following), ())
+        (second,) = self.feed("\n", ahead="\n" + self.following)
+        self.assertEqual(second.text, "Further claim.\n")
+        self.assertEqual(second.report.paragraphs_released, 1)
+        (tail,) = self.feed("\n", ahead=self.following)
+        self.assertEqual((tail.text, tail.sentences, tail.report.paragraphs_released), ("\n", (), 2))
+        (last,) = self.hold.finish(self.reader.feed(self.following) + self.reader.finish())
+        final = self.hold.resolve()
+        assert final is not None
+        self.assertEqual(final.text, (first.text + second.text + tail.text + last.text).replace(
+            notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE,
+        ))
+        self.assertEqual(
+            [cite.text for span in final.sentences for cite in span.citations],
+            [cite.text for release in (first, second) for span in release.sentences for cite in span.citations],
+        )
+
+    def test_finished_answers_reports_and_joined_releases_match_at_every_split(self) -> None:
+        drafts = (
+            "  Fictitious introduction.\nSupported [SRC:1]. Another claim [SRC:1].\n"
+            "Held [SRC:9].\nFurther claim [SRC:1].\n\nEnding [SRC:1].",
+            "\r\n[SRC:1]\r\nFictitious claim [SRC:1].\r\n\r\n\r\n",
+            "Fictitious introduction.\n\nFictitious conclusion.\n\n",
+            "Fictitious introduction.\n\nHeld [SRC:9].",
+            "Held [SRC:9].\nSupported [SRC:1].\n\n",
+        )
+        for draft in drafts:
+            for split in range(len(draft) + 1):
+                with self.subTest(draft=draft, split=split):
+                    results: list[hold.HoldResult] = []
+                    joined_texts: list[tuple[str, str]] = []
+                    for unit in ("paragraph", "sentence"):
+                        reader = citation.TagReader(self.hits)
+                        gate = hold.ParagraphHold[str](
+                            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, open_screen=open_screen(), **citation_inputs(),
+                        )
+                        releases = (
+                            gate.feed(reader.feed(draft[:split])) + gate.feed(reader.feed(draft[split:]))
+                            + gate.feed(reader.finish()) + gate.finish()
+                        )
+                        final = gate.resolve()
+                        assert final is not None
+                        normalized = replace(
+                            final, report=replace(final.report, release_unit="paragraph"),
+                            releases=tuple(
+                                replace(release, report=replace(release.report, release_unit="paragraph"))
+                                for release in final.releases
+                            ),
+                        )
+                        results.append(normalized)
+                        joined_texts.append((
+                            "".join(release.text for release in releases + final.releases),
+                            "".join(composed_text(release) for release in releases + final.releases),
+                        ))
+                    self.assertEqual(results[0], results[1])
+                    self.assertEqual(joined_texts[0], joined_texts[1])
+
+    def test_finish_counts_a_paragraph_whose_last_line_already_left(self) -> None:
+        whitespace = " " * guardrail.LAG_CHARS
+        (first,) = self.feed("Fictitious claim [SRC:1].\n", ahead=whitespace)
+        self.assertEqual(first.report.paragraphs_released, 0)
+        (tail,) = self.hold.finish(self.reader.feed(whitespace) + self.reader.finish())
+        self.assertEqual((tail.text, tail.sentences), (whitespace, ()))
+        self.assertEqual(self.hold.report.paragraphs_released, 1)
+        final = self.hold.resolve()
+        assert final is not None
+        self.assertEqual((final.text, final.sentences, final.report.paragraphs_released), (first.text + whitespace, first.sentences, 1))
+
+    def test_repair_keeps_the_citations_already_released_under_both_units(self) -> None:
+        results = []
+        for unit in ("paragraph", "sentence"):
+            with self.subTest(unit=unit):
+                reader = citation.TagReader(self.hits)
+                gate = hold.ParagraphHold[str](
+                    self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, open_screen=open_screen(), **citation_inputs(),
+                )
+                releases: list[hold.Release] = []
+                for line in ("Held [SRC:9].\n", "Supported [SRC:1].\n", "Further claim [SRC:1].\n", "\n", self.following):
+                    releases.extend(gate.feed(reader.feed(line)))
+                releases.extend(gate.finish())
+                (held,) = gate.held_sentences
+                pieces, accepted = gate.check_rewrite("Fictitious correction [SRC:1].", held=held)
+                self.assertTrue(accepted)
+                final = gate.resolve({held.sentence.position: pieces})
+                assert final is not None
+                shown_cites = [cite.text for release in releases for span in release.sentences for cite in span.citations]
+                self.assertEqual([cite.text for span in final.sentences[1:] for cite in span.citations], shown_cites)
+                results.append(replace(final, report=replace(final.report, release_unit="paragraph")))
+        self.assertEqual(results[0], results[1])
+
+    def test_trip_keeps_only_released_sentences_and_tails(self) -> None:
+        first_text = "First claim [SRC:1].\n\n"
+        second_text = "Another claim [SRC:1]. Held [SRC:9].\n"
+        discarded = "Fictitious discarded claim [SRC:1]."
+
+        def screen(text: str, judged: int) -> str | None:
+            return "fixture refusal" if discarded.split(" [")[0] in text else None
+
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                reader = citation.TagReader(self.hits)
+                gate = hold.ParagraphHold[str](
+                    self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(screen),
+                    screen=screen, **citation_inputs(),
+                )
+                (first,) = gate.feed(reader.feed(first_text), ahead=reader.look_ahead(second_text + self.following))
+                (second,) = gate.feed(reader.feed(second_text), ahead=reader.look_ahead(self.following))
+                # The open line is withheld, including when its paragraph closes in a refused feed.
+                discarded_tail = self.following + " " + discarded + ("\n\n" if closed else "")
+                self.assertEqual(gate.feed(reader.feed(discarded_tail), ahead=reader.look_ahead(self.following if closed else "")), ())
+                self.assertEqual(gate.refusal, "fixture refusal" if closed else None)
+                final = gate.trip("Fictitious refusal.", separator="\n\n")
+                self.assertEqual(final.text, first.text + second.text.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE))
+                self.assertEqual(final.report.paragraphs_released, 1)
+                self.assertEqual(final.report.sentences_checked, 3)
+                self.assertEqual(final.report.citations.tags, 3)
+                self.assertEqual(final.report.sentences, hold.CheckCounts(1, 0, 1))
+                self.assertEqual(final.releases[0].report, second.report)
+                self.assertEqual([cite.form for span in final.sentences for cite in span.citations], ["full", "short"])
+                self.assertEqual(final.releases[0].text, "\n\nFictitious refusal.")
+
+    def test_one_feed_reads_all_closed_lines_before_releasing_any_of_them(self) -> None:
+        refused = "Fictitious refused claim"
+
+        def screen(text: str, judged: int) -> str | None:
+            return "fixture refusal" if refused in text else None
+
+        gate = hold.ParagraphHold[str](
+            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(screen),
+            screen=screen, **citation_inputs(),
+        )
+        draft = f"Supported [SRC:1].\n\n{refused} [SRC:1].\n"
+        self.assertEqual(gate.feed(self.reader.feed(draft), ahead=self.reader.look_ahead(self.following)), ())
+        self.assertEqual(gate.refusal, "fixture refusal")
+        final = gate.trip("Fictitious refusal.", separator="\n")
+        self.assertEqual((final.text, final.report.sentences_checked), ("", 0))
+
+    def test_first_release_waits_until_the_source_claim_has_its_reach(self) -> None:
+        intro = "Fictitious background. "
+        claim = "The pier opened [SRC:1]."
+        short = self.following[:guardrail.LAG_CHARS - 1]
+        self.assertEqual(self.feed(intro + claim, ahead=short), ())
+        self.assertEqual(self.hold.report.sentences_checked, 0)
+        (first,) = self.feed("", ahead=self.following)
+        self.assertEqual(first.text, intro + "The pier opened.")
+        self.assertEqual(first.report.source_claims_shown, 1)
+        self.assertEqual(len(first.sentences), 2)
+        self.hold.finish(self.reader.feed(self.following) + self.reader.finish())
+        self.assertIsNotNone(self.hold.resolve())
+
+    def test_open_untagged_answer_projects_no_form_before_a_claim_can_leave(self) -> None:
+        sentence = "The fictitious record describes the motion. "
+        with patch.object(hold, "_screened_text", wraps=hold._screened_text) as screened:
+            for _ in range(20):
+                self.assertEqual(self.feed(sentence, ahead=self.following), ())
+            screened.assert_not_called()
+            (release,) = self.feed("The pier opened [SRC:1].", ahead=self.following)
+            screened.assert_called()
+        self.assertEqual(release.text, sentence * 20 + "The pier opened.")
+
+    def test_release_waits_past_a_range_the_screen_keeps_together(self) -> None:
+        first, second = "The pier opened.", "The lantern glowed."
+        kept = (len(first) - 4, len(first) + 4)
+        screen = replace(open_screen(), judge=lambda form, judged: (kept,))
+        gate = hold.ParagraphHold[str](
+            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=screen, **citation_inputs(),
+        )
+        tagged = [text.replace(".", " [SRC:1].") for text in (first, second)]
+        self.assertEqual(gate.feed(self.reader.feed(tagged[0]), ahead=self.reader.look_ahead(self.following)), ())
+        (release,) = gate.feed(self.reader.feed(" " + tagged[1]), ahead=self.reader.look_ahead(self.following))
+        self.assertEqual(release.text, first + " " + second)
+        gate.finish(self.reader.feed(self.following) + self.reader.finish())
+        self.assertIsNotNone(gate.resolve())
+
+    def test_a_match_in_text_without_a_state_waits_until_the_line_settles_it(self) -> None:
+        refused = "Fictitious refused words"
+
+        def screen(text: str, judged: int) -> str | None:
+            return "fixture refusal" if refused in text else None
+
+        for tag in ("[SRC:1]", "[SRC:9]"):
+            with self.subTest(tag=tag):
+                reader = citation.TagReader(self.hits)
+                gate = hold.ParagraphHold[str](
+                    self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(screen),
+                    screen=screen, **citation_inputs(),
+                )
+                waiting = refused + self.following
+                self.assertEqual(gate.feed(reader.feed("The pier opened [SRC:1].\n"), ahead=reader.look_ahead(waiting)), ())
+                self.assertIsNone(gate.refusal)
+                releases = gate.feed(reader.feed(f"{waiting} {tag}.\n"), ahead=reader.look_ahead(self.following))
+                if tag == "[SRC:1]":
+                    self.assertEqual((releases, gate.refusal), ((), "fixture refusal"))
+                else:
+                    (release,) = releases
+                    self.assertEqual(release.text, f"The pier opened.\n{notice.VERIFYING_PLACEHOLDER}\n")
+                    self.assertIsNone(gate.refusal)
+
+    def test_reach_counts_the_shorter_of_the_two_display_forms(self) -> None:
+        first = "The pier opened [SRC:1].\n"
+        held = "Held [SRC:9].\n"
+        shorter = min(len(notice.VERIFYING_PLACEHOLDER), len(notice.REMOVAL_NOTICE))
+        short = self.following[:guardrail.LAG_CHARS - shorter - len("\n") - 1]
+        self.assertEqual(self.feed(first + held, ahead=short), ())
+        (release,) = self.feed("", ahead=short + "x")
+        self.assertEqual(release.text, "The pier opened.\n")
+        self.assertEqual(release.report.source_claims_shown, 1)
+        self.hold.finish(self.reader.feed(short + "x") + self.reader.finish())
+        self.assertIsNotNone(self.hold.resolve())
+
+    def test_restatement_is_screened_again_when_the_following_text_is_released(self) -> None:
+        question = "I calculated the deadline as March 17, 2042."
+        supplied, confirmation = guardrail.message_context([{"role": "user", "content": question}], 1)
+        phrase = " the fictitious record describes the motion"
+        introduction = "The panel reviewed" + phrase * (open_screen().context // len(phrase) + 1) + " [SRC:1].\n\n"
+        restatement = "I cannot confirm the deadline of March 17, 2042 [SRC:1]."
+        following = self.following + "."
+        screens: list[tuple[str, int]] = []
+
+        def screen(text: str, judged: int) -> guardrail.Trip | None:
+            screens.append((text, judged))
+            floor = guardrail.judge_floor(text, judged)
+            verdict = guardrail.judge_rendered(
+                (text[floor:],), text[:guardrail.MAX_MATCH_CHARS], supplied, confirmation,
+                prefix=True, since=max(0, judged - floor),
+            )
+            return verdict if isinstance(verdict, guardrail.Trip) else None
+
+        gate = hold.ParagraphHold[guardrail.Trip](
+            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(screen),
+            screen=screen, **citation_inputs(messages=(question,)),
+        )
+        (first,) = gate.feed(self.reader.feed(introduction + restatement), ahead=self.reader.look_ahead(following))
+        self.assertTrue(first.text.endswith("I cannot confirm the deadline of March 17, 2042."))
+        self.assertEqual(screens, [(first.text + following, 0)])
+        (last,) = gate.finish(self.reader.feed(following) + self.reader.finish())
+        second_form, judged = screens[-1]
+        self.assertEqual(second_form, first.text + last.text)
+        self.assertEqual(judged, len(first.text) - open_screen().context)
+        self.assertGreater(judged, 0)
+        match = guardrail.DATE_NEAR_DEADLINE.regex.search(second_form)
+        assert match is not None
+        self.assertLess(judged, match.end())
+        self.assertIsNone(gate.refusal)
+        self.assertIsNotNone(gate.resolve())
+
+    def test_resolution_screens_a_repaired_earlier_paragraph_from_zero(self) -> None:
+        phrase = " the fictitious record describes the motion"
+        claim = "The panel considered" + phrase * (open_screen().context // len(phrase) + 1) + " [SRC:1].\n\n"
+        opening = "Fictitious held claim [SRC:9].\n\n" + claim
+        screens: list[tuple[str, int]] = []
+
+        def screen(text: str, judged: int) -> None:
+            screens.append((text, judged))
+
+        gate = hold.ParagraphHold[str](
+            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: "sentence"}, open_screen=open_screen(screen),
+            screen=screen, **citation_inputs(),
+        )
+        (first,) = gate.feed(self.reader.feed(opening), ahead=self.reader.look_ahead(self.following))
+        self.assertTrue(first.text.startswith(notice.VERIFYING_PLACEHOLDER))
+        gate.finish(self.reader.feed(self.following) + self.reader.finish())
+        self.assertGreater(screens[-1][1], 0)
+        (held,) = gate.held_sentences
+        rewrite, checked = gate.check_rewrite("Fictitious corrected claim [SRC:1].", held=held)
+        self.assertTrue(checked)
+        final = gate.resolve({held.sentence.position: rewrite})
+        assert final is not None
+        self.assertTrue(final.text.startswith("Fictitious corrected claim.\n\n"))
+        self.assertEqual(screens[-1], (final.text, 0))
+
+
 class QuotationHold(unittest.TestCase):
     def setUp(self) -> None:
         self.pier = "The fictitious pier opened. The lantern stayed lit."
@@ -2043,7 +2550,7 @@ class QuotationHold(unittest.TestCase):
         for split in range(len(model) + 1):
             with self.subTest(split=split):
                 screen = Mock(return_value=None)
-                paragraph_hold = hold.ParagraphHold[object](self.hits, screen=screen, **citation_inputs())
+                paragraph_hold = hold.ParagraphHold[object](self.hits, screen=paragraph_screen(self, screen), **citation_inputs())
                 reader = citation.TagReader(self.hits)
                 releases = paragraph_hold.feed(reader.feed(model[:split]))
                 releases += paragraph_hold.feed(reader.feed(model[split:]) + reader.finish()) + paragraph_hold.finish()
@@ -2147,7 +2654,7 @@ class QuotationHold(unittest.TestCase):
             with self.subTest(split=split):
                 reader = citation.TagReader(self.hits)
                 paragraph_hold = hold.ParagraphHold(
-                    self.hits, screen=lambda text: refusal if "The tail says" in text else None, **citation_inputs(),
+                    self.hits, screen=paragraph_screen(self, lambda text: refusal if "The tail says" in text else None), **citation_inputs(),
                 )
                 first = paragraph_hold.feed(reader.feed(model[:split]))
                 second = paragraph_hold.feed(reader.feed(model[split:]))
@@ -2182,7 +2689,7 @@ class QuotationHold(unittest.TestCase):
         for as_rewrite in (False, True):
             with self.subTest(as_rewrite=as_rewrite):
                 screen = Mock(side_effect=judge)
-                paragraph_hold = hold.ParagraphHold[guardrail.Trip]((hit,), screen=screen, **citation_inputs())
+                paragraph_hold = hold.ParagraphHold[guardrail.Trip]((hit,), screen=paragraph_screen(self, screen), **citation_inputs())
                 reader = citation.TagReader((hit,))
                 draft = "The fictitious lantern log agrees [SRC:?]." if as_rewrite else typed
                 self.assertEqual(paragraph_hold.feed(reader.feed(draft) + reader.finish()), ())
@@ -2209,7 +2716,7 @@ class QuotationHold(unittest.TestCase):
 
         def finish(draft: str, split: int) -> tuple[hold.ParagraphHold[guardrail.Trip], tuple[hold.Release, ...]]:
             reader = citation.TagReader((hit,))
-            paragraph_hold = hold.ParagraphHold((hit,), screen=screen, **citation_inputs(messages=(question,)))
+            paragraph_hold = hold.ParagraphHold((hit,), screen=paragraph_screen(self, screen), **citation_inputs(messages=(question,)))
             releases = paragraph_hold.feed(reader.feed(draft[:split]))
             releases += paragraph_hold.feed(reader.feed(draft[split:]) + reader.finish()) + paragraph_hold.finish()
             return paragraph_hold, releases

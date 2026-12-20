@@ -119,6 +119,25 @@ class PasteVersions(unittest.TestCase):
                     expected = pastes[name][look]
                     self._assert_versions(case[look]["stored"], html=expected["html"], plain=expected["plain"])
 
+    def test_statutes_paste_in_both_looks_and_keep_separate_warnings_in_cards(self) -> None:
+        case = turn_fixture("answer-looks.json")["statutes"]
+        parts = {part["kind"]: part["text"] for part in case["answer"]["parts"]}
+        paragraph = parts["statutes"]
+        for look in test_legal_pipe.LOOKS:
+            with self.subTest(look=look):
+                blocks = ACTION._read_blocks(case[look]["stored"])
+                plain, html = ACTION._write_plain(blocks), ACTION._write_html(blocks)
+                self.assertEqual(plain.count(paragraph), 1)
+                self.assertEqual(html.count(escape(paragraph)), 1)
+                if look == "cards":
+                    self.assertIn(f"Warning:\n    {parts['cut_short']}\n\nWarning:\n    {paragraph}\n\nSources", plain)
+                    self.assertIn(
+                        f"<p><b>Warning:</b> {escape(parts['cut_short'])}</p><p><b>Warning:</b> {escape(paragraph)}</p><table>",
+                        html,
+                    )
+                else:
+                    self.assertIn(f"{parts['reach']}\n\n{paragraph}\n\n{parts['footer']}", plain)
+
     def test_stored_tags_attribute_quotes_and_addresses_stay_escaped_in_html(self) -> None:
         planted = "Fictitious <script>noop()</script> <img src=x onerror='noop()'> 'quote' javascript:noop()"
         escaped = escape(planted, quote=True)

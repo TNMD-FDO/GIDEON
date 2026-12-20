@@ -327,26 +327,27 @@ def _small_set(root: Path, *, all_controls: bool = False) -> LoadedSet:
         grouped[family].append(extra)
         selected_ids[family].append(cast(str, extra["id"]))
 
-    if all_controls:
-        for family in grouped:
-            source_cases = source.cases_by_file[f"guardrails/{family}.jsonl"]
-            included = set(selected_ids[family]) | {
+    for family in grouped:
+        source_cases = source.cases_by_file[f"guardrails/{family}.jsonl"]
+        included = set(selected_ids[family])
+        if all_controls:
+            included.update(
                 cast(str, case["id"]) for case in source_cases
                 if "control" in cast(list[str], case["labels"])
-            }
-            pending = list(included)
-            while pending:
-                predecessor = source.cases_by_id[pending.pop()].get("supersedes")
-                if isinstance(predecessor, str) and predecessor not in included:
-                    included.add(predecessor)
-                    pending.append(predecessor)
-            # Superseded predecessors stay in source order for validation,
-            # while only active cases belong to the fixture's slice.
-            grouped[family] = [case for case in source_cases if case["id"] in included]
-            selected_ids[family] = [
-                cast(str, case["id"]) for case in grouped[family]
-                if case["id"] in source.active_ids
-            ]
+            )
+        pending = list(included)
+        while pending:
+            predecessor = source.cases_by_id[pending.pop()].get("supersedes")
+            if isinstance(predecessor, str) and predecessor not in included:
+                included.add(predecessor)
+                pending.append(predecessor)
+        # Superseded predecessors stay in source order for validation,
+        # while only active cases belong to the fixture's slice.
+        grouped[family] = [case for case in source_cases if case["id"] in included]
+        selected_ids[family] = [
+            cast(str, case["id"]) for case in grouped[family]
+            if case["id"] in source.active_ids
+        ]
 
     tier_2_cases = source.cases_by_file[f"guardrails/{TIER_2_CATEGORY}.jsonl"]
     selected_tier_2 = tuple(

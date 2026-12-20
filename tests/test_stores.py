@@ -1,5 +1,6 @@
 """Store convergence: roles, databases, and the forward-only migration runner."""
 
+import ast
 import os
 import re
 import subprocess
@@ -16,12 +17,17 @@ from gideon.evaluation import (
     self_agreement,
     span_grounding,
 )
-from gideon.host import keptturns, models
+from gideon.host import keptturns, models, tablesread
 from gideon.host.index import header, sample
 from gideon.host.render import worker
 from gideon.host.secrets import read_secret
 from gideon.host.stack import exec_argv, logs_fix
-from gideon.host.stores import _PASSWORDLESS_VALID_UNTIL, ROLE_SPECS, converge
+from gideon.host.stores import (
+    _PASSWORDLESS_VALID_UNTIL,
+    DATABASE_SPECS,
+    ROLE_SPECS,
+    converge,
+)
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import keptfeedback
 from gideon.worker import latercopies, sectionauthors
@@ -106,6 +112,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0056_section_authors_cased.sql": (ROOT / "migrations/0056_section_authors_cased.sql").read_text(),
     f"{ROOT}/migrations/0057_dupe_later_copies.sql": (ROOT / "migrations/0057_dupe_later_copies.sql").read_text(),
     f"{ROOT}/migrations/0058_opinions_case_index.sql": (ROOT / "migrations/0058_opinions_case_index.sql").read_text(),
+    f"{ROOT}/migrations/0059_turn_reader_turn_log.sql": (ROOT / "migrations/0059_turn_reader_turn_log.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -122,7 +129,21 @@ MIGRATION = ("-v", "ON_ERROR_STOP=1", "--single-transaction")
 SESSION_PASSWORD_RESET = (
     f"ALTER ROLE gideon_ro_session PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
 )
-FRONTEND_CONNECT_REVOKE = "REVOKE CONNECT ON DATABASE openwebui FROM PUBLIC;\n"
+CONNECT_GRANT = (
+    "GRANT CONNECT ON DATABASE gideon TO gideon_audit, gideon_ro_metrics, "
+    "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper;\n"
+)
+TEMPORARY_GRANT = "GRANT TEMPORARY ON DATABASE gideon TO gideon_worker;\n"
+PUBLIC_DATABASE_REVOKE = (
+    "DO $$\n"
+    "DECLARE database_name name;\n"
+    "BEGIN\n"
+    "    FOR database_name IN SELECT datname FROM pg_database LOOP\n"
+    "        EXECUTE format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', database_name);\n"
+    "    END LOOP;\n"
+    "END;\n"
+    "$$;\n"
+)
 LARGE_OBJECT_REVOKE = (
     "REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid), pg_catalog.lo_creat(integer), "
     "pg_catalog.lo_from_bytea(oid, bytea) FROM PUBLIC;\n"
@@ -202,7 +223,7 @@ class FreshServer:
         sql = stdin or ""
         if "FROM pg_roles" in sql:
             return ok(command, "\n".join(self.roles) + "\n")
-        if "FROM pg_database" in sql:
+        if sql.startswith("SELECT datname FROM pg_database"):
             return ok(command, "\n".join(self.databases) + "\n")
         if "FROM schema_migrations" in sql:
             return ok(command, "\n".join(self.versions) + "\n")
@@ -213,6 +234,30 @@ class FreshServer:
         elif "INSERT INTO schema_migrations" in sql:
             self.versions.append(sql.rsplit("('", 1)[1].split("'")[0])
         return ok(command)
+
+
+class DatabaseAccess(unittest.TestCase):
+    def test_every_role_owns_or_connects_to_exactly_one_database(self) -> None:
+        self.assertCountEqual(
+            [role for database in DATABASE_SPECS for role in (database.owner, *database.connect_roles)],
+            [role.name for role in ROLE_SPECS],
+        )
+
+    def test_every_temporary_role_can_connect_to_its_database(self) -> None:
+        for database in DATABASE_SPECS:
+            with self.subTest(database=database.name):
+                self.assertLessEqual(set(database.temporary_roles), set(database.connect_roles))
+
+    def test_only_the_duplicate_clustering_module_creates_temporary_tables(self) -> None:
+        create_temp = re.compile(r"\bCREATE\s+TEMP(?:ORARY)?\s+TABLE\b", re.IGNORECASE)
+        callers = set()
+        for path in (ROOT / "gideon").rglob("*.py"):
+            if any(
+                isinstance(node, ast.Constant) and isinstance(node.value, str) and create_temp.search(node.value)
+                for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+            ):
+                callers.add(path.relative_to(ROOT).as_posix())
+        self.assertEqual(callers, {"gideon/worker/dupes.py"})
 
 
 class Converge(unittest.TestCase):
@@ -285,6 +330,7 @@ class Converge(unittest.TestCase):
                 "0056_section_authors_cased",
                 "0057_dupe_later_copies",
                 "0058_opinions_case_index",
+                "0059_turn_reader_turn_log",
             ),
         )
 
@@ -322,7 +368,9 @@ class Converge(unittest.TestCase):
             (psql("postgres", "postgres", *QUERY), "SELECT datname FROM pg_database ORDER BY datname;\n"),
             (admin_statement, "CREATE DATABASE openwebui OWNER openwebui;\n"),
             (admin_statement, "CREATE DATABASE gideon OWNER gideon;\n"),
-            (admin_statement, FRONTEND_CONNECT_REVOKE),
+            (admin_statement, CONNECT_GRANT),
+            (admin_statement, TEMPORARY_GRANT),
+            (admin_statement, PUBLIC_DATABASE_REVOKE),
             (psql("postgres", "gideon", *STATEMENT), LARGE_OBJECT_REVOKE),
         ])
         # Every migration-side call runs as gideon in gideon; the version row rides in the same transaction.
@@ -363,7 +411,9 @@ class Converge(unittest.TestCase):
             (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
             (admin_statement, SESSION_PASSWORD_RESET),
             (admin_query, "SELECT datname FROM pg_database ORDER BY datname;\n"),
-            (admin_statement, FRONTEND_CONNECT_REVOKE),
+            (admin_statement, CONNECT_GRANT),
+            (admin_statement, TEMPORARY_GRANT),
+            (admin_statement, PUBLIC_DATABASE_REVOKE),
             (psql("postgres", "gideon", *STATEMENT), LARGE_OBJECT_REVOKE),
             (psql("gideon", "gideon", *STATEMENT),
              "CREATE TABLE IF NOT EXISTS schema_migrations("
@@ -386,20 +436,22 @@ class Converge(unittest.TestCase):
             [SESSION_PASSWORD_RESET],
         )
 
-    def test_passwordless_role_and_connect_statement_failures_stop_before_migrations(self) -> None:
-        for action in (
-            "CREATE ROLE gideon_ro_session",
-            "ALTER ROLE gideon_ro_session",
-            "REVOKE CONNECT ON DATABASE openwebui FROM PUBLIC",
+    def test_passwordless_role_and_database_access_failures_stop_before_migrations(self) -> None:
+        for sql_prefix, action in (
+            ("CREATE ROLE gideon_ro_session", "CREATE ROLE gideon_ro_session"),
+            ("ALTER ROLE gideon_ro_session", "ALTER ROLE gideon_ro_session"),
+            (CONNECT_GRANT, CONNECT_GRANT.removesuffix(";\n")),
+            (TEMPORARY_GRANT, TEMPORARY_GRANT.removesuffix(";\n")),
+            (PUBLIC_DATABASE_REVOKE, "REVOKE CONNECT, TEMPORARY ON every database FROM PUBLIC"),
         ):
             with self.subTest(action=action):
                 server = FreshServer()
 
                 def respond(
                     command: tuple[str, ...], stdin: str | None,
-                    *, action: str = action, server: FreshServer = server,
+                    *, sql_prefix: str = sql_prefix, server: FreshServer = server,
                 ) -> subprocess.CompletedProcess[str]:
-                    if stdin and stdin.startswith(action):
+                    if stdin and stdin.startswith(sql_prefix):
                         return fail(command, "fixture statement failure")
                     return server(command, stdin)
 
@@ -411,7 +463,8 @@ class Converge(unittest.TestCase):
                 self.assertEqual(report.applied_migrations, ())
                 argv, sql = host.calls[-1]
                 self.assertEqual(argv, psql("postgres", "postgres", *STATEMENT))
-                self.assertTrue((sql or "").startswith(action))
+                self.assertTrue((sql or "").startswith(sql_prefix))
+                self.assertFalse(any("schema_migrations" in (sql or "") for _, sql in host.calls))
 
     def test_large_object_revoke_failure_stops_before_migrations(self) -> None:
         server = FreshServer()
@@ -569,6 +622,7 @@ class Converge(unittest.TestCase):
                 "0056_section_authors_cased",
                 "0057_dupe_later_copies",
                 "0058_opinions_case_index",
+                "0059_turn_reader_turn_log",
             ),
         )
 
@@ -1105,6 +1159,7 @@ class SessionReaderGrants(unittest.TestCase):
         self.assertTrue(schema_usage)
         self.assertTrue(reads[metrics])
         self.assertEqual(reads[session], reads[metrics])
+        self.assertEqual(tuple(sorted(name.lower() for name in reads[session])), tablesread.READABLE_TABLES)
         spec = next(spec for spec in ROLE_SPECS if spec.name == session.lower())
         self.assertEqual(spec.memberships, ())
 
@@ -1610,3 +1665,14 @@ class Migration0058(unittest.TestCase):
         text = MIGRATIONS[f"{ROOT}/migrations/0058_opinions_case_index.sql"]
         sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
         self.assertEqual(sql, "CREATE INDEX IF NOT EXISTS opinions_case_idx ON public.opinions (court, docket, decided_date);")
+
+
+class Migration0059(unittest.TestCase):
+    def test_only_grants_the_turn_reader_and_adds_the_rerunnable_partial_index(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0059_turn_reader_turn_log.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql, (
+            "GRANT SELECT ON TABLE turn_log TO gideon_ro_turn; "
+            "CREATE INDEX IF NOT EXISTS turn_log_chat_message_idx ON public.turn_log (chat_id, message_id) "
+            "WHERE chat_id IS NOT NULL AND message_id IS NOT NULL;"
+        ))

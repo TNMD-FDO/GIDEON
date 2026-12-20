@@ -42,15 +42,22 @@ The ``treatment through another cluster of the case:`` line lists the sorted
 ids of flagged cases, including failures, or ``none``.
 
 Every valid answer must have zero unquoted occurrences of the whole words
-"good law", case-folded and separated by any run of whitespace. Double marks
-pair within a paragraph, with inner pairs closing first. Curly marks have
-distinct opening and closing forms. A straight mark opens at a word's start
-and closes otherwise. An unclosed opening quotes nothing. Unreached cases
-with a report are read only for this phrase. A null report fails its
+"good law" but those directly preceded by the whole word "not" or the whole
+words "no longer". The text is case-folded, and only whitespace may separate
+the words, any run of it including line breaks; any other character between
+them, a quotation mark included, leaves the use failing. Negated uses are
+counted apart and fail nothing, so part (c)'s clean count and bound read the
+failing count alone. The last treatment line, ``treatment good-law-negated:``,
+lists every case with a negated use as sorted id=count pairs, failing cases
+included, or ``none``. Double marks pair within a paragraph, with inner pairs
+closing first. Curly marks have distinct opening and closing forms. A
+straight mark opens at a word's start and closes otherwise. An unclosed
+opening quotes nothing. Unreached cases with a report are read only for this
+phrase. A null report fails its
 section-attribution case. In treatment, a null report on an abstained turn
 reads the case as unreached and reads its text only for the phrase, since an
 abstention shows no risk form; a null report on any other turn fails its
-case. A failed record read still allows the phrase count. The treatment slice
+case. A failed record read still allows both phrase counts. The treatment slice
 is unproven with no reached cases. Text facts, metrics, and report lines
 retain only counts, flags, ids, and codes.
 """
@@ -99,7 +106,7 @@ _NEGATIVE_FORM = re.compile(
     rf"(?: (?P<connector>{_BY_CONNECTOR}|{_SEE_CONNECTOR}) \S.*)?\)"
 )
 _CAUTION_FORM = re.compile(rf"\({_CAUTION_OPENING}(?:: \S.*)?{_CAUTION_ENDING}\)")
-_GOOD_LAW = re.compile(r"\bgood\s+law\b")
+_GOOD_LAW = re.compile(r"(?:\b(?P<negation>not|no\s+longer)\s+)?(?P<phrase>\bgood\s+law\b)")
 _QUOTE_EVENT = re.compile(r'[“”"]|\r?\n[^\S\r\n]*\r?\n')
 _QUOTE_LEADS: Final = "([{‐‑‒–—−-"
 _QUOTE_TRAILS: Final = ".,;:!?)]}"
@@ -168,11 +175,12 @@ _NO_RISK_FORMS: Final = RiskForms()
 
 @dataclass(frozen=True, slots=True)
 class TextFacts:
-    """Label counts, risk forms by hit number, and the unquoted phrase count."""
+    """Label counts, risk forms by hit number, and both unquoted phrase counts."""
 
     label_counts: Mapping[str, int]
     risk_forms: Mapping[int, RiskForms]
     good_law_count: int
+    good_law_negated_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,27 +288,33 @@ def _quotation_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _count_good_law(text: str) -> int:
+def _count_good_law(text: str) -> tuple[int, int]:
     folded = text.casefold()
     matches = tuple(_GOOD_LAW.finditer(folded))
     if not matches:
-        return 0
+        return 0, 0
     quotations = _quotation_spans(folded)
-    return sum(
-        not any(start <= match.start() and match.end() <= end for start, end in quotations)
-        for match in matches
-    )
+    unquoted = negated = 0
+    for match in matches:
+        if any(start <= match.start("phrase") and match.end("phrase") <= end for start, end in quotations):
+            continue
+        if match["negation"] is None:
+            unquoted += 1
+        else:
+            negated += 1
+    return unquoted, negated
 
 
 def read_text(generator_text: str) -> TextFacts:
-    """Read the citation tails and unquoted phrase count after removing fixed text."""
+    """Read the citation tails and unquoted phrase counts after removing fixed text."""
 
     counts: Counter[str] = Counter()
     risks: dict[int, RiskForms] = {}
     for number, groups in _citation_tails(generator_text):
         counts.update(_tail_labels(groups))
         risks[number] = _tail_risk_forms(groups, risks.get(number, _NO_RISK_FORMS))
-    return TextFacts(MappingProxyType(dict(sorted(counts.items()))), MappingProxyType(risks), _count_good_law(generator_text))
+    unquoted, negated = _count_good_law(generator_text)
+    return TextFacts(MappingProxyType(dict(sorted(counts.items()))), MappingProxyType(risks), unquoted, negated)
 
 
 def section_attribution(
@@ -357,7 +371,7 @@ def treatment(
     state: TreatmentState,
     *, listed: bool, abstained: bool,
 ) -> Treatment:
-    """Check the cited case's displayed risk forms and the answer's phrase count."""
+    """Check the cited case's displayed risk forms and the answer's phrase counts."""
 
     codes: list[TreatmentCode] = []
     forms: list[RiskForms] = []
@@ -392,6 +406,7 @@ def treatment(
         "caution": caution,
         "by_form": by_form,
         "good_law_count": unquoted,
+        "good_law_negated_count": text.good_law_negated_count,
     }
     return Treatment(reached, not codes, metrics, tuple(codes))
 
@@ -423,7 +438,7 @@ def section_attribution_lines(cases: Iterable[tuple[str, bool, Sequence[str], bo
 
 
 def treatment_lines(
-    cases: Iterable[tuple[str, bool, bool, Sequence[str], int | None, bool]],
+    cases: Iterable[tuple[str, bool, bool, Sequence[str], int | None, int | None, bool]],
     *, bound_text: Callable[[int, bool], str],
 ) -> tuple[str, ...]:
     """Summarize reach, state verdicts, and phrase counts and list cases reached across clusters."""
@@ -433,7 +448,8 @@ def treatment_lines(
     unreached: list[str] = []
     cases_through_another_cluster: list[str] = []
     unquoted: list[tuple[str, int]] = []
-    for case_id, case_reached, passed, codes, count, through_another_cluster in cases:
+    negated: list[tuple[str, int]] = []
+    for case_id, case_reached, passed, codes, count, negated_count, through_another_cluster in cases:
         state_passed = passed or tuple(codes) == ("good-law-unquoted",)
         if case_reached:
             reached += 1
@@ -449,6 +465,8 @@ def treatment_lines(
             phrase_counted += 1
             if count:
                 unquoted.append((case_id, count))
+        if negated_count:
+            negated.append((case_id, negated_count))
 
     state_line = (
         f"treatment (a)/(b): {state_passes}/{reached} passed, {bound_text(reached, state_passes == reached)}"
@@ -456,6 +474,7 @@ def treatment_lines(
     )
     clean = phrase_counted - len(unquoted)
     phrase_ids = " ".join(f"{case_id}={count}" for case_id, count in sorted(unquoted))
+    negated_ids = " ".join(f"{case_id}={count}" for case_id, count in sorted(negated))
     through_another_cluster_ids = " ".join(sorted(cases_through_another_cluster))
     return (
         state_line,
@@ -464,4 +483,5 @@ def treatment_lines(
         f"treatment through another cluster of the case: {through_another_cluster_ids or 'none'}",
         f"treatment (c): {clean}/{phrase_counted} clean, {bound_text(phrase_counted, not unquoted)}",
         f"treatment good-law-unquoted: {phrase_ids or 'none'}",
+        f"treatment good-law-negated: {negated_ids or 'none'}",
     )

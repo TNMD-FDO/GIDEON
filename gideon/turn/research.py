@@ -1,4 +1,4 @@
-"""The release research config, thinking, analysis repair and sampling overrides, and the combined turn hash."""
+"""The release research config, thinking, analysis repair, release unit and sampling overrides, and the turn hash."""
 
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
@@ -9,15 +9,18 @@ from gideon.turn.config import config_hash
 THINKING_BUDGET: Final = "thinking_budget"
 REPAIR_THINKING: Final = "repair_thinking"
 ANALYSIS_REPAIR: Final = "analysis_repair"
+RELEASE_UNIT: Final = "release_unit"
 SAMPLING: Final = "sampling"
 type ThinkingArm = int | Literal["off"] | None
 type AnalysisRepairArm = Literal["off", "on"]
 ANALYSIS_REPAIR_ARMS: Final[tuple[AnalysisRepairArm, AnalysisRepairArm]] = ("off", "on")
+type ReleaseUnit = Literal["paragraph", "sentence"]
+RELEASE_UNITS: Final[tuple[ReleaseUnit, ReleaseUnit]] = ("paragraph", "sentence")
 SAMPLING_IDS: Final = ("card-thinking@1", "card-instruct@1", "card-instruct-no-penalty@1")
 
 RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "tag_grammar": "off",  # E27 measures structured source tags.
-    "release_unit": "paragraph",  # E28 measures the unit released after verification.
+    RELEASE_UNIT: "paragraph",  # E28 decided for sentence; the value moves once the page draws a growing answer.
     "repair_bound": 1,  # E31 measures the bounded repair attempt count.
     "max_tokens": 16_384,  # E30 measures space for reasoning and the answer in one stream.
     THINKING_BUDGET: "off",  # E40 measures the Legal answer's thinking; off is its safety exit, a budget an eval arm alone.
@@ -60,9 +63,15 @@ def valid_sampling(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and value in SAMPLING_IDS
 
 
+def valid_release_unit(value: object) -> TypeGuard[ReleaseUnit]:
+    """Allow the two release units."""
+
+    return isinstance(value, str) and value in RELEASE_UNITS
+
+
 ADMITTED_VALUES: Final[Mapping[str, tuple[str | int, ...] | Callable[[object], bool]]] = MappingProxyType({
     "tag_grammar": ("off",),
-    "release_unit": ("paragraph",),
+    RELEASE_UNIT: valid_release_unit,
     "repair_bound": (1,),
     "max_tokens": _positive_int,
     THINKING_BUDGET: _released_thinking_budget,
@@ -92,14 +101,14 @@ def thinking_arm(override: ThinkingArm) -> ThinkingArm:
 
 def effective_research_config(
     override: ThinkingArm, *, repair_thinking: ThinkingArm = None, analysis_repair: AnalysisRepairArm | None = None,
-    sampling: str | None = None,
+    sampling: str | None = None, release_unit: ReleaseUnit | None = None,
 ) -> Mapping[str, object]:
-    """Apply admitted answer thinking, repair thinking, analysis repair, and sampling overrides."""
+    """Apply admitted answer thinking, repair thinking, analysis repair, sampling, and release unit overrides."""
 
     overrides = {
         key: value for key, value in (
             (THINKING_BUDGET, override), (REPAIR_THINKING, repair_thinking), (ANALYSIS_REPAIR, analysis_repair),
-            (SAMPLING, sampling),
+            (SAMPLING, sampling), (RELEASE_UNIT, release_unit),
         )
         if value is not None
     }

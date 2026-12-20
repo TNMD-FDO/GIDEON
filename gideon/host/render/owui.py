@@ -31,8 +31,9 @@ from gideon.host.render.api import (
 )
 from gideon.host.render.proxy import PROXY_AUTH_NAME, proxy_environment_values
 from gideon.host.render.qdrant import (
-    QDRANT_READ_ONLY_SECRET_NAME,
+    QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
+    qdrant_read_token,
     qdrant_rest_url,
 )
 from gideon.host.render.searxng import search_enabled, searxng_query_url
@@ -91,6 +92,10 @@ ALLOWED_ENDPOINTS: Final[tuple[str, ...]] = (
 )
 SERVICE_GROUP: Final = "gideon-service"
 OWUI_COLLECTION_PREFIX: Final[str] = "owui"
+OWUI_COLLECTION_NAMES: Final[tuple[str, ...]] = tuple(
+    f"{OWUI_COLLECTION_PREFIX}_{kind}"
+    for kind in ("memories", "knowledge", "files", "web-search", "hash-based")
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,7 +121,7 @@ OWUI_SECRET_NAMES: Final[tuple[str, ...]] = (
     "postgres_openwebui_password",
     "gideon_admin_password",
     API_SECRET_NAME,
-    QDRANT_READ_ONLY_SECRET_NAME,
+    QDRANT_SECRET_NAME,
 )
 # The pinned frontend shows this once per chat while the search toggle stays
 # on.
@@ -523,12 +528,12 @@ def owui_environment(
     }
     if store:
         # With this prefix and multitenancy on, the client names exactly five
-        # shared collections: owui_memories, owui_knowledge, owui_files,
-        # owui_web-search, and owui_hash-based. Every point carries a tenant_id
+        # shared collections in OWUI_COLLECTION_NAMES. Every point carries a tenant_id
         # equal to the frontend's own collection name, and a collection comes
         # into being at the first write of its kind and by nothing else. The
-        # frontend's key is the store's read-only key, so every such write is
-        # refused. Multitenancy on and gRPC off are the pinned tag's defaults,
+        # frontend holds a read-only token on those names signed by the store's
+        # main key, so the store refuses every write and every other collection.
+        # Multitenancy on and gRPC off are the pinned tag's defaults,
         # rendered so a pin bump cannot move the layout or the transport.
         # QDRANT_ON_DISK, QDRANT_HNSW_M, and QDRANT_GRPC_PORT are read only at
         # a collection's creation or over gRPC, and QDRANT_TIMEOUT stays as
@@ -822,8 +827,9 @@ def owui_secret_names(
 
     The one declaration the emitter and the consumer map share: the LDAP bind
     password, the frontend's database password, the break-glass password, the
-    service's key while the marker is absent, the store's read-only key when
-    ``store`` is true, and the proxy credential when the inputs carry it.
+    service's key while the marker is absent, the store's main key to sign the
+    frontend's read-only token on its five collections when ``store`` is true,
+    and the proxy credential when the inputs carry it.
     """
 
     names = ["postgres_openwebui_password", "gideon_admin_password"]
@@ -832,7 +838,7 @@ def owui_secret_names(
     if not inputs.no_gpu:
         names.append(API_SECRET_NAME)
     if store:
-        names.append(QDRANT_READ_ONLY_SECRET_NAME)
+        names.append(QDRANT_SECRET_NAME)
     # The proxy helper reads the credential only under a configured proxy, so a
     # leftover credential file with the proxy off is carried by nothing.
     if inputs.site.egress_proxy and PROXY_AUTH_NAME in inputs.secrets:
@@ -843,7 +849,7 @@ def owui_secret_names(
 def owui_secret_environment(
     inputs: RenderInputs, *, directory: bool = True, store: bool = True
 ) -> Mapping[str, str]:
-    """Return raw env-file values, including service and store keys when enabled."""
+    """Return raw env-file values, including the service key and store token when enabled."""
 
     def required(name: str) -> str:
         value = inputs.secrets.get(name)
@@ -864,8 +870,8 @@ def owui_secret_environment(
         values = {"LDAP_APP_PASSWORD": required("ldap_bind_password"), **values}
     if API_SECRET_NAME in names:
         values["OPENAI_API_KEYS"] = required(API_SECRET_NAME)
-    if QDRANT_READ_ONLY_SECRET_NAME in names:
-        values["QDRANT_API_KEY"] = required(QDRANT_READ_ONLY_SECRET_NAME)
+    if QDRANT_SECRET_NAME in names:
+        values["QDRANT_API_KEY"] = qdrant_read_token(required(QDRANT_SECRET_NAME), OWUI_COLLECTION_NAMES)
     values.update(proxy_environment_values(inputs))
     return values
 
@@ -881,8 +887,9 @@ class OwuiEnvArtifact(Artifact):
 
     The frontend reads passwords and API keys from its environment only, so
     this file carries the LDAP bind password, database URL, break-glass
-    password, the store's read-only key, and — on a GPU host — the service's
-    key, which the frontend pairs with its one base URL.
+    password, a token read-only on the five frontend collections signed by the
+    store's main key, and — on a GPU host — the service's key, which the
+    frontend pairs with its one base URL.
     """
 
     name = "open-webui-env"

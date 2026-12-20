@@ -18,6 +18,8 @@ outcome never fails a gate or makes a reference stale.
 Cases gated by a ceiling leave the regression and gain lists because the
 ceiling gates them by count; their changed verdicts are reported separately
 and never make the reference stale.
+Cases the runner left out have no current verdict and appear on no comparison
+list. They are carried for the gate's report and fix alone.
 """
 
 import json
@@ -143,7 +145,7 @@ class ReferenceLoadResult:
 
 @dataclass(frozen=True, slots=True)
 class Comparison:
-    """The per-case differences, reported ceiling flips, and reference outcome."""
+    """The differences, ceiling flips, reference outcome, and left-out ids for the gate."""
 
     outcome: ReferenceOutcome
     tag: str | None
@@ -153,6 +155,7 @@ class Comparison:
     dropped: tuple[str, ...]
     stale: bool
     ceiling: tuple[str, ...] = ()
+    left_out: tuple[str, ...] = ()
 
 
 UNCOMPARED: Final[Comparison] = Comparison("uncompared", None, (), (), (), (), False)
@@ -473,6 +476,7 @@ def compare_reference(
     eval_set_version: str,
     *,
     ceiling_cases: Collection[str] = (),
+    left_out: Collection[str] = (),
 ) -> Comparison:
     """Compare current per-case verdicts with a loaded slice reference.
 
@@ -480,14 +484,17 @@ def compare_reference(
     their ceiling gates them by count. Their changed verdicts are reported on
     ``ceiling`` without making the reference stale; new and dropped cases
     still make it stale regardless of whether a ceiling counts them.
+    ``left_out`` names cases without a current verdict that the runner left
+    out. They are excluded from dropped cases.
     """
 
+    left_out_ids = tuple(sorted(left_out))
     if reference is None or not reference.files:
-        return Comparison("absent", None, (), (), (), (), False)
+        return Comparison("absent", None, (), (), (), (), False, left_out=left_out_ids)
 
     files = reference.files
     if any(value.eval_set_version != eval_set_version for value in files):
-        return Comparison("other-version", files[0].tag, (), (), (), (), False)
+        return Comparison("other-version", files[0].tag, (), (), (), (), False, left_out=left_out_ids)
 
     current_cases = dict(current)
     reference_cases = {
@@ -513,7 +520,7 @@ def compare_reference(
         )
     )
     new = tuple(sorted(set(current_cases) - set(reference_cases)))
-    dropped = tuple(sorted(set(reference_cases) - set(current_cases)))
+    dropped = tuple(sorted(set(reference_cases) - set(current_cases) - set(left_out_ids)))
     ceiling = tuple(
         sorted(
             case_id
@@ -531,4 +538,7 @@ def compare_reference(
         outcome = "stale"
     else:
         outcome = "current"
-    return Comparison(outcome, files[0].tag, regressed, gained, new, dropped, stale, ceiling=ceiling)
+    return Comparison(
+        outcome, files[0].tag, regressed, gained, new, dropped, stale,
+        ceiling=ceiling, left_out=left_out_ids,
+    )

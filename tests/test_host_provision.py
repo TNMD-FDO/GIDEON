@@ -10,6 +10,8 @@ import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from test_host_steps import DevWrapperHost
+
 from gideon.host import report
 from gideon.host.models import load_models_lock
 from gideon.host.models import render_errors as render_models_errors
@@ -400,6 +402,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(prerequisite.apply_calls, 0)
         self.assertIn("first", error)
         self.assertIn("Run provision without --only, or --only first first.", error)
+
+    def test_only_dev_wrappers_refuses_when_the_session_hook_is_drifted(self) -> None:
+        host = DevWrapperHost()
+        host.files.update({str(LOCK_PATH): LOCK_PATH.read_text(), str(MODELS_PATH): MODELS_PATH.read_text(),
+                           str(BUILD_BOX_PATH): "build box\n"})
+        steps = [step for step in STEPS if step.name in {"session-hook", "dev-wrappers"}]
+        output = io.StringIO()
+        error = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            code = run_provision(arguments(only="dev-wrappers"), host=host, lock_path=LOCK_PATH,
+                                 models_path=MODELS_PATH, site_path="/missing/site.yaml", steps=steps)
+        self.assertEqual((code, output.getvalue()), (1, ""))
+        self.assertIn("prerequisite session-hook is drift", error.getvalue())
+        self.assertIn("--only session-hook first", error.getvalue())
+        self.assertEqual(host.operations, [])
 
     def test_only_runs_target_after_converged_check_only_closure(self) -> None:
         prerequisite = ScriptStep("first", [result(Disposition.CONVERGED)])

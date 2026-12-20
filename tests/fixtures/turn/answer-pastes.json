@@ -59,6 +59,16 @@
       "plain": "The fictitious record lists a departure Fictitious Lantern, folio 3 [1].\n\nThe fictitious search covered the pier logs.\n\nThe fictitious records describe the dock only."
     }
   },
+  "statutes": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Beacon.</b> The fictitious record lists a departure.[1]</p><p><b>Warning:</b> The fictitious turn reached its length limit.</p><p><b>Warning:</b> Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. The newest of them that cites it is from 2099. Check the statute&#x27;s text before you rely on this answer.</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[1]</td><td>Fictitious Beacon, folio 3</td><td>Published</td></tr></tbody></table><p><b>Note:</b> The fictitious search covered the pier logs.</p><p><b>Important:</b> The fictitious records describe the dock only.</p></div>",
+      "plain": "Fictitious Beacon. The fictitious record lists a departure.[1]\n\nWarning:\n    The fictitious turn reached its length limit.\n\nWarning:\n    Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. The newest of them that cites it is from 2099. Check the statute's text before you rely on this answer.\n\nSources\n[1] Fictitious Beacon, folio 3. Published.\n\nNote:\n    The fictitious search covered the pier logs.\n\nImportant:\n    The fictitious records describe the dock only."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious record lists a departure Fictitious Beacon, folio 3 [1].</p><p>The fictitious search covered the pier logs.</p><p>Legal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. The newest of them that cites it is from 2099. Check the statute&#x27;s text before you rely on this answer.</p><p>The fictitious records describe the dock only.</p></div>",
+      "plain": "The fictitious record lists a departure Fictitious Beacon, folio 3 [1].\n\nThe fictitious search covered the pier logs.\n\nLegal holds no statutes. Congress may have changed 18 U.S.C. § 9901A since the opinions cited here were decided. The newest of them that cites it is from 2099. Check the statute's text before you rely on this answer.\n\nThe fictitious records describe the dock only."
+    }
+  },
   "uncited": {
     "cards": {
       "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious timetable may explain the delay.</p></div>",

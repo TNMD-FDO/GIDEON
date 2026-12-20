@@ -1,4 +1,4 @@
-"""Judge generator deltas and release checked paragraphs of a Legal answer."""
+"""Judge generator deltas and release checked text of a Legal answer."""
 
 import json
 from collections.abc import Iterable, Mapping, Sequence
@@ -9,18 +9,19 @@ from gideon import guardrail
 from gideon.api.progress import REASONING_KEYS
 from gideon.api.sse import DONE_EVENT
 from gideon.turn import events, freeform
-from gideon.turn.citation import CitationHit, TagReader
+from gideon.turn.citation import CitationHit, Piece, TagReader
 from gideon.turn.events import ClosingPartPayload, EndWord, SentencePayload
 from gideon.turn.hold import (
     HoldReport,
     HoldResult,
+    OpenScreen,
     ParagraphHold,
     Release,
     SentenceSpan,
     has_shown_content,
 )
 from gideon.turn.notice import ClosingPart, RemovalReason
-from gideon.turn.research import RESEARCH_CONFIG
+from gideon.turn.research import RELEASE_UNIT, RESEARCH_CONFIG
 
 # The branch identifies Legal chats in the shared guardrail record.
 LEGAL_BRANCH: Final = "gideon-legal"
@@ -128,6 +129,24 @@ class AnswerStep:
 
         return tuple(span.reason for span in self._sentences if span.reason is not None)
 
+    @property
+    def shown_sentences(self) -> tuple[str, ...]:
+        """The clean text of the terminal answer's checked sentences in order."""
+
+        if not self.has_checked_text:
+            return ()
+        return tuple(self._text[span.start:span.end] for span in self._sentences if span.shown == "sentence")
+
+    @property
+    def cited_passages(self) -> tuple[int, ...]:
+        """Distinct passages cited by checked sentences in display order."""
+
+        if not self.has_checked_text:
+            return ()
+        return tuple(dict.fromkeys(
+            cite.passage for span in self._sentences if span.shown == "sentence" for cite in span.citations
+        ))
+
     def answer_event(self, timings_ms: Mapping[str, float | None], *, parts: Sequence[ClosingPart] = ()) -> bytes | None:
         """Encode the terminal answer after the sender measures the released text."""
 
@@ -191,7 +210,13 @@ class AnswerMechanics:
         self._check = guardrail.StreamCheck(state, judge=guardrail.judge_rendered)
         citations = tuple(hits)
         self._reader = TagReader(citations)
-        self._hold = ParagraphHold(citations, config, citation_evidence=citation_evidence, finder=finder, screen=self._screen)
+        self._release_unit = config.get(RELEASE_UNIT)
+        self._hold = ParagraphHold(
+            citations, config, citation_evidence=citation_evidence, finder=finder, screen=self._screen,
+            open_screen=OpenScreen(guardrail.LAG_CHARS, max(
+                guardrail.RESTATEMENT_LOOKAHEAD_CHARS, guardrail.EXCLUSION_REACH_CHARS, guardrail.EXEMPTION_REACH_CHARS,
+            ), self._open_ranges) if self._release_unit == "sentence" else None,
+        )
         # Whitespace the window released before any visible answer text: held back, so an
         # attempt whose answer is blank finishes empty and the retry never follows sent text.
         self._held = ""
@@ -228,11 +253,28 @@ class AnswerMechanics:
             "",
         )
 
-    def _screen(self, text: str) -> guardrail.Trip | None:
+    def _judge_form(self, text: str, judged: int) -> guardrail.Trip | tuple[tuple[int, int], ...]:
+        """Judge a display form from its judged point, returning the ranges a release must keep together."""
+
         state = self._check.state
-        verdict = guardrail.judge_rendered((text,), text, state.supplied, state.confirmation)
+        floor = guardrail.judge_floor(text, judged)
+        # Text cut mid-phrase can trip where the whole passes, so an open stream's last hits stay undecided.
+        verdict = guardrail.judge_rendered(
+            (text[floor:],), text[:guardrail.MAX_MATCH_CHARS], state.supplied, state.confirmation,
+            prefix=self._release_unit == "sentence" and not state.content.finished, since=max(0, judged - floor),
+        )
         if isinstance(verdict, guardrail.Trip):
-            guardrail.record_stream_trip(state, verdict)
+            return verdict
+        return tuple((item.start + floor, item.end + floor) for item in verdict or ())
+
+    def _open_ranges(self, text: str, judged: int) -> tuple[tuple[int, int], ...] | None:
+        verdict = self._judge_form(text, judged)
+        return None if isinstance(verdict, guardrail.Trip) else verdict
+
+    def _screen(self, text: str, judged: int) -> guardrail.Trip | None:
+        verdict = self._judge_form(text, judged)
+        if isinstance(verdict, guardrail.Trip):
+            guardrail.record_stream_trip(self._check.state, verdict)
             return verdict
         return None
 
@@ -327,9 +369,14 @@ class AnswerMechanics:
     ) -> AnswerStep:
         tail = self._check.finish()
         if (trip := self._check.state.trip) is not None:
-            emitted = _text_events(self._feed(released))
+            emitted = _text_events(self._feed(released, read_ahead=False))
             return self._trip_step(trip, finish_reason=finish_reason, earlier_events=emitted)
-        releases = self._feed(released + tail) + self._hold.feed(self._reader.finish()) + self._hold.finish()
+        if self._release_unit == "sentence":
+            # Close and compare the final lines before making any release of this step.
+            pieces = self._read_delta(released + tail) or ()
+            releases = self._hold.finish(pieces + self._reader.finish())
+        else:
+            releases = self._feed(released + tail) + self._hold.feed(self._reader.finish()) + self._hold.finish()
         emitted = _text_events(releases)
         if (trip := self._hold.refusal) is not None:
             return self._trip_step(trip, finish_reason=finish_reason, earlier_events=emitted)
@@ -357,15 +404,24 @@ class AnswerMechanics:
         self._check.state.finished = True
         return step
 
-    def _feed(self, delta: str) -> tuple[Release, ...]:
+    def _feed(self, delta: str, *, read_ahead: bool = True) -> tuple[Release, ...]:
         """Send judged model text to the hold once it has visible content."""
 
+        pieces = self._read_delta(delta)
+        if self._release_unit == "sentence" and read_ahead and self._model_visible:
+            content = self._check.state.content
+            return self._hold.feed(pieces or (), ahead=self._reader.look_ahead(content.text[content.released:]))
+        return self._hold.feed(pieces) if pieces is not None else ()
+
+    def _read_delta(self, delta: str) -> tuple[Piece, ...] | None:
+        """Pass visible model text to the tag reader, carrying any leading whitespace."""
+
         if not delta:
-            return ()
+            return None
         if not self._model_visible:
             self._held += delta
             if not self._held.strip():
-                return ()
+                return None
             delta, self._held = self._held, ""
             self._model_visible = True
-        return self._hold.feed(self._reader.feed(delta))
+        return self._reader.feed(delta)

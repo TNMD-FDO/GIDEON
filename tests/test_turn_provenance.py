@@ -11,9 +11,10 @@ from test_turn_legs import FIXTURES, turn_fixture
 
 from gideon.extraction.contract import ExactObject, ObjectType
 from gideon.host.index.serving import StoreNames
+from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.config import effective_config
 from gideon.turn.finalset import FinalHit, FinalSet, emptied_by_scope
-from gideon.turn.fusion import FusionResult, LegHit
+from gideon.turn.fusion import FusionResult, LegHit, PoolEntry
 from gideon.turn.generation import PinnedGeneration
 from gideon.turn.history import HistoryCounts
 from gideon.turn.notice import OverflowCounts
@@ -56,6 +57,7 @@ class TurnProvenance(unittest.TestCase):
             (FinalHit(1, _SELECTED.chunk_id, 1, 1, None, "persuasive", "score", None, _SELECTED.dupe_cluster, 10),),
             {"floor": 0, "floor_dropped": 0, "best_under_floor": None}, "thin", (),
         )
+        self.carry = provenance_entry(Thread("no_parent"), seated=0)
 
     def test_repeated_references_share_final_seats_and_each_affected_occurrence_is_named_in_the_prompt(self) -> None:
         config = effective_config({"exact_object_cap": 2, "final_reserved_exact_object": 1}, reranker=False)
@@ -79,7 +81,7 @@ class TurnProvenance(unittest.TestCase):
             config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
             objects=objects, object_leg=object_leg, stated_scope=None, final_set=final_set,
             plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
-            history_counts=HistoryCounts(0, 0), every_instance=False,
+            history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry,
         )
 
         entries, final_detail = reply["objects"], reply["final_set"]
@@ -173,7 +175,7 @@ class TurnProvenance(unittest.TestCase):
                     config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
                     objects=objects, object_leg=object_leg, stated_scope=scope, final_set=self.final_set,
                     plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=False,
-                    history_counts=HistoryCounts(0, 0), every_instance=False, case_cite_outcomes=outcomes,
+                    history_counts=HistoryCounts(0, 0), every_instance=False, case_cite_outcomes=outcomes, carry=self.carry,
                 )
                 self.assertEqual(out_of_corpus_case_cites(objects, object_leg, scope), objects[1:4])
                 searched = self.court_file.searched_corpus(self.lockfiles, scope)
@@ -337,7 +339,7 @@ class TurnProvenance(unittest.TestCase):
                     object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=config["exact_object_cap"], past_cap=(), past_cap_legs=0),
                     retrieval_config_hash="fixture-config-hash", timings=stages, plan_outcome=None, route=None,
                     sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=counts,
-                    every_instance=every_instance, later_copies=later_copies,
+                    every_instance=every_instance, later_copies=later_copies, carry=self.carry,
                 )
                 provenance, timing_ms = reply["provenance"], reply["timings_ms"]
                 assert isinstance(provenance, dict) and isinstance(timing_ms, dict)
@@ -375,7 +377,7 @@ class TurnProvenance(unittest.TestCase):
                     config=config, collection="fixture-caselaw", legs={}, fusion=FusionResult((), {}),
                     objects=(), object_leg=object_leg, stated_scope=stated_scope, final_set=final_set,
                     plan_outcome=None, route=None, sub_queries=(), exemption=None, out_of_corpus_scope=rule_applied,
-                    history_counts=HistoryCounts(0, 0), every_instance=False,
+                    history_counts=HistoryCounts(0, 0), every_instance=False, carry=self.carry,
                 )
                 filters, support, final_detail = reply["filters"], reply["support"], reply["final_set"]
                 assert isinstance(filters, dict) and isinstance(support, dict) and isinstance(final_detail, dict)
@@ -407,6 +409,7 @@ class TurnProvenance(unittest.TestCase):
         self.assertIs(provenance["filters"]["user_stated_scope"]["names_installed"], False)
         self.assertIs(provenance["support"]["out_of_corpus_scope"], False)
         self.assertEqual(reply["final_set"], [hit.to_wire() for hit in self.final_set.hits])
+        self.assertNotIn("carry", provenance)
 
     def test_servable_spans_change_only_retrieval_and_count_overlap_once(self) -> None:
         stages = TurnTimings(
@@ -417,7 +420,7 @@ class TurnProvenance(unittest.TestCase):
         )
         expected = {
             "record": 500, "extraction": 250, "history": 125, "plan": 1000, "embedding": 1500,
-            "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "later_copies": 0, "fusion": 250,
+            "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "later_copies": 0, "carry": 0, "fusion": 250,
             "rerank_passages": 500, "rerank_queue": 125, "rerank": 750, "passages": 250, "total": 12000,
             "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
         }
@@ -435,3 +438,49 @@ class TurnProvenance(unittest.TestCase):
                     stated_scope=None, final_set=self.final_set, court_file=self.court_file,
                     searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
                 ), PromptProvenance(self.lockfiles, mode))
+
+    def test_carried_hits_extend_pool_and_prompt_without_changing_support_or_retrieval_time(self) -> None:
+        config = effective_config(reranker=False)
+        assert isinstance(config, dict)
+        own = self.final_set.hits[0]
+        pool = PoolEntry(own.chunk_id, own.pool_rank, 0.5, (("dense", 1),), own.doc_id, False, own.authority_tier, rank=own.rank)
+        tail = PoolEntry("fixture-carried-chunk", 2, 0.0, (), "fixture-carried-cluster", False, "persuasive", rank=2, carried=True)
+        carried = FinalHit(2, tail.chunk_id, tail.pool_rank, tail.rank, None, tail.authority_tier,
+                           "carried", None, "fixture-carried-doc", 5)
+        final_set = replace(self.final_set, hits=(own, carried), carried_count=1, appended_entries=(tail,))
+        entry = provenance_entry(Thread("cited", (tail.chunk_id,)), seated=1)
+        generation = PinnedGeneration(
+            "fixture-generation", "fixture-caselaw", "fixture-space", self.lockfiles, FICTITIOUS_PIPELINE,
+            StoreNames("fixture-lexical", "fixture-dense"),
+        )
+        object_leg = ObjectLegResult({}, None, 0, 0, 0, {}, cap=config["exact_object_cap"], past_cap=(), past_cap_legs=0)
+        timings = TurnTimings(
+            record=0, extraction=0, plan=0, embedding=0, dense=(RequestSpan(0, 1),), controlling=None,
+            lexical=(), objects=None, fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0, total=2, carry=0.125,
+        )
+        fusion = FusionResult((pool,), {"union": 1})
+        reply = reply_body(
+            generation, fusion, final_set, config=config, legs={}, objects=(), object_leg=object_leg,
+            stated_scope=None, retrieval_config_hash="fixture-hash", timings=timings, plan_outcome=None, route=None,
+            sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0),
+            every_instance=False, carry=entry,
+        )
+        self.assertEqual(reply["pool"], [pool.to_wire(), tail.to_wire()])
+        self.assertEqual(reply["final_set"], [own.to_wire(), carried.to_wire()])
+        provenance = reply["provenance"]
+        assert isinstance(provenance, dict)
+        self.assertEqual(provenance["carry"], entry)
+        self.assertEqual(provenance["support"]["count"], len(self.final_set.hits))
+        self.assertEqual(provenance["support"]["level"], self.final_set.support_level)
+        self.assertEqual(provenance["fusion"], fusion.counts)
+        self.assertEqual(reply["timings_ms"], replace(timings, carry=0).to_milliseconds() | {"carry": 125.0})
+        facts = status_line_facts(
+            lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg, stated_scope=None,
+            final_set=final_set, court_file=self.court_file, out_of_corpus_scope=False,
+        )
+        self.assertEqual((facts.passage_count, facts.carried_count, facts.budget_emptied), (1, 1, False))
+        prompt = prompt_provenance(
+            lockfiles=self.lockfiles, plan_outcome=None, objects=(), object_leg=object_leg, stated_scope=None,
+            final_set=final_set, court_file=self.court_file, searched_corpus=self.court_file.searched_corpus(self.lockfiles, None),
+        )
+        self.assertEqual(prompt.carried_numbers, (carried.number,))

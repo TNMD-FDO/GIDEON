@@ -258,7 +258,7 @@ class TablesRead(unittest.TestCase):
                 self.assert_refusal(
                     FakeHost(status=3, diagnostic=f"psql:<stdin>:6: ERROR:  {state}"),
                     f"the script named a relation the read-only role cannot see or read (SQLSTATE {state}).",
-                    "Check the table name against the tables the read-only role can read. "
+                    f"Check the table name against the tables the read-only role can read: {', '.join(tablesread.READABLE_TABLES)}. "
                     "If this release should grant access, run gideon apply, then retry.", reads=1,
                 )
 

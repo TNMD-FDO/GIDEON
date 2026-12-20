@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import dockerdaemon, report, sessionhook
+from gideon.host import dockerdaemon, releasetag, report, sessionhook
 from gideon.host.checks import format_gb
 from gideon.host.cotenants import (
     DOCKER_ACTIVE_ARGV,
@@ -59,6 +59,7 @@ from gideon.host.steps import (
     openpgp_fingerprint,
     package_version,
 )
+from gideon.host.steps import devwrappers as wrappers
 from gideon.host.steps.accounts import CsaAccountsStep, ServiceUserStep
 from gideon.host.steps.command import (
     COMMAND_ANNOUNCEMENT,
@@ -548,14 +549,14 @@ class RegistryContract(unittest.TestCase):
             [step.name for step in STEPS[:5]],
             ["platform", "wait-online", "egress-proxy", "host-tools", "gideon-command"],
         )
-        self.assertEqual(len(STEPS), 24)
+        self.assertEqual(len(STEPS), 25)
         self.assertEqual(
             {step.name for step in STEPS if step.gpu_host_only},
             {"nvidia-driver", "nvidia-toolkit"},
         )
         self.assertEqual(
             {step.name for step in STEPS if step.build_box_only},
-            {"kvm", "registry", "gh-runner", "archive-tools", "session-hook"},
+            {"kvm", "registry", "gh-runner", "archive-tools", "session-hook", "dev-wrappers"},
         )
         self.assertTrue(
             {
@@ -565,6 +566,7 @@ class RegistryContract(unittest.TestCase):
         ordered_names = [step.name for step in STEPS]
         self.assertEqual(ordered_names[ordered_names.index("time-sync") + 1], "timezone")
         self.assertEqual(ordered_names[ordered_names.index("archive-tools") + 1], "session-hook")
+        self.assertEqual(ordered_names[ordered_names.index("session-hook") + 1], "dev-wrappers")
 
 
 class PlatformStepTests(unittest.TestCase):
@@ -7415,6 +7417,7 @@ class BaselineCheckPass(unittest.TestCase):
             "gh-runner": Disposition.DRIFT,
             "archive-tools": Disposition.DRIFT,
             "session-hook": Disposition.DRIFT,
+            "dev-wrappers": Disposition.UNFIXABLE,
         }
         host = baseline_host()
         for step in STEPS:
@@ -7488,3 +7491,383 @@ class BaselineCheckPass(unittest.TestCase):
             if step.name in expected:
                 result = step.check(context(host))
                 self.assertEqual(result.disposition, expected[step.name], step.name)
+
+
+class DevWrapperHost(FakeHost):
+    """Directory entries and link text survive interrupted calls in this fake."""
+
+    tag = "v9875.1.0"
+    commit = "c" * 40
+    owner = "example-owner"
+    home = wrappers.SNAPSHOT_HOME
+    current = home / "current"
+    old = home / "old-copy"
+    outside = Path("/opt/example-outside")
+    wrapper = wrappers.WRAPPER_HOME / next(spec.name for spec in wrappers.WRAPPERS if spec.grammar == "window-show")
+    head = ("rev-parse", "--verify", "HEAD^{commit}")
+    tags = ("for-each-ref", "--points-at", commit, "--format=%(objecttype)%09%(refname:strip=2)", "refs/tags")
+    status = ("status", "--porcelain", "--untracked-files=no")
+    verify = ("-c", f"gpg.ssh.allowedSignersFile={INSTALL_HOME / releasetag.RELEASE_SIGNERS}", "verify-tag", tag)
+
+    @classmethod
+    def git(cls, *words: str) -> tuple[str, ...]:
+        return ("sudo", "-u", cls.owner, "git", *words)
+
+    def __init__(self, *, old_copy: bool = True) -> None:
+        passwd = ("getent", "passwd", "12345")
+        super().__init__(commands={
+            passwd: completed(passwd, f"{self.owner}:x:12345:12345::/home/example:/bin/sh\n"),
+            self.git(*self.head): completed(self.git(*self.head), self.commit + "\n"),
+            self.git(*self.tags): completed(self.git(*self.tags), f"tag\t{self.tag}\n"),
+            self.git(*self.status): completed(self.git(*self.status)),
+            self.git(*self.verify): completed(self.git(*self.verify), "example verified\n"),
+        }, stats={str(INSTALL_HOME): directory_stat(0o755, 12345, 12345),
+                  str(self.outside): directory_stat(0o755, 12345, 12345)},
+            files={str(INSTALL_HOME / releasetag.RELEASE_SIGNERS): "example signers"})
+        self.links: dict[str, str] = {}
+        self.operations: list[tuple[str, str]] = []
+        self.fail_after: int | None = None
+        self.fail_tool: str | None = None
+        self.archive_link = False
+        self.seed_file(self.outside / "keep", "outside survives")
+        if old_copy:
+            self.stats[str(self.home)] = directory_stat(0o755)
+            self.stats[str(self.old)] = directory_stat(0o755)
+            self.stats[str(self.old / "gideon")] = directory_stat(0o755)
+            self.seed_file(self.old / wrappers.MARKER, "v9875.0.0\n" + "d" * 40 + "\n")
+            self.seed_file(self.old / "gideon/__main__.py", "example old release")
+            self.seed_link(self.current, self.old.name)
+            leftover = self.home / "interrupted-copy"
+            self.stats[str(leftover)] = directory_stat(0o700)
+            self.seed_link(leftover / "outside-link", str(self.outside))
+            for spec in wrappers.WRAPPERS:
+                self.seed_file(wrappers.WRAPPER_HOME / spec.name, "example outdated wrapper", mode=0o755)
+
+    def seed_file(self, path: Path, text: str, mode: int = 0o644) -> None:
+        self.files[str(path)] = text
+        self.stats[str(path)] = file_stat(mode, 0, 0)
+
+    def seed_link(self, path: Path, target: str) -> None:
+        self.links[str(path)] = target
+        self.stats[str(path)] = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        return self.stat(path)
+
+    def listdir(self, path: PathLike) -> list[str]:
+        return sorted(Path(key).name for key in self.stats if Path(key).parent == Path(path))
+
+    def changed(self, action: str, path: PathLike) -> None:
+        self.operations.append((action, os.fspath(path)))
+        if len(self.operations) == self.fail_after:
+            raise InterruptedError(f"example interruption after {action}")
+
+    def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
+        key = os.fspath(path)
+        if key in self.stats:
+            if exist_ok and stat.S_ISDIR(self.stats[key].st_mode):
+                return
+            raise FileExistsError(key)
+        self.stats[key] = directory_stat(mode)
+        self.changed("mkdir", path)
+
+    def write_text(self, path: PathLike, text: str, *, encoding: str = "utf-8", mode: int = 0o644) -> None:
+        self.links.pop(os.fspath(path), None)
+        self.seed_file(Path(path), text, mode)
+        self.changed("write", path)
+
+    def chmod(self, path: PathLike, mode: int) -> None:
+        details = list(self.stat(path))
+        details[0] = stat.S_IFMT(self.stat(path).st_mode) | mode
+        self.stats[os.fspath(path)] = os.stat_result(details)
+        self.changed("chmod", path)
+
+    def chown(self, path: PathLike, uid: int, gid: int) -> None:
+        details = list(self.stat(path))
+        details[4:6] = [uid, gid]
+        self.stats[os.fspath(path)] = os.stat_result(details)
+        self.changed("chown", path)
+
+    def run(self, argv: Command, *, check: bool = False, input: str | None = None,
+            cwd: PathLike | None = None, env: Mapping[str, str] | None = None,
+            timeout: float | None = None, passthrough: bool = False) -> subprocess.CompletedProcess[str]:
+        command = tuple(argv)
+        tool = "archive" if command[0] == "/bin/sh" else Path(command[0]).name
+        if tool not in {"archive", "tar", "chown", "chmod", "ln", "mv", "rm", "readlink", "find"}:
+            return super().run(argv, check=check, input=input, cwd=cwd, env=env, timeout=timeout, passthrough=passthrough)
+        self.runs.append((command, cwd, env))
+        if self.fail_tool == tool:
+            return subprocess.CompletedProcess(command, 1, "", "example child failed")
+        if tool == "find":
+            assert command[2:] == ("(", "!", "-type", "f", "!", "-type", "d", "-o", "!", "-uid", "0", "-o",
+                                   "!", "-gid", "0", "-o", "-perm", "/022", ")", "-print", "-quit")
+            found = next((key for key, facts in sorted(self.stats.items())
+                          if Path(command[1]) in (Path(key), *Path(key).parents)
+                          and ((facts.st_uid, facts.st_gid) != (0, 0)
+                               or stat.S_ISLNK(facts.st_mode) or facts.st_mode & 0o022)), "")
+            return completed(command, found and found + "\n")
+        path = Path(command[-1])
+        if tool == "readlink":
+            return completed(command, self.links[str(path)] + "\n")
+        if tool == "archive":
+            path = Path(command[4])
+            assert cwd == INSTALL_HOME
+            assert command[5:] == self.git("archive", "--format=tar", self.commit)
+            assert command[2] == 'umask 077; archive=$1; shift; exec "$@" > "$archive"'
+            assert path.parent.parent == self.home and stat.S_IMODE(self.stat(path.parent).st_mode) == 0o700
+            self.seed_file(path, "example archive", mode=0o600)
+        elif tool == "tar":
+            assert command[0] == "/usr/bin/tar"
+            assert "--no-same-owner" in command and "--no-same-permissions" in command
+            path = Path(command[command.index("--directory") + 1])
+            assert str(command[command.index("--file") + 1]) in self.files
+            self.stats[str(path / "gideon")] = directory_stat(0o700)
+            self.seed_file(path / "gideon/__main__.py", "example current release", mode=0o600)
+            if self.archive_link:
+                self.seed_link(path / "gideon/example.py", str(self.outside / "keep"))
+        elif tool in {"chown", "chmod"}:
+            assert command[1:-2] == (("-hR", "-P", "root:root") if tool == "chown" else ("-R", "u=rwX,go=rX"))
+            for key, facts in list(self.stats.items()):
+                if Path(key) == path or path in Path(key).parents:
+                    values = list(facts)
+                    if tool == "chown":
+                        values[4:6] = [0, 0]
+                    elif not stat.S_ISLNK(facts.st_mode):
+                        values[0] = stat.S_IFMT(facts.st_mode) | (0o755 if stat.S_ISDIR(facts.st_mode) else 0o644)
+                    self.stats[key] = os.stat_result(values)
+        elif tool == "ln":
+            assert command[1:3] == ("-s", "--") and "/" not in command[-2]
+            self.seed_link(path, command[-2])
+        elif tool == "mv":
+            assert command[1:3] == ("-T", "--") and path == self.current
+            source = command[-2]
+            assert source in self.links
+            self.seed_link(path, self.links.pop(source))
+            del self.stats[source]
+        elif tool == "rm":
+            assert path.parent == self.home and stat.S_ISDIR(self.stat(path).st_mode)
+            for key in list(self.stats):
+                if Path(key) == path or path in Path(key).parents:
+                    del self.stats[key]
+                    self.files.pop(key, None)
+                    self.links.pop(key, None)
+        self.changed(tool, path)
+        return completed(command)
+
+
+class DevWrappersStepTests(unittest.TestCase):
+    step = wrappers.DevWrappersStep()
+
+    def check(self, host: DevWrapperHost) -> CheckResult:
+        return self.step.check(context(host, no_site=True))
+
+    def apply(self, host: DevWrapperHost) -> str | None:
+        return self.step.apply(context(host, no_site=True))
+
+    def assert_converged(self, host: DevWrapperHost) -> Path:
+        result = self.check(host)
+        self.assertEqual(result.disposition, Disposition.CONVERGED, result)
+        self.assertIn(host.tag, result.detail)
+        name = host.links[str(host.current)]
+        target = host.home / name
+        self.assertEqual(set(host.listdir(host.home)), {"current", target.name})
+        self.assertEqual(host.files[str(target / wrappers.MARKER)], f"{host.tag}\n{host.commit}\n")
+        for spec in wrappers.WRAPPERS:
+            path = wrappers.WRAPPER_HOME / spec.name
+            self.assertEqual(host.files[str(path)], wrappers.wrapper_text(spec))
+            details = host.stat(path)
+            self.assertEqual((stat.S_IMODE(details.st_mode), details.st_uid, details.st_gid), (0o755, 0, 0))
+        self.assertEqual(host.files[str(host.outside / "keep")], "outside survives")
+        self.assertEqual(host.stat(host.outside).st_uid, 12345)
+        before = list(host.operations)
+        self.assertIsNone(self.apply(host))
+        self.assertEqual(host.operations, before)
+        return target
+
+    def test_install_and_order(self) -> None:
+        host = DevWrapperHost()
+        self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
+        announcement = self.apply(host)
+        self.assertIn(host.tag, announcement or "")
+        self.assertIn(str(wrappers.WRAPPER_HOME), announcement or "")
+        target = self.assert_converged(host)
+        events = host.operations
+        def event(action: str, path: Path) -> int:
+            return events.index((action, str(path)))
+        archive = next(i for i, (action, _) in enumerate(events) if action == "archive")
+        self.assertLess(event("rm", host.home / "interrupted-copy"), archive)
+        self.assertLess(archive, event("tar", target))
+        self.assertLess(event("tar", target), event("write", target / wrappers.MARKER))
+        self.assertLess(event("write", target / wrappers.MARKER), event("mv", host.current))
+        for spec in wrappers.WRAPPERS:
+            path = wrappers.WRAPPER_HOME / spec.name
+            self.assertLess(event("mv", host.current), event("write", path))
+            self.assertLess(event("write", path), event("rm", host.old))
+        self.assertTrue(all(cwd == INSTALL_HOME for command, cwd, _ in host.runs if command[0] in {"sudo", "/bin/sh"}))
+
+    def test_every_interrupted_write_is_repaired(self) -> None:
+        finished = DevWrapperHost()
+        self.apply(finished)
+        for index, (action, _) in enumerate(finished.operations, 1):
+            with self.subTest(index=index, action=action):
+                host = DevWrapperHost()
+                host.fail_after = index
+                with self.assertRaises(StepFailure):
+                    self.apply(host)
+                if not any(kind == "mv" for kind, _ in host.operations):
+                    self.assertEqual(host.links[str(host.current)], host.old.name)
+                    self.assertIn(str(host.old / wrappers.MARKER), host.files)
+                else:
+                    target = host.home / host.links[str(host.current)]
+                    self.assertEqual(host.files[str(target / wrappers.MARKER)], f"{host.tag}\n{host.commit}\n")
+                host.fail_after = None
+                self.apply(host)
+                self.assert_converged(host)
+
+    def test_child_failures_refuse_before_publishing_a_new_copy(self) -> None:
+        for tool in ("rm", "archive", "tar", "chown", "chmod", "ln", "mv", "readlink"):
+            with self.subTest(tool=tool):
+                host = DevWrapperHost()
+                host.fail_tool = tool
+                with self.assertRaises(StepFailure) as failure:
+                    self.apply(host)
+                self.assertIn("example child failed", failure.exception.detail)
+                self.assertIn("host provision --only dev-wrappers", failure.exception.fix)
+                self.assertEqual(host.links[str(host.current)], host.old.name)
+                host.fail_tool = None
+                self.apply(host)
+                self.assert_converged(host)
+
+    def test_an_archive_holding_a_link_is_never_published(self) -> None:
+        host = DevWrapperHost()
+        host.archive_link = True
+        with self.assertRaises(StepFailure) as failure:
+            self.apply(host)
+        self.assertIn("holds a link", failure.exception.detail)
+        self.assertEqual(host.links[str(host.current)], host.old.name)
+        self.assertFalse(any(action == "mv" for action, _ in host.operations))
+
+    def test_each_copy_or_wrapper_drift_converges(self) -> None:
+        for fault in ("home mode", "home owner", "missing current", "current directory", "marker", "marker missing",
+                      "copy mode", "copy owner", "entry missing", "entry link",
+                      "inner directory writable", "inner file owner", "inner link", "wrapper text", "wrapper mode", "wrapper owner",
+                      "wrapper missing", "wrapper link", "leftover"):
+            with self.subTest(fault=fault):
+                host = DevWrapperHost(old_copy=False)
+                self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
+                self.apply(host)
+                target = self.assert_converged(host)
+                host.operations.clear()
+                if fault == "home mode":
+                    host.stats[str(host.home)] = directory_stat(0o700)
+                elif fault == "home owner":
+                    host.stats[str(host.home)] = directory_stat(0o755, 12345, 0)
+                elif fault in {"missing current", "current directory"}:
+                    del host.links[str(host.current)]
+                    del host.stats[str(host.current)]
+                    if fault == "current directory":
+                        host.stats[str(host.current)] = directory_stat(0o755)
+                elif fault == "marker":
+                    host.files[str(target / wrappers.MARKER)] = f"{host.tag}\n{'e' * 40}\n"
+                elif fault == "marker missing":
+                    del host.stats[str(target / wrappers.MARKER)]
+                    del host.files[str(target / wrappers.MARKER)]
+                elif fault == "copy mode":
+                    host.stats[str(target)] = directory_stat(0o700)
+                elif fault == "copy owner":
+                    host.stats[str(target)] = directory_stat(0o755, 12345, 0)
+                elif fault == "entry missing":
+                    del host.stats[str(target / "gideon/__main__.py")]
+                    del host.files[str(target / "gideon/__main__.py")]
+                elif fault == "entry link":
+                    host.seed_link(target / "gideon/__main__.py", str(host.outside / "keep"))
+                elif fault == "inner directory writable":
+                    host.stats[str(target / "gideon")] = directory_stat(0o777)
+                elif fault == "inner file owner":
+                    host.stats[str(target / "gideon/__main__.py")] = file_stat(0o644, 12345, 0)
+                elif fault == "inner link":
+                    host.seed_link(target / "gideon/example.py", str(host.outside / "keep"))
+                elif fault == "wrapper text":
+                    host.files[str(host.wrapper)] = "changed"
+                elif fault == "wrapper mode":
+                    host.stats[str(host.wrapper)] = file_stat(0o700, 0, 0)
+                elif fault == "wrapper owner":
+                    host.stats[str(host.wrapper)] = file_stat(0o755, 12345, 0)
+                elif fault == "wrapper missing":
+                    del host.stats[str(host.wrapper)]
+                    del host.files[str(host.wrapper)]
+                elif fault == "wrapper link":
+                    host.seed_link(host.wrapper, str(host.outside / "keep"))
+                else:
+                    host.stats[str(host.home / "leftover")] = directory_stat(0o700)
+                self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
+                self.apply(host)
+                updated = self.assert_converged(host)
+                if fault.startswith(("wrapper", "home")) or fault == "leftover":
+                    self.assertEqual(updated, target)
+                    self.assertFalse(any(action == "archive" for action, _ in host.operations))
+                else:
+                    self.assertNotEqual(updated, target)
+
+    def test_outside_and_noncanonical_current_links_are_replaced(self) -> None:
+        for link in (str(DevWrapperHost.outside), "../example-outside", "./old-copy", str(DevWrapperHost.home / "../example-outside")):
+            with self.subTest(link=link):
+                host = DevWrapperHost()
+                host.seed_link(host.current, link)
+                self.apply(host)
+                self.assert_converged(host)
+
+    def test_absolute_current_to_a_valid_direct_directory_is_accepted(self) -> None:
+        host = DevWrapperHost(old_copy=False)
+        self.apply(host)
+        target = self.assert_converged(host)
+        host.seed_link(host.current, str(target))
+        self.assertEqual(self.check(host).disposition, Disposition.CONVERGED)
+        host.operations.clear()
+        self.assertIsNone(self.apply(host))
+        self.assertEqual(host.operations, [])
+
+    def test_foreign_entries_and_non_directory_home_refuse_before_writes(self) -> None:
+        for fault in ("file", "link", "current file", "home file", "home link"):
+            with self.subTest(fault=fault):
+                host = DevWrapperHost()
+                path = host.home if fault.startswith("home") else host.current if fault == "current file" else host.home / "foreign"
+                if fault.endswith("link"):
+                    host.seed_link(path, str(host.outside))
+                else:
+                    host.links.pop(str(path), None)
+                    host.seed_file(path, "foreign survives")
+                before = (dict(host.files), dict(host.stats), dict(host.links))
+                self.assertEqual(self.check(host).disposition, Disposition.UNFIXABLE)
+                self.assertIn(str(path), self.check(host).detail)
+                with self.assertRaises(StepFailure):
+                    self.apply(host)
+                self.assertEqual(host.operations, [])
+                self.assertEqual((host.files, host.stats, host.links), before)
+
+    def test_install_release_is_read_again_and_unfixable_states_refuse_before_writes(self) -> None:
+        for fault in ("missing checkout", "owner", "no tag", "two tags", "head failure", "dirty", "status failure", "signature", "missing signers"):
+            with self.subTest(fault=fault):
+                host = DevWrapperHost()
+                self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
+                if fault == "missing checkout":
+                    del host.stats[str(INSTALL_HOME)]
+                elif fault == "missing signers":
+                    del host.files[str(INSTALL_HOME / releasetag.RELEASE_SIGNERS)]
+                else:
+                    argv, code, stdout = {
+                        "owner": (("getent", "passwd", "12345"), 2, ""),
+                        "no tag": (host.git(*host.tags), 0, ""),
+                        "two tags": (host.git(*host.tags), 0, f"tag\t{host.tag}\ntag\tv9875.2.0\n"),
+                        "head failure": (host.git(*host.head), 127, ""),
+                        "dirty": (host.git(*host.status), 0, " M example.txt\n"),
+                        "status failure": (host.git(*host.status), 127, ""),
+                        "signature": (host.git(*host.verify), 1, ""),
+                    }[fault]
+                    host.commands[argv] = subprocess.CompletedProcess(argv, code, stdout, "")
+                reading = self.check(host)
+                self.assertEqual(reading.disposition, Disposition.UNFIXABLE, reading)
+                self.assertIn("host provision --only dev-wrappers", reading.fix)
+                with self.assertRaises(StepFailure):
+                    self.apply(host)
+                self.assertEqual(host.operations, [])

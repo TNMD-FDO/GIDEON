@@ -12,6 +12,7 @@ from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_confi
 from gideon.turn.history import HISTORY_ROLES, HistoryEntry
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
+    RELEASE_UNIT,
     REPAIR_THINKING,
     SAMPLING,
     THINKING_BUDGET,
@@ -19,13 +20,16 @@ from gideon.turn.research import (
     effective_research_config,
     thinking_arm,
     valid_analysis_repair,
+    valid_release_unit,
     valid_sampling,
     valid_thinking_budget,
 )
 from gideon.turn.states import RequestWord, State, TurnFailure
 
 _EVAL_FIELDS: Final = ("stop_after", "evidence", "overrides", "generation")
-_REQUEST_FIELDS: Final = frozenset(("message", "message_id", "history", "kb_ids", "session_token", *_EVAL_FIELDS))
+_REQUEST_FIELDS: Final = frozenset((
+    "message", "message_id", "parent_message_id", "history", "kb_ids", "session_token", *_EVAL_FIELDS,
+))
 _MISSING_EVIDENCE: Final = object()
 # exempt: a starting bound, corrected by the M1 reading.
 _HISTORY_LIMIT: Final = 12
@@ -48,6 +52,7 @@ class TurnRequest:
     overrides: dict[str, object] | None
     message_id: str | None = None
     generation: str | None = None
+    parent_message_id: str | None = None
 
     def without_token(self) -> Self:
         """Return a copy with the session token removed."""
@@ -118,6 +123,9 @@ def parse(body: bytes | bytearray) -> TurnRequest:
     message_id = _string(fields, "message_id")
     if message_id is not None and bounded_id(message_id) is None:
         raise TurnFailure(State.INVALID_REQUEST, "message_id")
+    parent_message_id = _string(fields, "parent_message_id")
+    if parent_message_id is not None and bounded_id(parent_message_id) is None:
+        raise TurnFailure(State.INVALID_REQUEST, "parent_message_id")
     history = _history(fields)
     overrides = fields.get("overrides")
     if "overrides" in fields and not isinstance(overrides, dict):
@@ -128,7 +136,7 @@ def parse(body: bytes | bytearray) -> TurnRequest:
     return TurnRequest(
         message, history, _kb_ids(fields), _string(fields, "session_token"),
         _string(fields, "stop_after"), fields.get("evidence", _MISSING_EVIDENCE), overrides,
-        message_id=message_id, generation=generation,
+        message_id=message_id, generation=generation, parent_message_id=parent_message_id,
     )
 
 
@@ -147,7 +155,10 @@ def read_evidence(request: TurnRequest) -> TurnRequest:
     """Read the frozen field after the claim and before caller admission."""
     if request.evidence is _MISSING_EVIDENCE:
         return request
-    if request.kb_ids or request.stop_after is not None or request.generation is not None:
+    if (
+        request.kb_ids or request.stop_after is not None or request.generation is not None
+        or request.parent_message_id is not None
+    ):
         raise TurnFailure(State.INVALID_REQUEST, "evidence")
     try:
         evidence = frozen.read(request.evidence)
@@ -169,7 +180,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     """Validate the overrides and requested stage after caller admission."""
     overrides = dict(request.overrides or {})
     research_overrides: dict[RequestWord, object] = {
-        key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING)
+        key: overrides.pop(key) for key in (THINKING_BUDGET, REPAIR_THINKING, ANALYSIS_REPAIR, SAMPLING, RELEASE_UNIT)
         if key in overrides
     }
     evidence = request.evidence
@@ -191,6 +202,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
     if request.kb_ids:
         raise TurnFailure(State.KB_IDS_NOT_BUILT, "kb_ids")
     analysis_repair = None
+    release_unit = None
     sampling = None
     thinking_overrides: dict[RequestWord, ThinkingArm] = {}
     for key, value in research_overrides.items():
@@ -200,6 +212,10 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
             if not valid_analysis_repair(value):
                 raise TurnFailure(State.OVERRIDE_INVALID, key)
             analysis_repair = value
+        elif key == RELEASE_UNIT:
+            if not valid_release_unit(value):
+                raise TurnFailure(State.OVERRIDE_INVALID, key)
+            release_unit = value
         elif key == SAMPLING:
             if not valid_sampling(value):
                 raise TurnFailure(State.OVERRIDE_INVALID, key)
@@ -213,7 +229,7 @@ def settle(request: TurnRequest, *, reranker: bool) -> SettledTurn:
         config,
         effective_research_config(
             override, repair_thinking=thinking_overrides.get(REPAIR_THINKING), analysis_repair=analysis_repair,
-            sampling=sampling,
+            sampling=sampling, release_unit=release_unit,
         ),
         thinking_arm(override),
     )

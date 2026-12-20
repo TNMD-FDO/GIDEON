@@ -123,8 +123,8 @@ SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
     GeneratedSecret("rerank_2_api_key", "password", False, "the reranker's API key (gideon-rerank-2)", "rewrite"),
     GeneratedSecret("gideon_api_key", "password", False, "the gideon-api connection key carried by Open WebUI", "rewrite"),
     GeneratedSecret("searxng_secret_key", "password", False, "SearXNG's signing key", "rewrite"),
-    GeneratedSecret("qdrant_api_key", "password", False, "the vector store's API key (qdrant)", "rewrite"),
-    GeneratedSecret("qdrant_read_only_api_key", "password", False, "the vector store's read-only key for Open WebUI and gideon-api", "rewrite"),
+    GeneratedSecret("qdrant_api_key", "password", False, "the vector store's API key (qdrant), also signs the frontend's token", "rewrite"),
+    GeneratedSecret("qdrant_read_only_api_key", "password", False, "the vector store's read-only key for gideon-api", "rewrite"),
     GeneratedSecret("opensearch_password", "password", False, "the opensearch service's internal user", "rewrite"),
     GeneratedSecret("opensearch_transport_key", "key", False, "the opensearch service's transport key", "rewrite"),
     GeneratedSecret(

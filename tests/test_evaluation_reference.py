@@ -100,6 +100,36 @@ class Comparison(unittest.TestCase):
         self.assertEqual(result.dropped, ("extraction-004",))
         self.assertTrue(result.stale)
 
+    def test_left_out_ids_are_on_no_comparison_list(self) -> None:
+        kept, omitted, missing, added = LISTS["cases"]
+        previous = reference.SliceReference((_file(cases={kept: "pass", omitted: "fail", missing: "pass"}),))
+        cases: tuple[tuple[dict[str, reference.Verdict], tuple[str, ...], str], ...] = (
+            ({kept: "pass", missing: "pass"}, (), "current"),
+            ({kept: "pass"}, (missing,), "stale"),
+        )
+        for current, dropped, outcome in cases:
+            with self.subTest(outcome=outcome):
+                result = reference.compare_reference(previous, current, VERSION, left_out=(omitted, added))
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(result.stale, bool(dropped))
+                self.assertEqual(result.dropped, dropped)
+                self.assertEqual((result.regressed, result.gained, result.new, result.ceiling), ((), (), (), ()))
+                self.assertEqual(result.left_out, tuple(sorted((omitted, added))))
+
+    def test_absent_and_other_version_carry_left_out_ids(self) -> None:
+        omitted = LISTS["cases"][0]
+        for previous, outcome in (
+            (None, "absent"),
+            (reference.SliceReference((_file(eval_set_version="eval-v-fictitious-other"),)), "other-version"),
+        ):
+            with self.subTest(outcome=outcome):
+                result = reference.compare_reference(previous, {}, VERSION, left_out=(omitted,))
+                self.assertEqual(result.outcome, outcome)
+                self.assertEqual(result.left_out, (omitted,))
+                self.assertFalse(result.stale)
+                self.assertEqual((result.regressed, result.gained, result.new, result.dropped, result.ceiling),
+                                 ((), (), (), (), ()))
+
     def test_another_version_is_refused_with_its_tag(self) -> None:
         result = reference.compare_reference(
             reference.SliceReference((_file(eval_set_version="eval-v-fictitious-new"),)),

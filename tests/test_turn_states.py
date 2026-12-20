@@ -23,6 +23,17 @@ def sample_failure(state: State) -> TurnFailure:
 
 
 class TurnStates(unittest.TestCase):
+    def test_carry_failures_keep_their_words(self) -> None:
+        cases: tuple[tuple[State, FailureWord], ...] = (
+            (State.INVALID_REQUEST, "parent_message_id"), (State.OVERRIDE_INVALID, "carry.last_answer"),
+            (State.RECORD_UNAVAILABLE, "carry"), (State.RECORD_REPLY_INVALID, "carry"),
+            (State.RETRIEVAL_TIMEOUT, "carry"),
+        )
+        for state, word in cases:
+            failure = TurnFailure(state, word)
+            self.assertEqual(failure.word, word)
+            self.assertEqual(failure.to_body()["error"]["param"], word)
+
     def test_window_states_require_a_bound(self) -> None:
         for state in _WINDOW_FAILURES:
             with self.subTest(state=state), self.assertRaisesRegex(ValueError, state.value):

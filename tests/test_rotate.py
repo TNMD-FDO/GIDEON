@@ -31,6 +31,7 @@ from test_apply import (
 )
 from test_owui import live_model_actions
 from test_render import artifact_source_files, declared_source_files, inputs
+from test_render_qdrant import assert_read_token
 from test_secrets import (
     PAIR_CERT_TEXT,
     PAIR_KEY_TEXT,
@@ -70,7 +71,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_TURN_SECRET_NAME,
 )
-from gideon.host.render.owui import BANNERS_ROUTE
+from gideon.host.render.owui import BANNERS_ROUTE, OWUI_COLLECTION_NAMES
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.services.prometheus import PrometheusService
 from gideon.host.render.stackroots import PRODUCTION_STACK
@@ -1607,7 +1608,7 @@ class Preconditions(RealStack):
         """A rotation keeps the apply refusal for an absent carried secret."""
 
         host = self.applied_host()
-        del host.files[f"{SECRETS_DIR}/qdrant_read_only_api_key"]
+        del host.files[f"{SECRETS_DIR}/qdrant_api_key"]
         before = dict(host.files)
         host.calls.clear()
         host.writes.clear()
@@ -1737,11 +1738,12 @@ class PartialRotation(RealStack):
 
 
 class OtherRotations(RealStack):
-    def test_qdrant_read_only_key_rotation_recreates_store_and_api_before_frontend(self) -> None:
+    def test_qdrant_read_only_key_rotation_recreates_store_and_api(self) -> None:
         host = self.applied_host()
         path = f"{SECRETS_DIR}/qdrant_read_only_api_key"
         env_path = f"{RENDERED}/open-webui/env"
         old_value = host.files[path].strip()
+        old_env = host.files[env_path]
         baseline = len(host.calls)
         baseline_writes = len(host.writes)
 
@@ -1753,15 +1755,15 @@ class OtherRotations(RealStack):
         calls = argv_calls(host)[baseline:]
         self.assertEqual(
             [call for call in calls if "--force-recreate" in call],
-            [force_recreate("qdrant"), force_recreate(API_SERVICE_NAME), force_recreate("open-webui")],
+            [force_recreate("qdrant"), force_recreate(API_SERVICE_NAME)],
         )
         self.assertIn("recreated qdrant, gideon-api: mount qdrant_read_only_api_key", out)
-        self.assertIn("start: ok — recreated open-webui: changed rendered files", out)
-        self.assertIn(f"QDRANT_API_KEY={new_value}\n", host.files[env_path])
+        self.assertIn("start: ok — no other rendered file or compose block changed", out)
+        self.assertEqual(host.files[env_path], old_env)
         self.assertGreater(len(host.writes), baseline_writes)
         for file_path, contents in host.files.items():
             if new_value in contents:
-                self.assertIn(file_path, {path, env_path})
+                self.assertEqual(file_path, path)
         for command, environment in host.calls[baseline:]:
             self.assertNotIn(new_value, command)
             if environment is not None:
@@ -1876,10 +1878,12 @@ class OtherRotations(RealStack):
         self.assertIn("recreated opensearch: mount opensearch_transport_cert", out)
         assert_no_secret_text(self, out + err)
 
-    def test_qdrant_key_rotation_recreates_qdrant_and_worker(self) -> None:
+    def test_qdrant_key_rotation_recreates_qdrant_and_worker_then_frontend(self) -> None:
         host = self.applied_host()
         path = f"{SECRETS_DIR}/qdrant_api_key"
+        env_path = f"{RENDERED}/open-webui/env"
         old_value = host.files[path]
+        old_env = host.files[env_path]
         baseline = len(host.calls)
 
         code, out, err = run_rotate(host, "qdrant_api_key")
@@ -1889,10 +1893,34 @@ class OtherRotations(RealStack):
         calls = argv_calls(host)[baseline:]
         self.assertEqual(
             [call for call in calls if "--force-recreate" in call],
-            [force_recreate("qdrant"), force_recreate("gideon-worker")],
+            [force_recreate("qdrant"), force_recreate("gideon-worker"), force_recreate("open-webui")],
         )
         self.assertIn("recreated qdrant, gideon-worker: mount qdrant_api_key", out)
-        assert_no_secret_text(self, out + err, (host.files[path].strip(),))
+        self.assertIn("start: ok — recreated open-webui: changed rendered files", out)
+        new_value = host.files[path].strip()
+        env_text = host.files[env_path]
+        self.assertNotEqual(env_text, old_env)
+        token = next(
+            line.removeprefix("QDRANT_API_KEY=") for line in env_text.splitlines() if line.startswith("QDRANT_API_KEY=")
+        )
+        assert_read_token(self, token, new_value, OWUI_COLLECTION_NAMES)
+        for file_path, contents in host.files.items():
+            if new_value in contents:
+                self.assertEqual(file_path, path)
+            if token in contents:
+                self.assertEqual(file_path, env_path)
+        for command, environment in host.calls[baseline:]:
+            self.assertNotIn(new_value, command)
+            self.assertNotIn(token, command)
+            if environment is not None:
+                self.assertNotIn(new_value, environment.values())
+                self.assertNotIn(token, environment.values())
+        for command, input_text in host.inputs[baseline:]:
+            self.assertNotIn(new_value, command)
+            self.assertNotIn(token, command)
+            self.assertNotIn(new_value, input_text or "")
+            self.assertNotIn(token, input_text or "")
+        assert_no_secret_text(self, out + err, (new_value, token))
 
     def test_session_key_recreates_frontend_by_mount_and_converge_recreates_nothing(self) -> None:
         host = self.applied_host()

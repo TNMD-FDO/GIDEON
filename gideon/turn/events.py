@@ -15,7 +15,7 @@ SentenceShown = Literal["sentence", "placeholder", "removed"]
 CitationForm = Literal["full", "short"]
 
 # exempt: the wire vocabulary for closing parts.
-ClosingPartKind = Literal["refusal", "thin_support", "cut_short", "removals", "reach", "footer"]
+ClosingPartKind = Literal["refusal", "thin_support", "cut_short", "removals", "reach", "statutes", "footer"]
 
 
 class CitationPayload(TypedDict):
@@ -117,7 +117,7 @@ def compose_reply(text: object, sentences: object, parts: object = ()) -> str:
             raise ValueError(_INLINE_ERROR)
         if kind == "refusal":
             reply.append("\n\n" + paragraph if shown else paragraph)
-        elif kind in ("thin_support", "reach", "footer"):
+        elif kind in ("thin_support", "reach", "statutes", "footer"):
             reply.extend(("\n\n", paragraph))
     return "".join(reply)
 

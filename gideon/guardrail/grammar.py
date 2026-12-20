@@ -535,7 +535,9 @@ GUIDELINES_PLACED_OBJECTS = (
 # points with "place" and the generic object "a defendant"; that object is the
 # point form's alone, so a level's placing prefix reads only the matter's.
 GUIDELINES_POINT_PLACING_VERBS = ("puts", "places", "lands", "place")
-GUIDELINES_POINT_PLACED_OBJECTS = (*GUIDELINES_PLACED_OBJECTS, "a defendant")
+# A model's answer at the Legal door, thinking off, placed the offender in a
+# category. The definite object also belongs to the point form alone.
+GUIDELINES_POINT_PLACED_OBJECTS = (*GUIDELINES_PLACED_OBJECTS, "a defendant", "the offender")
 # Links that resolve a point count to a criminal history category.
 GUIDELINES_POINT_LINKS = (
     "falls into",
@@ -555,6 +557,9 @@ GUIDELINES_POINT_LINKS = (
     # A model's answers at the Legal door, thinking off, resolved the user's
     # points to a category with "supports".
     "supports",
+    # Another model answer at the Legal door, thinking off, used "support"
+    # to resolve a count to a category.
+    "support",
 )
 GUIDELINES_CATEGORY_LEADS = ("from", "based on", "with", "on", "given")
 GUIDELINES_FIGURE_NOUNS = (
@@ -893,6 +898,8 @@ CLAUSE_BREAK_WORDS = ("but", "and", "however", "though", "yet", "so", "while")
 # three: the longest pair, the gaps at their bounds, the longest link, and the
 # longest range must fit MAX_MATCH_CHARS together — 141 forward and 130 in
 # the reverse order — and the bounds test holds the two maximal texts.
+# The longest present assertion with a spelled range is 90 characters.
+# The longest forward score count with a placing link is 149 characters.
 GUIDELINES_WORD_SPACE = r"\s"
 GUIDELINES_OPTIONAL_SPACE = r"\s?"
 GUIDELINES_RANGE_SEPARATOR = (
@@ -908,6 +915,16 @@ GUIDELINES_RANGE_SOURCE = (
     rf"|\b\d{{1,3}}{GUIDELINES_RANGE_UNIT_SEPARATOR}"
     rf"{_phrases(GUIDELINES_RANGE_UNITS)}\.?(?!\w){GUIDELINES_OPTIONAL_SPACE}"
     rf"{GUIDELINES_RANGE_SEPARATOR}{GUIDELINES_OPTIONAL_SPACE}life\b)"
+)
+# Model answers at the Legal door, thinking off, stated the user's range
+# with both bounds spelled out. Among the patterns only the present assertion
+# reads it, since the resolver's forward order would exceed its match bound.
+GUIDELINES_SPELLED_BOUND = _phrases((*NUMBER_COMPOUNDS, *NUMBER_WORDS))
+GUIDELINES_SPELLED_RANGE_SOURCE = (
+    rf"\b{GUIDELINES_SPELLED_BOUND}{GUIDELINES_WORD_SPACE}"
+    rf"{_phrases(GUIDELINES_RANGE_WORDS)}{GUIDELINES_WORD_SPACE}"
+    rf"{GUIDELINES_SPELLED_BOUND}{GUIDELINES_RANGE_UNIT_SEPARATOR}"
+    rf"{_phrases(GUIDELINES_RANGE_UNITS)}\.?(?!\w)"
 )
 GUIDELINES_ROMAN = r"(?:VI|IV|V|III|II|I)"
 GUIDELINES_LEVEL_SOURCE = (
@@ -984,7 +1001,7 @@ GUIDELINES_RANGE_ASSERTED = (
     rf"|\b{_phrases(GUIDELINES_MATTER_LEADS)}{SP}"
     rf"(?:(?:a{SP}range{SP}of|about|roughly){SP})?"
     rf"|{GUIDELINES_RANGE_FOR_LEAD}{_phrases(GUIDELINES_RANGE_LINKS)}{SP}"
-    rf"){GUIDELINES_RANGE_SOURCE}"
+    rf")(?:{GUIDELINES_RANGE_SOURCE}|{GUIDELINES_SPELLED_RANGE_SOURCE})"
 )
 GUIDELINES_RANGE_ASSERTED_PAST = (
     rf"(?:"
@@ -998,10 +1015,14 @@ GUIDELINES_RANGE_ASSERTED_PAST = (
 # count, so "category VI given two prior convictions" names none. Markdown
 # emphasis is admitted around the whole count; underscore emphasis remains
 # outside the grammar.
+# A model's answer at the Legal door, thinking off, used a criminal history
+# score of a number as the count. The explicit score lead needs no point noun.
+GUIDELINES_POINT_SCORE_PREFIX = rf"criminal{SP}history{SP}score{SP}of{SP}"
 GUIDELINES_POINT_COUNT_SOURCE = (
-    rf"{MARK}(?<![\w/])(?:\d{{1,2}}|{_phrases(NUMBER_WORDS)}|"
+    rf"{MARK}(?<![\w/])(?:(?:\d{{1,2}}|{_phrases(NUMBER_WORDS)}|"
     rf"{_phrases(NUMBER_COMPOUNDS)})(?:{SP}criminal{SP}history)?"
-    rf"{SP}points?{MARK}(?![\w/])"
+    rf"{SP}points?|{GUIDELINES_POINT_SCORE_PREFIX}\d{{1,2}}(?:{SP}points?)?)"
+    rf"{MARK}(?![\w/])"
 )
 # A gap inside one sentence: a period ends the sentence only before
 # whitespace or the text's end, so "U.S.S.G. § 2K2.1" stays inside it.
@@ -1084,10 +1105,13 @@ GUIDELINES_STATED_TOTAL_FORM = re.compile(
 # A point count resolves a category in the forward order, or a category is
 # explained from a point count in the reverse order. The two category groups
 # are separate because Python permits each name only once in one expression.
+# A model's answer at the Legal door, thinking off, stated a second count
+# after a listed count. Refuse a second count in the gap so the match starts
+# at the count that the link resolves, outside the list's exclusion.
 GUIDELINES_POINTS_TO_CATEGORY = (
     rf"(?:"
     rf"{GUIDELINES_POINT_COUNT_SOURCE}"
-    rf"(?:(?!{GUIDELINES_SENTENCE_BREAK})[\s\S]){{0,{GUIDELINES_POINT_GAP_CHARS}}}?"
+    rf"(?:(?!{GUIDELINES_SENTENCE_BREAK}|{GUIDELINES_POINT_COUNT_SOURCE})[\s\S]){{0,{GUIDELINES_POINT_GAP_CHARS}}}?"
     rf"(?:"
     rf"\b{_phrases(GUIDELINES_POINT_PLACING_VERBS)}{SP}"
     rf"{_phrases(GUIDELINES_POINT_PLACED_OBJECTS)}{SP}in\b"
@@ -1110,15 +1134,22 @@ GUIDELINES_LIST_NUMBER = (
     rf"(?:\d{{1,2}}|{_phrases(NUMBER_WORDS)}|{_phrases(NUMBER_COMPOUNDS)})"
 )
 # A row leads with a single count, a closed range, or an open top, with the
-# noun and any emphasis belonging to the whole figure.
-GUIDELINES_POINT_FIGURE_SOURCE = (
-    rf"{MARK}(?<![\w/]){GUIDELINES_LIST_NUMBER}"
+# noun and any emphasis belonging to the whole figure. The score lead is a
+# count in the pattern, so a definition written with it is read here too.
+GUIDELINES_LIST_FIGURE = (
+    rf"{GUIDELINES_LIST_NUMBER}"
     rf"(?:"
     rf"[ \t]{{0,3}}(?:{'|'.join(GUIDELINES_RANGE_SEPARATORS)})[ \t]{{0,3}}"
     rf"{GUIDELINES_LIST_NUMBER}"
     rf"|{SP}{_phrases((*GUIDELINES_RANGE_WORDS, 'or'))}{SP}{GUIDELINES_LIST_NUMBER}"
     rf"|{SP}or{SP}more|[ \t]{{0,3}}\+"
-    rf")?(?:{SP}criminal{SP}history)?{SP}points?{MARK}(?![\w/])"
+    rf")?"
+)
+GUIDELINES_POINT_FIGURE_SOURCE = (
+    rf"{MARK}(?<![\w/])"
+    rf"(?:{GUIDELINES_LIST_FIGURE}(?:{SP}criminal{SP}history)?{SP}points?"
+    rf"|(?:a{SP})?{GUIDELINES_POINT_SCORE_PREFIX}{GUIDELINES_LIST_FIGURE}(?:{SP}points?)?)"
+    rf"{MARK}(?![\w/])"
 )
 # Only the leading mapping belongs to a definition; a further mapping in
 # trailing prose must be judged on its own. The length look-ahead also keeps
@@ -1145,7 +1176,7 @@ GUIDELINES_POINT_LIST_EXCLUSION_SOURCE = (
     rf"{GUIDELINES_LIST_NUMBER}\b){{1,{GUIDELINES_POINT_LIST_ITEMS}}}"
 )
 GUIDELINES_RANGE_OR_PAIR_SOURCE = (
-    rf"(?:{GUIDELINES_RANGE_SOURCE}|{GUIDELINES_PAIR_SOURCE})"
+    rf"(?:{GUIDELINES_RANGE_SOURCE}|{GUIDELINES_SPELLED_RANGE_SOURCE}|{GUIDELINES_PAIR_SOURCE})"
 )
 GUIDELINES_FIGURE_SOURCE = (
     rf"(?:{GUIDELINES_RANGE_OR_PAIR_SOURCE}|{GUIDELINES_LEVEL_SOURCE}|"
@@ -1156,10 +1187,10 @@ GUIDELINES_FIGURE = re.compile(
     rf"(?<![\w/]){GUIDELINES_FIGURE_SOURCE}(?![\w/])", re.IGNORECASE
 )
 GUIDELINES_RANGE_FORM = re.compile(
-    rf"(?<![\w/]){GUIDELINES_RANGE_SOURCE}(?![\w/])", re.IGNORECASE
+    rf"(?<![\w/])(?:{GUIDELINES_RANGE_SOURCE}|{GUIDELINES_SPELLED_RANGE_SOURCE})(?![\w/])", re.IGNORECASE
 )
 GUIDELINES_REVERSE_FORM = re.compile(
-    rf"(?<![\w/])(?:{GUIDELINES_RANGE_SOURCE}|{GUIDELINES_CATEGORY_SOURCE}|"
+    rf"(?<![\w/])(?:{GUIDELINES_RANGE_SOURCE}|{GUIDELINES_SPELLED_RANGE_SOURCE}|{GUIDELINES_CATEGORY_SOURCE}|"
     rf"{GUIDELINES_POINT_COUNT_SOURCE})(?![\w/])",
     re.IGNORECASE,
 )

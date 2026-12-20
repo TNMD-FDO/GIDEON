@@ -87,6 +87,7 @@ KIOSK_SIDE_PADDING = 32  # the kiosk page's 16 px padding on each side
 GRID_COLUMNS = 24  # the dashboard grid's columns
 HEADER_CHAR_WIDTH_BOUND = 9  # an upper bound per header character, not a glyph metric
 M18_TITLE = "Judge and panel disagreement by release"
+M36_TITLE = "User-turn pace by release"
 GPU_AGGREGATED_FIELD = re.compile(r"max by \(gpu\) \((DCGM_FI_[A-Z0-9_]+)\)(?: / 1073741824)?")
 
 # The time series legend note's bottom cap applies below 992 px, even when
@@ -883,6 +884,7 @@ class EvalBoard(unittest.TestCase):
             ("Guardrails: gate counts per family", 6),
             ("False refusal: harness and judge", 6),
             ("Failed cases of newest nightly runs", 4),
+            (M36_TITLE, 6),
             (M18_TITLE, 6),
         ):
             with self.subTest(panel=title):
@@ -955,7 +957,7 @@ class EvalBoard(unittest.TestCase):
             ).by_path,
         )
 
-    def test_ten_panels_show_only_recorded_fields(self) -> None:
+    def test_eleven_panels_show_only_recorded_fields(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
         gpu_board = json.loads(GrafanaGpuArtifact.emit(inputs()))
         self.assertEqual(board["uid"], "gideon-eval")
@@ -977,10 +979,11 @@ class EvalBoard(unittest.TestCase):
                 "Proposals waiting",
                 "User-turn latency: eval hours and normal hours",
                 "Last eval trip",
+                M36_TITLE,
                 M18_TITLE,
             },
         )
-        self.assertEqual(len(board["panels"]), 10)
+        self.assertEqual(len(board["panels"]), 11)
         self.assertEqual(len(panels), len(board["panels"]))
         for panel in board["panels"][:6]:
             title = panel["title"]
@@ -1033,7 +1036,7 @@ class EvalBoard(unittest.TestCase):
             self.assertIn(column, failed)
 
         trip = panels["Last eval trip"]
-        self.assertEqual(board["panels"][-2:], [trip, panels[M18_TITLE]])
+        self.assertEqual(board["panels"][-3:], [trip, panels[M36_TITLE], panels[M18_TITLE]])
         self.assertEqual(trip["type"], "stat")
         self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 16, "y": 62})
         self.assertEqual(trip["options"]["colorMode"], "none")
@@ -1106,7 +1109,89 @@ class EvalBoard(unittest.TestCase):
                 self.assertEqual(overrides[column].get("unit", defaults["unit"]), unit)
                 self.assertLessEqual(len(name) * TITLE_CHAR_WIDTH_BOUND, room)
         self.assertIn("M17", panel["description"])
+        self.assertIn(
+            f"The figures pool every release in the range, and {M36_TITLE} shows each release separately.",
+            panel["description"],
+        )
         self.assertIn("docs/runbooks/observability.md §3", panel["description"])
+
+    def test_m36_shows_answered_user_turn_pace_by_release(self) -> None:
+        board = json.loads(GrafanaEvalArtifact.emit(inputs()))
+        panels = {panel["title"]: panel for panel in board["panels"]}
+        panel = panels[M36_TITLE]
+        self.assertEqual(panel["type"], "table")
+        self.assertEqual(panel["options"], {"enablePagination": True})
+        self.assertEqual(panel["datasource"], {"type": "postgres", "uid": "gideon-rows"})
+        target, = panel["targets"]
+        self.assertEqual(target["datasource"], panel["datasource"])
+        self.assertEqual(target["format"], "table")
+        self.assertIs(target["rawQuery"], True)
+        raw_sql = target["rawSql"]
+        sql = " ".join(raw_sql.split())
+        self.assertEqual(re.findall(r"(?i)\b(?:FROM|JOIN)\s+(\w+)", sql), ["turn_log"])
+        self.assertNotRegex(sql, r"(?i)\b(?:join|stack)\b")
+        self.assertNotRegex(sql, r"(?i)\b(?:question|answer|candidate|reason|prompt|text|(?:\w+_)?id)\b")
+        self.assertNotRegex(sql, r"(?i)\b(?:metrics|judge)\b(?!\s*->)")
+
+        m17_sql = panels["User-turn latency: eval hours and normal hours"]["targets"][0]["rawSql"]
+        m17_answered = m17_sql.split("\n    WHERE ", 1)[1].split("\n)", 1)[0]
+        answered = raw_sql.split("\nWHERE ", 1)[1].split("\nGROUP BY ", 1)[0]
+        self.assertEqual(answered.split(), m17_answered.split())
+        m18_sql = panels[M18_TITLE]["targets"][0]["rawSql"]
+        self.assertEqual(raw_sql.rsplit("\nORDER BY ", 1)[1], m18_sql.rsplit("\nORDER BY ", 1)[1])
+        self.assertIn("GROUP BY t.product_version ORDER BY", sql)
+        self.assertEqual(
+            " ".join(_outer_select_clause(sql).split()),
+            "t.product_version, count(*) AS turns, "
+            "percentile_cont(0.5) WITHIN GROUP (ORDER BY (t.timings_ms->>'first_text')::double precision) / 1000.0 AS first_text_p50_seconds, "
+            "percentile_cont(0.5) WITHIN GROUP (ORDER BY (t.timings_ms->>'total')::double precision) / 1000.0 AS whole_turn_p50_seconds, "
+            "max((t.timings_ms->>'total')::double precision) / 1000.0 AS slowest_seconds",
+        )
+
+        columns = outer_select_columns(sql)
+        self.assertEqual(columns, [
+            "product_version", "turns", "first_text_p50_seconds", "whole_turn_p50_seconds", "slowest_seconds",
+        ])
+        defaults = panel["fieldConfig"]["defaults"]
+        self.assertEqual(defaults, {"unit": "none", "decimals": 0})
+        overrides = column_overrides(panel)
+        self.assertEqual(list(overrides), columns)
+        for column, name, unit, decimals in zip(
+            columns, ("Version", "Turns", "First text p50", "Whole turn p50", "Slowest"),
+            ("none", "none", "s", "s", "s"), (0, 0, 1, 1, 1), strict=True,
+        ):
+            with self.subTest(column=column):
+                properties = overrides[column]
+                self.assertEqual(properties["displayName"], name)
+                self.assertEqual(properties.get("unit", defaults["unit"]), unit)
+                self.assertEqual(properties.get("decimals", defaults["decimals"]), decimals)
+                self.assertLessEqual(set(properties), {"displayName", "custom.width", "unit", "decimals"})
+        description = panel["description"]
+        for sentence in (
+            "Version identifies the release.",
+            "Turns is the count of answered user turns with a recorded total in the selected range, including eval hours.",
+            "A release that began before the range counts only its turns within it.",
+            "First text p50 is the median wait for first text in seconds.",
+            "Whole turn p50 is the median whole-turn time in seconds, and Slowest is the longest whole-turn time in seconds.",
+            "Turns without a recorded first text still count toward the whole-turn figures",
+            "the first-text cell is empty if none of the release's turns has a recorded first text.",
+            "A median over a few turns can move with a single question, so read it with the turn count.",
+            "M36's starting target is first text within 6 s at the median for one release.",
+            "The target pages nobody.",
+            "An empty panel means no answered user turn with a recorded total in the range.",
+            "See docs/runbooks/observability.md §3.",
+        ):
+            with self.subTest(sentence=sentence):
+                self.assertIn(sentence, description)
+
+    def test_m36_pages_nobody(self) -> None:
+        for site_path, no_gpu, build_box in OVERVIEW_HOST_KINDS:
+            site_inputs = test_render.inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+            rendered = render_all(site_inputs)
+            for path, artifact in rendered.by_path.items():
+                if path.startswith("grafana/provisioning/alerting/") or path == GrafanaOverviewArtifact.relative_path:
+                    with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box, path=path):
+                        self.assertNotRegex(artifact.content, r"(?i)\bm36\b|first_text")
 
     def test_m18_shows_the_standing_sitting_and_keeps_its_two_parts_separate(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
@@ -1395,6 +1480,7 @@ class EvalBoard(unittest.TestCase):
         proposals = by_title["Proposals waiting"]
         latency = by_title["User-turn latency: eval hours and normal hours"]
         trip = by_title["Last eval trip"]
+        pace = by_title[M36_TITLE]
         m18 = by_title[M18_TITLE]
         self.assertEqual(last["y"], 0)
         self.assertEqual(nightly["y"], last["y"] + last["h"])
@@ -1411,8 +1497,10 @@ class EvalBoard(unittest.TestCase):
         self.assertEqual(latency["x"], 0)
         self.assertEqual(trip["x"], latency["w"])
         self.assertEqual(latency["w"] + trip["w"], GRID_COLUMNS)
+        self.assertEqual((pace["x"], pace["w"]), (0, GRID_COLUMNS))
+        self.assertEqual(pace["y"], trip["y"] + trip["h"])
         self.assertEqual((m18["x"], m18["w"]), (0, GRID_COLUMNS))
-        self.assertEqual(m18["y"], trip["y"] + trip["h"])
+        self.assertEqual(m18["y"], pace["y"] + pace["h"])
         self.assertEqual(
             [panel["title"] for panel in panels],
             [panel["title"] for panel in sorted(panels, key=lambda panel: (panel["gridPos"]["y"], panel["gridPos"]["x"]))],

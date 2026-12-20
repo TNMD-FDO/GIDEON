@@ -1,6 +1,6 @@
 """Run General's smoke set as managed turns through the frontend.
 
-The ``general-smoke`` suite: every active case is one managed turn as the
+The ``general-smoke`` suite: each eligible active case is one managed turn as the
 eval identity through Open WebUI's chat path, the frontend's adapter the thing
 under test, replayed on the raw streaming route and judged by the turn
 harness's own checks over the stored record. A turn passes iff the harness's
@@ -10,6 +10,10 @@ nothing is graded, and no judge gates. A harness cut has the fixed problem
 code ``turn-cut`` and fails the slice gate. Rows carry ids, classes, check
 names, and fixed codes, never text.
 
+On a stack meant to have web search off, searched cases are left out and
+named by id with their reason. Only the remaining cases decide the gate and
+bound, and a run with every case left out fails.
+
 A turn the model declined against an answered expectation is retried within
 ``engine.py``'s ``SAMPLE_ATTEMPTS``. The row keeps the last attempt's verdict,
 the attempt count, and the first class when retried. The report counts the
@@ -18,7 +22,7 @@ attempts that reached the post.
 
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final, cast
@@ -26,7 +30,14 @@ from typing import Final, cast
 from gideon.evaluation import bound
 from gideon.evaluation.evalset import Case as EvalCase
 from gideon.evaluation.evalset import LoadedSet, select_cases
-from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
+from gideon.evaluation.results import (
+    LEFT_OUT_REASONS,
+    WEB_SEARCH_OFF,
+    CaseResult,
+    JSONValue,
+    RunContext,
+    SliceResult,
+)
 from gideon.evaluation.turns import cases, managed, run
 from gideon.host import owui, owuiturn
 from gideon.host.engine import SAMPLE_ATTEMPTS
@@ -228,23 +239,36 @@ def _case_line(case_id: str, rows: tuple[_Outcome, ...]) -> str:
     return f"{case_id}: {verdict} — " + "; ".join(details)
 
 
+def _left_out_line(case_id: str, reason: str) -> str:
+    return f"{case_id}: not run, {LEFT_OUT_REASONS[reason]}"
+
+
 def _slice_result(
     outcomes: tuple[_Outcome, ...],
     case_ids: tuple[str, ...],
     repeats: int,
     head: tuple[str, ...],
     *,
+    left_out: Mapping[str, str],
     chats_deleted: int = 0,
     chat_count: str = "unknown",
 ) -> SliceResult:
-    """The report and the gate: every turn passed."""
+    """The report over every counted case, and the gate: every turn sent passed."""
 
+    sent_ids = tuple(case_id for case_id in case_ids if case_id not in left_out)
     by_case = {
-        case_id: tuple(row for row in outcomes if row.case_id == case_id) for case_id in case_ids
+        case_id: tuple(row for row in outcomes if row.case_id == case_id) for case_id in sent_ids
     }
     turns_made = sum(row.sent_attempts for row in outcomes)
     resent = sum(row.sent_attempts > 1 for row in outcomes)
-    lines = [*head, *(_case_line(case_id, by_case[case_id]) for case_id in case_ids)]
+    lines = [
+        *head,
+        *(
+            _left_out_line(case_id, left_out[case_id]) if case_id in left_out
+            else _case_line(case_id, by_case[case_id])
+            for case_id in case_ids
+        ),
+    ]
     lines.append(
         f"chats: {turns_made} turns made, {chats_deleted} chats deleted; "
         f"the eval identity's chats at the end: {chat_count}"
@@ -255,38 +279,56 @@ def _slice_result(
     classes = Counter(row.class_name for row in outcomes if row.class_name is not None)
     class_detail = ", ".join(f"{name} {classes[name]}" for name in sorted(classes)) or "none"
     failed_ids = tuple(
-        case_id for case_id in case_ids if not all(row.passed for row in by_case[case_id])
+        case_id for case_id in sent_ids if not all(row.passed for row in by_case[case_id])
     )
     passed = bool(outcomes) and all(row.passed for row in outcomes)
-    gated_cases = len(case_ids)
+    gated_cases = len(sent_ids)
+    left_out_detail = f"; left out: {_ids(tuple(left_out))}" if left_out else ""
     lines.append(
-        f"general-smoke: {'pass' if passed else 'fail'}; {len(case_ids)} cases at "
+        f"general-smoke: {'pass' if passed else 'fail'}; {len(sent_ids)} cases at "
         f"{repeats} repeats, {turns_made} turns, {resent} re-sent; classes {class_detail}; "
-        f"failed: {_ids(failed_ids)}; {bound.bound_text(gated_cases, passed)}"
+        f"failed: {_ids(failed_ids)}{left_out_detail}; {bound.bound_text(gated_cases, passed)}"
     )
     report = "\n".join(lines) + "\n"
     return SliceResult(
-        passed, report, tuple(_result(row) for row in outcomes), gated_cases=gated_cases
+        passed, report, tuple(_result(row) for row in outcomes),
+        gated_cases=gated_cases, left_out=left_out,
     )
 
 
 def run_general_smoke(eval_set: LoadedSet, slice_name: str, context: RunContext) -> SliceResult:
-    """Run the active cases repeat-major in id order, and gate every turn in code."""
+    """Run the eligible active cases repeat-major in id order, gating each turn in code."""
 
     selected = select_cases(eval_set, slice_name)
-    records = tuple(eval_set.cases_by_id[case_id] for case_id in selected.counted)
-    case_ids = tuple(cast(str, record["id"]) for record in records)
+    case_ids = selected.counted
+    left_out = {
+        case_id: WEB_SEARCH_OFF for case_id in case_ids
+        if not context.web_search_enabled and _expected(eval_set.cases_by_id[case_id])["search"]
+    }
     repeats = range(1, context.repeats + 1)
 
+    def sent_records(repeat: int) -> Iterator[EvalCase]:
+        """Yield the repeat's cases to send, naming each left-out case once, in its place."""
+
+        for case_id in case_ids:
+            if case_id not in left_out:
+                yield eval_set.cases_by_id[case_id]
+            elif repeat == 1:
+                context.progress(f"general-smoke {_left_out_line(case_id, left_out[case_id])}")
+
     def failed_all(problem: str, head: tuple[str, ...]) -> SliceResult:
-        outcomes = tuple(
-            replace(_base(record, repeat), problem=problem)
-            for repeat in repeats
-            for record in records
-        )
-        for outcome in outcomes:
-            context.progress(_progress(outcome))
-        return _slice_result(outcomes, case_ids, context.repeats, head)
+        outcomes = []
+        for repeat in repeats:
+            for record in sent_records(repeat):
+                outcome = replace(_base(record, repeat), problem=problem)
+                outcomes.append(outcome)
+                context.progress(_progress(outcome))
+        return _slice_result(tuple(outcomes), case_ids, context.repeats, head, left_out=left_out)
+
+    if left_out and len(left_out) == len(case_ids):
+        for case_id, reason in left_out.items():
+            context.progress(f"general-smoke {_left_out_line(case_id, reason)}")
+        return _slice_result((), case_ids, context.repeats, ("no case was run",), left_out=left_out)
 
     turns = context.turns
     if turns is None:
@@ -307,7 +349,7 @@ def run_general_smoke(eval_set: LoadedSet, slice_name: str, context: RunContext)
     collected: list[_Outcome] = []
     chats_deleted = 0
     for repeat in repeats:
-        for record in records:
+        for record in sent_records(repeat):
             case = _turn_case(record)
             first_class: str | None = None
             sent_attempts = 0
@@ -338,6 +380,7 @@ def run_general_smoke(eval_set: LoadedSet, slice_name: str, context: RunContext)
         case_ids,
         context.repeats,
         (f"frontend signin: {signin_detail}",),
+        left_out=left_out,
         chats_deleted=chats_deleted,
         chat_count=chat_count,
     )

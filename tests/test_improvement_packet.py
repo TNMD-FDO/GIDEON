@@ -240,14 +240,17 @@ class BucketsAndMonths(unittest.TestCase):
 class LegalBuckets(unittest.IsolatedAsyncioTestCase):
     async def test_stored_legal_looks_and_runbook_cues_by_bucket(self) -> None:
         looks = turn_fixture("answer-looks.json")
-        for name, cue in (("cited", "removals"), ("thin", "thin_support"), ("cut-short", "cut_short")):
+        for name, cue in (
+            ("cited", "removals"), ("thin", "thin_support"), ("cut-short", "cut_short"),
+            ("statutes", "cut_short"), ("statutes", "statutes"),
+        ):
             case = looks[name]
             text = next(part["text"] for part in case["answer"]["parts"] if part["kind"] == cue)
             for look in test_legal_pipe.LOOKS:
                 with self.subTest(case=name, look=look):
                     stored = case[look]["stored"]
                     self.assertEqual(packet.bucket_for(_turn(stored, model_id=LEGAL_PIPE_ID)), ("answered", None))
-                    self.assertEqual(text in stored, cue == "thin_support" or look == "cards")
+                    self.assertEqual(text in stored, cue in ("thin_support", "statutes") or look == "cards")
 
         # The borrowed case never runs, so its own cleanups cannot restore the environment it clears.
         self.enterContext(patch.dict(os.environ))

@@ -113,6 +113,7 @@ class TurnTimings:
     history: float = 0.0
     servable: Sequence[RequestSpan] = ()
     later_copies: RequestSpan | None = None
+    carry: float = 0.0
 
     def to_milliseconds(self) -> dict[str, float]:
         return {
@@ -126,6 +127,7 @@ class TurnTimings:
             "lexical": span_union_seconds(self.lexical) * 1000,
             "objects": self.objects.seconds * 1000 if self.objects is not None else 0.0,
             "later_copies": self.later_copies.seconds * 1000 if self.later_copies is not None else 0.0,
+            "carry": self.carry * 1000,
             "fusion": self.fusion * 1000,
             "rerank_passages": self.rerank_passages * 1000,
             "rerank_queue": self.rerank_queue * 1000,
@@ -240,6 +242,7 @@ class StatusLineFacts:
     budget_emptied: bool
     scope_emptied: bool
     overflow: OverflowCounts
+    carried_count: int = 0
 
 
 def status_line_facts(
@@ -249,7 +252,7 @@ def status_line_facts(
 ) -> StatusLineFacts:
     """Read the searched labels, named scope, unresolved references, and final set size."""
 
-    passage_count = len(final_set.hits)
+    passage_count = len(final_set.hits) - final_set.carried_count
     return StatusLineFacts(
         lockfiles=tuple(lockfiles),
         named_courts=_named_courts(stated_scope, court_file),
@@ -260,6 +263,7 @@ def status_line_facts(
         }),
         fallback=plan_outcome is not None and plan_outcome.mode == "fallback",
         passage_count=passage_count,
+        carried_count=final_set.carried_count,
         budget_emptied=passage_count == 0 and cast(int, final_set.counts["budget_dropped"]) > 0,
         scope_emptied=out_of_corpus_scope,
         overflow=OverflowCounts(
@@ -296,6 +300,7 @@ def prompt_provenance(
         unseated_objects=tuple(
             ObjectReference(obj.index, obj.exact.type) for obj in objects if object_leg.owners.get(obj.index) in unseated
         ),
+        carried_numbers=tuple(hit.number for hit in final_set.hits if hit.seat == "carried"),
     )
 
 
@@ -316,7 +321,7 @@ def _support_provenance(
 ) -> dict[str, object]:
     return {
         "level": final_set.support_level,
-        "count": len(final_set.hits),
+        "count": len(final_set.hits) - final_set.carried_count,
         "thin_below": config["abstention.thin_below"],
         "floor": final_set.counts.get("floor"),
         "dropped": final_set.counts.get("floor_dropped", 0),
@@ -332,6 +337,7 @@ def retrieval_provenance(
     objects: Sequence[TurnObject], object_leg: ObjectLegResult, stated_scope: StatedScope | None, final_set: FinalSet,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
+    carry: dict[str, object],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
 ) -> dict[str, object]:
@@ -405,6 +411,7 @@ def retrieval_provenance(
         },
         "tools": [],
         "later_copies": later_copies if later_copies is not None else {"read": 0, "substituted": 0, "substitutions": []},
+        "carry": carry,
         "fusion": dict(fusion.counts),
         "rerank": {
             "stage1": config["rerank.stage1"],
@@ -436,6 +443,7 @@ def reply_body(
     stated_scope: StatedScope | None, retrieval_config_hash: str, timings: TurnTimings,
     plan_outcome: PlanOutcome | None, route: PlanIntent | None, sub_queries: Sequence[Mapping[str, str | int]],
     exemption: SupportExemption | None, out_of_corpus_scope: bool, history_counts: HistoryCounts, every_instance: bool,
+    carry: dict[str, object],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
 ) -> dict[str, object]:
@@ -449,7 +457,7 @@ def reply_body(
             "lockfiles": list(generation.lockfiles),
             "embedding_space": generation.embedding_space,
         },
-        "pool": [entry.to_wire() for entry in fusion.entries],
+        "pool": [entry.to_wire() for entry in (*fusion.entries, *final_set.appended_entries)],
         "final_set": [hit.to_wire() for hit in final_set.hits],
         "support_level": final_set.support_level,
         "provenance": retrieval_provenance(
@@ -458,7 +466,7 @@ def reply_body(
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             case_cite_outcomes=case_cite_outcomes,
-            later_copies=later_copies,
+            later_copies=later_copies, carry=carry,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

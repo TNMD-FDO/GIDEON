@@ -27,7 +27,7 @@ class Config(unittest.TestCase):
             "rerank.semaphore", "rerank.timeout_s", "final_k",
             "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_exact_object",
             "per_document_cap", "per_hit_chunks",
-            "context_budget_tokens", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
+            "context_budget_tokens", "carry.last_answer", "abstention.floor", "abstention.out_of_corpus_scope", "abstention.thin_below",
         })
         self.assertEqual(RETRIEVAL_CONFIG["dense.rescore"], "on")
         self.assertEqual(RETRIEVAL_CONFIG["dense.oversampling"], 3.0)
@@ -51,6 +51,20 @@ class Config(unittest.TestCase):
         assert not isinstance(enabled, OverrideRefusal)
         self.assertEqual(enabled, {**RETRIEVAL_CONFIG, "query_plan": "on"})
         self.assertNotEqual(config_hash(enabled), config_hash(RETRIEVAL_CONFIG))
+
+    def test_carry_default_and_overrides(self) -> None:
+        key: Final = "carry.last_answer"
+        self.assertEqual(RETRIEVAL_CONFIG[key], "on")
+        for reranker in (True, False):
+            baseline = effective_config(reranker=reranker)
+            assert not isinstance(baseline, OverrideRefusal)
+            for value in ("on", "off"):
+                config = effective_config({key: value}, reranker=reranker)
+                self.assertEqual(config, {**baseline, key: value})
+                assert not isinstance(config, OverrideRefusal)
+                self.assertEqual(config_hash(config) == config_hash(baseline), value == baseline[key])
+            for invalid in (True, None, 1, "fictitious-arm"):
+                self.assertEqual(effective_config({key: invalid}, reranker=reranker), OverrideRefusal(key, "override_invalid"))
 
     def test_out_of_corpus_scope_is_on_in_the_release_and_stage2_off_leaves_it(self) -> None:
         key: Final = "abstention.out_of_corpus_scope"
@@ -105,7 +119,7 @@ class Config(unittest.TestCase):
         first, second = effective_config(reranker=True), effective_config({}, reranker=True)
         assert not isinstance(first, OverrideRefusal) and not isinstance(second, OverrideRefusal)
         digest = config_hash(first)
-        self.assertEqual(digest, "2706096d25e3964d3433e25048fe9eb964e5e0b19f6203eb9611c58cb2d3367a")
+        self.assertEqual(digest, "1ac3abe7dd946ca96fb15085e50dfd1b04f6c8ededf30577521be4318897dd57")
         self.assertEqual(digest, config_hash(second))
         self.assertEqual(digest, config_hash(dict(reversed(list(first.items())))))
         before_controlling = {key: value for key, value in first.items() if key != "reservations.controlling"}

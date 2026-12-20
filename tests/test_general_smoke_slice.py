@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 import unittest
 from collections.abc import Mapping
 from dataclasses import replace
@@ -12,24 +13,35 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import yaml  # type: ignore[import-untyped]
 from test_evaluation_run import (
     NOW,
     ROOT,
     EvalHost,
     _assert_comparison_lines,
     _invoke,
+    _reference_checkout,
+    _reference_files,
     _run_kwargs,
 )
+from test_judgments_slice import _binding, _write_sql
 from test_turns import PASSWORD, Frontend, _tagged_case_id
 
 from gideon import guardrail
 from gideon.evaluation import command, general_smoke_slice, window
+from gideon.evaluation.bound import bound_text
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, load_set, select_cases
-from gideon.evaluation.results import CaseResult, RunContext
+from gideon.evaluation.results import (
+    LEFT_OUT_KEY,
+    WEB_SEARCH_OFF,
+    CaseResult,
+    RunContext,
+)
 from gideon.evaluation.turns import run
 from gideon.evaluation.turns.access import TurnAccess
 from gideon.host.engine import SAMPLE_ATTEMPTS
 from gideon.host.owui import Response
+from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID
 from gideon.host.sysio import Host
 
@@ -167,6 +179,21 @@ def _recorded_metrics(sql: str) -> list[dict[str, object]]:
     ]
 
 
+def _assert_sent_cases(test: unittest.TestCase, frontend: SmokeFrontend, expected: list[str]) -> None:
+    managed_ids = []
+    for method, path, body in frontend.calls:
+        if method == "POST" and path == "/api/chat/completions":
+            assert isinstance(body, dict)
+            message = body["user_message"]
+            managed_ids.append(_tagged_case_id(message["content"]))
+    test.assertEqual(managed_ids, expected)
+    replay_ids = []
+    for _method, _path, body in frontend.stream_calls:
+        assert isinstance(body, dict)
+        replay_ids.append(_tagged_case_id(body["messages"][0]["content"]))
+    test.assertEqual(replay_ids, expected)
+
+
 class GeneralSmokeRunner(unittest.TestCase):
     """The runner exposes turn facts through results, report, and progress."""
 
@@ -251,6 +278,87 @@ class GeneralSmokeRunner(unittest.TestCase):
             for answer in _FICTIONAL_ANSWERS.values():
                 self.assertNotIn(answer, str(row.metrics))
             self.assertFalse(any("judge" in key.lower() for key in row.metrics))
+
+    def test_search_is_sent_counted_and_gated_when_the_stack_means_to_have_search(self) -> None:
+        loaded = _loaded()
+        counted = select_cases(loaded, "general-smoke").counted
+        for omit_sources in (False, True):
+            with self.subTest(omit_sources=omit_sources):
+                frontend = SmokeFrontend(loaded)
+                if omit_sources:
+                    frontend.omit_sources.add("search-01")
+                _host, context = _context(frontend, [])
+                result = general_smoke_slice.run_general_smoke(
+                    loaded, "general-smoke", replace(context, web_search_enabled=True),
+                )
+                _assert_sent_cases(self, frontend, list(counted) * context.repeats)
+                self.assertEqual(result.left_out, {})
+                self.assertEqual(result.gated_cases, len(counted))
+                self.assertEqual(len(result.results), len(counted) * context.repeats)
+                self.assertEqual(result.verdict, not omit_sources)
+                searched = [row for row in result.results if row.case_id == "search-01"]
+                self.assertEqual(len(searched), context.repeats)
+                for row in searched:
+                    self.assertEqual(row.verdict, "fail" if omit_sources else "pass")
+                    self.assertEqual(cast(Mapping[str, bool], row.metrics["checks"])["sources"], not omit_sources)
+                    if omit_sources:
+                        self.assertEqual(row.metrics["failed"], ["sources"])
+                self.assertTrue(result.report.rstrip().endswith(bound_text(len(counted), not omit_sources)))
+
+    def test_left_out_case_is_named_once_in_order_in_progress_and_report(self) -> None:
+        loaded = _loaded()
+        counted = select_cases(loaded, "general-smoke").counted
+        sent = tuple(case_id for case_id in counted if case_id != "search-01")
+        frontend = SmokeFrontend(loaded)
+        progress: list[str] = []
+        _host, context = _context(frontend, progress)
+        result = general_smoke_slice.run_general_smoke(
+            loaded, "general-smoke", replace(context, web_search_enabled=False),
+        )
+        omitted = "search-01: not run, web search is off on this stack"
+        self.assertTrue(result.verdict, result.report)
+        self.assertEqual(result.left_out, {"search-01": WEB_SEARCH_OFF})
+        self.assertEqual(result.gated_cases, len(sent))
+        _assert_sent_cases(self, frontend, list(sent) * context.repeats)
+        self.assertEqual(
+            tuple((row.case_id, row.repeat) for row in result.results),
+            tuple((case_id, repeat) for repeat in range(1, context.repeats + 1) for case_id in sent),
+        )
+        self.assertEqual(progress.count(f"general-smoke {omitted}"), 1)
+        self.assertEqual(
+            [line.partition(":")[0] for line in progress],
+            [
+                f"general-smoke {case_id}" if case_id == "search-01" else f"general-smoke {case_id}#{repeat}"
+                for repeat in range(1, context.repeats + 1) for case_id in counted
+                if case_id != "search-01" or repeat == 1
+            ],
+        )
+        lines = result.report.splitlines()
+        self.assertEqual(lines.count(omitted), 1)
+        self.assertEqual([line.partition(":")[0] for line in lines[1:1 + len(counted)]], list(counted))
+        self.assertIn(f"general-smoke: pass; {len(sent)} cases at {context.repeats} repeats,", lines[-1])
+        self.assertTrue(lines[-1].endswith(f"; failed: none; left out: search-01; {bound_text(len(sent), True)}"))
+
+    def test_every_case_left_out_fails_without_host_or_frontend_calls(self) -> None:
+        loaded = _loaded()
+        loaded = replace(loaded, slices={**loaded.slices, "general-smoke": ("search-01",)})
+        frontend = SmokeFrontend(loaded)
+        progress: list[str] = []
+        host, context = _context(frontend, progress)
+        result = general_smoke_slice.run_general_smoke(
+            loaded, "general-smoke", replace(context, web_search_enabled=False),
+        )
+        self.assertFalse(result.verdict)
+        self.assertEqual(result.results, ())
+        self.assertEqual(result.gated_cases, 0)
+        self.assertEqual(result.left_out, {"search-01": WEB_SEARCH_OFF})
+        self.assertEqual(host.calls, [])
+        self.assertEqual(frontend.calls, [])
+        self.assertEqual(frontend.stream_calls, [])
+        self.assertEqual(progress, ["general-smoke search-01: not run, web search is off on this stack"])
+        self.assertIn("no case was run", result.report)
+        self.assertIn("search-01: not run, web search is off on this stack", result.report.splitlines())
+        self.assertTrue(result.report.rstrip().endswith(f"left out: search-01; {bound_text(0, False)}"))
 
     def test_decline_then_answer_keeps_one_passing_row_and_reports_both_attempts(self) -> None:
         loaded = _loaded()
@@ -753,7 +861,8 @@ class GeneralSmokeCommand(unittest.TestCase):
     """The public command resolves turn access and records the smoke results."""
 
     def _run_command(
-        self, *, supplied_set: bool, failing: bool = False, resent: bool = False
+        self, *, supplied_set: bool, failing: bool = False, resent: bool = False,
+        stack_name: str = PRODUCTION_STACK, checkout: Path = ROOT, site_path: Path | None = None,
     ) -> tuple[int, str, str, EvalHost, SmokeFrontend, MagicMock]:
         loaded = _loaded()
         frontend = SmokeFrontend(loaded)
@@ -762,9 +871,9 @@ class GeneralSmokeCommand(unittest.TestCase):
         if resent:
             frontend.attempt_modes["doctrine-03"] = ["declined", "answered", "answered"]
         host = EvalHost()
-        argv = ["eval", "run", "--slice", "general-smoke"]
+        argv = ["eval", "run", "--slice", "general-smoke", "--stack", stack_name]
         if supplied_set:
-            argv.extend(("--set", str(ROOT / SET_ROOT)))
+            argv.extend(("--set", str(checkout / SET_ROOT)))
         with (
             patch.object(
                 command.engine,
@@ -787,9 +896,60 @@ class GeneralSmokeCommand(unittest.TestCase):
                 return_value=command.door.ProbeResult(True, "fixture door", None),
             ),
             patch.object(command, "_compare_reference", wraps=command._compare_reference) as comparison,
+            patch.object(command.stacks.secrets, "select_directory"),
         ):
-            code, stdout, stderr = _invoke(argv, **_run_kwargs(host))
+            kwargs = _run_kwargs(host, checkout=checkout)
+            if site_path is not None:
+                kwargs["site_path"] = site_path
+            code, stdout, stderr = _invoke(argv, **kwargs)
         return code, stdout, stderr, host, frontend, comparison
+
+    def test_searched_case_is_left_out_where_the_stack_has_no_web_search(self) -> None:
+        loaded = _loaded()
+        counted = select_cases(loaded, "general-smoke").counted
+        sent = tuple(case_id for case_id in counted if case_id != "search-01")
+        repeats = command.SLICE_RUNNERS["general-smoke"].repeats
+        count = len(sent) * repeats
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _reference_checkout(directory)
+            _reference_files(checkout, loaded, tuple(CaseResult(case_id, 1, "pass", {}) for case_id in counted),
+                             slice_name="general-smoke")
+            site_path = Path(directory) / "site.yaml"
+            document = yaml.safe_load((ROOT / "config/site.example.yaml").read_text(encoding="utf-8"))
+            for stack_name, search in ((CI_STACK, "on"), (PRODUCTION_STACK, "off")):
+                with self.subTest(stack=stack_name, search=search):
+                    document.setdefault("web", {})["search"] = search
+                    site_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+                    code, stdout, stderr, host, frontend, _comparison = self._run_command(
+                        supplied_set=False, stack_name=stack_name, checkout=checkout, site_path=site_path,
+                    )
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    _assert_sent_cases(self, frontend, list(sent) * repeats)
+                    self.assertIn("search-01: not run, web search is off on this stack", stdout.splitlines())
+                    self.assertIn(f"{count} results over {len(sent)} active cases at {repeats} repeats", stdout)
+                    self.assertIn(f"bound: {bound_text(len(sent), True)}", stdout.splitlines())
+                    gate, = (line for line in stdout.splitlines() if line.startswith("gate: ok"))
+                    self.assertIn(f"; 1 left out and not run; {bound_text(len(sent), True)}", gate)
+                    _assert_comparison_lines(self, stdout, "current", "pass")
+                    self.assertNotIn("eval reference --run", stdout)
+                    sql = _write_sql(host)
+                    self.assertEqual(sql.count("INSERT INTO eval_results"), count)
+                    self.assertEqual(
+                        [_binding(sql, f"result_{index}_case_id") for index in range(count)],
+                        sorted(list(sent) * repeats),
+                    )
+                    self.assertEqual(json.loads(_binding(sql, "overrides"))[LEFT_OUT_KEY], {"search-01": WEB_SEARCH_OFF})
+                    self.assertEqual(_binding(sql, "gated_cases"), str(len(sent)))
+
+    def test_cli_set_run_on_sibling_leaves_search_out_and_records_nothing(self) -> None:
+        code, stdout, stderr, host, frontend, _comparison = self._run_command(supplied_set=True, stack_name=CI_STACK)
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn("search-01: not run, web search is off on this stack", stdout.splitlines())
+        counted = select_cases(_loaded(), "general-smoke").counted
+        sent = [case_id for case_id in counted if case_id != "search-01"]
+        _assert_sent_cases(self, frontend, sent * command.SLICE_RUNNERS["general-smoke"].repeats)
+        self.assertIn("record: ok — skipped", stdout)
+        self.assertFalse(any("INSERT INTO eval_runs" in (sql or "") for _argv, sql in host.calls))
 
     def test_cli_set_run_resolves_turn_access_and_skips_recording(self) -> None:
         code, stdout, stderr, host, frontend, comparison = self._run_command(supplied_set=True)
