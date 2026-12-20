@@ -5,6 +5,7 @@ import re
 import unittest
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 
 from test_render import (
     EXAMPLE,
@@ -24,7 +25,7 @@ from gideon.host.corpus.sources import source_by_name
 from gideon.host.images import parse_registry, reference
 from gideon.host.index import sample
 from gideon.host.models import GIGABYTE
-from gideon.host.render import render_all, worker
+from gideon.host.render import parse, render_all, worker
 from gideon.host.render.api import (
     API_IMAGE_NAME,
     API_MOUNT_TARGET,
@@ -75,11 +76,16 @@ from gideon.worker import (
     staging,
     tasks,
     treatment,
+    upload,
 )
 from gideon.worker.pipeline import PIPELINE_VERSION, PIPELINES
 
 
 class WorkerIdentity(unittest.TestCase):
+    def test_upload_identity_matches_the_worker(self) -> None:
+        self.assertEqual((worker.UPLOAD_TASK, worker.UPLOAD_QUEUE), (upload.UPLOAD_TASK, upload.UPLOAD_QUEUE))
+        self.assertEqual(worker.UPLOAD_STORE_ROOT_ENV, settings.UPLOAD_STORE_ROOT_ENV)
+
     def test_metrics_reader_and_source_ids_match_their_existing_consumers(self) -> None:
         self.assertEqual(worker.METRICS_ROLE, record.METRICS_ROLE)
         role = next(role for role in ROLE_SPECS if role.name == worker.METRICS_ROLE)
@@ -289,6 +295,8 @@ class WorkerIdentity(unittest.TestCase):
                 worker.QDRANT_KEY_FILE_ENV,
                 worker.EMBED_URL_ENV,
                 worker.EMBED_KEY_FILE_ENV,
+                worker.PARSE_SOCKETS_ENV,
+                worker.PARSE_CLIENT_DIRECTORY_ENV,
             ),
             (
                 settings.DATABASE_HOST_ENV,
@@ -309,6 +317,8 @@ class WorkerIdentity(unittest.TestCase):
                 settings.QDRANT_KEY_FILE_ENV,
                 settings.EMBED_URL_ENV,
                 settings.EMBED_KEY_FILE_ENV,
+                settings.PARSE_SOCKETS_ENV,
+                settings.PARSE_CLIENT_DIRECTORY_ENV,
             ),
             "Fix: keep the rendered environment names equal to worker settings.",
         )
@@ -349,6 +359,30 @@ class WorkerIdentity(unittest.TestCase):
 
 
 class WorkerBlock(unittest.TestCase):
+    def test_parse_settings_reach_every_socket_through_the_single_spool_mount(self) -> None:
+        blocks = service_blocks(inputs())
+        block = blocks[worker.WORKER_SERVICE_NAME]
+        assert isinstance(block, Mapping)
+        mounts = [volume.split(":") for volume in block["volumes"]]
+        self.assertEqual(
+            [mount for mount in mounts if Path(mount[1]).is_relative_to(parse.PARSE_SPOOL_ROOT)],
+            [[str(parse.PARSE_SPOOL_ROOT), str(parse.PARSE_SPOOL_ROOT)]],
+        )
+        sockets = []
+        for name in parse.parse_service_names():
+            parsed = blocks[name]
+            assert isinstance(parsed, Mapping)
+            source, = [
+                Path(mount.split(":")[0]) for mount in parsed["volumes"]
+                if mount.split(":")[1] == str(parse.PARSE_SPOOL_MOUNT)
+            ]
+            socket = Path(parsed["environment"][parse.SOCKET_ENV]).relative_to(parse.PARSE_SPOOL_MOUNT)
+            sockets.append(str(source / socket))
+        environment = block["environment"]
+        self.assertEqual(environment[worker.PARSE_SOCKETS_ENV].split(","), sockets)
+        self.assertEqual(Path(environment[worker.PARSE_CLIENT_DIRECTORY_ENV]), parse.PARSE_CLIENT_DIRECTORY)
+        self.assertTrue(Path(environment[worker.PARSE_CLIENT_DIRECTORY_ENV]).is_relative_to(parse.PARSE_SPOOL_ROOT))
+
     def test_production_corpus_connection_uses_the_queue_coordinates(self) -> None:
         for rendered_inputs in (inputs(EXAMPLE), inputs(SECOND), inputs(EXAMPLE, no_gpu=True)):
             with self.subTest(site=rendered_inputs.site.hostname, no_gpu=rendered_inputs.no_gpu):
@@ -433,6 +467,7 @@ class WorkerBlock(unittest.TestCase):
                             f"{worker.WORK_ROOT}:{worker.WORK_ROOT}",
                             f"{cas.ROOT}:{cas.ROOT}",
                             f"{weights.MODELS_ROOT}:{weights.MODELS_ROOT}:ro",
+                            f"{parse.PARSE_SPOOL_ROOT}:{parse.PARSE_SPOOL_ROOT}",
                         ],
                         "read_only": True,
                         "group_add": [str(rendered_inputs.facts.service_gid)],
@@ -456,6 +491,7 @@ class WorkerBlock(unittest.TestCase):
                                 f"/run/secrets/{worker.WORKER_SECRET_NAME}"
                             ),
                             worker.CONCURRENCY_ENV: str(worker.WORKER_CONCURRENCY),
+                            worker.UPLOAD_STORE_ROOT_ENV: str(cas.ROOT),
                             worker.OPENSEARCH_URL_ENV: f"http://{OPENSEARCH_SERVICE_NAME}:{OPENSEARCH_REST_PORT}",
                             worker.OPENSEARCH_USER_ENV: OPENSEARCH_USER,
                             worker.OPENSEARCH_PASSWORD_FILE_ENV: f"/run/secrets/{OPENSEARCH_PASSWORD_SECRET_NAME}",
@@ -463,6 +499,10 @@ class WorkerBlock(unittest.TestCase):
                             worker.QDRANT_KEY_FILE_ENV: f"/run/secrets/{QDRANT_SECRET_NAME}",
                             worker.EMBED_URL_ENV: f"http://{EMBED.service_name}:{EMBED.port}",
                             worker.EMBED_KEY_FILE_ENV: f"/run/secrets/{EMBED_SECRET_NAME}",
+                            worker.PARSE_SOCKETS_ENV: ",".join(
+                                str(path / parse.PARSE_SOCKET_NAME) for path in parse.parse_spool_paths()
+                            ),
+                            worker.PARSE_CLIENT_DIRECTORY_ENV: str(parse.PARSE_CLIENT_DIRECTORY),
                             "HTTPS_PROXY": egress_proxy_url(),
                             "HTTP_PROXY": egress_proxy_url(),
                             "NO_PROXY": ",".join(internal_peers),

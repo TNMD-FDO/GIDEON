@@ -9,6 +9,7 @@ from pathlib import Path
 from gideon import guardrail
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render.api import API_SERVICE_NAME
+from gideon.host.render.parse import parse_service_names
 from gideon.host.render.services import declared_sources
 from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.turn.generation import TURN_COLLECTION
@@ -153,7 +154,10 @@ def _internal_import_error(
     return None
 
 
-def import_violations(path: Path, source: str, modules: frozenset[str]) -> list[str]:
+def import_violations(
+    path: Path, source: str, modules: frozenset[str], *,
+    allowed_dependencies: frozenset[str] = ALLOWED_DEPENDENCIES,
+) -> list[str]:
     """Return import violations against one service's declared modules."""
 
     tree = ast.parse(source, filename=str(path))
@@ -177,7 +181,7 @@ def import_violations(path: Path, source: str, modules: frozenset[str]) -> list[
         for dotted in dict.fromkeys(targets):
             top = dotted.partition(".")[0]
             if top != "gideon":
-                if top not in sys.stdlib_module_names and top not in ALLOWED_DEPENDENCIES:
+                if top not in sys.stdlib_module_names and top not in allowed_dependencies:
                     problems.append(
                         _error(
                             path,
@@ -248,9 +252,25 @@ class ServiceImportBoundary(unittest.TestCase):
             with self.subTest(service=service):
                 self.assertTrue(files)
             modules = declared_modules(sources)
+            dependencies = frozenset() if service in parse_service_names() else ALLOWED_DEPENDENCIES
             for path in sorted(files):
                 with self.subTest(service=service, path=path):
-                    self.assertEqual(import_violations(path, path.read_text(), modules), [])
+                    self.assertEqual(
+                        import_violations(path, path.read_text(), modules, allowed_dependencies=dependencies), [],
+                    )
+
+    def test_parse_image_refuses_imports_of_other_services_dependencies(self) -> None:
+        sources = declared_sources()
+        for service in parse_service_names():
+            with self.subTest(service=service):
+                modules = declared_modules(sources[service])
+                path = REPO_ROOT / "gideon/parse/server.py"
+                self.assertEqual(
+                    import_violations(path, "import socket", modules, allowed_dependencies=frozenset()), [],
+                )
+                problems = import_violations(path, "import httpx", modules, allowed_dependencies=frozenset())
+                self.assertEqual(len(problems), 1)
+                self.assertIn("neither stdlib nor an allowed image dependency", problems[0])
 
     def test_parent_initializer_contains_only_version_and_docstring(self) -> None:
         self.assertEqual(

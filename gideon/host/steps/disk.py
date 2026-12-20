@@ -15,7 +15,7 @@ from typing import Final
 from gideon.host import cas
 from gideon.host.checks import format_gb
 from gideon.host.models import GIGABYTE, select_profile
-from gideon.host.render import worker
+from gideon.host.render import parse, worker
 from gideon.host.render.loki import (
     LOKI_DATA_ROOT,
     LOKI_GID,
@@ -103,6 +103,15 @@ _DATA_DIRS: Final[tuple[_DataDirectory, ...]] = (
     _DataDirectory(
         str(worker.WORK_ROOT.relative_to(DATA_MOUNT)), "gideon", worker.DIR_MODE
     ),
+    _DataDirectory(
+        str(parse.PARSE_SPOOL_ROOT.relative_to(DATA_MOUNT)), "root", parse.PARSE_SPOOL_ROOT_MODE
+    ),
+    *(
+        _DataDirectory(
+            str(path.relative_to(DATA_MOUNT)), parse.PARSE_IMAGE_NAME, parse.PARSE_PRIVATE_DIR_MODE
+        )
+        for path in (*parse.parse_spool_paths(), parse.PARSE_CLIENT_DIRECTORY)
+    ),
     _DataDirectory("models", "gideon", 0o755),
     _DataDirectory("registry", "gideon", 0o755),
     # Only root may write these directories because it runs Compose from a
@@ -134,6 +143,7 @@ _FIXED_OWNER_IDS: Final[Mapping[str, tuple[int, int]]] = {
     "grafana": (GRAFANA_UID, GRAFANA_GID),
     LOKI_SERVICE_NAME: (LOKI_UID, LOKI_GID),
     "opensearch": (OPENSEARCH_UID, OPENSEARCH_GID),
+    parse.PARSE_IMAGE_NAME: (parse.PARSE_UID, parse.PARSE_GID),
 }
 
 

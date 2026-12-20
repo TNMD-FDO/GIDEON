@@ -11,6 +11,7 @@ from test_render import FIXTURE_CASES, DirHost, inputs, trial_inputs
 from test_render_ci import RelaySocket
 
 from gideon.host import nogpu
+from gideon.host.cas import ROOT as CAS_ROOT
 from gideon.host.images import parse_registry
 from gideon.host.models import GIGABYTE
 from gideon.host.render.api import (
@@ -185,8 +186,14 @@ class Compose(unittest.TestCase):
                     environment[API_RERANK_URL_ENV] = f"http://{rerank.service_name}:{rerank.target_port}"
                 memory = rendered_inputs.profile.memory_row(ApiService.name)
                 assert memory is not None
+                volumes = cast(list[str], production_api["volumes"])
+                self.assertIn(f"{CAS_ROOT}:{CAS_ROOT}", volumes)
                 self.assertEqual(services[ApiService.name], {
                     **production_api, "environment": environment,
+                    "volumes": [
+                        f"{CAS_ROOT}:{CAS_ROOT}:ro" if mount == f"{CAS_ROOT}:{CAS_ROOT}" else mount
+                        for mount in volumes
+                    ],
                     "networks": [NETWORK_NAME], "mem_limit": memory.gb * GIGABYTE,
                 })
                 for row in rows:

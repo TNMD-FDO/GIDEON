@@ -183,6 +183,14 @@ class CommittedLock(unittest.TestCase):
             re.fullmatch(r"[0-9a-f]{64}", pin.build_args["PROMETHEUS_EXPORTER_SHA256"])
         )
 
+    def test_committed_parse_base_tag_matches_gideon(self) -> None:
+        result = load_image_lock(LOCK)
+        assert result.lock is not None
+        gideon = next(pin for pin in result.lock.images if pin.name == "gideon")
+        parse = next(pin for pin in result.lock.images if pin.name == "gideon-parse")
+        assert isinstance(gideon, BuiltImagePin) and isinstance(parse, BuiltImagePin)
+        self.assertEqual(parse.base, gideon.base)
+
     def test_committed_built_dockerfiles_declare_lock_arguments(self) -> None:
         result = load_image_lock(LOCK)
         assert result.lock is not None

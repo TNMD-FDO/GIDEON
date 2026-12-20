@@ -9,6 +9,7 @@ A major release note carries a `## Breaking` section. When an upgrade crosses
 a major version, `gideon upgrade <tag>` prints that section before refusing
 to proceed without `--acknowledge-breaking`.
 
+- [v0.5.3](docs/release-notes/v0.5.3.md) — 2026-12-20 — groundwork for reading uploaded files; nothing changes in either chat
 - [v0.5.2](docs/release-notes/v0.5.2.md) — 2026-12-20 — Legal names statutes; follow-ups keep cited passages
 - [v0.5.1](docs/release-notes/v0.5.1.md) — 2026-12-19 — a slip opinion unlike its printed version keeps its own citation, and the note corrects go-live's
 - [v0.5.0](docs/release-notes/v0.5.0.md) — 2026-12-19 — go-live: the Legal chat opens to the office

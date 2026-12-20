@@ -3,19 +3,21 @@ release: "fixture"
 inputs:
   site_sha256: "ffa82b3c041885718f3eada311581804d8cb8fe28b88c26202952414955ba3d0"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
-  models_lock_sha256: "fb73000f557e96f5ded85029e5c11a95c7e2b16dc7e4c920fb9531882c231622"
+  models_lock_sha256: "af67a6e88020a446d37be09e44dbb908f26920934f95bf991d5726b17de8198d"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
   source_digests:
     gideon-api: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
     gideon-worker: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    gideon-parse-1: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    gideon-parse-2: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
     gideon-egress: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
   no_gpu: false
   build_box: false
 files:
   compose.yaml:
-    sha256: "c45fde89f720ab9f6e318c80c22c1221cea557e58232b725059c156a441e1f23"
+    sha256: "29fffb4e500f04e34368181702d008bdc7d1a0fdf0244af9bdd9ab503200fca0"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -299,15 +301,17 @@ services:
   gideon-generator: "8cdb38ca9883e9689053bb4962d060c856c461d02048d210167c53f8eb4a79b0"
   gideon-embed: "3ca04e74cdc5328c840b2cbe2dd6b8814dcf6927710d535818fe56a2b433f102"
   gideon-rerank-2: "58e3c6ac0c1ff0b3d360b6f8c4baaa44ff75a8aefd91915661789d36ecd374c7"
-  gideon-api: "43404ce508ef7b730193eed4146a2821e21572e900178e530046874944b9703b"
-  gideon-worker: "82b9816c4be06c204857bc7ffd1d9cba66336c087a74101c6738660d00f1e64b"
+  gideon-api: "a48b335333ba378753d4a6b1001cb1ad2a69673f8ed4db39af6e6982541ef0f1"
+  gideon-worker: "2ef0c95214410085b1256e0df642b2bb2749ac2b6848bcfab8a1685bc0a45e19"
+  gideon-parse-1: "d8eca483168cc0d696b101777be91684714eb41b6c1ec9bb6a99df2e02a053b8"
+  gideon-parse-2: "4debc75e07422c25d2a44ee5ada604b6b46fba610919f0fa8df89240fcaec89c"
   gideon-egress: "eaa0cce20818c30032a33977c8606d993f8afaf73850ff2743240643c26e3c49"
   dcgm-exporter: "6fab2abeeebd3394106602a966f1abef6b9280497f7d815ebeda9669516839fe"
   postgres-exporter: "ed2d253635d10015df6b18d171a889e550979f48e523d327dfbd2a2609374b22"
   cadvisor: "1df2e0279878669a5870abba1ac726dca99d79ec6e97f81f9f755b3960eaf1b3"
   blackbox-exporter: "d4b07ab900b2b61652fa318264d8df2ebd1dbda44c2a8d69d9d23d7aad1fae2c"
   loki: "745b8c22c4f81ab635dba946c6297ead4f0d8f15d2cd4439027d3e02217aeeba"
-top_level: "f0a31d39db4637f6ef40757c4573801d27bf96e68fc2a970770359748900d772"
+top_level: "c3bfd8d99ee1cb3d86621ee186add7b18d34fcfbbba0cb6edd9c32be4be054ed"
 top_level_parts:
   static: "9d8f1896c9ac3c179131b112cf67afcceeee7672c19635149ea32c986c4dcb6a"
   secrets:
@@ -399,6 +403,14 @@ top_level_parts:
         - "gideon-api"
     postgres_gideon_ro_turn_password:
       sha256: "4c81ea9023cbe44ef39900ca5bca93776b5bf40754127c82bb150bd867a12f8c"
+      mounts:
+        - "gideon-api"
+    owui_extraction_key:
+      sha256: "d79d2dc255e00d2297eb45851f23473884f588d1b2d44c65463a0e17fb66f447"
+      mounts:
+        - "gideon-api"
+    postgres_gideon_upload_password:
+      sha256: "7cd9cd1872ebca8f7e130d90958d223f4c6336b4107b197a40a6e5366808da73"
       mounts:
         - "gideon-api"
     postgres_gideon_worker_password:

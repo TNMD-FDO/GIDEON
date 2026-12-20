@@ -34,7 +34,7 @@ from gideon.host.journal import JOURNAL_RETENTION_DAYS
 from gideon.host.lock import load_host_lock
 from gideon.host.models import GIGABYTE, ModelsLock, load_models_lock, select_profile
 from gideon.host.provision import run_provision
-from gideon.host.render import worker
+from gideon.host.render import parse, worker
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.render.drill import DRILL_ROOT
 from gideon.host.render.loki import LOKI_DATA_ROOT
@@ -80,6 +80,7 @@ from gideon.host.steps.disk import (
     DiskLayoutStep,
     _owner_ids,
     data_directories,
+    data_directory_permissions,
     opensearch_data_root_permissions,
 )
 from gideon.host.steps.docker import (
@@ -903,6 +904,7 @@ _DIRECTORY_OWNERS = {
     "prometheus": (PROMETHEUS_UID, PROMETHEUS_GID),
     "grafana": (GRAFANA_UID, GRAFANA_GID),
     "loki": (10001, 10001),
+    parse.PARSE_IMAGE_NAME: (parse.PARSE_UID, parse.PARSE_GID),
 }
 
 
@@ -952,6 +954,18 @@ def populate_data_directories(host: FakeHost) -> None:
         )
 
 
+def image_user_ids(image: str) -> tuple[int, int]:
+    """Read the user and group created and selected by the image's Dockerfile."""
+
+    dockerfile = (ROOT / "images" / image / "Dockerfile").read_text()
+    group = re.search(r"\bgroupadd --gid (\d+) gideon\b", dockerfile)
+    user = re.search(r"\buseradd --uid (\d+) --gid (\d+) [^\n]*\bgideon\b", dockerfile)
+    assert group is not None and user is not None
+    assert group[1] == user[2]
+    assert re.search(r"^USER gideon$", dockerfile, re.MULTILINE)
+    return int(user[1]), int(user[2])
+
+
 class DiskLayoutStepTests(unittest.TestCase):
     def test_opensearch_data_root_permissions_match_the_layout(self) -> None:
         row = next(directory for directory in _DATA_DIRS
@@ -964,6 +978,28 @@ class DiskLayoutStepTests(unittest.TestCase):
                    if directory.relative_path == "observability/loki")
         self.assertEqual((row.owner, row.mode), ("loki", 0o700))
         self.assertEqual(_owner_ids(_GIDEON_UID, _GIDEON_GID)[row.owner], (10001, 10001))
+
+    def test_parse_spool_layout_matches_the_image_user(self) -> None:
+        uid, gid = image_user_ids(parse.PARSE_IMAGE_NAME)
+        self.assertEqual((uid, gid), image_user_ids("gideon"))
+        layout = {
+            DATA_MOUNT / row.relative_path: (row.owner, row.mode)
+            for row in _DATA_DIRS
+        }
+        self.assertEqual(
+            {path: row for path, row in layout.items() if path.is_relative_to(parse.PARSE_SPOOL_ROOT)},
+            {
+                parse.PARSE_SPOOL_ROOT: ("root", 0o755),
+                **dict.fromkeys(
+                    (*parse.parse_spool_paths(), parse.PARSE_CLIENT_DIRECTORY),
+                    (parse.PARSE_IMAGE_NAME, 0o700),
+                ),
+            },
+        )
+        self.assertEqual(data_directory_permissions(parse.PARSE_SPOOL_ROOT), (0, 0, 0o755))
+        for path in (*parse.parse_spool_paths(), parse.PARSE_CLIENT_DIRECTORY):
+            with self.subTest(path=path):
+                self.assertEqual(data_directory_permissions(path), (uid, gid, 0o700))
 
     def test_sibling_project_directories_are_root_owned(self) -> None:
         layout = {
@@ -979,7 +1015,7 @@ class DiskLayoutStepTests(unittest.TestCase):
         names = data_directories()
         self.assertEqual(
             names,
-            ("fast", "bulk", "work", "models", "registry", "drill", "ci",
+            ("fast", "bulk", "work", parse.PARSE_SPOOL_ROOT.name, "models", "registry", "drill", "ci",
              "backup-staging", "acceptance", "observability"),
         )
         self.assertEqual(len(names), len(set(names)))
@@ -1626,6 +1662,9 @@ class DiskLayoutStepTests(unittest.TestCase):
         )
         stats[str(worker.SNAPSHOTS_ROOT)] = directory_stat(worker.DIR_MODE, 998, 998)
         stats[str(worker.WORK_ROOT)] = directory_stat(worker.DIR_MODE, 998, 998)
+        stats[str(parse.PARSE_SPOOL_ROOT)] = directory_stat(parse.PARSE_SPOOL_ROOT_MODE)
+        for directory in (*parse.parse_spool_paths(), parse.PARSE_CLIENT_DIRECTORY):
+            stats[str(directory)] = directory_stat(parse.PARSE_PRIVATE_DIR_MODE, parse.PARSE_UID, parse.PARSE_GID)
         stats[QDRANT_DATA_ROOT] = os.stat_result(
             (0o40750, 0, 0, 0, 998, 998, 0, 0, 0, 0, 0)
         )
@@ -7459,6 +7498,12 @@ class BaselineCheckPass(unittest.TestCase):
         host.stats[OPENSEARCH_SNAPSHOTS_ROOT] = directory_stat(
             0o700, OPENSEARCH_UID, OPENSEARCH_GID
         )
+        result = DiskLayoutStep().check(context(host))
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertIn(str(parse.PARSE_SPOOL_ROOT), result.detail)
+        host.stats[str(parse.PARSE_SPOOL_ROOT)] = directory_stat(parse.PARSE_SPOOL_ROOT_MODE)
+        for directory in (*parse.parse_spool_paths(), parse.PARSE_CLIENT_DIRECTORY):
+            host.stats[str(directory)] = directory_stat(parse.PARSE_PRIVATE_DIR_MODE, parse.PARSE_UID, parse.PARSE_GID)
         result = DiskLayoutStep().check(context(host))
         self.assertEqual(result.disposition, Disposition.DRIFT)
         self.assertIn("/data/observability", result.detail)

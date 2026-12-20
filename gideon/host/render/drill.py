@@ -172,7 +172,7 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
             },
         )
 
-        api = dict(api_service(inputs, target))
+        api = dict(api_service(inputs, target, store_writable=False))
         api["networks"] = [NETWORK_NAME]
         api_environment = api["environment"]
         assert isinstance(api_environment, Mapping)

@@ -8,7 +8,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -625,6 +625,49 @@ class StorePruning(unittest.TestCase):
 
 class StoreRealTools(unittest.TestCase):
     """Real tools take and complete snapshot and store roots."""
+
+    @unittest.skipUnless(shutil.which("rsync"), "rsync is required for the real store-copy case")
+    def test_live_staged_upload_passes_the_shape_check_and_is_not_copied(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source"
+            source.mkdir()
+            partial = Path(temporary) / "sets" / "current.partial"
+            partial.mkdir(parents=True)
+            host = RealHost()
+            existing = b"invented stored object"
+            upload = b"invented streaming upload"
+            existing_name = cas.put(host, existing, root=source)
+            assert isinstance(existing_name, str)
+            copy = Path(backupset.store_copy_dir(temporary, ROOT))
+            store = next(row for row in backupset.inventory_roots(temporary) if row.kind == backupset.RootKind.STORE)
+            row = backupset.InventoryRoot(ROOT, str(source), store.exclusions, backupset.RootKind.STORE, False)
+            (root,) = backuproots.taking(host, (row,), str(partial), None)
+            staged: list[Path] = []
+            taken: list[backuproots.Taken | Problem] = []
+
+            def pieces() -> Iterator[bytes]:
+                yield upload[:1]
+                staged.extend((source / cas.STAGING_DIRECTORY).iterdir())
+                taken.append(root.take())
+                yield upload[1:]
+
+            name = cas.put_stream(host, pieces(), len(upload), root=source)
+            self.assertEqual(name, hashlib.sha256(upload).hexdigest())
+            assert isinstance(name, str)
+            self.assertEqual(len(staged), 1)
+            self.assertTrue(staged[0].parent.name.startswith("."))
+            self.assertTrue(staged[0].name.startswith("."))
+            self.assertEqual(taken, [backuproots.Taken(True, {})])
+            self.assertEqual(cas.object_path(existing_name, copy).read_bytes(), existing)
+            self.assertFalse(cas.object_path(name, copy).exists())
+            self.assertFalse((copy / cas.STAGING_DIRECTORY).exists())
+            self.assertEqual(root.complete(), backuproots.Completed(True, 1, f"{ROOT}: 1 object(s)"))
+            outcome = root.inventory()
+            self.assertIsInstance(outcome, backuproots.Inventoried)
+            assert isinstance(outcome, backuproots.Inventoried)
+            self.assertEqual(outcome.set_bytes, len(existing) + len(upload))
+            self.assertEqual(cas.object_path(name, copy).read_bytes(), upload)
+            self.assertFalse((copy / cas.STAGING_DIRECTORY).exists())
 
     @unittest.skipUnless(shutil.which("rsync"), "rsync is required for the real snapshot case")
     def test_user_written_snapshot_second_pass_adds_and_rewrites_without_deleting(self) -> None:

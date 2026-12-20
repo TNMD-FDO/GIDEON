@@ -45,8 +45,10 @@ from gideon.host.models import (
     render_errors,
     select_profile,
 )
+from gideon.host.render import parse
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike
+from gideon.parse import limits
 from gideon.turn.answer import REASONING_END_MARK
 from tools.exportboundary import absent_from_export
 
@@ -257,6 +259,21 @@ def embedding_space_problems(lock: ModelsLock) -> list[str]:
 
 
 class CommittedLock(unittest.TestCase):
+    def test_parse_memory_rows_cover_each_container_backstop(self) -> None:
+        result = load_models_lock(LOCK)
+        self.assertTrue(result.ok, render_errors(result.errors))
+        assert result.lock is not None
+        for profile in result.lock.profiles:
+            for name in parse.parse_service_names():
+                with self.subTest(profile=profile.name, service=name):
+                    row = profile.memory_row(name)
+                    assert row is not None
+                    self.assertIsNone(row.role)
+                    self.assertGreater(
+                        row.gb * GIGABYTE,
+                        limits.MEMORY_BYTES + parse.PARSE_SCRATCH_BYTES + parse.PARSE_SHM_BYTES,
+                    )
+
     def test_reference_profile_uses_the_default_corpus_line(self) -> None:
         result = load_models_lock(LOCK)
         self.assertTrue(result.ok, result.errors)
@@ -377,7 +394,7 @@ class CommittedLock(unittest.TestCase):
                     budget = Fraction(str(flags["gpu-memory-utilization"])) * card_bytes
                     self.assertLess(bound, budget)
 
-    def test_gpu_one_reserve_matches_shared_ledger(self) -> None:
+    def test_gpu_one_budget_matches_shared_ledger(self) -> None:
         if absent_from_export("docs/box-ledger.md", ROOT):
             self.skipTest("shared GPU memory record is absent from the exported tree")
         text = (ROOT / "docs/box-ledger.md").read_text(encoding="utf-8")
@@ -390,7 +407,18 @@ class CommittedLock(unittest.TestCase):
         assert result.lock is not None
         profile = result.lock.profile(result.lock.reference)
         assert profile is not None
-        self.assertEqual(profile.cotenant_reserve_gb(int(match.group(2))), int(match.group(1)))
+        position = int(match.group(2))
+        reserve = profile.cotenant_reserve_gb(position)
+        self.assertEqual(reserve, int(match.group(1)))
+        total_match = re.search(r"([0-9]+) GB on the card as built", row)
+        self.assertIsNotNone(total_match)
+        assert total_match is not None
+        fractions = sum(
+            (Fraction(str(model.serve.flags["gpu-memory-utilization"]))
+             for model in profile.models if model.gpu == position),
+            Fraction(),
+        )
+        self.assertEqual(round(fractions * profile.requires.gpu.vram_gb + reserve), int(total_match.group(1)))
 
     def test_committed_lock_has_exact_release_facts_and_grammar_pins(self) -> None:
         result = load_models_lock(LOCK)

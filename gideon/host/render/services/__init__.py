@@ -133,6 +133,7 @@ def secret_wrapper(
 
 
 def _registered_services() -> tuple[ServiceDefinition, ...]:
+    from gideon.host.render.parse import PARSE_CONTAINER_COUNT
     from gideon.host.render.services.api import ApiService
     from gideon.host.render.services.blackbox_exporter import BlackboxExporterService
     from gideon.host.render.services.caddy import CaddyService
@@ -146,6 +147,7 @@ def _registered_services() -> tuple[ServiceDefinition, ...]:
     from gideon.host.render.services.node_exporter import NodeExporterService
     from gideon.host.render.services.open_webui import OpenWebuiService
     from gideon.host.render.services.opensearch import OpensearchService
+    from gideon.host.render.services.parse import ParseService
     from gideon.host.render.services.postgres import PostgresService
     from gideon.host.render.services.postgres_exporter import PostgresExporterService
     from gideon.host.render.services.prometheus import PrometheusService
@@ -168,6 +170,7 @@ def _registered_services() -> tuple[ServiceDefinition, ...]:
         RerankService(),
         ApiService(),
         WorkerService(),
+        *(ParseService(position) for position in range(1, PARSE_CONTAINER_COUNT + 1)),
         EgressService(),
         SearxngService(),
         DcgmExporterService(),

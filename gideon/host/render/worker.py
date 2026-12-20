@@ -37,6 +37,8 @@ STAGE_TASK: Final[str] = "gideon.worker.tasks.stage"
 STAGE_QUEUE: Final[str] = "stage"
 CASELAW_TASK: Final[str] = "gideon.worker.tasks.caselaw"
 CASELAW_QUEUE: Final[str] = "caselaw"
+UPLOAD_TASK: Final[str] = "gideon.worker.tasks.upload"
+UPLOAD_QUEUE: Final[str] = "upload"
 CASELAW_FAILURE_NAME: Final[str] = "caselaw-failed.json"
 AGREEMENT_TASK: Final[str] = "gideon.worker.tasks.agreement"
 AGREEMENT_QUEUE: Final[str] = "caselaw"
@@ -211,6 +213,9 @@ QDRANT_URL_ENV: Final[str] = "GIDEON_WORKER_QDRANT_URL"
 QDRANT_KEY_FILE_ENV: Final[str] = "GIDEON_WORKER_QDRANT_KEY_FILE"
 EMBED_URL_ENV: Final[str] = "GIDEON_WORKER_EMBED_URL"
 EMBED_KEY_FILE_ENV: Final[str] = "GIDEON_WORKER_EMBED_KEY_FILE"
+PARSE_SOCKETS_ENV: Final[str] = "GIDEON_WORKER_PARSE_SOCKETS"
+PARSE_CLIENT_DIRECTORY_ENV: Final[str] = "GIDEON_WORKER_PARSE_CLIENT_DIRECTORY"
+UPLOAD_STORE_ROOT_ENV: Final[str] = "GIDEON_WORKER_UPLOAD_STORE_ROOT"
 
 
 def worker_metrics_target() -> str:

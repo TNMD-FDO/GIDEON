@@ -20,7 +20,8 @@ from test_render_ci import inputs as ci_inputs
 from test_render_ci import mapping
 
 from gideon.host import agentsession, backupset, keptturns, secrets, sessionhook, stores
-from gideon.host.render import ARTIFACTS, ci, compose, drill
+from gideon.host.render import ARTIFACTS, ci, compose, drill, parse
+from gideon.host.render.api import EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME
 from gideon.host.render.command import _RENDERED_DIR
 from gideon.host.render.services import all_service_names
 from gideon.host.render.services.open_webui import OpenWebuiService
@@ -299,11 +300,15 @@ class DecisionTests(unittest.TestCase):
             command(f"docker exec {ci_worker} stat {mount}/{{fictitious,{ci.CI_CORPUS_SECRET_NAME}}}"),
             command(f"docker exec {ci_worker} stat {mount}/{ci.METRICS_SECRET_NAME}"),
             command(f"docker exec {ci_postgres} stat {mount}/*"),
+            *(command(f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{name}", str(directory.parent / "rendered"))
+              for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME)),
             command(
                 f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{ci.CI_API_CORPUS_SECRET_NAME}",
                 ci.CI_ROOT,
             ),
         ], allowed=[
+            *(command(f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{name}", ci.CI_ROOT)
+              for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME)),
             *(read(str(directory / name)) for name in sorted(sessionhook.OPEN_SECRETS)),
             command(f"test -f {directory}/{open_key}"),
             command(f"test -f {directory.parent}/sec*/{open_key}"),
@@ -427,6 +432,35 @@ class DecisionTests(unittest.TestCase):
             *(command(f"docker compose -p {compose.PROJECT_NAME} {verb}")
               for verb in ("ps", "logs", "up", "down")),
         ])
+
+    def test_parse_container_access_is_refused_in_production_and_allowed_in_the_sibling(self) -> None:
+        for service in parse.parse_service_names():
+            with self.subTest(service=service):
+                production = compose.container_name(service)
+                sibling = compose.container_name(service, project=ci.CI_PROJECT)
+                access = (
+                    "docker exec {container} true",
+                    "docker cp {container}:/scratch/fictitious ./",
+                    "docker cp ./fictitious {container}:/scratch/",
+                    "docker attach {container}",
+                    "docker export {container}",
+                    "docker commit {container}",
+                    "docker run --volumes-from {container}:ro fictitious-image",
+                    "docker create --pid=container:{container} fictitious-image",
+                )
+                self.check_rule("container", refused=[
+                    *(command(form.format(container=production)) for form in access),
+                    command(f"docker compose -p {compose.PROJECT_NAME} exec {service} true"),
+                    command(f"docker compose cp {service}:/scratch/fictitious ./", _RENDERED_DIR),
+                ], allowed=[
+                    *(command(form.format(container=sibling)) for form in access),
+                    command(f"docker compose -p {ci.CI_PROJECT} exec {service} true"),
+                    command(f"docker compose -p {ci.CI_PROJECT} cp {service}:/scratch/fictitious ./"),
+                    command(f"docker inspect {production}"),
+                    command(f"docker logs {production}"),
+                    command(f"docker ps --filter name={production}"),
+                    command(f"docker compose -p {compose.PROJECT_NAME} ps {service}"),
+                ])
 
     def test_database_clients_and_sibling_relay(self) -> None:
         ci_pg = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
@@ -607,6 +641,7 @@ class OwnerTests(unittest.TestCase):
         self.assertLessEqual(extra, sessionhook.FENCED_SECRETS)
         keeper = next(spec for spec in stores.ROLE_SPECS if spec.name == keptturns.KEEPER_ROLE)
         self.assertIn(keeper.secret_name, sessionhook.FENCED_SECRETS)
+        self.assertLessEqual({EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME}, sessionhook.FENCED_SECRETS)
 
     def test_kept_turns_table_name_matches_its_owner(self) -> None:
         self.assertEqual(sessionhook.KEPT_TURNS_TABLE, keptturns.KEPT_TURNS_TABLE)
@@ -653,6 +688,11 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(sessionhook.PRODUCTION_PROJECT, production["name"])
         self.assertEqual(sessionhook.DRILL_PROJECT, drill_document["name"])
         self.assertEqual(sessionhook.CI_PROJECT, sibling["name"])
+        self.assertEqual(sessionhook.PARSE_SERVICES, frozenset(parse.parse_service_names()))
+        self.assertTrue(mapping(production["services"]).keys() >= sessionhook.PARSE_SERVICES)
+        self.assertTrue(mapping(sibling["services"]).keys() >= sessionhook.PARSE_SERVICES)
+        self.assertTrue(sessionhook.PARSE_SERVICES.isdisjoint(sessionhook.DATA_SERVICES))
+        self.assertTrue(sessionhook.PARSE_SERVICES.isdisjoint(mapping(drill_document["services"])))
         self.assertEqual(sessionhook.RECORD_RELAY, ci.RECORD_RELAY_SERVICE_NAME)
         self.assertEqual(sessionhook.CI_ROOT, ci.CI_ROOT)
         self.assertEqual(sessionhook.DRILL_ROOT, drill.DRILL_ROOT)

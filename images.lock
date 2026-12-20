@@ -219,3 +219,13 @@ images:
         pypi_project: fast-diff-match-patch
     inputs_digest: sha256:071bd8e584310bb5fcc1f4299c79ebb18f759267d0fcf4b234086e88fbaaa03f
     digest: sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89
+  # The parse sandbox's interpreter, on the gideon pin's base tag. Each
+  # base digest moves through its own bump and box build.
+  gideon-parse:
+    build: images/gideon-parse
+    base: docker.io/library/python:3.14-slim-trixie
+    base_digest: sha256:caaf356f40667c496d405780745b9ac25771c189a51dfcc42430d531ea09f8a2
+    build_args: {}
+    watch: {}
+    inputs_digest: sha256:ce66e99cef0b332d39dc7ce8c2d6429cfa6ec402d76ad1f37e65f3ead9b9d4e1
+    digest: sha256:8b5da68cee4c81a272a54a4f90dd8b8dfdf3f77b3d74bf573ae0e542dcb6a16a

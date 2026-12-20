@@ -16,6 +16,7 @@ from test_render import render_templates, trial_inputs
 from test_render_qdrant import assert_read_token
 from test_secrets import FakeHost
 
+from gideon.host import weights
 from gideon.host.cas import ROOT as CAS_ROOT
 from gideon.host.courts import load_court_map
 from gideon.host.egress import load_egress_allowlist
@@ -27,7 +28,7 @@ from gideon.host.models import (
     load_models_lock,
     select_profile,
 )
-from gideon.host.render import RenderInputs, worker
+from gideon.host.render import RenderInputs, parse, worker
 from gideon.host.render.api import (
     API_CORPUS_DATABASE_HOST_ENV,
     API_CORPUS_PASSWORD_FILE_ENV,
@@ -50,11 +51,15 @@ from gideon.host.render.api import (
     API_RERANK_KEY_FILE_ENV,
     API_RERANK_URL_ENV,
     API_SERVICE_NAME,
+    API_UPLOAD_STORE_ROOT_ENV,
+    EXTRACTION_SECRET_NAME,
     TURN_READER_SECRET_NAME,
+    UPLOAD_SECRET_NAME,
 )
 from gideon.host.render.ci import (
     CI_API_CORPUS_SECRET_NAME,
     CI_BASE_URL,
+    CI_CAS_ROOT,
     CI_CORPUS_SECRET_NAME,
     CI_COURTS_DIGEST_LABEL,
     CI_INSTRUCTION_DIGEST_LABEL,
@@ -70,6 +75,7 @@ from gideon.host.render.ci import (
     CI_SECRET_NAMES,
     CI_SECRETS_DIR,
     CI_SKIPPED_SECRETS,
+    CI_SPOOL_ROOT,
     CI_WIPE_PATHS,
     CI_WORK_ROOT,
     EMBED_RELAY_SERVICE_NAME,
@@ -91,6 +97,7 @@ from gideon.host.render.compose import (
     memory_limit_bytes,
     mounted_secret_names,
     network_name,
+    service_blocks,
     service_names,
 )
 from gideon.host.render.courts import api_courts_text
@@ -370,7 +377,7 @@ class Compose(unittest.TestCase):
             f"-Xms{heap}m -Xmx{heap}m -XX:-HeapDumpOnOutOfMemoryError",
         )
 
-    def test_has_the_ten_isolated_services_and_expected_networks(self) -> None:
+    def test_has_the_twelve_isolated_services_and_expected_networks(self) -> None:
         render_inputs = inputs()
         document = ci_compose_document(render_inputs)
         self.assertEqual(document["name"], CI_PROJECT)
@@ -384,6 +391,7 @@ class Compose(unittest.TestCase):
                 OPENSEARCH_SERVICE_NAME,
                 API_SERVICE_NAME,
                 WORKER_SERVICE_NAME,
+                *parse.parse_service_names(),
                 RELAY_SERVICE_NAME,
                 RECORD_RELAY_SERVICE_NAME,
                 EMBED_RELAY_SERVICE_NAME,
@@ -421,11 +429,15 @@ class Compose(unittest.TestCase):
             *(volume for volume in volumes if volume.startswith(f"{render_inputs.checkout}/")),
             f"{CAS_ROOT}:{CAS_ROOT}:ro",
             f"{CI_WORK_ROOT}:{worker.WORK_ROOT}",
+            f"{CI_SPOOL_ROOT}:{parse.PARSE_SPOOL_ROOT}",
+            f"{CI_CAS_ROOT}:{CI_CAS_ROOT}",
+            f"{weights.MODELS_ROOT}:{weights.MODELS_ROOT}:ro",
         ])
         original_environment = mapping(production["environment"])
         self.assertEqual(sibling["environment"], {
             **{key: value for key, value in original_environment.items()
                if key not in {"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"}},
+            worker.UPLOAD_STORE_ROOT_ENV: CI_CAS_ROOT,
             worker.CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
             worker.CORPUS_DATABASE_PORT_ENV: str(worker.WORKER_DATABASE_PORT),
             worker.CORPUS_DATABASE_NAME_ENV: worker.WORKER_DATABASE_NAME,
@@ -440,6 +452,31 @@ class Compose(unittest.TestCase):
         self.assertEqual(sibling["networks"], [NETWORK_NAME])
         self.assertEqual("memswap_limit" in sibling, not WorkerService.swap)
 
+    def test_parse_services_only_change_the_spool_mount_in_the_sibling(self) -> None:
+        for render_inputs in (inputs(), trial_inputs()):
+            with self.subTest(profile=render_inputs.profile.name):
+                production = service_blocks(render_inputs)
+                sibling = mapping(ci_compose_document(render_inputs)["services"])
+                for name, spool in zip(parse.parse_service_names(), parse.parse_spool_paths(), strict=True):
+                    with self.subTest(service=name):
+                        block = mapping(production[name])
+                        volumes = block["volumes"]
+                        assert isinstance(volumes, list)
+                        production_mount = f"{spool}:{parse.PARSE_SPOOL_MOUNT}"
+                        self.assertEqual(volumes.count(production_mount), 1)
+                        expected = [
+                            f"{CI_SPOOL_ROOT}/{spool.name}:{parse.PARSE_SPOOL_MOUNT}"
+                            if mount == production_mount else mount
+                            for mount in volumes
+                        ]
+                        self.assertEqual(sibling[name], {**block, "volumes": expected})
+                for name in (*parse.parse_service_names(), WORKER_SERVICE_NAME):
+                    volumes = mapping(sibling[name])["volumes"]
+                    assert isinstance(volumes, list)
+                    for mount in volumes:
+                        source = Path(mount.split(":", 1)[0])
+                        self.assertFalse(source.is_relative_to(parse.PARSE_SPOOL_ROOT), (name, mount))
+
     def test_worker_keeps_checkout_mounts_supplied_by_its_definition(self) -> None:
         render_inputs = inputs()
         target = parse_registry(render_inputs.site.registry)
@@ -452,6 +489,7 @@ class Compose(unittest.TestCase):
         definition["volumes"] = [
             *mounts, f"{worker.SNAPSHOTS_ROOT}:{worker.SNAPSHOTS_ROOT}",
             f"{worker.WORK_ROOT}:{worker.WORK_ROOT}", f"{CAS_ROOT}:{CAS_ROOT}",
+            f"{parse.PARSE_SPOOL_ROOT}:{parse.PARSE_SPOOL_ROOT}",
         ]
         definition["fictitious-inherited-key"] = "fictitious-value"
         with (
@@ -461,6 +499,9 @@ class Compose(unittest.TestCase):
             block = mapping(mapping(ci_compose_document(render_inputs)["services"])[WORKER_SERVICE_NAME])
         self.assertEqual(block["volumes"], [
             *mounts, f"{CAS_ROOT}:{CAS_ROOT}:ro", f"{CI_WORK_ROOT}:{worker.WORK_ROOT}",
+            f"{CI_SPOOL_ROOT}:{parse.PARSE_SPOOL_ROOT}",
+            f"{CI_CAS_ROOT}:{CI_CAS_ROOT}",
+            f"{weights.MODELS_ROOT}:{weights.MODELS_ROOT}:ro",
         ])
         self.assertEqual(block["fictitious-inherited-key"], "fictitious-value")
         self.assertEqual(block["memswap_limit"],
@@ -501,7 +542,11 @@ class Compose(unittest.TestCase):
                 self.assertNotIn(row.service_name, production_services)
         internal_joiners = []
         for name, block in services.items():
-            networks = mapping(block)["networks"]
+            service = mapping(block)
+            if name in parse.parse_service_names():
+                self.assertNotIn("networks", service)
+                continue
+            networks = service["networks"]
             assert isinstance(networks, list)
             if INTERNAL_NETWORK_NAME in networks:
                 internal_joiners.append(name)
@@ -568,6 +613,7 @@ class Compose(unittest.TestCase):
                 f"{CI_ROOT}/{API_INSTRUCTION_PATH}:{API_INSTRUCTION_MOUNT}:ro",
                 f"{CI_ROOT}/{API_COURTS_PATH}:{API_COURTS_MOUNT}:ro",
                 f"{CAS_ROOT}:{CAS_ROOT}:ro",
+                f"{CI_CAS_ROOT}:{CI_CAS_ROOT}",
             ],
         )
         self.assertEqual(
@@ -577,11 +623,16 @@ class Compose(unittest.TestCase):
         self.assertEqual(mapping(api["environment"])[API_COURTS_FILE_ENV], API_COURTS_MOUNT)
         allowed_read_only = {
             str(CAS_ROOT),
+            str(weights.MODELS_ROOT),
             f"{render_inputs.checkout}/gideon",
             f"{render_inputs.checkout}/{RELAY_SOURCE}",
         }
-        for value in services.values():
+        for name, value in services.items():
             service = mapping(value)
+            allowed_sources = (
+                allowed_read_only | {str(weights.MODELS_ROOT)}
+                if name in parse.parse_service_names() else allowed_read_only
+            )
             volumes = service.get("volumes", [])
             assert isinstance(volumes, list)
             for volume in volumes:
@@ -591,9 +642,9 @@ class Compose(unittest.TestCase):
                 self.assertTrue(
                     source == CI_ROOT
                     or source.startswith(f"{CI_ROOT}/")
-                    or source in allowed_read_only
+                    or source in allowed_sources
                 )
-                if source in allowed_read_only:
+                if source in allowed_sources:
                     self.assertTrue(str(volume).endswith(":ro"))
 
         secrets = mapping(document["secrets"])
@@ -601,6 +652,8 @@ class Compose(unittest.TestCase):
             secrets[TURN_READER_SECRET_NAME],
             {"file": f"{CI_SECRETS_DIR}/{TURN_READER_SECRET_NAME}"},
         )
+        for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME):
+            self.assertEqual(secrets[name], {"file": f"{CI_SECRETS_DIR}/{name}"})
         for value in secrets.values():
             secret = mapping(value)
             path = str(secret["file"])
@@ -697,6 +750,7 @@ class Compose(unittest.TestCase):
             environment,
             {
                 **mapping(definition["environment"]),
+                API_UPLOAD_STORE_ROOT_ENV: CI_CAS_ROOT,
                 API_ENGINE_URL_ENV: f"http://{RELAY_SERVICE_NAME}:{ENGINE_PORT}/v1",
                 API_CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
                 API_CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_API_CORPUS_SECRET_NAME}",
@@ -864,6 +918,8 @@ class Compose(unittest.TestCase):
                 "postgres",
                 "openwebui",
                 CI_WORK_ROOT.removeprefix(f"{CI_ROOT}/"),
+                CI_SPOOL_ROOT.removeprefix(f"{CI_ROOT}/"),
+                CI_CAS_ROOT.removeprefix(f"{CI_ROOT}/"),
                 CI_QDRANT_DATA_ROOT.removeprefix(f"{CI_ROOT}/"),
                 CI_OPENSEARCH_DATA_ROOT.removeprefix(f"{CI_ROOT}/"),
                 CI_OPENSEARCH_RENDERED_DIR.removeprefix(f"{CI_ROOT}/"),

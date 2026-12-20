@@ -16,19 +16,41 @@ import errno
 import hashlib
 import re
 import stat
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import closing
+from dataclasses import dataclass
+from os import stat_result
 from pathlib import Path
 from typing import Final
 
 import gideon.host.report as report
 from gideon.host.report import Problem
-from gideon.host.sysio import BytesHost, PathLike, ReadBytesHost
+from gideon.host.sysio import (
+    BytesHost,
+    PathLike,
+    ReadBytesHost,
+    StreamingBytesHost,
+    StreamingReadBytesHost,
+)
 
 ROOT: Final = Path("/data/bulk/cas")
 DIRECTORY_MODE: Final = 0o2770
 OBJECT_MODE: Final = 0o440
+STAGING_DIRECTORY: Final = ".staging"
+# exempt: the size of one bounded object read.
+READ_PIECE_BYTES: Final = 64 * 1024
 
 _NAME: Final = re.compile(r"[0-9a-f]{64}")
 _IO_FIX: Final = "Free space or repair the store root, then retry."
+
+
+@dataclass(frozen=True, slots=True)
+class SizeLimitExceeded(Problem):
+    """An upload stream exceeded its byte limit."""
+
+
+class _LimitReached(Exception):
+    """Stop staging before writing a piece that exceeds the bound."""
 
 
 def provision_fix() -> str:
@@ -78,29 +100,75 @@ def put(host: BytesHost, data: bytes, *, root: PathLike = ROOT) -> str | Problem
     except OSError as error:
         return _io_problem(error, path)
     else:
-        if present.st_size != len(data):
-            return Problem(
-                f"object {path} differs in size from the bytes that name it",
-                _corrupt_fix(),
-            )
-    # Flushed whoever made the object and however far they got, so a recorded
-    # name never precedes its object's durability.
-    for directory in (path.parent, path.parent.parent, root_path):
-        try:
-            host.sync_directory(directory)
-        except OSError as error:
-            return _io_problem(error, directory)
+        if problem := _size_problem(path, present, len(data)):
+            return problem
+    if problem := _flush_object_directories(host, path, root_path):
+        return problem
     return name
+
+
+def put_stream(
+    host: StreamingBytesHost, pieces: Iterable[bytes], limit: int, *, root: PathLike = ROOT,
+) -> str | Problem:
+    """Store a bounded byte stream once, without retaining its pieces in memory."""
+
+    if limit < 0:
+        raise ValueError("the byte limit must be non-negative")
+    root_path = Path(root)
+    if problem := _root_problem(host, root_path):
+        return problem
+    staging = root_path / STAGING_DIRECTORY
+    if problem := _directory_problem(host, staging, "staging directory"):
+        return problem
+
+    digest = hashlib.sha256()
+    size = 0
+
+    def bounded_pieces() -> Iterator[bytes]:
+        nonlocal size
+        for piece in pieces:
+            size += len(piece)
+            if size > limit:
+                raise _LimitReached
+            digest.update(piece)
+            yield piece
+
+    path = staging
+    try:
+        with host.staged_bytes(staging, bounded_pieces(), mode=OBJECT_MODE) as staged:
+            name = digest.hexdigest()
+            path = object_path(name, root_path)
+            if problem := _publish_staged(host, staged, path, size):
+                return problem
+    except _LimitReached:
+        return SizeLimitExceeded("byte limit exceeded", "Submit an object within the byte limit.")
+    except OSError as error:
+        return _io_problem(error, path)
+    except Exception as error:  # noqa: BLE001 - an input iterator may fail with any exception class.
+        return Problem(f"stream failed ({type(error).__name__})", "Read the object's source and retry.")
+    if problem := _flush_object_directories(host, path, root_path):
+        return problem
+    return name
+
+
+def _publish_staged(host: StreamingBytesHost, staged: Path, path: Path, size: int) -> Problem | None:
+    try:
+        present = host.stat(path)
+    except FileNotFoundError:
+        if problem := _shard_problem(host, path):
+            return problem
+        if host.link_exclusive(staged, path):
+            return None
+        # The competing writer won the link. Its object must have the same size.
+        present = host.stat(path)
+    return _size_problem(path, present, size)
 
 
 def get(host: ReadBytesHost, name: str, *, root: PathLike = ROOT) -> bytes | Problem:
     """The bytes of the object *name*, or a refusal when they do not hash to it."""
 
-    if _NAME.fullmatch(name) is None:
-        return Problem(
-            f"an object name of {len(name)} characters is malformed",
-            "Pass the 64 characters put returned.",
-        )
+    if problem := _name_problem(name):
+        return problem
     root_path = Path(root)
     if problem := _root_problem(host, root_path):
         return problem
@@ -116,6 +184,39 @@ def get(host: ReadBytesHost, name: str, *, root: PathLike = ROOT) -> bytes | Pro
     return data
 
 
+def get_stream(
+    host: StreamingReadBytesHost, name: str, *, root: PathLike = ROOT,
+) -> Generator[bytes | Problem, None, None]:
+    """Yield bounded pieces followed by a Problem on failure, else exhaust.
+
+    The bytes are verified only when the stream is exhausted without a Problem.
+    A caller that stops early closes the generator to release the open file.
+    """
+
+    if problem := _name_problem(name):
+        yield problem
+        return
+    root_path = Path(root)
+    if problem := _root_problem(host, root_path):
+        yield problem
+        return
+    path = object_path(name, root_path)
+    digest = hashlib.sha256()
+    try:
+        with closing(host.read_pieces(path, READ_PIECE_BYTES)) as pieces:
+            for piece in pieces:
+                digest.update(piece)
+                yield piece
+    except FileNotFoundError:
+        yield Problem(f"no object {name} at {path}", _source_fix())
+        return
+    except OSError as error:
+        yield _io_problem(error, path)
+        return
+    if digest.hexdigest() != name:
+        yield Problem(f"object {path} does not hash to its name", _corrupt_fix())
+
+
 def verify(host: ReadBytesHost, name: str, *, root: PathLike = ROOT) -> Problem | None:
     """Nothing when the object *name* is present and hashes to it, else the refusal."""
 
@@ -126,28 +227,66 @@ def verify(host: ReadBytesHost, name: str, *, root: PathLike = ROOT) -> Problem 
 def _write(host: BytesHost, path: Path, data: bytes) -> Problem | None:
     """Hold both shard directories to the store's mode, then create the object."""
 
-    for directory in (path.parent.parent, path.parent):
-        try:
-            host.mkdir(directory, mode=DIRECTORY_MODE, exist_ok=True)
-            if stat.S_IMODE(host.stat(directory).st_mode) == DIRECTORY_MODE:
-                continue
-        except OSError as error:
-            return _io_problem(error, directory)
-        try:
-            host.chmod(directory, DIRECTORY_MODE)
-        except PermissionError:
-            return Problem(
-                f"shard directory {directory} is not at mode "
-                f"{DIRECTORY_MODE:04o} and this process may not set it",
-                f"Run sudo chmod {DIRECTORY_MODE:04o} {directory}, then retry.",
-            )
-        except OSError as error:
-            return _io_problem(error, directory)
+    if problem := _shard_problem(host, path):
+        return problem
     try:
         # A concurrent writer of the same bytes winning the link is success.
         host.create_exclusive(path, data, mode=OBJECT_MODE)
     except OSError as error:
         return _io_problem(error, path)
+    return None
+
+
+def _shard_problem(host: BytesHost, path: Path) -> Problem | None:
+    for directory in (path.parent.parent, path.parent):
+        if problem := _directory_problem(host, directory, "shard directory"):
+            return problem
+    return None
+
+
+def _directory_problem(host: BytesHost, directory: Path, description: str) -> Problem | None:
+    try:
+        host.mkdir(directory, mode=DIRECTORY_MODE, exist_ok=True)
+        if stat.S_IMODE(host.stat(directory).st_mode) == DIRECTORY_MODE:
+            return None
+    except OSError as error:
+        return _io_problem(error, directory)
+    try:
+        host.chmod(directory, DIRECTORY_MODE)
+    except PermissionError:
+        return Problem(
+            f"{description} {directory} is not at mode "
+            f"{DIRECTORY_MODE:04o} and this process may not set it",
+            f"Run sudo chmod {DIRECTORY_MODE:04o} {directory}, then retry.",
+        )
+    except OSError as error:
+        return _io_problem(error, directory)
+    return None
+
+
+def _flush_object_directories(host: BytesHost, path: Path, root: Path) -> Problem | None:
+    # Flushed whoever made the object and however far they got, so a recorded
+    # name never precedes its object's durability.
+    for directory in (path.parent, path.parent.parent, root):
+        try:
+            host.sync_directory(directory)
+        except OSError as error:
+            return _io_problem(error, directory)
+    return None
+
+
+def _size_problem(path: Path, present: stat_result, size: int) -> Problem | None:
+    if present.st_size != size:
+        return Problem(f"object {path} differs in size from the bytes that name it", _corrupt_fix())
+    return None
+
+
+def _name_problem(name: str) -> Problem | None:
+    if _NAME.fullmatch(name) is None:
+        return Problem(
+            f"an object name of {len(name)} characters is malformed",
+            "Pass the 64 characters put returned.",
+        )
     return None
 
 

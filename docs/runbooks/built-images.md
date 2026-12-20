@@ -1,6 +1,6 @@
 # Building a GIDEON image
 
-GIDEON's own images are `postgres`, Postgres 18 plus pgBackRest; `gideon`, the Python service image; and `opensearch`, the server with its metrics plugin. They are built **on the box, never by CI** because a build is not byte-reproducible. The lock `images.lock` records the digest that was actually pushed, and the hosted checks prove the lock is self-consistent by recomputing `inputs_digest` from the base digest, the build arguments, and the Dockerfile.
+GIDEON's own images are `postgres`, Postgres 18 plus pgBackRest; `gideon`, the Python service image; `opensearch`, the server with its metrics plugin; and `gideon-parse`, the bare Python interpreter the parse containers run on. They are built **on the box, never by CI** because a build is not byte-reproducible. The lock `images.lock` records the digest that was actually pushed, and the hosted checks prove the lock is self-consistent by recomputing `inputs_digest` from the base digest, the build arguments, and the Dockerfile.
 
 The release registry on the box (`/data/registry`, in the backup set) is the only place a built digest exists before 1.0. At the public flip CI copies the pinned digest to GHCR; it does not rebuild.
 
@@ -42,6 +42,15 @@ The `opensearch` build also follows steps 1–5. Run `sudo python3 -m tools.imag
 
 The `gideon` Dockerfile builds `fast-diff-match-patch` from its pinned source in a builder stage because upstream has no CPython 3.14 wheel. The final stage installs that wheel with the other pinned binary packages. Hosted checks do not compile it, so the box build and smoke check prove it. Remove the builder stage when upstream publishes a compatible wheel.
 
+The `gideon-parse` build also follows steps 1–5. Run `sudo python3 -m tools.imagebuild gideon-parse --to 127.0.0.1:5000`, then the same command with `--check`. The image adds one user to the base and no package, so it has no build argument and its Dockerfile downloads nothing. The tool still probes the `image-build` egress group before any build (§4) and refuses when a host there is unreachable. Its smoke prints the interpreter's version and the process's ids, imports the standard-library modules the parse service uses, and refuses an image whose default uid and gid are not 10001, the ids the service's block and its spool directories name.
+
+### A base move on `gideon` or `gideon-parse`
+
+The two images start from the same base tag, and a lock test holds the tags equal so both run one interpreter line.
+
+- **A digest refresh under the same tag** lands for each image by its own proposal and its own rebuild, in either order. The two base digests may differ in between.
+- **A tag change** arrives as one proposal for each image, and neither passes the hosted checks alone. Check out one proposal's branch, type the other image's `base` and `base_digest` there, build and check both images, and merge that one pull request. Leave the other open. The next pin-watch run finds `main` carrying its value and withdraws it.
+
 ### Several proposals for one image
 
 An image with several watched arguments can have several proposals open at once, one pull request each. Complete them with one build:
@@ -56,6 +65,7 @@ An image with several watched arguments can have several proposals open at once,
 - `postgres: present` means the built digest the lock names is in the registry.
 - `gideon/base: present | mirrored` and `gideon: present` have the same meanings for the service image and its built digest.
 - `opensearch/base: present | mirrored` and `opensearch: present` have the same meanings for the server image and its built digest.
+- `gideon-parse/base: present | mirrored` and `gideon-parse: present` have the same meanings for the parse image and its built digest.
 - `postgres: pruned — <size> reclaimed from <n> of <m> records` reports the cache removed after the push. Fewer pruned than named means a build running at that moment held the rest, which the next build's prune takes.
 - `postgres: pruned — nothing to prune` means no owned cache records were found and no prune command ran. A base whose layers the daemon's image store already held enters the cache without a `pulled from` description, so its layers and the steps above them are not GIDEON's by the tool's rule and stay. The `postgres` and `opensearch` builds can print this row. Those records are shared with the images the box keeps, so pruning them would free little.
 - `postgres: prune failed — … Fix: Run sudo docker buildx prune --builder default --all --force --filter … by hand` means the lock and fixtures are still written and the `built` row still prints, but the run exits 1. Run the printed command, then re-run image build with `--check`. Its `--all` reaches only the named ids and lets records shared with the image store go. The `gideon` and `opensearch` prune rows have the same meanings.

@@ -75,6 +75,9 @@ SELF_UPDATE_SWITCHES: Mapping[str, Switches] = {
     "gideon-api": {},
     # The worker image has no update check or telemetry.
     "gideon-worker": {},
+    # The parse image has no update check or network.
+    "gideon-parse-1": {},
+    "gideon-parse-2": {},
     # The egress service checks for nothing of its own and reaches only its allowlist.
     "gideon-egress": {},
     # No update check or telemetry at the pinned commit; no checker module,

@@ -43,6 +43,7 @@ SECRETS = {
     "/etc/gideon/secrets/postgres_gideon_worker_password": "worker-pw\n",
     "/etc/gideon/secrets/postgres_gideon_ro_turn_password": "fixture-turn-reader-pw\n",
     "/etc/gideon/secrets/postgres_gideon_keeper_password": "fixture-keeper-pw\n",
+    "/etc/gideon/secrets/postgres_gideon_upload_password": "fixture-upload-pw\n",
 }
 MIGRATIONS = {
     f"{ROOT}/migrations/0001_audit_log.sql": (ROOT / "migrations/0001_audit_log.sql").read_text(),
@@ -113,6 +114,7 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0057_dupe_later_copies.sql": (ROOT / "migrations/0057_dupe_later_copies.sql").read_text(),
     f"{ROOT}/migrations/0058_opinions_case_index.sql": (ROOT / "migrations/0058_opinions_case_index.sql").read_text(),
     f"{ROOT}/migrations/0059_turn_reader_turn_log.sql": (ROOT / "migrations/0059_turn_reader_turn_log.sql").read_text(),
+    f"{ROOT}/migrations/0060_upload_documents.sql": (ROOT / "migrations/0060_upload_documents.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -131,7 +133,7 @@ SESSION_PASSWORD_RESET = (
 )
 CONNECT_GRANT = (
     "GRANT CONNECT ON DATABASE gideon TO gideon_audit, gideon_ro_metrics, "
-    "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper;\n"
+    "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload;\n"
 )
 TEMPORARY_GRANT = "GRANT TEMPORARY ON DATABASE gideon TO gideon_worker;\n"
 PUBLIC_DATABASE_REVOKE = (
@@ -272,7 +274,7 @@ class Converge(unittest.TestCase):
             report.created_roles,
             (
                 "openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval",
-                "gideon_worker", "gideon_ro_turn", "gideon_ro_session", "gideon_keeper",
+                "gideon_worker", "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
             ),
         )
         self.assertEqual(report.created_databases, ("openwebui", "gideon"))
@@ -331,6 +333,7 @@ class Converge(unittest.TestCase):
                 "0057_dupe_later_copies",
                 "0058_opinions_case_index",
                 "0059_turn_reader_turn_log",
+                "0060_upload_documents",
             ),
         )
 
@@ -360,6 +363,7 @@ class Converge(unittest.TestCase):
             self.assertNotIn("worker-pw", joined)
             self.assertNotIn("fixture-turn-reader-pw", joined)
             self.assertNotIn("fixture-keeper-pw", joined)
+            self.assertNotIn("fixture-upload-pw", joined)
         last_role = host.calls.index(role_statements[-1])
         migration_setup = argvs.index(psql("gideon", "gideon", *STATEMENT))
         self.assertEqual(host.calls[last_role + 1:migration_setup], [
@@ -425,7 +429,7 @@ class Converge(unittest.TestCase):
         server = FreshServer()
         server.roles.extend((
             "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn",
-            "gideon_ro_session", "gideon_keeper",
+            "gideon_ro_session", "gideon_keeper", "gideon_upload",
         ))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
@@ -623,6 +627,7 @@ class Converge(unittest.TestCase):
                 "0057_dupe_later_copies",
                 "0058_opinions_case_index",
                 "0059_turn_reader_turn_log",
+                "0060_upload_documents",
             ),
         )
 
@@ -1676,3 +1681,156 @@ class Migration0059(unittest.TestCase):
             "CREATE INDEX IF NOT EXISTS turn_log_chat_message_idx ON public.turn_log (chat_id, message_id) "
             "WHERE chat_id IS NOT NULL AND message_id IS NOT NULL;"
         ))
+
+
+class Migration0060(unittest.TestCase):
+    """The upload row and its restricted schema functions."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0060_upload_documents.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.functions = dict(re.findall(r"CREATE FUNCTION (upload_\w+)(\(.*?\$function\$;)", self.sql))
+
+    def test_only_matter_rows_lose_the_source_and_gain_attempt_coordinates(self) -> None:
+        ddl = self.sql.split("CREATE FUNCTION", 1)[0]
+        for clause in (
+            "ALTER COLUMN source DROP NOT NULL",
+            "ALTER COLUMN source_snapshot DROP NOT NULL",
+            "(profile = 'matter' AND source IS NULL AND source_snapshot IS NULL) OR "
+            "(profile <> 'matter' AND source IS NOT NULL AND source_snapshot IS NOT NULL)",
+            "ADD COLUMN deadline_at timestamptz, ADD COLUMN job_id bigint,",
+            "profile = 'matter' OR (deadline_at IS NULL AND job_id IS NULL)",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, ddl)
+        self.assertEqual(re.findall(r"DROP CONSTRAINT (\w+)", ddl), ["documents_failure_reason_check"])
+        old = MIGRATIONS[f"{ROOT}/migrations/0029_documents_illegible.sql"]
+        previous = re.search(r"failure_reason IN \(([^)]+)\)", old)
+        widened = re.search(r"failure_reason IN \(([^)]+)\)", ddl)
+        assert previous is not None and widened is not None
+        reasons = re.findall(r"'([^']+)'", previous[1])
+        self.assertCountEqual(re.findall(r"'([^']+)'", widened[1]), [*reasons, "deadline", "undecodable"])
+        self.assertNotRegex(ddl, r"\b(?:UPDATE|DELETE|INSERT INTO|CREATE ROLE)\b")
+        self.assertNotIn("schema_migrations", self.sql)
+
+    def test_six_definers_have_only_the_named_execute_grants(self) -> None:
+        signatures = {
+            "upload_open": "text, integer",
+            "upload_state": "text",
+            "upload_expire": "text",
+            "upload_start": "text, bigint",
+            "upload_finish_ready": "text, bigint, text, text, timestamptz",
+            "upload_finish_failed": "text, bigint, text, text",
+        }
+        self.assertEqual(self.functions.keys(), signatures.keys())
+        partition = MIGRATIONS[f"{ROOT}/migrations/0001_audit_log.sql"]
+        search_path = re.search(r"SET search_path = [^\n]+", partition)
+        assert search_path is not None
+        for name, types in signatures.items():
+            with self.subTest(function=name):
+                function = self.functions[name]
+                self.assertIn("SECURITY DEFINER", function)
+                self.assertIn(f"{search_path[0]}, pg_temp AS $function$", function)
+                parameters = function[1:function.index(")")].split(",")
+                self.assertEqual(", ".join(parameter.split()[-1] for parameter in parameters), types)
+                self.assertIn(f"ALTER FUNCTION {name}({types}) OWNER TO gideon;", self.sql)
+                self.assertIn(f"REVOKE ALL ON FUNCTION {name}({types}) FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), [
+            "GRANT USAGE ON SCHEMA public TO gideon_upload;",
+            "GRANT EXECUTE ON FUNCTION upload_open(text, integer) TO gideon_upload;",
+            "GRANT EXECUTE ON FUNCTION upload_state(text) TO gideon_upload;",
+            "GRANT EXECUTE ON FUNCTION upload_expire(text) TO gideon_upload, gideon_worker;",
+            "GRANT EXECUTE ON FUNCTION upload_start(text, bigint) TO gideon_worker;",
+            "GRANT EXECUTE ON FUNCTION upload_finish_ready(text, bigint, text, text, timestamptz) TO gideon_worker;",
+            "GRANT EXECUTE ON FUNCTION upload_finish_failed(text, bigint, text, text) TO gideon_worker;",
+        ])
+
+    def test_open_joins_the_existing_attempt_or_defers_a_new_one(self) -> None:
+        function = self.functions["upload_open"]
+        self.assertIn(
+            "RETURNS TABLE ( doc_id text, state text, failure_reason text, "
+            "canonical_text_sha256 text, deadline_at timestamptz )",
+            function,
+        )
+        self.assertIn("v_doc_id := encode(sha256(convert_to(E'matter\\n' || p_sha256, 'UTF8')), 'hex');", function)
+        self.assertIn("p_deadline_seconds IS NULL OR p_deadline_seconds <= 0", function)
+        self.assertIn("ON CONFLICT ON CONSTRAINT documents_pkey DO NOTHING", function)
+        self.assertIn("WHERE d.doc_id = v_doc_id AND d.profile = 'matter' FOR UPDATE", function)
+        self.assertIn("v_document.failure_reason NOT IN ('deadline', 'interrupted')", function)
+        self.assertIn("CASE WHEN v_document.status = 'processing' THEN v_document.deadline_at END; RETURN;", function)
+        defer = re.search(
+            r"v_job_id := \(public\.procrastinate_defer_jobs_v1\(ARRAY\[ "
+            r"ROW\('upload', 'gideon\.worker\.tasks\.upload', (\d+), v_doc_id, NULL, "
+            r"jsonb_build_object\('doc_id', v_doc_id, 'sha256', p_sha256\), NULL\) "
+            r"\]::public\.procrastinate_job_to_defer_v1\[\]\)\)\[1\];",
+            function,
+        )
+        assert defer is not None
+        self.assertGreater(int(defer[1]), 0)
+        self.assertLess(function.index("FOR UPDATE"), defer.start())
+        reopen = function[defer.end():]
+        for clause in (
+            "IF v_job_id IS NULL THEN RAISE EXCEPTION",
+            "SET status = 'processing', attempts = 0, begun_at = v_now",
+            "sha256 = NULL, canonical_text_sha256 = NULL, failure_reason = NULL",
+            "ingested_at = NULL, job_id = v_job_id",
+            "deadline_at = v_now + make_interval(secs => p_deadline_seconds)",
+            "RETURN QUERY SELECT v_doc_id, 'opened'::text",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, reopen)
+
+    def test_poll_and_expire_read_matter_alone_and_expire_judges_under_lock(self) -> None:
+        for name in ("upload_state", "upload_expire"):
+            with self.subTest(function=name):
+                function = self.functions[name]
+                self.assertIn(
+                    "RETURNS TABLE ( status text, failure_reason text, "
+                    "canonical_text_sha256 text, checked_at timestamptz )",
+                    function,
+                )
+                self.assertIn("WHERE d.doc_id = p_doc_id AND d.profile = 'matter'", function)
+                self.assertIn("clock_timestamp()", function)
+        expire = self.functions["upload_expire"]
+        self.assertLess(expire.index("FOR UPDATE"), expire.index("clock_timestamp()"))
+        self.assertIn("v_document.status = 'processing' AND v_document.deadline_at <= v_now", expire)
+        self.assertIn("SET status = 'failed', failure_reason = 'deadline', ingested_at = v_now", expire)
+        self.assertIn("RETURNING d.* INTO v_document", expire)
+
+    def test_job_transitions_require_the_current_processing_attempt(self) -> None:
+        for name in ("upload_start", "upload_finish_ready", "upload_finish_failed"):
+            with self.subTest(function=name):
+                function = self.functions[name]
+                self.assertIn(
+                    "WHERE d.doc_id = p_doc_id AND d.profile = 'matter' "
+                    "AND d.status = 'processing' AND d.job_id = p_job_id FOR UPDATE;",
+                    function,
+                )
+                self.assertLess(function.index("FOR UPDATE"), function.index("clock_timestamp()"))
+        start = self.functions["upload_start"]
+        documents = MIGRATIONS[f"{ROOT}/migrations/0010_documents_opinions.sql"]
+        ceiling = re.search(r"attempts BETWEEN 0 AND (\d+)", documents)
+        assert ceiling is not None
+        self.assertIn("IF NOT FOUND THEN RETURN 'skip';", start)
+        self.assertIn("WHEN v_document.deadline_at <= v_now THEN 'deadline'", start)
+        self.assertIn(f"WHEN v_document.attempts >= {ceiling[1]} THEN 'interrupted'", start)
+        self.assertIn("RETURN 'closed';", start)
+        self.assertIn("SET attempts = d.attempts + 1", start)
+        self.assertIn("RETURN 'run';", start)
+
+        ready = self.functions["upload_finish_ready"]
+        self.assertIn(
+            "IF NOT FOUND OR v_deadline_at IS NULL OR v_deadline_at <= clock_timestamp() THEN RAISE EXCEPTION",
+            ready,
+        )
+        self.assertIn(
+            "SET status = 'ready', sha256 = p_sha256, canonical_text_sha256 = p_canonical_text_sha256, "
+            "ingested_at = p_at, anchored_at = p_at",
+            ready,
+        )
+        self.assertEqual(ready.count("clock_timestamp()"), 1)
+        failed = self.functions["upload_finish_failed"]
+        self.assertIn("IF NOT FOUND THEN RETURN false;", failed)
+        self.assertIn("SET status = 'failed', sha256 = p_sha256, ingested_at = v_now", failed)
+        self.assertIn("failure_reason = CASE WHEN v_deadline_at <= v_now THEN 'deadline' ELSE p_reason END", failed)
+        self.assertIn("RETURN true;", failed)

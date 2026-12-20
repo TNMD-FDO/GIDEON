@@ -116,6 +116,7 @@ from gideon.host.render.opensearch import (
     opensearch_health_url,
 )
 from gideon.host.render.owui import GENERAL_MODEL_ID, OWUI_COLLECTION_NAMES
+from gideon.host.render.parse import PARSE_SHM_BYTES, parse_service_names
 from gideon.host.render.pgbackrest import (
     PGDATA,
     REPOSITORY_PATH,
@@ -665,8 +666,15 @@ class Compose(unittest.TestCase):
                     name
                     for name, block in blocks.items()
                     if isinstance(block, Mapping)
-                    and INTEGRATION_NETWORK_NAME in block["networks"]
+                    and INTEGRATION_NETWORK_NAME in block.get("networks", ())
                 )
+                for name, block in blocks.items():
+                    assert isinstance(block, Mapping)
+                    if name in parse_service_names():
+                        self.assertNotIn("networks", block)
+                    else:
+                        self.assertIn("networks", block)
+                self.assertTrue(set(parse_service_names()).isdisjoint(network_members(rendered_inputs, NETWORK_NAME)))
                 self.assertEqual(joiners, () if no_gpu else (ENGINE_SERVICE_NAME,))
                 self.assertEqual(
                     network_members(rendered_inputs, INTEGRATION_NETWORK_NAME), joiners
@@ -742,7 +750,11 @@ class Compose(unittest.TestCase):
                 self.assertEqual(command[2:6], ["--workers", "1", "--ws-per-message-deflate", "true"])
                 self.assertEqual(command[-1], "--no-access-log")
 
-    def test_only_postgres_has_shared_memory_in_production_and_drill(self) -> None:
+    def test_only_postgres_and_parse_services_have_explicit_shared_memory(self) -> None:
+        shared_memory = {
+            "postgres": POSTGRES_SHM_SIZE_BYTES,
+            **dict.fromkeys(parse_service_names(), PARSE_SHM_BYTES),
+        }
         documents = [
             (name, yaml.safe_load(ComposeArtifact().emit(
                 inputs(site_path, no_gpu=no_gpu, build_box=build_box)
@@ -753,12 +765,14 @@ class Compose(unittest.TestCase):
         for name, document in documents:
             services = document["services"]
             assert isinstance(services, Mapping)
+            if name == "drill":
+                self.assertTrue(set(parse_service_names()).isdisjoint(services))
             for service, block in services.items():
                 with self.subTest(document=name, service=service):
                     assert isinstance(block, Mapping)
-                    if service == "postgres":
+                    if service in shared_memory:
                         self.assertIs(type(block["shm_size"]), int)
-                        self.assertEqual(block["shm_size"], POSTGRES_SHM_SIZE_BYTES)
+                        self.assertEqual(block["shm_size"], shared_memory[service])
                         self.assertLess(
                             list(block).index("shm_size"), list(block).index("mem_limit")
                         )

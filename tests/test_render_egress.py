@@ -50,6 +50,7 @@ from gideon.host.render.egress import (
     PORT_ENV,
     EgressEnvArtifact,
 )
+from gideon.host.render.parse import parse_service_names
 from gideon.host.render.services import SERVICES, image_pin
 from gideon.host.render.services.egress import EgressService
 from gideon.host.render.worker import WORKER_SERVICE_NAME
@@ -75,10 +76,11 @@ def _applied(rendered_inputs: RenderInputs) -> AppliedManifest:
 def assert_no_proxy_matches_internal_peers(
     case: unittest.TestCase, rendered_inputs: RenderInputs
 ) -> None:
-    peers = (
+    peers = tuple(
         name for name in network_members(rendered_inputs, INTERNAL_NETWORK_NAME)
         if name != WORKER_SERVICE_NAME
     )
+    case.assertTrue(set(parse_service_names()).isdisjoint(peers))
     worker = service_blocks(rendered_inputs)[WORKER_SERVICE_NAME]
     assert isinstance(worker, Mapping)
     case.assertEqual(worker["environment"]["NO_PROXY"], ",".join(peers))

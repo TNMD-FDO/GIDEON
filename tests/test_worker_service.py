@@ -138,6 +138,7 @@ class WorkerSettings(unittest.TestCase):
             settings.QDRANT_KEY_FILE_ENV: str(self.qdrant_key_file),
             settings.EMBED_URL_ENV: "http://embed.example.test:8000",
             settings.EMBED_KEY_FILE_ENV: str(self.embed_key_file),
+            settings.UPLOAD_STORE_ROOT_ENV: str(Path(self.directory.name) / "uploads"),
         }
 
     def test_each_missing_or_empty_variable_names_itself(self) -> None:
@@ -179,6 +180,13 @@ class WorkerSettings(unittest.TestCase):
         self.password_file.write_text(" \n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, str(self.password_file)):
             settings.load_settings(self.environ)
+
+    def test_upload_store_root_must_be_absolute(self) -> None:
+        loaded = settings.load_settings(self.environ)
+        self.assertEqual(loaded.upload_store_root, Path(self.environ[settings.UPLOAD_STORE_ROOT_ENV]))
+        with self.assertRaisesRegex(settings.WorkerSettingsError, settings.UPLOAD_STORE_ROOT_ENV) as raised:
+            settings.load_settings({**self.environ, settings.UPLOAD_STORE_ROOT_ENV: "relative/uploads"})
+        self.assertIn("apply", str(raised.exception))
 
     def test_settings_keep_only_the_password_path(self) -> None:
         loaded = settings.load_settings(self.environ)

@@ -16,6 +16,7 @@ from gideon.evaluation import command as evaluation_command
 from gideon.host import (
     apply,
     backuplock,
+    cas,
     derivedstores,
     nogpu,
     owui,
@@ -39,6 +40,7 @@ from gideon.host.render.api import (
     API_SERVICE_NAME,
 )
 from gideon.host.render.ci import (
+    CI_CAS_ROOT,
     CI_OPENSEARCH_DATA_ROOT,
     CI_OPENSEARCH_RENDERED_DIR,
     CI_PROJECT,
@@ -46,6 +48,7 @@ from gideon.host.render.ci import (
     CI_ROOT,
     CI_SECRET_NAMES,
     CI_SKIPPED_SECRETS,
+    CI_SPOOL_ROOT,
     CI_STACK,
     CI_WIPE_PATHS,
     CI_WORK_ROOT,
@@ -69,6 +72,15 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_UID,
 )
+from gideon.host.render.parse import (
+    PARSE_CLIENT_DIRECTORY,
+    PARSE_GID,
+    PARSE_PRIVATE_DIR_MODE,
+    PARSE_SPOOL_ROOT_MODE,
+    PARSE_UID,
+    parse_service_names,
+    parse_spool_paths,
+)
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.render.worker import DIR_MODE, WORKER_SERVICE_NAME
 from gideon.host.render.yamlout import dump
@@ -88,6 +100,7 @@ CI_SERVICES: Final[tuple[str, ...]] = (
     OPENSEARCH_SERVICE_NAME,
     API_SERVICE_NAME,
     WORKER_SERVICE_NAME,
+    *parse_service_names(),
 )
 _ROOT_FIX: Final = "Run sudo python3 -m tools.cistack <up|smoke|down|status>, then retry."
 _UP_FIX: Final = "Run sudo python3 -m tools.cistack up, then retry."
@@ -135,6 +148,8 @@ _PERSISTENT_DIRECTORY_NAMES: Final[frozenset[str]] = frozenset(
         "openwebui",
         "secrets",
         PurePosixPath(CI_WORK_ROOT).name,
+        PurePosixPath(CI_SPOOL_ROOT).name,
+        PurePosixPath(CI_CAS_ROOT).name,
         PurePosixPath(CI_QDRANT_DATA_ROOT).name,
         PurePosixPath(CI_OPENSEARCH_DATA_ROOT).name,
     }
@@ -493,21 +508,34 @@ def _render_stage(
         if not io.exists(opensearch_root):
             io.mkdir(opensearch_root, mode=0o700)
             io.chown(opensearch_root, OPENSEARCH_UID, OPENSEARCH_GID)
-        work_root = ci_stack.project_dir / PurePosixPath(CI_WORK_ROOT).name
-        if not io.exists(work_root):
-            gid = secrets.service_group_gid(io)
-            if gid is None:
-                return StageResult("render", False, secrets.SERVICE_GROUP_PROBLEM, _data_fix())
-            io.mkdir(work_root, mode=DIR_MODE)
-            io.chown(work_root, 0, gid)
-            io.chmod(work_root, DIR_MODE)
+        for root, mode in ((CI_WORK_ROOT, DIR_MODE), (CI_CAS_ROOT, cas.DIRECTORY_MODE)):
+            data_root = ci_stack.project_dir / PurePosixPath(root).name
+            if not io.exists(data_root):
+                gid = secrets.service_group_gid(io)
+                if gid is None:
+                    return StageResult("render", False, secrets.SERVICE_GROUP_PROBLEM, _data_fix())
+                io.mkdir(data_root, mode=mode)
+                io.chown(data_root, 0, gid)
+                io.chmod(data_root, mode)
+        spool_root = ci_stack.project_dir / PurePosixPath(CI_SPOOL_ROOT).name
+        # Owner and mode are set on every converge, so one stopped between the
+        # two is repaired by the next. Only root can replace an entry here.
+        io.mkdir(spool_root, mode=PARSE_SPOOL_ROOT_MODE, exist_ok=True)
+        io.chown(spool_root, 0, 0)
+        io.chmod(spool_root, PARSE_SPOOL_ROOT_MODE)
+        for spool_directory in (*parse_spool_paths(), PARSE_CLIENT_DIRECTORY):
+            path = spool_root / spool_directory.name
+            io.mkdir(path, mode=PARSE_PRIVATE_DIR_MODE, exist_ok=True)
+            io.chown(path, PARSE_UID, PARSE_GID)
+            io.chmod(path, PARSE_PRIVATE_DIR_MODE)
     except (OSError, TypeError, ValueError) as exc:
         return StageResult("render", False, f"CI render files could not be written: {exc}", _RENDER_FIX)
     return StageResult(
         "render",
         True,
         "wrote the CI Compose document, Open WebUI env file and manifest, API instruction and court file, "
-        "and OpenSearch settings and security files; prepared Qdrant and OpenSearch data roots and worker work root",
+        "and OpenSearch settings and security files; prepared Qdrant and OpenSearch data roots, "
+        "worker work root, upload store, and parse spool",
         "",
     )
 

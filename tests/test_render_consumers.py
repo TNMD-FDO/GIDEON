@@ -14,7 +14,12 @@ from gideon.host.images import load_image_lock
 from gideon.host.lock import load_host_lock
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import RenderInputs
-from gideon.host.render.api import API_SERVICE_NAME, TURN_READER_SECRET_NAME
+from gideon.host.render.api import (
+    API_SERVICE_NAME,
+    EXTRACTION_SECRET_NAME,
+    TURN_READER_SECRET_NAME,
+    UPLOAD_SECRET_NAME,
+)
 from gideon.host.render.consumers import SecretConsumers, consumers_of, secret_consumers
 from gideon.host.render.egress import EGRESS_SERVICE_NAME
 from gideon.host.render.facts import HostFacts
@@ -131,6 +136,10 @@ class ConsumerMap(unittest.TestCase):
                 consumers["qdrant_read_only_api_key"],
                 SecretConsumers(("qdrant", API_SERVICE_NAME), ()),
             )
+        for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME):
+            for consumers in (gpu, second):
+                self.assertEqual(consumers[name], SecretConsumers((API_SERVICE_NAME,), ()))
+            self.assertNotIn(name, no_gpu)
         self.assertNotIn(TURN_READER_SECRET_NAME, no_gpu)
         self.assertEqual(
             no_gpu[OPENSEARCH_TURN_SECRET_NAME], SecretConsumers((OPENSEARCH_SERVICE_NAME,), ()),

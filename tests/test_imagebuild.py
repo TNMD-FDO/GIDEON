@@ -29,6 +29,7 @@ from tools.imagebuild.build import (
     BuildPlan,
     CacheRecord,
     Smoke,
+    build,
     build_plan,
     owned_records,
     parse_usage,
@@ -445,6 +446,72 @@ class BuildPlans(unittest.TestCase):
             '!= importlib.metadata.version("psycopg-binary")',
             smoke.argv[2],
         )
+
+    def test_parse_smoke_imports_stdlib_and_reports_interpreter_and_ids(self) -> None:
+        smoke = SMOKE["gideon-parse"]
+        self.assertEqual(smoke.argv[:2], ("python", "-c"))
+        self.assertEqual(smoke.version_args, ())
+        script = smoke.argv[2]
+        for module in (
+            "ctypes", "fcntl", "resource", "select", "selectors", "signal",
+            "socket", "subprocess", "tempfile", "threading",
+        ):
+            self.assertIn(f"import {module}\n", script)
+        for uid, gid in ((10001, 10001), (0, 10001), (10001, 0), (10002, 10001), (10001, 10002)):
+            with self.subTest(uid=uid, gid=gid):
+                output = io.StringIO()
+                with (
+                    mock_patch("os.getuid", return_value=uid),
+                    mock_patch("os.getgid", return_value=gid),
+                    contextlib.redirect_stdout(output),
+                ):
+                    if (uid, gid) == (10001, 10001):
+                        exec(script, {})
+                    else:
+                        with self.assertRaises(SystemExit) as caught:
+                            exec(script, {})
+                        self.assertIn("uid and gid must be 10001", str(caught.exception))
+                self.assertIn(sys.version, output.getvalue())
+                self.assertIn(f"uid={uid} gid={gid}", output.getvalue())
+
+    def test_parse_build_has_only_base_inputs_and_judges_smoke_exit_status(self) -> None:
+        result = load_image_lock(ROOT / "images.lock")
+        assert result.lock is not None
+        pin = next(pin for pin in result.lock.images if pin.name == "gideon-parse")
+        assert isinstance(pin, BuiltImagePin)
+        self.assertEqual(dict(pin.build_args), {})
+        self.assertEqual(dict(pin.watch), {})
+        plan = build_plan(pin, RegistryTarget("http", "127.0.0.1:5000", ""), REPO)
+        self.assertEqual(plan.build_argv.count("--build-arg"), 1)
+        self.assertIn(f"BASE={plan.repository}@{pin.base_digest}", plan.build_argv)
+        self.assertEqual(plan.labels, {
+            "org.opencontainers.image.base.name": pin.base,
+            "org.opencontainers.image.base.digest": pin.base_digest,
+        })
+        smoke_argv = ("docker", "run", "--rm", "--entrypoint", "python", plan.tag, *plan.smoke.argv[1:])
+        push_argv = ("docker", "push", plan.tag)
+        inspect_argv = ("docker", "image", "inspect", "--format", "{{json .RepoDigests}}", plan.tag)
+        for rc in (0, 1, 127):
+            with self.subTest(returncode=rc):
+                host = FakeHost({
+                    plan.build_argv: done(plan.build_argv),
+                    smoke_argv: done(
+                        smoke_argv, rc, stdout="fictitious interpreter and identity output",
+                        stderr="fictitious permission denied warning" if rc == 0 else "",
+                    ),
+                    push_argv: done(push_argv),
+                    inspect_argv: done(inspect_argv, stdout=json.dumps([f"{plan.repository}@{PUSHED_DIGEST}"])),
+                })
+                built = build(host, plan)
+                self.assertEqual(built.ok, rc == 0)
+                self.assertEqual(built.refusal, rc == 127)
+                calls = [call[0] for call in host.calls]
+                if rc == 0:
+                    self.assertEqual(built.digest, PUSHED_DIGEST)
+                    self.assertEqual(calls, [plan.build_argv, smoke_argv, push_argv, inspect_argv])
+                else:
+                    self.assertTrue(built.fix)
+                    self.assertEqual(calls, [plan.build_argv, smoke_argv])
 
 
 PROXY = {

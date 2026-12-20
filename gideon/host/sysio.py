@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -123,6 +123,23 @@ class WritableBytesHost(BytesHost, Protocol):
     """The host operations for writing arbitrary bytes by rename."""
 
     def write_bytes(self, path: PathLike, data: bytes, *, mode: int = 0o644) -> None: ...
+
+
+class StreamingReadBytesHost(ReadBytesHost, Protocol):
+    """Read an open byte object in bounded pieces."""
+
+    def read_pieces(self, path: PathLike, piece_size: int) -> Generator[bytes, None, None]: ...
+
+
+class StreamingBytesHost(BytesHost, Protocol):
+    """Stage a byte stream and publish it through an exclusive link."""
+
+    def staged_bytes(
+        self, directory: PathLike, pieces: Iterable[bytes], *, mode: int,
+    ) -> contextlib.AbstractContextManager[Path]: ...
+
+    def link_exclusive(self, source: PathLike, target: PathLike) -> bool:
+        """Link the staged file once, returning whether the link was created."""
 
 
 class CommandStream[Line](Iterator[Line]):
@@ -366,6 +383,11 @@ class RealHost:
     def read_bytes(self, path: PathLike) -> bytes:
         return Path(path).read_bytes()
 
+    def read_pieces(self, path: PathLike, piece_size: int) -> Generator[bytes, None, None]:
+        with Path(path).open("rb") as handle:
+            while piece := handle.read(piece_size):
+                yield piece
+
     def write_bytes(self, path: PathLike, data: bytes, *, mode: int = 0o644) -> None:
         """Write bytes through a same-directory temporary and rename."""
 
@@ -419,6 +441,40 @@ class RealHost:
                 temporary.unlink()
             raise
 
+    @contextlib.contextmanager
+    def staged_bytes(
+        self, directory: PathLike, pieces: Iterable[bytes], *, mode: int, prefix: str = ".stage.",
+    ) -> Iterator[Path]:
+        """Yield a durable temporary file, removing its name on every exit."""
+
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=prefix, dir=directory,
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                descriptor = -1
+                for piece in pieces:
+                    if handle.write(piece) != len(piece):
+                        raise OSError("short staged write")
+                handle.flush()
+                os.fchmod(handle.fileno(), mode)
+                os.fsync(handle.fileno())
+            yield temporary
+        finally:
+            try:
+                if descriptor != -1:
+                    os.close(descriptor)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def link_exclusive(self, source: PathLike, target: PathLike) -> bool:
+        try:
+            os.link(source, target)
+        except FileExistsError:
+            return False
+        return True
+
     def create_exclusive(self, path: PathLike, data: bytes, *, mode: int) -> bool:
         """Write through a same-directory temporary and hard-link it into place.
 
@@ -428,27 +484,8 @@ class RealHost:
         """
 
         target = Path(path)
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", dir=target.parent
-        )
-        temporary = Path(temporary_name)
-        try:
-            os.fchmod(descriptor, mode)
-            with os.fdopen(descriptor, "wb") as handle:
-                descriptor = -1
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            try:
-                os.link(temporary, target)
-            except FileExistsError:
-                created = False
-            else:
-                created = True
-        finally:
-            if descriptor != -1:
-                os.close(descriptor)
-            temporary.unlink()
+        with self.staged_bytes(target.parent, (data,), mode=mode, prefix=f".{target.name}.") as temporary:
+            created = self.link_exclusive(temporary, target)
         self.sync_directory(target.parent)
         return created
 

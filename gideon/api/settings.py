@@ -2,6 +2,7 @@
 
 import os
 import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,6 +10,8 @@ from urllib.parse import urlsplit
 
 _RERANK_URL_ENV = "GIDEON_API_RERANK_URL"
 _RERANK_KEY_FILE_ENV = "GIDEON_API_RERANK_KEY_FILE"
+_EXTRACTION_KEY_FILE_ENV = "GIDEON_API_EXTRACTION_KEY_FILE"
+_UPLOAD_STORE_ROOT_ENV = "GIDEON_API_UPLOAD_STORE_ROOT"
 # The rendered names are held to these by the render round-trip test.
 _COURTS_SCOTUS_ENV = "GIDEON_API_COURTS_SCOTUS"
 _COURTS_CIRCUIT_ENV = "GIDEON_API_COURTS_CIRCUIT"
@@ -66,6 +69,9 @@ class Settings:
     courts_file: Path
     rerank_url: str | None = None
     rerank_key_file: Path | None = None
+    extraction_key: str = field(default="", repr=False)
+    upload_record: RecordCoordinates | None = None
+    upload_store_root: Path | None = None
 
 
 def _required_environment(environ: Mapping[str, str], name: str) -> str:
@@ -103,6 +109,13 @@ def _tcp_port(environ: Mapping[str, str], name: str) -> int:
 def _secret_file(environ: Mapping[str, str], name: str) -> Path:
     path = Path(_required_environment(environ, name))
     _read_file(path, "Secret")
+    return path
+
+
+def _absolute_path(environ: Mapping[str, str], name: str) -> Path:
+    path = Path(_required_environment(environ, name))
+    if not path.is_absolute():
+        raise ValueError(f"Environment variable {name} must be an absolute path.")
     return path
 
 
@@ -161,9 +174,13 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
 
     values = os.environ if environ is None else environ
     port = _tcp_port(values, "GIDEON_API_PORT")
-    cas_root = Path(_required_environment(values, "GIDEON_API_CAS_ROOT"))
-    if not cas_root.is_absolute():
-        raise ValueError("Environment variable GIDEON_API_CAS_ROOT must be an absolute path.")
+    cas_root = _absolute_path(values, "GIDEON_API_CAS_ROOT")
+    upload_store_root = _absolute_path(values, _UPLOAD_STORE_ROOT_ENV)
+    api_key = _read_file(Path(_required_environment(values, "GIDEON_API_KEY_FILE")), "Secret")
+    extraction_path = Path(_required_environment(values, _EXTRACTION_KEY_FILE_ENV))
+    extraction_key = _read_file(extraction_path, "Secret")
+    if secrets.compare_digest(api_key.encode("utf-8"), extraction_key.encode("utf-8")):
+        raise ValueError(f"Secret file {extraction_path} must contain a distinct extraction key.")
     dimensions_name = "GIDEON_API_EMBED_DIMENSIONS"
     embed_dimensions = _integer_environment(values, dimensions_name)
     if embed_dimensions <= 0:
@@ -183,7 +200,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         engine_api_key=_read_file(
             Path(_required_environment(values, "GIDEON_ENGINE_API_KEY_FILE")), "Secret",
         ),
-        api_key=_read_file(Path(_required_environment(values, "GIDEON_API_KEY_FILE")), "Secret"),
+        api_key=api_key,
         port=port,
         source_header=_required_environment(values, "GIDEON_SOURCE_HEADER"),
         chat_header=_required_environment(values, "GIDEON_CHAT_HEADER"),
@@ -215,4 +232,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         courts_file=courts_file,
         rerank_url=rerank_url,
         rerank_key_file=rerank_key_file,
+        extraction_key=extraction_key,
+        upload_record=_record_coordinates(values, "GIDEON_API_UPLOAD"),
+        upload_store_root=upload_store_root,
     )

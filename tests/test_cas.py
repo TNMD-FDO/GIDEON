@@ -6,7 +6,8 @@ import os
 import stat
 import tempfile
 import unittest
-from collections.abc import Mapping
+from collections.abc import Generator, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
@@ -599,3 +600,275 @@ class RealStore(unittest.TestCase):
             self.assertEqual(
                 stat.S_IMODE(path.parent.parent.stat().st_mode), cas.DIRECTORY_MODE
             )
+
+
+class StreamedStore(unittest.TestCase):
+    """Streaming and interruption contracts over the real byte seam."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / "cas"
+        self.root.mkdir()
+        self.root.chmod(cas.DIRECTORY_MODE)
+        self.staging = self.root / cas.STAGING_DIRECTORY
+        self.host = RealHost()
+        self.data = b"invented first piece\nsecond piece"
+        self.name = hashlib.sha256(self.data).hexdigest()
+        self.path = cas.object_path(self.name, self.root)
+
+    def put(self, pieces: Iterator[bytes] | tuple[bytes, ...], limit: int | None = None) -> str | Problem:
+        return cas.put_stream(self.host, pieces, len(self.data) if limit is None else limit, root=self.root)
+
+    def assert_staging_empty(self) -> None:
+        self.assertEqual(list(self.staging.iterdir()), [])
+
+    def assert_no_object(self) -> None:
+        self.assertFalse(self.path.exists())
+        self.assert_staging_empty()
+
+    def test_stages_in_pieces_flushes_and_publishes_with_the_store_modes(self) -> None:
+        split = len(self.data) // 2
+        staged_paths: list[Path] = []
+
+        def pieces() -> Iterator[bytes]:
+            yield self.data[:split]
+            (staged,) = self.staging.iterdir()
+            staged_paths.append(staged)
+            self.assertTrue(staged.name.startswith("."))
+            self.assertTrue(staged.parent.name.startswith("."))
+            self.assertFalse(self.path.exists())
+            yield b""
+            yield self.data[split:]
+
+        link = self.host.link_exclusive
+
+        def publish(source: PathLike, target: PathLike) -> bool:
+            staged = Path(source)
+            self.assertEqual(staged_paths, [staged])
+            self.assertEqual(staged.read_bytes(), self.data)
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), cas.OBJECT_MODE)
+            self.assertEqual(staged.stat().st_dev, self.root.stat().st_dev)
+            self.assertEqual(Path(target), self.path)
+            return link(source, target)
+
+        with (
+            mock.patch.object(self.host, "link_exclusive", side_effect=publish) as linked,
+            mock.patch.object(self.host, "sync_directory", wraps=self.host.sync_directory) as sync,
+        ):
+            self.assertEqual(self.put(pieces()), self.name)
+        linked.assert_called_once()
+        self.assertEqual([call.args for call in sync.call_args_list], [
+            (self.path.parent,), (self.path.parent.parent,), (self.root,),
+        ])
+        self.assertEqual(cas.get(self.host, self.name, root=self.root), self.data)
+        for directory in (self.staging, self.path.parent.parent, self.path.parent):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), cas.DIRECTORY_MODE)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), cas.OBJECT_MODE)
+        self.assert_staging_empty()
+
+    def test_existing_objects_keep_their_inode_and_bytes(self) -> None:
+        self.assertEqual(self.put((self.data,)), self.name)
+        before = self.path.stat()
+        with mock.patch.object(self.host, "link_exclusive", wraps=self.host.link_exclusive) as linked:
+            self.assertEqual(self.put((self.data[:1], self.data[1:])), self.name)
+        linked.assert_not_called()
+        after = self.path.stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(self.path.read_bytes(), self.data)
+        self.assert_staging_empty()
+
+        self.path.chmod(0o600)
+        for wrong in (b"x" * len(self.data), b"wrong length"):
+            with self.subTest(wrong=wrong):
+                self.path.write_bytes(wrong)
+                result = self.put((self.data,))
+                if len(wrong) == len(self.data):
+                    self.assertEqual(result, self.name)
+                else:
+                    self.assertIsInstance(result, Problem)
+                    assert isinstance(result, Problem)
+                    self.assertIn("differs in size", result.problem)
+                self.assertEqual(self.path.read_bytes(), wrong)
+                self.assert_staging_empty()
+
+    def test_lost_link_race_checks_the_winning_objects_size(self) -> None:
+        for winning in (self.data, b"incomplete"):
+            with self.subTest(winning=winning):
+                def race(source: PathLike, target: PathLike, winning: bytes = winning) -> bool:
+                    path = Path(target)
+                    path.write_bytes(winning)
+                    path.chmod(cas.OBJECT_MODE)
+                    return False
+
+                with (
+                    mock.patch.object(self.host, "link_exclusive", side_effect=race) as linked,
+                    mock.patch.object(self.host, "sync_directory", wraps=self.host.sync_directory) as sync,
+                ):
+                    result = self.put((self.data,))
+                linked.assert_called_once()
+                if winning == self.data:
+                    self.assertEqual(result, self.name)
+                    self.assertEqual([call.args for call in sync.call_args_list], [
+                        (self.path.parent,), (self.path.parent.parent,), (self.root,),
+                    ])
+                else:
+                    self.assertIsInstance(result, Problem)
+                self.assertEqual(self.path.read_bytes(), winning)
+                self.assert_staging_empty()
+                self.path.unlink()
+
+    def test_over_limit_stops_consumption_and_removes_the_staged_file(self) -> None:
+        def pieces() -> Iterator[bytes]:
+            yield self.data[:1]
+            self.assertEqual(len(list(self.staging.iterdir())), 1)
+            yield self.data[1:]
+            self.fail("the writer read past the limit")
+
+        with mock.patch.object(self.host, "link_exclusive", wraps=self.host.link_exclusive) as linked:
+            result = self.put(pieces(), len(self.data) - 1)
+        self.assertIsInstance(result, cas.SizeLimitExceeded)
+        linked.assert_not_called()
+        self.assert_no_object()
+        self.assertEqual(list(self.root.iterdir()), [self.staging])
+
+    def test_empty_stream_at_zero_limit_is_a_valid_object(self) -> None:
+        name = hashlib.sha256(b"").hexdigest()
+        self.assertEqual(self.put((b"",), 0), name)
+        self.assertEqual(list(cas.get_stream(self.host, name, root=self.root)), [])
+        self.assertEqual(cas.get(self.host, name, root=self.root), b"")
+        self.assert_staging_empty()
+
+    def test_input_failure_or_interrupt_removes_the_staged_file(self) -> None:
+        for failure in (RuntimeError("private text"), OSError(errno.ENOSPC, "private text"), KeyboardInterrupt()):
+            with self.subTest(failure=type(failure).__name__):
+                def pieces(failure: BaseException = failure) -> Iterator[bytes]:
+                    yield self.data[:1]
+                    raise failure
+
+                if isinstance(failure, KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.put(pieces())
+                else:
+                    result = self.put(pieces())
+                    self.assertIsInstance(result, Problem)
+                    self.assertNotIn("private text", repr(result))
+                self.assert_no_object()
+
+    def test_write_mode_flush_and_link_failures_remove_the_staged_file(self) -> None:
+        failure = OSError(errno.ENOSPC, "private text")
+        real_fdopen = os.fdopen
+
+        @contextmanager
+        def failed_write(descriptor: int, mode: str) -> Iterator[object]:
+            with real_fdopen(descriptor, mode) as handle:
+                writer = mock.Mock(wraps=handle)
+
+                def write(piece: bytes) -> int:
+                    if piece == self.data[1:]:
+                        raise failure
+                    return handle.write(piece)
+
+                writer.write.side_effect = write
+                yield writer
+
+        for name, kwargs in (
+            ("fdopen", {"side_effect": failed_write}),
+            ("fchmod", {"side_effect": failure}),
+            ("fsync", {"side_effect": failure}),
+            ("link", {"side_effect": failure}),
+        ):
+            with self.subTest(operation=name), mock.patch(f"gideon.host.sysio.os.{name}", **kwargs):
+                result = self.put((self.data[:1], self.data[1:]))
+                self.assertIsInstance(result, Problem)
+                assert isinstance(result, Problem)
+                self.assertIn("ENOSPC", result.problem)
+                self.assertNotIn("private text", repr(result))
+            self.assert_no_object()
+
+    def test_failed_shard_creation_and_post_link_flush_remove_the_staged_file(self) -> None:
+        mkdir = self.host.mkdir
+        failure = OSError(errno.ENOSPC, "private text")
+
+        def fail_shard(
+            path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False,
+        ) -> None:
+            if Path(path) == self.path.parent.parent:
+                raise failure
+            mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+        with mock.patch.object(self.host, "mkdir", side_effect=fail_shard):
+            result = self.put((self.data,))
+        self.assertIsInstance(result, Problem)
+        self.assert_no_object()
+
+        with mock.patch.object(self.host, "sync_directory", side_effect=failure):
+            result = self.put((self.data,))
+        self.assertIsInstance(result, Problem)
+        self.assertEqual(self.path.read_bytes(), self.data)
+        before = self.path.stat()
+        self.assert_staging_empty()
+        self.assertEqual(self.put((self.data,)), self.name)
+        self.assertEqual(self.path.stat().st_ino, before.st_ino)
+        self.assert_staging_empty()
+
+    def test_missing_root_refuses_without_consuming_the_body(self) -> None:
+        self.root.rmdir()
+        pieces = mock.Mock()
+        result = cas.put_stream(self.host, pieces, len(self.data), root=self.root)
+        self.assertIsInstance(result, Problem)
+        assert isinstance(result, Problem)
+        self.assertEqual(result.fix, cas.provision_fix())
+        pieces.assert_not_called()
+        self.assertFalse(self.root.exists())
+
+    def test_streamed_read_yields_bounded_bytes_and_reports_final_mismatch(self) -> None:
+        data = b"x" * (cas.READ_PIECE_BYTES * 2 + 1)
+        name = hashlib.sha256(data).hexdigest()
+        self.assertEqual(self.put((data,), len(data)), name)
+        path = cas.object_path(name, self.root)
+        with mock.patch.object(self.host, "read_bytes", side_effect=AssertionError("whole-object read")):
+            self.assertEqual(list(cas.get_stream(self.host, name, root=self.root)), [
+                data[:cas.READ_PIECE_BYTES], data[cas.READ_PIECE_BYTES:-1], data[-1:],
+            ])
+            path.chmod(0o600)
+            damaged = data[:-1] + b"y"
+            path.write_bytes(damaged)
+            pieces = list(cas.get_stream(self.host, name, root=self.root))
+            self.assertEqual(pieces[:-1], [
+                damaged[:cas.READ_PIECE_BYTES], damaged[cas.READ_PIECE_BYTES:-1], damaged[-1:],
+            ])
+            self.assertIsInstance(pieces[-1], Problem)
+            assert isinstance(pieces[-1], Problem)
+            self.assertIn("does not hash", pieces[-1].problem)
+
+    def test_streamed_read_refusals_and_early_close_release_the_reader(self) -> None:
+        malformed = "private file name"
+        with mock.patch.object(self.host, "stat", side_effect=AssertionError("unexpected stat")):
+            invalid = list(cas.get_stream(self.host, malformed, root=self.root))
+        self.assertEqual(len(invalid), 1)
+        self.assertIsInstance(invalid[0], Problem)
+        self.assertNotIn(malformed, repr(invalid))
+        missing = list(cas.get_stream(self.host, self.name, root=self.root))
+        self.assertEqual(missing, [cas.get(self.host, self.name, root=self.root)])
+
+        closed: list[bool] = []
+
+        def reader(path: PathLike, size: int) -> Generator[bytes, None, None]:
+            self.assertEqual(Path(path), self.path)
+            self.assertEqual(size, cas.READ_PIECE_BYTES)
+            try:
+                yield self.data[:1]
+                raise OSError(errno.EIO, "private text")
+            finally:
+                closed.append(True)
+
+        with mock.patch.object(self.host, "read_pieces", side_effect=reader):
+            pieces = list(cas.get_stream(self.host, self.name, root=self.root))
+            self.assertEqual(pieces[0], self.data[:1])
+            self.assertIsInstance(pieces[1], Problem)
+            self.assertNotIn("private text", repr(pieces[1]))
+            stream = cas.get_stream(self.host, self.name, root=self.root)
+            self.assertEqual(next(stream), self.data[:1])
+            stream.close()
+        self.assertEqual(closed, [True, True])

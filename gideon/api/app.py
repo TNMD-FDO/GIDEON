@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Callable, Sequence, Set
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence, Set
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from typing import cast
 
@@ -23,6 +23,7 @@ from gideon.turn.rerank import Gate
 from .auth import BearerAuthMiddleware
 from .looplag import probe_loop_lag
 from .model import model_listing
+from .process import PROCESS_PATH, ProcessEndpoint
 from .relay import UPSTREAM_ERROR, CompletionRelay
 from .settings import Settings
 from .upstream import UPSTREAM_LIMITS, EngineClient
@@ -148,9 +149,11 @@ def create_app(
     frontend_transport: httpx.AsyncBaseTransport | None = None,
     record_connect: Connect | None = None,
     audit_connect: Connect | None = None,
+    upload_connect: Connect | None = None,
     case_extractor: objects.CaseExtractor | None = None,
     citation_finder: objects.CitationFinder | None = None,
     turn_clock: Callable[[], float] = time.monotonic,
+    upload_sleep: Callable[[float], Awaitable[None]] | None = None,
 ) -> Starlette:
     """Build the service application and manage its upstream clients."""
 
@@ -220,9 +223,13 @@ def create_app(
             TurnEndpoint(settings, connect=record_connect, audit_connect=audit_connect, clock=turn_clock),
             methods=["POST"],
         ),
+        Route(PROCESS_PATH, ProcessEndpoint(settings, connect=upload_connect, sleep=upload_sleep), methods=["PUT"]),
     ]
     app = Starlette(routes=routes, lifespan=lifespan)
-    app.add_middleware(BearerAuthMiddleware, key=settings.api_key, open_paths=_OPEN_PATHS)
+    app.add_middleware(
+        BearerAuthMiddleware, key=settings.api_key, open_paths=_OPEN_PATHS,
+        path_keys={PROCESS_PATH: settings.extraction_key},
+    )
     # Added last, so outermost: a refused request is logged too.
     app.add_middleware(RequestLogMiddleware, routes=routes, open_paths=_OPEN_PATHS)
     return app

@@ -24,15 +24,18 @@ from test_owui import Frontend, factory_for
 from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
 
-from gideon.host import nogpu, owui, report
+from gideon.host import cas, nogpu, owui, report
 from gideon.host import stack as host_stack
 from gideon.host.render import ARTIFACTS, RenderInputs
 from gideon.host.render.api import (
     API_COURTS_PATH,
     API_INSTRUCTION_PATH,
     API_SERVICE_NAME,
+    EXTRACTION_SECRET_NAME,
+    UPLOAD_SECRET_NAME,
 )
 from gideon.host.render.ci import (
+    CI_CAS_ROOT,
     CI_COURTS_DIGEST_LABEL,
     CI_OPENSEARCH_DATA_ROOT,
     CI_OPENSEARCH_RENDERED_DIR,
@@ -41,6 +44,7 @@ from gideon.host.render.ci import (
     CI_ROOT,
     CI_SECRETS_DIR,
     CI_SKIPPED_SECRETS,
+    CI_SPOOL_ROOT,
     CI_STACK,
     CI_WIPE_PATHS,
     CI_WORK_ROOT,
@@ -68,6 +72,14 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_UID,
 )
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
+from gideon.host.render.parse import (
+    PARSE_CLIENT_DIRECTORY,
+    PARSE_GID,
+    PARSE_PRIVATE_DIR_MODE,
+    PARSE_SPOOL_ROOT_MODE,
+    PARSE_UID,
+    parse_spool_paths,
+)
 from gideon.host.render.relay import RELAY_CONTAINER_PATH, RELAY_SOURCE
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
 from gideon.host.render.worker import DIR_MODE
@@ -81,6 +93,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SITE_PATH = Path("/etc/gideon/site.yaml")
 TEMPLATE_PATHS = tuple(
     dict.fromkeys(path for artifact in ARTIFACTS for path in artifact.template_paths)
+)
+CI_SPOOL_DIRECTORIES = tuple(
+    f"{CI_SPOOL_ROOT}/{path.name}" for path in (*parse_spool_paths(), PARSE_CLIENT_DIRECTORY)
 )
 
 
@@ -510,19 +525,21 @@ class Preconditions(unittest.TestCase):
         assert service_gid is not None
         self.assertIn((CI_QDRANT_DATA_ROOT, 0, service_gid), host.chowns)
         self.assertIn((CI_OPENSEARCH_DATA_ROOT, OPENSEARCH_UID, OPENSEARCH_GID), host.chowns)
-        self.assertEqual([entry for entry in host.mkdirs if entry[0] == CI_WORK_ROOT], [(CI_WORK_ROOT, DIR_MODE)])
-        self.assertEqual([entry for entry in host.chowns if entry[0] == CI_WORK_ROOT], [(CI_WORK_ROOT, 0, service_gid)])
-        self.assertEqual([entry for entry in host.chmods if entry[0] == CI_WORK_ROOT], [(CI_WORK_ROOT, DIR_MODE)])
+        for root, mode in ((CI_WORK_ROOT, DIR_MODE), (CI_CAS_ROOT, cas.DIRECTORY_MODE)):
+            self.assertEqual([entry for entry in host.mkdirs if entry[0] == root], [(root, mode)])
+            self.assertEqual([entry for entry in host.chowns if entry[0] == root], [(root, 0, service_gid)])
+            self.assertEqual([entry for entry in host.chmods if entry[0] == root], [(root, mode)])
         host.writes.clear()
         self.assertTrue(cistack_run._render_stage(ci_stack(), host, render_inputs).ok)
         self.assertEqual(len(host.writes), 5 + len(opensearch_artifacts))
-        self.assertEqual([entry for entry in host.mkdirs if entry[0] == CI_WORK_ROOT], [(CI_WORK_ROOT, DIR_MODE)])
-        self.assertEqual([entry for entry in host.chowns if entry[0] == CI_WORK_ROOT], [(CI_WORK_ROOT, 0, service_gid)])
-        self.assertEqual([entry for entry in host.chmods if entry[0] == CI_WORK_ROOT], [(CI_WORK_ROOT, DIR_MODE)])
+        for root, mode in ((CI_WORK_ROOT, DIR_MODE), (CI_CAS_ROOT, cas.DIRECTORY_MODE)):
+            self.assertEqual([entry for entry in host.mkdirs if entry[0] == root], [(root, mode)])
+            self.assertEqual([entry for entry in host.chowns if entry[0] == root], [(root, 0, service_gid)])
+            self.assertEqual([entry for entry in host.chmods if entry[0] == root], [(root, mode)])
 
     def test_render_leaves_existing_data_roots_untouched(self) -> None:
         host = FakeHost()
-        roots = {CI_QDRANT_DATA_ROOT, CI_OPENSEARCH_DATA_ROOT, CI_WORK_ROOT}
+        roots = {CI_QDRANT_DATA_ROOT, CI_OPENSEARCH_DATA_ROOT, CI_WORK_ROOT, CI_CAS_ROOT}
         host.directories.update(roots)
 
         result = cistack_run._render_stage(ci_stack(), host, inputs())
@@ -531,6 +548,41 @@ class Preconditions(unittest.TestCase):
         self.assertFalse(any(path in roots for path, _ in host.mkdirs))
         self.assertFalse(any(path in roots for path, _, _ in host.chowns))
         self.assertFalse(any(path in roots for path, _ in host.chmods))
+
+    def test_render_owns_the_spool_directories_and_repairs_an_interrupted_converge(self) -> None:
+        host = FakeHost()
+        expected = {
+            CI_SPOOL_ROOT: (0, 0, PARSE_SPOOL_ROOT_MODE),
+            **dict.fromkeys(CI_SPOOL_DIRECTORIES, (PARSE_UID, PARSE_GID, PARSE_PRIVATE_DIR_MODE)),
+        }
+        chown = host.chown
+
+        def stop_at_the_first_socket_directory(path: PathLike, uid: int, gid: int) -> None:
+            if os.fspath(path) == CI_SPOOL_DIRECTORIES[0]:
+                raise OSError("fictitious interruption")
+            chown(path, uid, gid)
+
+        with patch.object(host, "chown", stop_at_the_first_socket_directory):
+            self.assertFalse(cistack_run._render_stage(ci_stack(), host, inputs()).ok)
+        self.assertIn(CI_SPOOL_DIRECTORIES[0], host.directories)
+        host.mkdirs.clear()
+        host.chowns.clear()
+        host.chmods.clear()
+
+        self.assertTrue(cistack_run._render_stage(ci_stack(), host, inputs()).ok)
+        self.assertTrue(expected.keys() <= host.directories)
+        self.assertEqual(
+            [entry for entry in host.mkdirs if entry[0] in expected],
+            [(path, mode) for path, (_, _, mode) in expected.items()],
+        )
+        self.assertEqual(
+            [entry for entry in host.chowns if entry[0] in expected],
+            [(path, uid, gid) for path, (uid, gid, _) in expected.items()],
+        )
+        self.assertEqual(
+            [entry for entry in host.chmods if entry[0] in expected],
+            [(path, mode) for path, (_, _, mode) in expected.items()],
+        )
 
 
 class SmokeCommand(unittest.TestCase):
@@ -1029,8 +1081,9 @@ class Stages(unittest.TestCase):
                 self.assertIn(f"logs {relays[-1]}", output.getvalue())
                 declared = host_stack.declared_services(host, sibling.project_dir)
                 assert isinstance(declared, tuple)
-                self.assertEqual(declared[:6], cistack_run.CI_SERVICES)
-                self.assertEqual(declared[6:], relays)
+                count = len(cistack_run.CI_SERVICES)
+                self.assertEqual(declared[:count], cistack_run.CI_SERVICES)
+                self.assertEqual(declared[count:], relays)
                 wait.assert_called_once_with(
                     host, sibling.project_dir, declared, sleep, exact=True, require_healthy=True,
                 )
@@ -1303,12 +1356,15 @@ class DownAndSecrets(unittest.TestCase):
     def test_down_keeps_data_without_wipe_and_wipes_only_named_paths(self) -> None:
         host = FakeHost()
         store_paths = (
+            CI_CAS_ROOT,
             CI_QDRANT_DATA_ROOT,
             CI_OPENSEARCH_DATA_ROOT,
             CI_OPENSEARCH_RENDERED_DIR,
+            CI_SPOOL_ROOT,
         )
         self.assertTrue(set(store_paths) <= set(CI_WIPE_PATHS))
         host.directories.update(store_paths)
+        host.directories.update(CI_SPOOL_DIRECTORIES)
         settings_path = f"{CI_OPENSEARCH_RENDERED_DIR}/opensearch.yml"
         host.files[settings_path] = "fixture settings\n"
         compose_path = f"{CI_ROOT}/compose.yaml"
@@ -1328,6 +1384,7 @@ class DownAndSecrets(unittest.TestCase):
         self.assertIn(generated, host.files)
         self.assertIn(court_path, host.files)
         self.assertTrue(set(store_paths) <= host.directories)
+        self.assertTrue(set(CI_SPOOL_DIRECTORIES) <= host.directories)
         self.assertTrue(any(command[:2] == ("docker", "compose") for command in host.commands))
         host.commands.clear()
         self.assertEqual(cistack_run.down(ci_stack(), host, wipe=True), 0)
@@ -1338,6 +1395,7 @@ class DownAndSecrets(unittest.TestCase):
         self.assertNotIn(court_path, host.files)
         self.assertNotIn(f"{CI_ROOT}/{API_SERVICE_NAME}", host.directories)
         self.assertFalse(set(store_paths) & host.directories)
+        self.assertFalse(set(CI_SPOOL_DIRECTORIES) & host.directories)
         self.assertNotIn(settings_path, host.files)
         wipe_commands = [command for command in host.commands if command[0] == "rm"]
         self.assertEqual(wipe_commands, [("rm", "-rf", path) for path in CI_WIPE_PATHS])
@@ -1459,6 +1517,8 @@ class DownAndSecrets(unittest.TestCase):
         for name in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME):
             with self.subTest(secret=name):
                 self.assertEqual(document["secrets"][name], {"file": f"/etc/gideon/secrets/{name}"})
+        for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME):
+            self.assertEqual(document["secrets"][name], {"file": f"{CI_SECRETS_DIR}/{name}"})
 
     def test_selector_precedes_every_render_secret_read(self) -> None:
         host = FakeHost()

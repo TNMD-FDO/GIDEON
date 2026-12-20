@@ -66,6 +66,27 @@ _GIDEON_SMOKE_SCRIPT: Final[str] = (
 )
 
 
+_PARSE_SMOKE_SCRIPT: Final[str] = (
+    "import ctypes\n"
+    "import fcntl\n"
+    "import os\n"
+    "import resource\n"
+    "import select\n"
+    "import selectors\n"
+    "import signal\n"
+    "import socket\n"
+    "import subprocess\n"
+    "import sys\n"
+    "import tempfile\n"
+    "import threading\n"
+    "uid, gid = os.getuid(), os.getgid()\n"
+    "print(sys.version)\n"
+    "print(f'uid={uid} gid={gid}')\n"
+    "if (uid, gid) != (10001, 10001):\n"
+    "    raise SystemExit(\"the parse image's default uid and gid must be 10001\")\n"
+)
+
+
 SMOKE: Final[Mapping[str, Smoke]] = {
     "postgres": Smoke(("pgbackrest", "version"), ("PGBACKREST_VERSION",)),
     # The OpenSearch smoke reads the installed plugin's descriptor without
@@ -106,6 +127,7 @@ SMOKE: Final[Mapping[str, Smoke]] = {
         "CHARSET_NORMALIZER_VERSION",
         "FAST_DIFF_MATCH_PATCH_VERSION",
     )),
+    "gideon-parse": Smoke(("python", "-c", _PARSE_SMOKE_SCRIPT), ()),
 }
 
 
@@ -417,7 +439,7 @@ def _smoke(
     result = host.run(_smoke_argv(image, smoke), env=_child_env(environment))
     if result.returncode == 127:
         return BuildResult(problem="Docker smoke command is not available", fix=_docker_fix(), refusal=True)
-    if "permission denied" in result.stderr.lower():
+    if result.returncode != 0 and "permission denied" in result.stderr.lower():
         return BuildResult(
             problem=f"Docker refused the smoke command: {command_detail(result)}",
             fix=_DOCKER_ACCESS_FIX,
@@ -427,12 +449,13 @@ def _smoke(
     missing_versions = tuple(value for value in expected if value not in result.stdout)
     detail = command_detail(result)
     if result.returncode != 0 or missing_versions:
+        version_detail = (
+            f"; expected {', '.join(repr(value) for value in expected)} "
+            f"in output, missing {', '.join(repr(value) for value in missing_versions)}"
+            if expected else ""
+        )
         return BuildResult(
-            problem=(
-                f"smoke failed: {detail}; expected {', '.join(repr(value) for value in expected)} "
-                f"in output, missing {', '.join(repr(value) for value in missing_versions)}; "
-                "the push did not happen"
-            ),
+            problem=f"smoke failed: {detail}{version_detail}; the push did not happen",
             fix="Correct the image build or smoke command, then retry.",
         )
     return None

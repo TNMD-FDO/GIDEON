@@ -18,6 +18,7 @@ from gideon.host.images import parse_registry, reference
 from gideon.host.render.compose import ComposeArtifact, service_blocks
 from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.owui import OWUI_COLLECTION_NAMES
+from gideon.host.render.parse import parse_service_names
 from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.qdrant import (
     QDRANT_DATA_ROOT,
@@ -169,7 +170,7 @@ class QdrantRender(unittest.TestCase):
                     with self.subTest(absent=absent):
                         self.assertNotIn(absent, block)
 
-    def test_only_qdrant_and_opensearch_have_a_swap_ceiling(self) -> None:
+    def test_only_the_stores_and_the_parse_containers_have_a_swap_ceiling(self) -> None:
         for rendered_inputs in (
             inputs(EXAMPLE),
             inputs(SECOND),
@@ -180,7 +181,7 @@ class QdrantRender(unittest.TestCase):
             ):
                 for name, block in service_blocks(rendered_inputs).items():
                     assert isinstance(block, dict)
-                    if name in {QDRANT_SERVICE_NAME, "opensearch"}:
+                    if name in {QDRANT_SERVICE_NAME, "opensearch", *parse_service_names()}:
                         self.assertEqual(
                             block["memswap_limit"], block["mem_limit"] + 4096
                         )

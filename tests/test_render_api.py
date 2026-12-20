@@ -22,7 +22,7 @@ from test_render import (
     trial_inputs,
 )
 
-from gideon.api.settings import load_settings
+from gideon.api.settings import RecordCoordinates, load_settings
 from gideon.host.cas import ROOT as CAS_ROOT
 from gideon.host.courts import CourtMap
 from gideon.host.images import parse_registry
@@ -41,6 +41,7 @@ from gideon.host.render.api import (
     API_EMBED_MODEL_ENV,
     API_EMBED_REPOSITORY_ENV,
     API_EMBED_SPACE_ENV,
+    API_EXTRACTION_KEY_FILE_ENV,
     API_HEALTH_PATH,
     API_INSTRUCTION_MOUNT,
     API_INSTRUCTION_PATH,
@@ -53,10 +54,19 @@ from gideon.host.render.api import (
     API_SECRET_NAME,
     API_SERVICE_NAME,
     API_SOURCE_HEADER,
+    API_UPLOAD_DATABASE_HOST_ENV,
+    API_UPLOAD_DATABASE_NAME_ENV,
+    API_UPLOAD_DATABASE_PORT_ENV,
+    API_UPLOAD_DATABASE_ROLE_ENV,
+    API_UPLOAD_PASSWORD_FILE_ENV,
+    API_UPLOAD_STORE_ROOT_ENV,
     API_USER_EMAIL_HEADER,
     API_USER_ID_HEADER,
+    EXTRACTION_SECRET_NAME,
     TURN_READER_ROLE,
     TURN_READER_SECRET_NAME,
+    UPLOAD_ROLE,
+    UPLOAD_SECRET_NAME,
 )
 from gideon.host.render.command import (
     AppliedManifest,
@@ -121,6 +131,7 @@ def applied_record(rendered_inputs: RenderInputs) -> AppliedManifest:
 class ApiRender(unittest.TestCase):
     def test_turn_reader_role_matches_the_store(self) -> None:
         self.assertIn(RoleSpec(TURN_READER_ROLE, TURN_READER_SECRET_NAME), ROLE_SPECS)
+        self.assertIn(RoleSpec(UPLOAD_ROLE, UPLOAD_SECRET_NAME), ROLE_SPECS)
 
     def test_service_secret_probe_and_rule_follow_the_gpu_marker(self) -> None:
         gpu = inputs()
@@ -140,6 +151,8 @@ class ApiRender(unittest.TestCase):
                 QDRANT_READ_ONLY_SECRET_NAME,
                 EMBED.secret_name,
                 OPENSEARCH_TURN_SECRET_NAME,
+                EXTRACTION_SECRET_NAME,
+                UPLOAD_SECRET_NAME,
                 RERANK.secret_name,
             ],
         )
@@ -166,7 +179,7 @@ class ApiRender(unittest.TestCase):
                 f"{gpu.checkout}/gideon:{API_MOUNT_TARGET}:ro",
                 f"/etc/gideon/rendered/{API_INSTRUCTION_PATH}:{API_INSTRUCTION_MOUNT}:ro",
                 f"/etc/gideon/rendered/{API_COURTS_PATH}:{API_COURTS_MOUNT}:ro",
-                f"{CAS_ROOT}:{CAS_ROOT}:ro",
+                f"{CAS_ROOT}:{CAS_ROOT}",
             ],
         )
         self.assertEqual(
@@ -285,11 +298,15 @@ class ApiRender(unittest.TestCase):
             values["GIDEON_API_OPENSEARCH_PASSWORD_FILE"],
             f"/run/secrets/{OPENSEARCH_TURN_SECRET_NAME}",
         )
+        self.assertEqual(values[API_EXTRACTION_KEY_FILE_ENV], f"/run/secrets/{EXTRACTION_SECRET_NAME}")
+        self.assertEqual(values[API_UPLOAD_PASSWORD_FILE_ENV], f"/run/secrets/{UPLOAD_SECRET_NAME}")
+        self.assertEqual(values[API_UPLOAD_DATABASE_ROLE_ENV], UPLOAD_ROLE)
+        self.assertEqual(values[API_UPLOAD_STORE_ROOT_ENV], str(CAS_ROOT))
         with tempfile.TemporaryDirectory() as directory:
             for name, value in values.items():
                 if name.endswith("_FILE"):
                     path = Path(directory) / Path(value).name
-                    contents = rendered.by_path[API_COURTS_PATH].content if name == API_COURTS_FILE_ENV else "fictitious mount contents\n"
+                    contents = rendered.by_path[API_COURTS_PATH].content if name == API_COURTS_FILE_ENV else f"fictitious {path.name}\n"
                     path.write_text(contents, encoding="utf-8")
                     values[name] = str(path)
             environment = RecordingEnvironment(values)
@@ -297,6 +314,15 @@ class ApiRender(unittest.TestCase):
 
         self.assertEqual(environment.reads, set(values))
         self.assertEqual(settings.cas_root, CAS_ROOT)
+        self.assertEqual(settings.upload_store_root, CAS_ROOT)
+        self.assertEqual(settings.extraction_key, f"fictitious {EXTRACTION_SECRET_NAME}")
+        self.assertEqual(settings.upload_record, RecordCoordinates(
+            values[API_UPLOAD_DATABASE_HOST_ENV],
+            int(values[API_UPLOAD_DATABASE_PORT_ENV]),
+            values[API_UPLOAD_DATABASE_NAME_ENV],
+            UPLOAD_ROLE,
+            Path(values[API_UPLOAD_PASSWORD_FILE_ENV]),
+        ))
         self.assertEqual(settings.qdrant_url, qdrant_rest_url())
         self.assertEqual(settings.qdrant_key_file, Path(values["GIDEON_API_QDRANT_KEY_FILE"]))
         self.assertEqual(settings.embed_url, f"http://{EMBED.service_name}:{EMBED.port}")
@@ -427,9 +453,19 @@ class ApiRender(unittest.TestCase):
                 f"{base.checkout}/gideon:{API_MOUNT_TARGET}:ro",
                 f"/tmp/fixture-rendered/{API_INSTRUCTION_PATH}:{API_INSTRUCTION_MOUNT}:ro",
                 f"/tmp/fixture-rendered/{API_COURTS_PATH}:{API_COURTS_MOUNT}:ro",
-                f"{CAS_ROOT}:{CAS_ROOT}:ro",
+                f"{CAS_ROOT}:{CAS_ROOT}",
             ],
         )
+
+    def test_api_store_can_be_mounted_read_only(self) -> None:
+        base = inputs()
+        registry = parse_registry(base.site.registry)
+        assert registry is not None
+        block = api_service(base, registry, store_writable=False)
+        volumes = block["volumes"]
+        assert isinstance(volumes, list)
+        self.assertIn(f"{CAS_ROOT}:{CAS_ROOT}:ro", volumes)
+        self.assertNotIn(f"{CAS_ROOT}:{CAS_ROOT}", volumes)
 
     def test_moving_office_name_recreates_only_api_for_changed_instruction(self) -> None:
         original = inputs()

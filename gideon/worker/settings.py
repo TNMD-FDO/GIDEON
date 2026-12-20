@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
 
+import gideon.host.cas
+
 DATABASE_HOST_ENV: Final = "GIDEON_WORKER_DB_HOST"
 DATABASE_PORT_ENV: Final = "GIDEON_WORKER_DB_PORT"
 DATABASE_NAME_ENV: Final = "GIDEON_WORKER_DB_NAME"
@@ -25,6 +27,9 @@ QDRANT_URL_ENV: Final = "GIDEON_WORKER_QDRANT_URL"
 QDRANT_KEY_FILE_ENV: Final = "GIDEON_WORKER_QDRANT_KEY_FILE"
 EMBED_URL_ENV: Final = "GIDEON_WORKER_EMBED_URL"
 EMBED_KEY_FILE_ENV: Final = "GIDEON_WORKER_EMBED_KEY_FILE"
+PARSE_SOCKETS_ENV: Final = "GIDEON_WORKER_PARSE_SOCKETS"
+PARSE_CLIENT_DIRECTORY_ENV: Final = "GIDEON_WORKER_PARSE_CLIENT_DIRECTORY"
+UPLOAD_STORE_ROOT_ENV: Final = "GIDEON_WORKER_UPLOAD_STORE_ROOT"
 
 
 class WorkerSettingsError(ValueError):
@@ -33,7 +38,7 @@ class WorkerSettingsError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Database, index store, and embedding server coordinates and secret paths."""
+    """Database and service coordinates, secret paths, and the upload store root."""
 
     database_host: str
     database_port: int
@@ -53,6 +58,7 @@ class Settings:
     corpus_database_name: str
     corpus_database_role: str
     corpus_password_file: Path
+    upload_store_root: Path = gideon.host.cas.ROOT
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -151,6 +157,12 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     embed_url = _http_url(values, EMBED_URL_ENV)
     embed_key_file = Path(_required(values, EMBED_KEY_FILE_ENV))
     read_password(embed_key_file)
+    upload_store_root = Path(_required(values, UPLOAD_STORE_ROOT_ENV))
+    if not upload_store_root.is_absolute():
+        raise WorkerSettingsError(
+            f"Environment variable {UPLOAD_STORE_ROOT_ENV} must be an absolute path. "
+            "Fix: rerun sudo python3 -m gideon apply."
+        )
     return Settings(
         database_host=_required(values, DATABASE_HOST_ENV),
         database_port=port,
@@ -170,6 +182,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         corpus_database_name=_required(values, CORPUS_DATABASE_NAME_ENV),
         corpus_database_role=_required(values, CORPUS_DATABASE_ROLE_ENV),
         corpus_password_file=corpus_password_file,
+        upload_store_root=upload_store_root,
     )
 
 

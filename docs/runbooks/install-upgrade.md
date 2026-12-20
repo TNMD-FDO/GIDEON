@@ -109,6 +109,8 @@ Every step can be re-run. A refusal prints its fix and exits non-zero; make the 
 
    Run `gideon secrets rotate rerank_2_api_key` to recreate the reranker, with a cold start bounded by the same wait, then its key's other mount, `gideon-api`, in seconds.
 
+   Run `gideon secrets rotate owui_extraction_key` to recreate `gideon-api`, the extraction hook's one consumer, in seconds. Until the frontend is pointed at the hook, nothing else holds the key.
+
    General is the chat branch users talk to, with internet search and no case-matter access. Once General is live, rotate in an announced maintenance window if the rotation recreates the engine, because the cold start makes General unavailable. The command raises no banner of its own, so the window recorded with `gideon window set` (§2) is the banner users see. A maintenance window is an announced span when General may be unavailable; §2 sets its rules. The command does not gate on the clock.
 
    The same command rotates `webui_secret_key`, recreating the frontend once and ending every signed-in session. For `searxng_secret_key`, it recreates SearXNG through the recreate rule. With search off, nothing consumes that key, and the command says so and writes nothing.
@@ -131,7 +133,7 @@ Every step can be re-run. A refusal prints its fix and exits non-zero; make the 
 
    For `proxy_auth`, replace the file, then run `gideon apply`.
 
-   A Postgres role password also refuses, because the role itself holds the value. So do `gideon_admin_password` and `gideon_eval_password`, because the frontend's account holds it.
+   A Postgres role password also refuses, because the role itself holds the value; `postgres_gideon_upload_password`, the extraction hook's role, is one. So do `gideon_admin_password` and `gideon_eval_password`, because the frontend's account holds it.
 
    The rotation transcript is the record. A restore of a set made before a rotation brings the older value back. After running `gideon apply` for that restore, run `gideon secrets rotate <name>` for every secret rotated since the set was made.
 7. **Hand over the URL**, and test alerts once so the page path is proven through the relay (`observability.md`).

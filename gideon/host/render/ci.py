@@ -8,7 +8,7 @@ import hashlib
 from collections.abc import Mapping
 from typing import Final
 
-from gideon.host import secrets
+from gideon.host import secrets, weights
 from gideon.host.cas import ROOT as CAS_ROOT
 from gideon.host.models import GIGABYTE
 from gideon.host.render import RenderInputs, relay
@@ -20,6 +20,7 @@ from gideon.host.render.api import (
     API_RERANK_URL_ENV,
     API_SECRET_NAME,
     API_SERVICE_NAME,
+    API_UPLOAD_STORE_ROOT_ENV,
     TURN_READER_SECRET_NAME,
 )
 from gideon.host.render.compose import (
@@ -54,6 +55,12 @@ from gideon.host.render.owui import (
     owui_environment,
     owui_secret_environment,
 )
+from gideon.host.render.parse import (
+    PARSE_CONTAINER_COUNT,
+    PARSE_SPOOL_MOUNT,
+    PARSE_SPOOL_ROOT,
+    parse_service_names,
+)
 from gideon.host.render.qdrant import (
     QDRANT_SECRET_NAME,
     QDRANT_STORAGE_MOUNT,
@@ -64,6 +71,7 @@ from gideon.host.render.services.api import ApiService, api_service
 from gideon.host.render.services.model_server import has_reranker
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService, opensearch_service
+from gideon.host.render.services.parse import ParseService
 from gideon.host.render.services.postgres import PostgresService
 from gideon.host.render.services.qdrant import QdrantService
 from gideon.host.render.services.worker import WorkerService
@@ -77,6 +85,7 @@ from gideon.host.render.worker import (
     EMBED_URL_ENV,
     METRICS_ROLE,
     METRICS_SECRET_NAME,
+    UPLOAD_STORE_ROOT_ENV,
     WORK_ROOT,
     WORKER_DATABASE_NAME,
     WORKER_DATABASE_PORT,
@@ -87,6 +96,8 @@ CI_PROJECT: Final[str] = "gideon-ci"
 # here because the bare-host entry chain reads them for its parser.
 STACKS: Final[tuple[str, str]] = (PRODUCTION_STACK, CI_STACK)
 CI_WORK_ROOT: Final[str] = f"{CI_ROOT}/work"
+CI_SPOOL_ROOT: Final[str] = f"{CI_ROOT}/{PARSE_SPOOL_ROOT.name}"
+CI_CAS_ROOT: Final[str] = f"{CI_ROOT}/cas"
 CI_SECRETS_DIR: Final[str] = f"{CI_ROOT}/secrets"
 CI_CORPUS_SECRET_NAME: Final[str] = "postgres_corpus_password"
 CI_API_CORPUS_SECRET_NAME: Final[str] = "postgres_turn_corpus_password"
@@ -166,6 +177,8 @@ CI_WIPE_PATHS: Final[tuple[str, ...]] = (
     f"{CI_ROOT}/postgres",
     f"{CI_ROOT}/openwebui",
     CI_WORK_ROOT,
+    CI_SPOOL_ROOT,
+    CI_CAS_ROOT,
     CI_QDRANT_DATA_ROOT,
     CI_OPENSEARCH_DATA_ROOT,
     CI_OPENSEARCH_RENDERED_DIR,
@@ -187,6 +200,7 @@ def ci_service_names() -> tuple[str, ...]:
         OpensearchService.name,
         API_SERVICE_NAME,
         WorkerService.name,
+        *parse_service_names(),
         RELAY_SERVICE_NAME,
         RECORD_RELAY_SERVICE_NAME,
         EMBED_RELAY_SERVICE_NAME,
@@ -294,7 +308,10 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         (row for row in relays if row.service_name == RERANK_RELAY_SERVICE_NAME), None
     )
     embed_relay_url = f"http://{EMBED_RELAY_SERVICE_NAME}:{EMBED.port}"
-    api = dict(api_service(inputs, target, rendered_root=CI_ROOT))
+    api = dict(api_service(inputs, target, rendered_root=CI_ROOT, store_writable=False))
+    api_volumes = api["volumes"]
+    assert isinstance(api_volumes, list)
+    api["volumes"] = [*api_volumes, f"{CI_CAS_ROOT}:{CI_CAS_ROOT}"]
     api_labels = api["labels"]
     assert isinstance(api_labels, Mapping)
     api["labels"] = {
@@ -313,6 +330,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         API_ENGINE_URL_ENV: _relay_base_url(),
         API_CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
         API_CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_API_CORPUS_SECRET_NAME}",
+        API_UPLOAD_STORE_ROOT_ENV: CI_CAS_ROOT,
         API_EMBED_URL_ENV: embed_relay_url,
     }
     # The API builder includes the rerank pair and key mount under the same
@@ -338,6 +356,9 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         *(volume for volume in worker_volumes if volume.startswith(f"{inputs.checkout}/")),
         f"{CAS_ROOT}:{CAS_ROOT}:ro",
         f"{CI_WORK_ROOT}:{WORK_ROOT}",
+        f"{CI_SPOOL_ROOT}:{PARSE_SPOOL_ROOT}",
+        f"{CI_CAS_ROOT}:{CI_CAS_ROOT}",
+        f"{weights.MODELS_ROOT}:{weights.MODELS_ROOT}:ro",
     ]
     worker_environment = worker["environment"]
     assert isinstance(worker_environment, Mapping)
@@ -350,11 +371,25 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         CORPUS_DATABASE_ROLE_ENV: METRICS_ROLE,
         CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_CORPUS_SECRET_NAME}",
         EMBED_URL_ENV: embed_relay_url,
+        UPLOAD_STORE_ROOT_ENV: CI_CAS_ROOT,
     }
     worker_secrets = worker["secrets"]
     assert isinstance(worker_secrets, list)
     worker["secrets"] = [*worker_secrets, CI_CORPUS_SECRET_NAME]
     worker["networks"] = [NETWORK_NAME]
+
+    parse_blocks: list[tuple[ParseService, Mapping[str, object]]] = []
+    for position in range(1, PARSE_CONTAINER_COUNT + 1):
+        definition = ParseService(position)
+        block = dict(definition.block(inputs, target))
+        volumes = block["volumes"]
+        assert isinstance(volumes, list)
+        block["volumes"] = [
+            f"{CI_SPOOL_ROOT}/{definition.spool.name}:{PARSE_SPOOL_MOUNT}"
+            if volume == f"{definition.spool}:{PARSE_SPOOL_MOUNT}" else volume
+            for volume in volumes
+        ]
+        parse_blocks.append((definition, block))
 
     services = limited_services(
         inputs.profile,
@@ -365,6 +400,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
             (OpensearchService(), opensearch),
             (ApiService(), api),
             (worker_definition, worker),
+            *parse_blocks,
         ),
         overrides=memory_overrides,
     )

@@ -20,6 +20,12 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_USER,
 )
+from gideon.host.render.parse import (
+    PARSE_CLIENT_DIRECTORY,
+    PARSE_SOCKET_NAME,
+    PARSE_SPOOL_ROOT,
+    parse_spool_paths,
+)
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME, qdrant_rest_url
 from gideon.host.render.services import (
     ServiceDefinition,
@@ -43,10 +49,13 @@ from gideon.host.render.worker import (
     OPENSEARCH_PASSWORD_FILE_ENV,
     OPENSEARCH_URL_ENV,
     OPENSEARCH_USER_ENV,
+    PARSE_CLIENT_DIRECTORY_ENV,
+    PARSE_SOCKETS_ENV,
     PASSWORD_FILE_ENV,
     QDRANT_KEY_FILE_ENV,
     QDRANT_URL_ENV,
     SNAPSHOTS_ROOT,
+    UPLOAD_STORE_ROOT_ENV,
     WORK_ROOT,
     WORKER_CONCURRENCY,
     WORKER_DATABASE_HOST,
@@ -105,6 +114,7 @@ class WorkerService(ServiceDefinition):
                 f"{WORK_ROOT}:{WORK_ROOT}",
                 f"{CAS_ROOT}:{CAS_ROOT}",
                 f"{weights.MODELS_ROOT}:{weights.MODELS_ROOT}:ro",
+                f"{PARSE_SPOOL_ROOT}:{PARSE_SPOOL_ROOT}",
             ],
             "read_only": True,
             "group_add": [str(inputs.facts.service_gid)],
@@ -124,6 +134,7 @@ class WorkerService(ServiceDefinition):
                 CORPUS_DATABASE_ROLE_ENV: WORKER_ROLE,
                 CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{WORKER_SECRET_NAME}",
                 CONCURRENCY_ENV: str(WORKER_CONCURRENCY),
+                UPLOAD_STORE_ROOT_ENV: str(CAS_ROOT),
                 OPENSEARCH_URL_ENV: f"http://{OPENSEARCH_SERVICE_NAME}:{OPENSEARCH_REST_PORT}",
                 OPENSEARCH_USER_ENV: OPENSEARCH_USER,
                 OPENSEARCH_PASSWORD_FILE_ENV: f"/run/secrets/{OPENSEARCH_PASSWORD_SECRET_NAME}",
@@ -131,6 +142,8 @@ class WorkerService(ServiceDefinition):
                 QDRANT_KEY_FILE_ENV: f"/run/secrets/{QDRANT_SECRET_NAME}",
                 EMBED_URL_ENV: f"http://{EMBED.service_name}:{EMBED.port}",
                 EMBED_KEY_FILE_ENV: f"/run/secrets/{EMBED_SECRET_NAME}",
+                PARSE_SOCKETS_ENV: ",".join(str(path / PARSE_SOCKET_NAME) for path in parse_spool_paths()),
+                PARSE_CLIENT_DIRECTORY_ENV: str(PARSE_CLIENT_DIRECTORY),
                 "HTTPS_PROXY": egress_proxy_url(),
                 "HTTP_PROXY": egress_proxy_url(),
                 "NO_PROXY": ",".join(_no_proxy_hosts(inputs)),

@@ -72,6 +72,7 @@ ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
     RoleSpec("gideon_ro_turn", "postgres_gideon_ro_turn_password"),
     RoleSpec("gideon_ro_session"),
     RoleSpec("gideon_keeper", "postgres_gideon_keeper_password"),
+    RoleSpec("gideon_upload", "postgres_gideon_upload_password"),
 )
 DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
     DatabaseSpec("openwebui", "openwebui"),
@@ -81,7 +82,7 @@ DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
         "gideon", "gideon",
         connect_roles=(
             "gideon_audit", "gideon_ro_metrics", "gideon_eval", "gideon_worker",
-            "gideon_ro_turn", "gideon_ro_session", "gideon_keeper",
+            "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
         ),
         temporary_roles=("gideon_worker",),
     ),

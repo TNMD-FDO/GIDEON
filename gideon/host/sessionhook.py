@@ -59,6 +59,7 @@ RENDERED_ROOT: Final = "/etc/gideon/rendered"
 POSTGRES_SERVICE: Final = "postgres"
 FRONTEND_SERVICE: Final = "open-webui"
 DATA_SERVICES: Final = frozenset({POSTGRES_SERVICE, FRONTEND_SERVICE})
+PARSE_SERVICES: Final = frozenset({"gideon-parse-1", "gideon-parse-2"})
 # The secret artifacts and their owners in render.owui, render.searxng, and render.egress.
 RENDERED_SECRETS: Final = {
     f"{RENDERED_ROOT}/{FRONTEND_SERVICE}/env": (FRONTEND_SERVICE,),
@@ -92,6 +93,7 @@ FENCED_SECRETS: Final = frozenset({
     "opensearch_transport_key", "opensearch_transport_cert", "opensearch_metrics_password",
     "opensearch_turn_password", "tls_key", "ldap_bind_password", "smtp_password", "proxy_auth",
     "backup_ssh_key", "backup_ssh_key.pub", "gh_runner_token",
+    "owui_extraction_key", "postgres_gideon_upload_password",
 })
 CONTAINER_SECRETS_DIR: Final = "/run/secrets"
 
@@ -121,7 +123,7 @@ COMPOSE_FILES: Final = {
 }
 _PROTECTED_PROJECTS = frozenset({PRODUCTION_PROJECT, DRILL_PROJECT})
 RECORD_RELAY: Final = "record-relay"
-_CI_SERVICES = ("qdrant", "opensearch", "gideon-api", "gideon-worker")
+_CI_SERVICES = ("qdrant", "opensearch", "gideon-api", "gideon-worker", *sorted(PARSE_SERVICES))
 _PROJECT_SERVICES = {
     PRODUCTION_PROJECT: DATA_SERVICES | SECRET_ENV_SERVICES | frozenset({
         *_CI_SERVICES, "caddy", "gideon-generator", "gideon-embed", "gideon-rerank-2",
@@ -774,7 +776,7 @@ def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None
                 return Refusal("secret", spelling)
         if project not in _PROTECTED_PROJECTS:
             continue
-        if (docker.accesses_container() and service in DATA_SERVICES) or (
+        if (docker.accesses_container() and service in DATA_SERVICES | PARSE_SERVICES) or (
             docker.verb == "inspect" and service in SECRET_ENV_SERVICES
         ):
             return Refusal("container")

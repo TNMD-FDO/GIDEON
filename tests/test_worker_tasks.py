@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,8 +38,10 @@ from gideon.worker import (
     fetch,
     lexical,
     overruled,
+    settings,
     staging,
     tasks,
+    upload,
 )
 
 
@@ -134,7 +137,8 @@ class RecoveryTask(unittest.TestCase):
             {name for name in app.tasks if name.startswith("gideon.worker.tasks.")},
             {tasks.VERIFY_TASK, tasks.RECOVERY_TASK, fetch.FETCH_TASK,
              staging.STAGE_TASK, caselaw.CASELAW_TASK, agreement.AGREEMENT_TASK,
-             lexical.LEXICAL_TASK, dense.DENSE_TASK, worker.OVERRULED_TASK, dupes.DUPES_TASK},
+             lexical.LEXICAL_TASK, dense.DENSE_TASK, worker.OVERRULED_TASK, dupes.DUPES_TASK,
+             upload.UPLOAD_TASK},
         )
         fetching = app.tasks[fetch.FETCH_TASK]
         self.assertEqual(fetching.queue, fetch.FETCH_QUEUE)
@@ -169,6 +173,70 @@ class RecoveryTask(unittest.TestCase):
         self.assertIsNone(clustered.queueing_lock)
         self.assertIsNone(clustered.retry_strategy)
         self.assertFalse(inspect.iscoroutinefunction(tasks.dupes))
+        uploaded = app.tasks[upload.UPLOAD_TASK]
+        self.assertEqual(uploaded.queue, upload.UPLOAD_QUEUE)
+        self.assertEqual(uploaded.priority, upload.UPLOAD_PRIORITY)
+        self.assertTrue(uploaded.pass_context)
+        self.assertIsNone(uploaded.retry_strategy)
+        self.assertIs(uploaded.func, tasks.upload)
+        self.assertFalse(inspect.iscoroutinefunction(tasks.upload))
+
+    def test_upload_task_runs_off_the_event_loop_with_its_attempt_and_store(self) -> None:
+        app = procrastinate.App(connector=InMemoryConnector())
+        tasks.register_tasks(app)
+        sha256 = hashlib.sha256(b"An invented upload").hexdigest()
+        doc_id = upload.document_id(sha256)
+        job_id = 77
+        context = procrastinate.JobContext(
+            app=app,
+            job=procrastinate.jobs.Job(id=job_id, queue=upload.UPLOAD_QUEUE, lock=None,
+                                      queueing_lock=None, task_name=upload.UPLOAD_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            configuration = SimpleNamespace(upload_store_root=Path(temporary))
+            with (
+                patch.object(settings, "load_settings", return_value=configuration),
+                patch.object(upload, "PsycopgUploadRecord") as record,
+                patch.object(upload, "ingest") as ingest,
+            ):
+                def through_fake(root: Path, document: str, digest: str, job: int, writer: object) -> None:
+                    self.assertIsNot(threading.current_thread(), threading.main_thread())
+                    self.assertEqual((root, document, digest), (configuration.upload_store_root, doc_id, sha256))
+                    self.assertIs(writer, record.return_value)
+                    self.assertEqual(job, job_id)
+
+                ingest.side_effect = through_fake
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(tasks.upload, context, doc_id, sha256).result(timeout=5)
+                record.assert_called_once_with(worker_settings=configuration)
+                ingest.assert_called_once()
+
+                ingest.side_effect = upload.UploadFailure("database")
+                with self.assertRaises(upload.UploadFailure) as raised:
+                    tasks.upload(context, doc_id, sha256)
+                self.assertEqual(str(raised.exception), "database")
+
+    def test_upload_refuses_invalid_arguments_before_settings_or_record(self) -> None:
+        sha256 = hashlib.sha256(b"An invented upload").hexdigest()
+        for job_id, doc_id in ((None, upload.document_id(sha256)), (77, sha256)):
+            context = procrastinate.JobContext(
+                app=procrastinate.App(connector=InMemoryConnector()),
+                job=procrastinate.jobs.Job(id=job_id, queue=upload.UPLOAD_QUEUE, lock=None,
+                                          queueing_lock=None, task_name=upload.UPLOAD_TASK),
+                start_timestamp=0.0, abort_reason=lambda: None,
+            )
+            with (
+                self.subTest(job_id=job_id, doc_id=doc_id),
+                patch.object(settings, "load_settings") as load,
+                patch.object(upload, "PsycopgUploadRecord") as record,
+                self.assertRaises(upload.UploadFailure) as raised,
+            ):
+                tasks.upload(context, doc_id, sha256)
+            self.assertEqual(str(raised.exception), "invalid")
+            load.assert_not_called()
+            record.assert_not_called()
 
     def test_dupes_job_runs_off_the_event_loop_and_passes_build_inputs(self) -> None:
         values = inputs_for()

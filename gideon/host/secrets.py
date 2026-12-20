@@ -142,6 +142,8 @@ SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
     ),
     GeneratedSecret("gideon_admin_api_key", "minted", False, "apply and reconcile", "remint"),
     GeneratedSecret("gideon_eval_api_key", "minted", False, "evaluation identity", "remint"),
+    GeneratedSecret("owui_extraction_key", "password", False, "gideon-api extraction hook", "rewrite"),
+    GeneratedSecret("postgres_gideon_upload_password", "password", False, "upload database role", "role"),
 )
 # exempt: EC P-256 is the tested transport key algorithm; genpkey writes PKCS#8 PEM.
 OPENSEARCH_KEY_ALGORITHM: Final = "EC"

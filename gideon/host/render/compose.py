@@ -87,7 +87,7 @@ def network_members(inputs: RenderInputs, key: str) -> tuple[str, ...]:
     members: list[str] = []
     for name, block in service_blocks(inputs).items():
         assert isinstance(block, Mapping)
-        networks = block["networks"]
+        networks = block.get("networks", [])
         assert isinstance(networks, list)
         if key in networks:
             members.append(name)

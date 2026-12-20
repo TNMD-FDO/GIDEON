@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from gideon.host import report, rotate
 from gideon.host import secrets as secrets_module
+from gideon.host.render.api import EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME
 from gideon.host.render.command import _SMTP_PASSWORD_NAME
 from gideon.host.render.opensearch import OPENSEARCH_TURN_SECRET_NAME
 from gideon.host.render.proxy import PROXY_AUTH_NAME
@@ -211,6 +212,8 @@ class Registry(unittest.TestCase):
                 "opensearch_password",
                 "opensearch_metrics_password",
                 OPENSEARCH_TURN_SECRET_NAME,
+                EXTRACTION_SECRET_NAME,
+                UPLOAD_SECRET_NAME,
             ],
         )
         self.assertEqual(MINTED_KIND, ["gideon_admin_api_key", "gideon_eval_api_key"])
@@ -303,6 +306,8 @@ class Registry(unittest.TestCase):
                 "opensearch_transport_cert": "rewrite",
                 "opensearch_metrics_password": "rewrite",
                 OPENSEARCH_TURN_SECRET_NAME: "rewrite",
+                EXTRACTION_SECRET_NAME: "rewrite",
+                UPLOAD_SECRET_NAME: "role",
                 "gideon_admin_api_key": "remint",
                 "gideon_eval_api_key": "remint",
             },
@@ -455,7 +460,10 @@ class Ensure(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            result.created[-4:], (*PAIR_NAMES, "opensearch_metrics_password", OPENSEARCH_TURN_SECRET_NAME),
+            result.created[-6:], (
+                *PAIR_NAMES, "opensearch_metrics_password", OPENSEARCH_TURN_SECRET_NAME,
+                EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME,
+            ),
         )
         self.assertEqual(host.files[f"{SECRETS_DIR}/webui_secret_key"], "keep-me\n")
         for name in PASSWORD_KIND:

@@ -43,7 +43,9 @@ from gideon.host.render.api import (
     API_IMAGE_NAME,
     API_SECRET_NAME,
     API_SERVICE_NAME,
+    EXTRACTION_SECRET_NAME,
     TURN_READER_SECRET_NAME,
+    UPLOAD_SECRET_NAME,
 )
 from gideon.host.render.ci import (
     EMBED_RELAY_SERVICE_NAME,
@@ -87,6 +89,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
     OPENSEARCH_TURN_SECRET_NAME,
 )
+from gideon.host.render.parse import parse_service_names
 from gideon.host.render.services import (
     SERVICES,
     ServiceDefinition,
@@ -168,6 +171,7 @@ class Registry(unittest.TestCase):
                     "gideon/host/report.py", "gideon/casecite", "gideon/extraction",
                     "gideon/host/index/sample.py", "gideon/host/index/header.py",
                 ),
+                **dict.fromkeys(parse_service_names(), ("gideon/parse",)),
                 EGRESS_SERVICE_NAME: ("gideon/egress",),
             },
         )
@@ -369,6 +373,8 @@ class Registry(unittest.TestCase):
             API_SECRET_NAME,
             "postgres_gideon_audit_password",
             TURN_READER_SECRET_NAME,
+            EXTRACTION_SECRET_NAME,
+            UPLOAD_SECRET_NAME,
         ):
             with self.subTest(secret=name):
                 self.assertNotIn(name, declared)

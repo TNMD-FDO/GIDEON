@@ -640,6 +640,7 @@ services:
       GIDEON_ENGINE_URL: "http://gideon-generator:8000/v1"
       GIDEON_ENGINE_API_KEY_FILE: "/run/secrets/engine_api_key"
       GIDEON_API_KEY_FILE: "/run/secrets/gideon_api_key"
+      GIDEON_API_EXTRACTION_KEY_FILE: "/run/secrets/owui_extraction_key"
       GIDEON_INSTRUCTION_FILE: "/etc/gideon/instruction.txt"
       GIDEON_API_COURTS_FILE: "/etc/gideon/courts.json"
       GIDEON_API_PORT: "8000"
@@ -659,6 +660,12 @@ services:
       GIDEON_API_CORPUS_DB_NAME: "gideon"
       GIDEON_API_CORPUS_DB_ROLE: "gideon_ro_turn"
       GIDEON_API_CORPUS_PASSWORD_FILE: "/run/secrets/postgres_gideon_ro_turn_password"
+      GIDEON_API_UPLOAD_DB_HOST: "postgres"
+      GIDEON_API_UPLOAD_DB_PORT: "5432"
+      GIDEON_API_UPLOAD_DB_NAME: "gideon"
+      GIDEON_API_UPLOAD_DB_ROLE: "gideon_upload"
+      GIDEON_API_UPLOAD_PASSWORD_FILE: "/run/secrets/postgres_gideon_upload_password"
+      GIDEON_API_UPLOAD_STORE_ROOT: "/data/bulk/cas"
       GIDEON_API_CAS_ROOT: "/data/bulk/cas"
       GIDEON_API_QDRANT_URL: "http://qdrant:6333"
       GIDEON_API_QDRANT_KEY_FILE: "/run/secrets/qdrant_read_only_api_key"
@@ -687,7 +694,7 @@ services:
       - "/opt/gideon/gideon:/opt/gideon-src/gideon:ro"
       - "/etc/gideon/rendered/gideon-api/instruction.txt:/etc/gideon/instruction.txt:ro"
       - "/etc/gideon/rendered/gideon-api/courts.json:/etc/gideon/courts.json:ro"
-      - "/data/bulk/cas:/data/bulk/cas:ro"
+      - "/data/bulk/cas:/data/bulk/cas"
     group_add:
       - "4242"
     secrets:
@@ -698,6 +705,8 @@ services:
       - "qdrant_read_only_api_key"
       - "embed_api_key"
       - "opensearch_turn_password"
+      - "owui_extraction_key"
+      - "postgres_gideon_upload_password"
       - "rerank_2_api_key"
     labels:
       org.gideon.api-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -728,6 +737,7 @@ services:
       - "/data/work:/data/work"
       - "/data/bulk/cas:/data/bulk/cas"
       - "/data/models:/data/models:ro"
+      - "/data/spool:/data/spool"
     read_only: true
     group_add:
       - "4242"
@@ -748,6 +758,7 @@ services:
       GIDEON_WORKER_CORPUS_DB_ROLE: "gideon_worker"
       GIDEON_WORKER_CORPUS_PASSWORD_FILE: "/run/secrets/postgres_gideon_worker_password"
       GIDEON_WORKER_CONCURRENCY: "4"
+      GIDEON_WORKER_UPLOAD_STORE_ROOT: "/data/bulk/cas"
       GIDEON_WORKER_OPENSEARCH_URL: "http://opensearch:9200"
       GIDEON_WORKER_OPENSEARCH_USER: "gideon"
       GIDEON_WORKER_OPENSEARCH_PASSWORD_FILE: "/run/secrets/opensearch_password"
@@ -755,6 +766,8 @@ services:
       GIDEON_WORKER_QDRANT_KEY_FILE: "/run/secrets/qdrant_api_key"
       GIDEON_WORKER_EMBED_URL: "http://gideon-embed:8000"
       GIDEON_WORKER_EMBED_KEY_FILE: "/run/secrets/embed_api_key"
+      GIDEON_WORKER_PARSE_SOCKETS: "/data/spool/parse-1/parse.sock,/data/spool/parse-2/parse.sock"
+      GIDEON_WORKER_PARSE_CLIENT_DIRECTORY: "/data/spool/parse-client"
       HTTPS_PROXY: "http://gideon-egress:3128"
       HTTP_PROXY: "http://gideon-egress:3128"
       NO_PROXY: "prometheus,postgres,qdrant,opensearch,gideon-embed,gideon-rerank-2,gideon-egress"
@@ -775,6 +788,100 @@ services:
     networks:
       - "internal"
     mem_limit: 12000000000
+  gideon-parse-1:
+    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:8b5da68cee4c81a272a54a4f90dd8b8dfdf3f77b3d74bf573ae0e542dcb6a16a"
+    restart: "unless-stopped"
+    init: false
+    command:
+      - "python"
+      - "-m"
+      - "gideon.parse"
+    working_dir: "/opt/gideon-src"
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    network_mode: "none"
+    pids_limit: 512
+    tmpfs:
+      - "/scratch:size=2415919104,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec"
+    shm_size: 67108864
+    ipc: "private"
+    sysctls:
+      kernel.shm_rmid_forced: "1"
+    volumes:
+      - "/opt/gideon/gideon:/opt/gideon-src/gideon:ro"
+      - "/data/models:/data/models:ro"
+      - "/data/spool/parse-1:/spool"
+    environment:
+      GIDEON_PARSE_SOCKET: "/spool/parse.sock"
+      GIDEON_PARSE_SCRATCH_ROOT: "/scratch"
+      GIDEON_PARSE_WRITABLE_LOCATIONS: "/scratch,/spool,/dev/shm,/dev/mqueue"
+      TZ: "America/Chicago"
+    labels:
+      org.gideon.parse-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-m"
+        - "gideon.parse.health"
+      interval: "30s"
+      timeout: "20s"
+      retries: 3
+      start_period: "30s"
+    stop_grace_period: "10s"
+    mem_limit: 12000000000
+    memswap_limit: 12000004096
+  gideon-parse-2:
+    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:8b5da68cee4c81a272a54a4f90dd8b8dfdf3f77b3d74bf573ae0e542dcb6a16a"
+    restart: "unless-stopped"
+    init: false
+    command:
+      - "python"
+      - "-m"
+      - "gideon.parse"
+    working_dir: "/opt/gideon-src"
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    network_mode: "none"
+    pids_limit: 512
+    tmpfs:
+      - "/scratch:size=2415919104,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec"
+    shm_size: 67108864
+    ipc: "private"
+    sysctls:
+      kernel.shm_rmid_forced: "1"
+    volumes:
+      - "/opt/gideon/gideon:/opt/gideon-src/gideon:ro"
+      - "/data/models:/data/models:ro"
+      - "/data/spool/parse-2:/spool"
+    environment:
+      GIDEON_PARSE_SOCKET: "/spool/parse.sock"
+      GIDEON_PARSE_SCRATCH_ROOT: "/scratch"
+      GIDEON_PARSE_WRITABLE_LOCATIONS: "/scratch,/spool,/dev/shm,/dev/mqueue"
+      TZ: "America/Chicago"
+    labels:
+      org.gideon.parse-sources-digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-m"
+        - "gideon.parse.health"
+      interval: "30s"
+      timeout: "20s"
+      retries: 3
+      start_period: "30s"
+    stop_grace_period: "10s"
+    mem_limit: 12000000000
+    memswap_limit: 12000004096
   gideon-egress:
     image: "ghcr.io/tnmd-fdo/gideon@sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89"
     restart: "unless-stopped"
@@ -972,5 +1079,9 @@ secrets:
     file: "/etc/gideon/secrets/postgres_gideon_audit_password"
   postgres_gideon_ro_turn_password:
     file: "/etc/gideon/secrets/postgres_gideon_ro_turn_password"
+  owui_extraction_key:
+    file: "/etc/gideon/secrets/owui_extraction_key"
+  postgres_gideon_upload_password:
+    file: "/etc/gideon/secrets/postgres_gideon_upload_password"
   postgres_gideon_worker_password:
     file: "/etc/gideon/secrets/postgres_gideon_worker_password"

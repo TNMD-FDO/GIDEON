@@ -59,9 +59,9 @@ profiles:
     # service the site turns off or the no-GPU marker removes still has its
     # row — and E9 corrects every row from measured RSS. Render emits each
     # value as an exact byte count, never a suffix (Compose reads a
-    # `g` suffix as binary, 7.4 % over this lock's unit). A store's block
-    # carries a swap ceiling one 4 KiB page above its memory limit, so it
-    # swaps no more than that page; every other service keeps Docker's
+    # `g` suffix as binary, 7.4 % over this lock's unit). A store or parse
+    # container carries a swap ceiling one 4 KiB page above its memory limit,
+    # so it swaps no more than that page; every other service keeps Docker's
     # default swap allowance. The kernel keeps a cgroup limit
     # in whole 4 KiB pages, so a row that is not a multiple of 4,096 bytes
     # reads back up to 4,095 bytes lower in the container's memory.max and
@@ -85,8 +85,11 @@ profiles:
     # above its roughly 8.06 GB of file pages. The egress service's 1 GB is
     # the reserve rule's floor, held until its working set is first read after
     # a transfer through it. Loki's 1 GB is the reserve rule's floor until
-    # its working set is first measured with log forwarding enabled. A row's
-    # `role` names the model the service loads, which is the subject of the
+    # its working set is first measured with log forwarding enabled. Each
+    # parse row's 12 GB covers the 8 GB parse bound, the scratch tmpfs and
+    # shared memory charged to the container, and room for the server and an
+    # overshoot between watchdog ticks. A row's `role` names the model the
+    # service loads, which is the subject of the
     # size-change rule. Every scalar is a value-only patch for the pin watch.
     memory:
       caddy:
@@ -128,6 +131,10 @@ profiles:
         gb: 1
       gideon-worker:
         gb: 12
+      gideon-parse-1:
+        gb: 12
+      gideon-parse-2:
+        gb: 12
       gideon-egress:
         gb: 1
       loki:
@@ -140,7 +147,7 @@ profiles:
     # not named here reserves nothing, and the pin watch patches nothing here.
     cotenant_reserve_gb:
       0: 0
-      1: 24
+      1: 30
     # The client reserve is the share of the generator's sequence cap
     # (`max-num-seqs` below) GIDEON leaves for whatever client an office
     # connects to the engine. It belongs to the profile, never to a named
@@ -727,6 +734,7 @@ profiles:
       data_volume_gb: 600
     # E9 starting values in decimal gigabytes, corrected from measured RSS.
     # Reserve rows carry the reference's measured working-set allowances.
+    # The parse rows use the reference's per-parse bound and headroom.
     # Qdrant's row derives from the recorded SCOTUS chunk count and the empty
     # store's peak; OpenSearch keeps its held heap and off-heap allowance.
     # Each model row covers its pinned file bytes plus the reference row's
@@ -769,6 +777,10 @@ profiles:
       gideon-api:
         gb: 1
       gideon-worker:
+        gb: 12
+      gideon-parse-1:
+        gb: 12
+      gideon-parse-2:
         gb: 12
       gideon-egress:
         gb: 1

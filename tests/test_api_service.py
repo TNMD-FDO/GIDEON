@@ -18,7 +18,7 @@ from starlette.applications import Starlette
 
 from gideon import guardrail
 from gideon.api import __main__ as api_main
-from gideon.api import upstream
+from gideon.api import process, upstream
 from gideon.api.app import create_app
 from gideon.api.priority import EVAL_PRIORITY
 from gideon.api.relay import UPSTREAM_ERROR
@@ -30,6 +30,7 @@ from gideon.turn.scope import CourtFileError
 
 API_KEY = "fixture-api-key"
 ENGINE_KEY = "fixture-engine-key"
+EXTRACTION_KEY = "fixture-extraction-key"
 ENGINE_URL = "http://fixture-engine/v1"
 SOURCE_HEADER = "X-Fixture-Source"
 CHAT_HEADER = "X-Fixture-Chat"
@@ -40,6 +41,7 @@ MODEL_ID = "fixture-general"
 ENGINE_MODEL = "fixture-model"
 READER_PASSWORD = "fixture-reader-password"
 CORPUS_READER_PASSWORD = "fixture-corpus-reader-password"
+UPLOAD_PASSWORD = "fixture-upload-password"
 QDRANT_KEY = "fixture-vector-key"
 EMBED_KEY = "fixture-embedding-key"
 OPENSEARCH_PASSWORD = "fixture-lexical-password"
@@ -101,11 +103,18 @@ class ApiService(unittest.TestCase):
             courts_districts=("fixturedistrict2", "fixturedistrict3"),
             courts_states=("fx-state13A",),
             courts_file=COURTS_FILE,
+            extraction_key=EXTRACTION_KEY,
+            upload_record=RecordCoordinates(
+                "fixture-upload-postgres", 5432, "fixture-upload-db", "fixture-upload", Path("/fixture/upload-password"),
+            ),
+            upload_store_root=Path("/fixture/uploads"),
         )
 
     def loaded_settings_environment(self, root: Path) -> dict[str, str]:
         (root / "engine-key").write_text(ENGINE_KEY, encoding="utf-8")
         (root / "api-key").write_text(API_KEY, encoding="utf-8")
+        (root / "extraction-key").write_text(EXTRACTION_KEY, encoding="utf-8")
+        (root / "upload-password").write_text(UPLOAD_PASSWORD, encoding="utf-8")
         (root / "instruction.txt").write_text(f" \n{INSTRUCTION}\n ", encoding="utf-8")
         (root / "reader-password").write_text(READER_PASSWORD, encoding="utf-8")
         (root / "corpus-reader-password").write_text(CORPUS_READER_PASSWORD, encoding="utf-8")
@@ -125,6 +134,12 @@ class ApiService(unittest.TestCase):
             "GIDEON_API_CORPUS_DB_NAME": "fixture-corpus-db",
             "GIDEON_API_CORPUS_DB_ROLE": "fixture-corpus-reader",
             "GIDEON_API_CORPUS_PASSWORD_FILE": str(root / "corpus-reader-password"),
+            "GIDEON_API_UPLOAD_DB_HOST": "fixture-upload-postgres",
+            "GIDEON_API_UPLOAD_DB_PORT": "5434",
+            "GIDEON_API_UPLOAD_DB_NAME": "fixture-upload-db",
+            "GIDEON_API_UPLOAD_DB_ROLE": "fixture-upload",
+            "GIDEON_API_UPLOAD_PASSWORD_FILE": str(root / "upload-password"),
+            "GIDEON_API_UPLOAD_STORE_ROOT": str(root / "uploads"),
             "GIDEON_API_CAS_ROOT": str(root / "cas"),
             "GIDEON_API_QDRANT_URL": QDRANT_URL,
             "GIDEON_API_QDRANT_KEY_FILE": str(root / "qdrant-key"),
@@ -140,6 +155,7 @@ class ApiService(unittest.TestCase):
             "GIDEON_ENGINE_URL": ENGINE_URL,
             "GIDEON_ENGINE_API_KEY_FILE": str(root / "engine-key"),
             "GIDEON_API_KEY_FILE": str(root / "api-key"),
+            "GIDEON_API_EXTRACTION_KEY_FILE": str(root / "extraction-key"),
             "GIDEON_API_PORT": "8000",
             "GIDEON_SOURCE_HEADER": SOURCE_HEADER,
             "GIDEON_CHAT_HEADER": CHAT_HEADER,
@@ -174,6 +190,13 @@ class ApiService(unittest.TestCase):
             create_app(self.settings(), audit_connect=audit_connect)
         turn_endpoint.assert_called_once()
         self.assertIs(turn_endpoint.call_args.kwargs["audit_connect"], audit_connect)
+
+    def test_create_app_passes_the_upload_connection_to_the_process_endpoint(self) -> None:
+        upload_connect = AsyncMock()
+        with patch("gideon.api.app.ProcessEndpoint", wraps=process.ProcessEndpoint) as endpoint:
+            create_app(self.settings(), upload_connect=upload_connect)
+        endpoint.assert_called_once()
+        self.assertIs(endpoint.call_args.kwargs["connect"], upload_connect)
 
     async def _adapter_state(self, app: Starlette) -> tuple[objects.CaseExtractor | None, objects.CitationFinder | None]:
         async with app.router.lifespan_context(app):
@@ -322,7 +345,8 @@ class ApiService(unittest.TestCase):
             calls.append(request)
             return httpx.Response(200, json={"data": []}, request=request)
 
-        for method, path in (("GET", "/v1/models"), ("POST", "/v1/chat/completions"), ("POST", "/turn")):
+        for method, path in (("GET", "/v1/models"), ("POST", "/v1/chat/completions"), ("POST", "/turn"),
+                             ("PUT", process.PROCESS_PATH)):
             with self.subTest(path=path):
                 response = self.request(httpx.MockTransport(engine), method, path)
                 self.assertEqual(response.status_code, 401)
@@ -743,6 +767,13 @@ class ApiService(unittest.TestCase):
                 "GIDEON_API_CORPUS_DB_NAME",
                 "GIDEON_API_CORPUS_DB_ROLE",
                 "GIDEON_API_CORPUS_PASSWORD_FILE",
+                "GIDEON_API_UPLOAD_DB_HOST",
+                "GIDEON_API_UPLOAD_DB_PORT",
+                "GIDEON_API_UPLOAD_DB_NAME",
+                "GIDEON_API_UPLOAD_DB_ROLE",
+                "GIDEON_API_UPLOAD_PASSWORD_FILE",
+                "GIDEON_API_UPLOAD_STORE_ROOT",
+                "GIDEON_API_EXTRACTION_KEY_FILE",
                 "GIDEON_API_CAS_ROOT",
                 "GIDEON_API_QDRANT_URL",
                 "GIDEON_API_QDRANT_KEY_FILE",
@@ -772,6 +803,8 @@ class ApiService(unittest.TestCase):
             for variable in (
                 "GIDEON_API_PASSWORD_FILE",
                 "GIDEON_API_CORPUS_PASSWORD_FILE",
+                "GIDEON_API_UPLOAD_PASSWORD_FILE",
+                "GIDEON_API_EXTRACTION_KEY_FILE",
                 "GIDEON_API_QDRANT_KEY_FILE",
                 "GIDEON_API_EMBED_KEY_FILE",
                 "GIDEON_API_OPENSEARCH_PASSWORD_FILE",
@@ -796,9 +829,30 @@ class ApiService(unittest.TestCase):
     def test_cas_root_must_be_absolute(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             environment = self.loaded_settings_environment(Path(directory))
-            environment["GIDEON_API_CAS_ROOT"] = "relative/cas"
-            with self.assertRaisesRegex(ValueError, "GIDEON_API_CAS_ROOT must be an absolute path"):
+            for variable in ("GIDEON_API_CAS_ROOT", "GIDEON_API_UPLOAD_STORE_ROOT"):
+                with self.subTest(variable=variable), self.assertRaisesRegex(ValueError, f"{variable} must be an absolute path"):
+                    load_settings({**environment, variable: "relative/cas"})
+
+    def test_upload_settings_are_distinct_from_the_reader_coordinates_and_key(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            environment = self.loaded_settings_environment(root)
+            settings = load_settings(environment)
+            self.assertEqual(settings.extraction_key, EXTRACTION_KEY)
+            self.assertEqual(settings.upload_record, RecordCoordinates(
+                environment["GIDEON_API_UPLOAD_DB_HOST"], int(environment["GIDEON_API_UPLOAD_DB_PORT"]),
+                environment["GIDEON_API_UPLOAD_DB_NAME"], environment["GIDEON_API_UPLOAD_DB_ROLE"],
+                Path(environment["GIDEON_API_UPLOAD_PASSWORD_FILE"]),
+            ))
+            self.assertEqual(settings.upload_store_root, root / "uploads")
+            for port in ("0", "65536", "fiction"):
+                with self.subTest(port=port), self.assertRaisesRegex(ValueError, "GIDEON_API_UPLOAD_DB_PORT"):
+                    load_settings({**environment, "GIDEON_API_UPLOAD_DB_PORT": port})
+            extraction = Path(environment["GIDEON_API_EXTRACTION_KEY_FILE"])
+            extraction.write_text(API_KEY, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, str(extraction)) as raised:
                 load_settings(environment)
+            self.assertNotIn(API_KEY, str(raised.exception))
 
     def test_loaded_settings_repr_and_str_withhold_keys_and_passwords(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -809,8 +863,8 @@ class ApiService(unittest.TestCase):
         settings_str = str(settings)
         for text in (settings_repr, settings_str):
             for value in (
-                ENGINE_KEY, API_KEY, QDRANT_KEY, EMBED_KEY,
-                READER_PASSWORD, CORPUS_READER_PASSWORD, OPENSEARCH_PASSWORD,
+                ENGINE_KEY, API_KEY, EXTRACTION_KEY, QDRANT_KEY, EMBED_KEY,
+                READER_PASSWORD, CORPUS_READER_PASSWORD, UPLOAD_PASSWORD, OPENSEARCH_PASSWORD,
             ):
                 self.assertNotIn(value, text)
         self.assertIn(f"port={environment['GIDEON_API_PORT']}", settings_repr)

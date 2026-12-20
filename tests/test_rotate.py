@@ -61,7 +61,12 @@ from gideon.host.images import load_image_lock
 from gideon.host.models import CandidatePin, HardwareProfile
 from gideon.host.owui import Response
 from gideon.host.render import ARTIFACTS, RenderInputs
-from gideon.host.render.api import API_SERVICE_NAME
+from gideon.host.render.api import (
+    API_SERVICE_NAME,
+    EXTRACTION_SECRET_NAME,
+    UPLOAD_ROLE,
+    UPLOAD_SECRET_NAME,
+)
 from gideon.host.render.command import run_render
 from gideon.host.render.compose import service_blocks
 from gideon.host.render.engine import EMBED_SERVICE_NAME, ENGINE_SERVICE_NAME, RERANK
@@ -1117,6 +1122,27 @@ class EngineRotation(RealStack):
 
 
 class ApiRotation(RealStack):
+    def test_extraction_key_recreates_api_alone(self) -> None:
+        host = self.applied_host()
+        path = f"{SECRETS_DIR}/{EXTRACTION_SECRET_NAME}"
+        env_path = f"{RENDERED}/open-webui/env"
+        old_value = host.files[path].strip()
+        old_env = host.files[env_path]
+        baseline = len(host.calls)
+
+        code, out, err = run_rotate(host, EXTRACTION_SECRET_NAME)
+
+        self.assertEqual((code, err), (0, ""), out)
+        new_value = host.files[path].strip()
+        self.assertNotEqual(new_value, old_value)
+        self.assertEqual(host.files[env_path], old_env)
+        self.assertEqual(host.write_modes[path], 0o440)
+        self.assertEqual(
+            [call for call in argv_calls(host)[baseline:] if "--force-recreate" in call],
+            [force_recreate(API_SERVICE_NAME)],
+        )
+        assert_no_secret_text(self, out + err, (old_value, new_value))
+
     def test_gideon_api_key_rotates_mount_and_frontend_carrier_then_converges(self) -> None:
         host = self.applied_host()
         path = f"{SECRETS_DIR}/gideon_api_key"
@@ -1512,6 +1538,7 @@ class RefusalClasses(RealStack):
             ("tls_key", ("tls reload",)),
             ("ldap_bind_password", ("/etc/gideon/secrets/ldap_bind_password", "apply", "grafana")),
             ("postgres_gideon_password", ("Postgres role", "gideon")),
+            (UPLOAD_SECRET_NAME, ("Postgres role", UPLOAD_ROLE)),
             ("gideon_admin_password", ("gideon-admin", "frontend")),
             ("gideon_eval_password", ("gideon-eval", "frontend")),
         )

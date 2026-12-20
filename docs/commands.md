@@ -439,7 +439,7 @@ The gate compares the environment with the tree's pins and then runs lint, type 
 
 ### The image build
 
-This tool builds, checks, pushes, and records one of GIDEON's three images, `postgres`, `gideon`, and `opensearch`, so that its lock records the digest that was actually pushed. The maintaining office's CSA runs it on the build box after changing an image's inputs, and `--check` proves the recorded image against its lock.
+This tool builds, checks, pushes, and records one of GIDEON's four images, `postgres`, `gideon`, `opensearch`, and `gideon-parse`, so that its lock records the digest that was actually pushed. The maintaining office's CSA runs it on the build box after changing an image's inputs, and `--check` proves the recorded image against its lock.
 
 **Command.** `python3 -m tools.imagebuild <name> [--check]`.\
 **Steps.** [docs/runbooks/built-images.md §2](runbooks/built-images.md).

@@ -29,7 +29,9 @@ from gideon.host.render import ARTIFACTS, RenderInputs, render_all
 from gideon.host.render.api import (
     API_INSTRUCTION_PATH,
     API_SERVICE_NAME,
+    EXTRACTION_SECRET_NAME,
     TURN_READER_SECRET_NAME,
+    UPLOAD_SECRET_NAME,
     api_base_url,
 )
 from gideon.host.render.ci import CI_BASE_URL
@@ -439,6 +441,9 @@ class Environment(unittest.TestCase):
         drill = drill_compose_document(inputs())
         services = drill["services"]
         assert isinstance(services, Mapping)
+        for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME):
+            self.assertIn(name, services[API_SERVICE_NAME]["secrets"])
+            self.assertNotIn(name, services["open-webui"]["secrets"])
         drill_environment = services["open-webui"]["environment"]
         assert isinstance(drill_environment, Mapping)
         for environment in (
@@ -1213,6 +1218,8 @@ class ComposeShape(unittest.TestCase):
                 "postgres_gideon_audit_password",
                 "postgres_gideon_worker_password",
                 TURN_READER_SECRET_NAME,
+                EXTRACTION_SECRET_NAME,
+                UPLOAD_SECRET_NAME,
                 "engine_api_key",
                 "embed_api_key",
                 "rerank_2_api_key",

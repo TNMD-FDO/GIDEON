@@ -32,7 +32,8 @@ holds no text after a forced write failure.
 
 The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
-until reconvergence clears it.
+until reconvergence clears it. The upload cases exercise the schema's guarded
+attempt transitions, transaction rollback, row locking and role permissions.
 
 Database access lists carry no PUBLIC privileges, connections outside the
 roles' databases are refused, and the worker alone among the non-owner
@@ -46,6 +47,7 @@ The run takes the shared contract lock, clears both throwaway projects before
 startup, and holds the lock through teardown.
 """
 
+import hashlib
 import json
 import os
 import secrets as token_secrets
@@ -56,7 +58,9 @@ import tempfile
 import time
 import unittest
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -954,6 +958,259 @@ class ApplyManifestContract(FrontendContract):
             "-U", role, "-d", database, "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", "-f", "-",
             input=sql,
         )
+
+    def _upload_sql(self, sql: str, *, role: str = "gideon_worker") -> str:
+        result = self._capture_psql(sql, role=role)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def _upload_open(self, sha256: str, seconds: int = 600) -> dict[str, Any]:
+        return json.loads(self._upload_sql(
+            f"SELECT row_to_json(r) FROM upload_open('{sha256}', {seconds}) AS r;",
+            role="gideon_upload",
+        ))
+
+    def _upload_row(self, doc_id: str) -> dict[str, Any]:
+        return json.loads(self._upload_sql(
+            f"SELECT row_to_json(d) FROM documents AS d WHERE doc_id = '{doc_id}';",
+        ))
+
+    def _upload_state(self, doc_id: str, *, expire: bool = False) -> dict[str, Any]:
+        function = "upload_expire" if expire else "upload_state"
+        return json.loads(self._upload_sql(
+            f"SELECT row_to_json(r) FROM {function}('{doc_id}') AS r;",
+            role="gideon_upload",
+        ))
+
+    def _new_upload(self, text: bytes) -> tuple[str, str, int]:
+        sha256 = hashlib.sha256(text).hexdigest()
+        opened = self._upload_open(sha256)
+        doc_id = opened["doc_id"]
+        self.assertEqual(opened["state"], "opened")
+        self.assertEqual(doc_id, hashlib.sha256(b"matter\n" + sha256.encode("ascii")).hexdigest())
+        self.assertIsNotNone(opened["deadline_at"])
+        self.assertIsNone(opened["failure_reason"])
+        self.assertIsNone(opened["canonical_text_sha256"])
+        row = self._upload_row(doc_id)
+        self.assertEqual((row["profile"], row["source"], row["source_snapshot"]), ("matter", None, None))
+        self.assertEqual((row["status"], row["attempts"], row["sha256"]), ("processing", 0, None))
+        self.assertEqual(row["deadline_at"], opened["deadline_at"])
+        self.assertIsInstance(row["job_id"], int)
+        return sha256, doc_id, row["job_id"]
+
+    def _pass_upload_deadline(self, doc_id: str) -> None:
+        # Move the throwaway row's clock as the superuser so the contract need
+        # not spend a real upload's deadline on each failure case.
+        self._upload_sql(
+            "UPDATE documents SET deadline_at = clock_timestamp() - interval '1 second' "
+            f"WHERE doc_id = '{doc_id}';", role=keptturns.SUPERUSER,
+        )
+
+    def test_upload_open_joins_and_returns_the_ready_document(self) -> None:
+        text = b"A fictional note from the moon observatory."
+        sha256, doc_id, job_id = self._new_upload(text)
+        standing = self._upload_row(doc_id)
+        joined = self._upload_open(sha256, 1200)
+        self.assertEqual(joined, {
+            "doc_id": doc_id, "state": "processing", "failure_reason": None,
+            "canonical_text_sha256": None, "deadline_at": standing["deadline_at"],
+        })
+        self.assertEqual(self._upload_row(doc_id), standing)
+        self.assertEqual(self._upload_state(doc_id)["status"], "processing")
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {job_id});"), "run")
+        self.assertEqual(self._upload_row(doc_id)["attempts"], 1)
+
+        canonical_hash = hashlib.sha256(text.lower()).hexdigest()
+        section_id = hashlib.sha256(b"fictional observatory section").hexdigest()
+        self._upload_sql(
+            "BEGIN;\n"
+            f"SELECT upload_finish_ready('{doc_id}', {job_id}, '{sha256}', '{canonical_hash}', clock_timestamp());\n"
+            "INSERT INTO sections (section_id, doc_id, pipeline, ordinal, section_type, typed_by, char_start, char_end) "
+            f"VALUES ('{section_id}', '{doc_id}', '1.1.0', 0, 'unknown', 'none', 0, {len(text)});\n"
+            "COMMIT;",
+        )
+        ready = self._upload_row(doc_id)
+        self.assertEqual((ready["status"], ready["sha256"], ready["canonical_text_sha256"]),
+                         ("ready", sha256, canonical_hash))
+        self.assertEqual(ready["anchored_at"], ready["ingested_at"])
+        state = self._upload_state(doc_id)
+        self.assertEqual((state["status"], state["canonical_text_sha256"]), ("ready", canonical_hash))
+        self.assertEqual(self._upload_open(sha256), {
+            "doc_id": doc_id, "state": "ready", "failure_reason": None,
+            "canonical_text_sha256": canonical_hash, "deadline_at": None,
+        })
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {job_id});"), "skip")
+        self.assertEqual(self._upload_state(doc_id, expire=True)["status"], "ready")
+        self.assertEqual(self._upload_row(doc_id), ready)
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM sections WHERE doc_id = '{doc_id}';"), "1")
+        jobs = json.loads(self._upload_sql(
+            f"SELECT json_agg(json_build_object('id', id, 'args', args)) FROM procrastinate_jobs WHERE lock = '{doc_id}';",
+        ))
+        self.assertEqual(jobs, [{"id": job_id, "args": {"doc_id": doc_id, "sha256": sha256}}])
+
+    def test_upload_expire_and_reopen_guard_each_attempt(self) -> None:
+        sha256, doc_id, old_job = self._new_upload(b"A fictitious lunar archive catalogue.")
+        standing = self._upload_row(doc_id)
+        self.assertEqual(self._upload_state(doc_id, expire=True)["status"], "processing")
+        self.assertEqual(self._upload_row(doc_id), standing)
+        self._pass_upload_deadline(doc_id)
+        expired = self._upload_state(doc_id, expire=True)
+        self.assertEqual((expired["status"], expired["failure_reason"]), ("failed", "deadline"))
+        closed = self._upload_row(doc_id)
+        self.assertEqual(self._upload_state(doc_id, expire=True)["failure_reason"], "deadline")
+        self.assertEqual(self._upload_row(doc_id), closed)
+
+        reopened = self._upload_open(sha256)
+        self.assertEqual(reopened["state"], "opened")
+        row = self._upload_row(doc_id)
+        job_id = row["job_id"]
+        self.assertNotEqual(job_id, old_job)
+        self.assertGreater(datetime.fromisoformat(reopened["deadline_at"]),
+                           datetime.fromisoformat(standing["deadline_at"]))
+        self.assertEqual(row["deadline_at"], reopened["deadline_at"])
+        self.assertEqual((row["attempts"], row["failure_reason"], row["ingested_at"]), (0, None, None))
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {old_job});"), "skip")
+        stale = self._capture_psql(
+            f"SELECT upload_finish_ready('{doc_id}', {old_job}, '{sha256}', '{sha256}', clock_timestamp());",
+            role="gideon_worker",
+        )
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("P0001", stale.stderr)
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{doc_id}', {old_job}, 'interrupted', '{sha256}');",
+        ), "f")
+        self.assertEqual(self._upload_state(doc_id, expire=True)["status"], "processing")
+        self.assertEqual(self._upload_row(doc_id), row)
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM procrastinate_jobs WHERE lock = '{doc_id}';"), "2")
+
+        for expected in ("run", "run", "closed"):
+            self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {job_id});"), expected)
+        interrupted = self._upload_row(doc_id)
+        self.assertEqual((interrupted["status"], interrupted["failure_reason"], interrupted["attempts"]),
+                         ("failed", "interrupted", 2))
+        self.assertEqual(self._upload_open(sha256)["state"], "opened")
+        last_job = self._upload_row(doc_id)["job_id"]
+        self.assertNotIn(last_job, (old_job, job_id))
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {last_job});"), "run")
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{doc_id}', {last_job}, 'undecodable', '{sha256}');",
+        ), "t")
+        failed = self._upload_row(doc_id)
+        self.assertEqual(self._upload_open(sha256), {
+            "doc_id": doc_id, "state": "failed", "failure_reason": "undecodable",
+            "canonical_text_sha256": None, "deadline_at": None,
+        })
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM procrastinate_jobs WHERE lock = '{doc_id}';"), "3")
+        self.assertEqual(self._upload_row(doc_id), failed)
+
+    def test_upload_late_finish_rolls_back_children_and_closes_only_its_row(self) -> None:
+        sha256, doc_id, job_id = self._new_upload(b"A fictitious late manuscript.")
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {job_id});"), "run")
+        self._pass_upload_deadline(doc_id)
+        section_id = hashlib.sha256(b"fictional late section").hexdigest()
+        late = self._capture_psql(
+            "BEGIN;\n"
+            "INSERT INTO sections (section_id, doc_id, pipeline, ordinal, section_type, typed_by, char_start, char_end) "
+            f"VALUES ('{section_id}', '{doc_id}', '1.1.0', 0, 'unknown', 'none', 0, 1);\n"
+            f"SELECT upload_finish_ready('{doc_id}', {job_id}, '{sha256}', '{sha256}', clock_timestamp());\n"
+            "COMMIT;", role="gideon_worker",
+        )
+        self.assertNotEqual(late.returncode, 0)
+        self.assertIn("P0001", late.stderr)
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM sections WHERE doc_id = '{doc_id}';"), "0")
+        self.assertEqual(self._upload_state(doc_id)["status"], "processing")
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{doc_id}', {job_id}, 'undecodable', '{sha256}');",
+        ), "t")
+        closed = self._upload_row(doc_id)
+        self.assertEqual((closed["status"], closed["failure_reason"]), ("failed", "deadline"))
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_finish_failed('{doc_id}', {job_id}, 'interrupted', NULL);",
+        ), "f")
+        self.assertEqual(self._upload_row(doc_id), closed)
+
+        _, waiting_id, waiting_job = self._new_upload(b"A fictitious unread lunar ledger.")
+        self._pass_upload_deadline(waiting_id)
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{waiting_id}', {waiting_job});"), "closed")
+        waiting = self._upload_row(waiting_id)
+        self.assertEqual((waiting["status"], waiting["failure_reason"], waiting["attempts"]),
+                         ("failed", "deadline", 0))
+
+    def test_upload_expire_waits_for_the_finishing_transaction(self) -> None:
+        sha256, doc_id, job_id = self._new_upload(b"A fictitious race at the observatory.")
+        self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {job_id});"), "run")
+        # Keep the finish transaction open until Postgres itself sees a waiter
+        # blocked by its row lock. A bounded wait also makes a missing lock fail.
+        finish_sql = (
+            "SET application_name = 'fictional-upload-finish';\n"
+            "BEGIN;\n"
+            f"SELECT upload_finish_ready('{doc_id}', {job_id}, '{sha256}', '{sha256}', clock_timestamp());\n"
+            "DO $wait$ BEGIN "
+            "FOR probe IN 1..300 LOOP "
+            "IF EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+            "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN RETURN; END IF; "
+            "PERFORM pg_sleep(0.1); END LOOP; "
+            "RAISE EXCEPTION 'upload expire never waited for finish'; END; $wait$;\n"
+            "COMMIT;"
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            finish = pool.submit(self._capture_psql, finish_sql, role="gideon_worker")
+            bound = time.monotonic() + 20
+            while True:
+                active = self._upload_sql(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    "WHERE application_name = 'fictional-upload-finish' AND state = 'active' "
+                    "AND query LIKE 'DO $wait$%');", role=keptturns.SUPERUSER,
+                )
+                if active == "t":
+                    break
+                self.assertFalse(finish.done(), "The finish transaction stopped before holding its lock.")
+                self.assertLess(time.monotonic(), bound, "The finish transaction never held its lock.")
+                time.sleep(0.1)
+            expired = json.loads(self._upload_sql(
+                "SET statement_timeout = '35s';\n"
+                f"SELECT row_to_json(r) FROM upload_expire('{doc_id}') AS r;",
+                role="gideon_upload",
+            ))
+            result = finish.result()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((expired["status"], expired["failure_reason"], expired["canonical_text_sha256"]),
+                         ("ready", None, sha256))
+        self.assertEqual(self._upload_row(doc_id)["status"], "ready")
+
+    def test_upload_roles_cannot_cross_their_grants_or_defer_another_task(self) -> None:
+        sha256, doc_id, job_id = self._new_upload(b"A fictitious permissions manuscript.")
+        hook_only = (
+            f"SELECT * FROM upload_open('{sha256}', 600);",
+            f"SELECT * FROM upload_state('{doc_id}');",
+        )
+        worker_only = (
+            f"SELECT upload_start('{doc_id}', {job_id});",
+            f"SELECT upload_finish_ready('{doc_id}', {job_id}, '{sha256}', '{sha256}', clock_timestamp());",
+            f"SELECT upload_finish_failed('{doc_id}', {job_id}, 'interrupted', NULL);",
+        )
+        shared = (f"SELECT * FROM upload_expire('{doc_id}');",)
+        upload_refusals = (
+            "SELECT count(*) FROM documents;",
+            "SELECT procrastinate_defer_jobs_v1(ARRAY["
+            "ROW('fictional-queue', 'fictional.task', 0, NULL, NULL, '{}'::jsonb, NULL)"
+            "]::procrastinate_job_to_defer_v1[]);",
+        )
+        for role, statements in (
+            ("gideon_upload", (*worker_only, *upload_refusals)),
+            ("gideon_worker", hook_only),
+            ("gideon_audit", (*hook_only, *worker_only, *shared)),
+        ):
+            for statement in statements:
+                with self.subTest(role=role, statement=statement):
+                    refused = self._capture_psql(statement, role=role)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("42501", refused.stderr)
+        # Expire is part of both callers' reach.
+        self.assertEqual(self._upload_sql(
+            f"SELECT status FROM upload_expire('{doc_id}');", role="gideon_worker",
+        ), "processing")
+        self.assertEqual(self._upload_row(doc_id)["attempts"], 0)
 
     def _kept_turns(self) -> list[dict[str, object]]:
         rows = self._capture_psql(

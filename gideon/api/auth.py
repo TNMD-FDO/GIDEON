@@ -2,7 +2,7 @@
 
 import json
 import secrets
-from collections.abc import Iterable, Set
+from collections.abc import Iterable, Mapping, Set
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -19,13 +19,14 @@ _UNAUTHORIZED_BODY = json.dumps(
 
 
 class BearerAuthMiddleware:
-    """Require the configured bearer key outside the open /health and /metrics paths."""
+    """Require each protected path's bearer key, or the service's default key."""
 
-    def __init__(self, app: ASGIApp, key: str, open_paths: Set[str]) -> None:
+    def __init__(self, app: ASGIApp, key: str, open_paths: Set[str], path_keys: Mapping[str, str]) -> None:
         self.app = app
         # The header arrives as bytes and is compared as bytes: a non-ASCII
         # token would make a string comparison raise rather than refuse.
         self.key = key.encode("utf-8")
+        self.path_keys = {path: value.encode("utf-8") for path, value in path_keys.items()}
         self.open_paths = open_paths
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -33,7 +34,8 @@ class BearerAuthMiddleware:
             await self.app(scope, receive, send)
             return
         presented = self._authorization_value(scope.get("headers", ()))
-        if presented is None or not secrets.compare_digest(presented, self.key):
+        expected = self.path_keys.get(scope.get("path", ""), self.key)
+        if presented is None or not secrets.compare_digest(presented, expected):
             await self._refuse(send)
             return
         await self.app(scope, receive, send)
