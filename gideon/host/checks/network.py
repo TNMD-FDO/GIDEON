@@ -445,6 +445,7 @@ class DockerNetworksCheck(PreflightCheck):
             for key, cidrs in (
                 ("lan_cidrs", context.site.lan_cidrs),
                 ("https_only_cidrs", context.site.https_only_cidrs),
+                ("ssh_only_cidrs", context.site.ssh_only_cidrs),
             )
             for index, cidr in enumerate(cidrs)
         ]
@@ -482,6 +483,8 @@ class DockerNetworksCheck(PreflightCheck):
         )
         if context.site.https_only_cidrs:
             detail += f" and {len(context.site.https_only_cidrs)} HTTPS-only ranges"
+        if context.site.ssh_only_cidrs:
+            detail += f" and {len(context.site.ssh_only_cidrs)} SSH-only ranges"
         return CheckReport(Severity.PASS, detail)
 
 

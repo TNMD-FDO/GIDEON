@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from derivedstores_fake import empty_store_secrets
+from derivedstores_fake import empty_store_secrets, matters_generation
 from forms_harness import assert_logs_fix, command_form
 from test_derivedstores import os_reply, q_reply
 from test_index_record import RENDERED, SPACE, row_for
@@ -70,7 +70,7 @@ class FakeHost(RealHost):
         self.expired, self.held, self.live, self.built = (row.gen_id for row in (expired, held, live, built))
         self.rows = {row.gen_id: row for row in (live, built, held, expired)}
         self.objects = {store: set(self.rows) for store in ("lexical", "dense")}
-        self.targets = dict.fromkeys(("lexical", "dense"), (live.gen_id,))
+        self.targets = {store: {"caselaw": (live.gen_id,)} for store in ("lexical", "dense")}
         self.jobs: dict[str, tuple[int, str]] = {}
         self.sibling_job: tuple[int, str] | None = None
         self.files = dict(empty_store_secrets())
@@ -198,13 +198,15 @@ class FakeHost(RealHost):
             status, data = self.replies[event]
         elif method == "GET":
             if store == "lexical":
-                assert path == "/_alias/caselaw"
-                data = {name: {"aliases": {"caselaw": {}}} for name in self.targets[store]}
+                alias = path.removeprefix("/_alias/")
+                assert path == f"/_alias/{alias}" and alias in {item.name for item in generations.ALL_COLLECTIONS}
+                data = {name: {"aliases": {alias: {}}} for name in self.targets[store].get(alias, ())}
                 status = 200 if data else 404
             else:
                 assert path == "/aliases"
                 data = {"result": {"aliases": [
-                    {"alias_name": "caselaw", "collection_name": name} for name in self.targets[store]
+                    {"alias_name": alias, "collection_name": name}
+                    for alias, names in self.targets[store].items() for name in names
                 ]}}
         else:
             assert method == "DELETE" and body is None
@@ -329,6 +331,28 @@ class Sweep(unittest.TestCase):
                 self.assertIn("summary: ok — lexical dropped 2, absent 0; dense dropped 2, absent 0; held 1; live 1", out)
                 self.assertNotIn("Next:", out)
 
+    def test_retired_matters_is_dropped_from_both_stores_without_corpus_job_reads(self) -> None:
+        for sibling in (False, True):
+            with self.subTest(sibling=sibling):
+                self.host = FakeHost(sibling=sibling)
+                retired = matters_generation("fictitious-retired-space", "retired")
+                live = matters_generation("fictitious-live-space", "live")
+                self.host.rows = {row.gen_id: row for row in (retired, live)}
+                self.host.objects = {store: set(self.host.rows) for store in ("lexical", "dense")}
+                self.host.targets = {store: {"matters": (live.gen_id,)} for store in ("lexical", "dense")}
+                self.host.jobs = {prefix + retired.gen_id: (73, "doing") for prefix in lexical.JOB_SUBJECTS}
+                code, out, err = self.run_gc()
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertFalse(any(event.startswith("job:") for event in self.host.events))
+                self.assertIn(("lexical", "GET", "/_alias/matters", None), self.host.requests)
+                self.assertEqual([request for request in self.host.requests if request[1] == "DELETE"], [
+                    ("lexical", "DELETE", f"/{retired.gen_id}", None),
+                    ("dense", "DELETE", f"/collections/{retired.gen_id}", None),
+                ])
+                for store, objects in self.host.objects.items():
+                    self.assertEqual(objects, {live.gen_id})
+                    self.assertIn(f"{store}: ok — dropped: {retired.gen_id}; absent: none", out)
+
     def test_seven_day_boundary_offsets_and_fractional_days_left(self) -> None:
         for age, dropped, days in (
             (timedelta(days=7), True, None),
@@ -442,13 +466,30 @@ class Sweep(unittest.TestCase):
                         self.host = FakeHost(sibling=sibling)
                         if not has_live:
                             del self.host.rows[self.host.live]
-                        self.host.targets[store] = (self.host.expired,)
+                        self.host.targets[store]["caselaw"] = (self.host.expired,)
                         before = copy.deepcopy((self.host.targets, self.host.objects))
                         out = self.refuse("aliases", "retired generation still served")
                         fix = f"index promote {self.host.live}" if has_live else "index report"
                         self.assertIn(report.command(fix), out)
                         self.assert_no_deletes()
                         self.assertEqual((self.host.targets, self.host.objects), before)
+
+    def test_matters_alias_guard_names_the_selected_stacks_converge(self) -> None:
+        for sibling in (False, True):
+            for store in ("lexical", "dense"):
+                with self.subTest(sibling=sibling, store=store):
+                    self.host = FakeHost(sibling=sibling)
+                    retired = matters_generation("fictitious-retired-space", "retired")
+                    self.host.rows[retired.gen_id] = retired
+                    for objects in self.host.objects.values():
+                        objects.add(retired.gen_id)
+                    self.host.targets[store]["matters"] = (retired.gen_id,)
+                    before = copy.deepcopy((self.host.targets, self.host.objects))
+                    out = self.refuse("aliases", f"retired generation still served by matters's alias: {retired.gen_id}")
+                    fix = "sudo python3 -m tools.cistack up" if sibling else report.command("apply")
+                    self.assertIn(f"Fix: Run {fix} to converge the aliases", out)
+                    self.assert_no_deletes()
+                    self.assertEqual((self.host.targets, self.host.objects), before)
 
     def test_mid_store_failure_preserves_earlier_drops_and_rerun_converges(self) -> None:
         for sibling in (False, True):
@@ -579,7 +620,7 @@ class Sweep(unittest.TestCase):
                             row, gen_id=name, retired_at=row.retired_at if promoted else NOW.isoformat(),
                             promoted_at=row.promoted_at if promoted else None,
                         )
-                        self.refuse("candidates", "generation record name is invalid")
+                        self.refuse("candidates", "generation record row is invalid")
                         self.assertEqual(self.host.requests, [])
 
     def test_empty_or_unexpired_records_print_nothing_to_drop_without_store_requests(self) -> None:

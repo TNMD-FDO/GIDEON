@@ -97,6 +97,8 @@ _RETENTION_VALUES: Final = (*_SHORT_RETENTION_INTERVALS, *_KEPT_TURN_INTERVALS)
 _DRILL_INTERVAL_VALUES: Final = ("1w", "2w", "1m", "3m", "6m", "1y")
 _PROMPT_LOGGING_VALUES: Final = ("metadata_only",)
 _WEB_SEARCH_VALUES: Final = ("on", "off")
+# E77 starting value: the most addresses the list may cover, one /24 of VPN pool.
+SSH_ONLY_MAX_ADDRESSES: Final = 256
 # The default engines are bing, wikipedia, and mojeek.
 # Each allowed name is the ``name:`` of a default engine in the pinned SearXNG
 # image. ``brave`` is the keyless engine, distinct from ``braveapi``.
@@ -174,7 +176,14 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         "https_only_cidrs",
         kind="IPv4 CIDR list or empty",
         default=[],
-        description="CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs.",
+        description="CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs and ssh_only_cidrs.",
+        office_value=True,
+    ),
+    _field(
+        "ssh_only_cidrs",
+        kind="IPv4 CIDR list or empty",
+        default=[],
+        description="CIDRs that gain SSH access alone under the administrator login limits.",
         office_value=True,
     ),
     _field(
@@ -591,6 +600,9 @@ class SiteConfig:
     https_only_cidrs: list[str] = field(
         default_factory=lambda: _default_strings("https_only_cidrs")
     )
+    ssh_only_cidrs: list[str] = field(
+        default_factory=lambda: _default_strings("ssh_only_cidrs")
+    )
 
     @classmethod
     def from_mapping(cls, document: Mapping[str, object]) -> "SiteConfig":
@@ -635,6 +647,9 @@ class SiteConfig:
             lan_cidrs=_strings(document["lan_cidrs"]),
             https_only_cidrs=_strings(
                 document.get("https_only_cidrs", _default("https_only_cidrs"))
+            ),
+            ssh_only_cidrs=_strings(
+                document.get("ssh_only_cidrs", _default("ssh_only_cidrs"))
             ),
             jurisdiction=Jurisdiction(
                 circuit=jurisdiction["circuit"],
@@ -802,15 +817,16 @@ _EXAMPLE_LINES: Final[dict[str, int]] = {
     "hostname": 18,
     "lan_cidrs": 19,
     "https_only_cidrs": 20,
-    "jurisdiction.circuit": 26,
-    "jurisdiction.districts": 26,
-    "jurisdiction.states": 26,
-    "auth.ldap.host": 30,
-    "backup.target.host": 41,
-    "backup.target.path": 42,
-    "alerts.smtp.host": 50,
-    "alerts.smtp.from": 51,
-    "alerts.recipients": 54,
+    "ssh_only_cidrs": 21,
+    "jurisdiction.circuit": 27,
+    "jurisdiction.districts": 27,
+    "jurisdiction.states": 27,
+    "auth.ldap.host": 31,
+    "backup.target.host": 42,
+    "backup.target.path": 43,
+    "alerts.smtp.host": 51,
+    "alerts.smtp.from": 52,
+    "alerts.recipients": 55,
 }
 
 
@@ -1078,7 +1094,7 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
                 return SiteError(
                     key_path=spec.path,
                     problem=f"{path} has a prefix length of 0.",
-                    fix=f"Name the networks allowed HTTPS access in {spec.path} in /etc/gideon/site.yaml.",
+                    fix=f"Name the networks allowed access in {spec.path} in /etc/gideon/site.yaml.",
                 )
             if ipv4_network is None or item != str(ipv4_network):
                 return SiteError(
@@ -1161,7 +1177,7 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
         )
 
     networks: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
-    for key in ("lan_cidrs", "https_only_cidrs"):
+    for key in ("lan_cidrs", "https_only_cidrs", "ssh_only_cidrs"):
         present, value = _lookup(document, key)
         if present and _validate_leaf(_spec(key), value) is None:
             networks[key] = [ipaddress.ip_network(cidr) for cidr in cast(list[str], value)]
@@ -1204,6 +1220,36 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
                             ),
                         )
                     )
+    ssh_ranges = cast(list[ipaddress.IPv4Network], networks.get("ssh_only_cidrs", []))
+    for index, ssh_network in enumerate(ssh_ranges):
+        for lan_index, lan_network in enumerate(networks.get("lan_cidrs", [])):
+            if isinstance(lan_network, ipaddress.IPv4Network) and ssh_network.overlaps(lan_network):
+                errors.append(
+                    SiteError(
+                        key_path="ssh_only_cidrs",
+                        problem=f"ssh_only_cidrs[{index}] overlaps lan_cidrs[{lan_index}].",
+                        fix=(
+                            "The range already has SSH access through lan_cidrs; "
+                            "keep it in one list in /etc/gideon/site.yaml."
+                        ),
+                    )
+                )
+
+    covered: list[ipaddress.IPv4Network] = []
+    for index, ssh_network in enumerate(ssh_ranges):
+        covered = list(ipaddress.collapse_addresses([*covered, ssh_network]))
+        if sum(network.num_addresses for network in covered) > SSH_ONLY_MAX_ADDRESSES:
+            errors.append(
+                SiteError(
+                    key_path="ssh_only_cidrs",
+                    problem=(
+                        f"ssh_only_cidrs[{index}] brings the total above "
+                        f"{SSH_ONLY_MAX_ADDRESSES} distinct addresses."
+                    ),
+                    fix="Name the VPN pool alone in ssh_only_cidrs in /etc/gideon/site.yaml.",
+                )
+            )
+            break
     return errors
 
 

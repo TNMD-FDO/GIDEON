@@ -11,21 +11,32 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
-from derivedstores_fake import opensearch_authinfo_result
+from derivedstores_fake import (
+    LayoutStores,
+    empty_store_secrets,
+    matters_record_result,
+    opensearch_authinfo_result,
+    turn_reader_secrets,
+)
 from forms_harness import assert_logs_fix, command_form
 from regenerate_render_fixtures import fixture_lockfile_inputs
+from test_index_record import row_for
 from test_owui import Frontend, factory_for
 from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
 
-from gideon.host import cas, nogpu, owui, report
+from gideon.host import cas, nogpu, owui, report, worker
 from gideon.host import stack as host_stack
+from gideon.host.index import matters
+from gideon.host.index.record import GenerationRow
+from gideon.host.index.sample import sample_name
 from gideon.host.render import ARTIFACTS, RenderInputs
 from gideon.host.render.api import (
     API_COURTS_PATH,
@@ -36,6 +47,7 @@ from gideon.host.render.api import (
 )
 from gideon.host.render.ci import (
     CI_CAS_ROOT,
+    CI_CASELAW_CAS_ROOT,
     CI_COURTS_DIGEST_LABEL,
     CI_OPENSEARCH_DATA_ROOT,
     CI_OPENSEARCH_RENDERED_DIR,
@@ -119,7 +131,11 @@ class FakeHost:
         self.network_containers: dict[str, dict[str, object]] = {}
         self.job_id: int | None = None
         self.job_returncode = 0
+        self.generation_reply: tuple[int, str] = (0, "")
+        self.manifest_replies: dict[str, tuple[int, str]] = {}
         self.turn_reader_authorized = True
+        self.matters_rows: dict[str, GenerationRow] = {}
+        self.matters_stores = LayoutStores()
         self.job_read_locks: list[bool] = []
         self.engine_lock_reads: list[tuple[str, bool]] = []
         self.failing_programs: set[str] = set()
@@ -169,6 +185,11 @@ class FakeHost:
         )
         if command[0] in self.failing_programs:
             return completed(command, returncode=1, stderr="fixture failure\n")
+        generation_reply = matters_record_result(
+            command, input, CI_ROOT, rows=self.matters_rows, events=self.matters_stores.events,
+        )
+        if generation_reply is not None:
+            return generation_reply
         if command[:3] == ("docker", "network", "inspect"):
             network = command[3]
             outcome = self.network_results.get(network, self.network_returncode)
@@ -191,6 +212,13 @@ class FakeHost:
                 stdout=f"{self.job_id}\n" if self.job_id is not None else "",
                 stderr="record unavailable\n" if self.job_returncode else "",
             )
+        if input is not None and "FROM public.index_generations" in input:
+            code, stdout = self.generation_reply
+            return completed(command, returncode=code, stdout=stdout, stderr="private diagnostic" if code else "")
+        if input is not None and "FROM public.generation_documents" in input:
+            [(code, stdout)] = [reply for name, reply in self.manifest_replies.items()
+                                if worker.bind("v_name", name) in input]
+            return completed(command, returncode=code, stdout=stdout, stderr="private diagnostic" if code else "")
         if command[:2] == ("docker", "compose") and "ps" in command:
             declared = host_stack.declared_services(self, command[3])
             if not isinstance(declared, tuple):
@@ -209,6 +237,9 @@ class FakeHost:
         )
         if authinfo is not None:
             return authinfo
+        layout = self.matters_stores.result(command, input, CI_ROOT, files=self.files)
+        if layout is not None:
+            return layout
         return completed(command)
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
@@ -267,7 +298,8 @@ class FakeHost:
             return value
         if not self.exists(path):
             raise FileNotFoundError(os.fspath(path))
-        return os.stat_result((0o040755 if os.fspath(path) in self.directories else 0o100644,))
+        mode = 0o040755 if key in self.directories else 0o100644
+        return os.stat_result((mode, 0, 0, 1, 0, 0, 0, 0, 0, 0))
 
     def hold_backup_lock(self, record: str) -> None:
         path = cistack_run.backuplock.BACKUP_LOCK.path
@@ -476,6 +508,7 @@ class Preconditions(unittest.TestCase):
         self.assertIn("court file", result.detail)
         self.assertIn("OpenSearch settings and security files", result.detail)
         self.assertIn("Qdrant and OpenSearch data roots", result.detail)
+        self.assertIn("case-law store", result.detail)
         self.assertEqual(len(opensearch_artifacts), 7)
         self.assertEqual(
             host.writes,
@@ -525,26 +558,33 @@ class Preconditions(unittest.TestCase):
         assert service_gid is not None
         self.assertIn((CI_QDRANT_DATA_ROOT, 0, service_gid), host.chowns)
         self.assertIn((CI_OPENSEARCH_DATA_ROOT, OPENSEARCH_UID, OPENSEARCH_GID), host.chowns)
-        for root, mode in ((CI_WORK_ROOT, DIR_MODE), (CI_CAS_ROOT, cas.DIRECTORY_MODE)):
+        roots = ((CI_WORK_ROOT, DIR_MODE), (CI_CAS_ROOT, cas.DIRECTORY_MODE),
+                 (CI_CASELAW_CAS_ROOT, cas.DIRECTORY_MODE))
+        for root, mode in roots:
             self.assertEqual([entry for entry in host.mkdirs if entry[0] == root], [(root, mode)])
             self.assertEqual([entry for entry in host.chowns if entry[0] == root], [(root, 0, service_gid)])
             self.assertEqual([entry for entry in host.chmods if entry[0] == root], [(root, mode)])
         host.writes.clear()
         self.assertTrue(cistack_run._render_stage(ci_stack(), host, render_inputs).ok)
         self.assertEqual(len(host.writes), 5 + len(opensearch_artifacts))
-        for root, mode in ((CI_WORK_ROOT, DIR_MODE), (CI_CAS_ROOT, cas.DIRECTORY_MODE)):
+        for root, mode in roots:
             self.assertEqual([entry for entry in host.mkdirs if entry[0] == root], [(root, mode)])
             self.assertEqual([entry for entry in host.chowns if entry[0] == root], [(root, 0, service_gid)])
             self.assertEqual([entry for entry in host.chmods if entry[0] == root], [(root, mode)])
 
     def test_render_leaves_existing_data_roots_untouched(self) -> None:
         host = FakeHost()
-        roots = {CI_QDRANT_DATA_ROOT, CI_OPENSEARCH_DATA_ROOT, CI_WORK_ROOT, CI_CAS_ROOT}
+        roots = {CI_QDRANT_DATA_ROOT, CI_OPENSEARCH_DATA_ROOT, CI_WORK_ROOT, CI_CAS_ROOT, CI_CASELAW_CAS_ROOT}
         host.directories.update(roots)
+        text = "Fictitious case-law object."
+        object_path = cas.object_path(hashlib.sha256(text.encode()).hexdigest(), CI_CASELAW_CAS_ROOT)
+        host.directories.update((str(object_path.parent), str(object_path.parent.parent)))
+        host.files[str(object_path)] = text
 
         result = cistack_run._render_stage(ci_stack(), host, inputs())
 
         self.assertTrue(result.ok)
+        self.assertEqual(host.files[str(object_path)], text)
         self.assertFalse(any(path in roots for path, _ in host.mkdirs))
         self.assertFalse(any(path in roots for path, _, _ in host.chowns))
         self.assertFalse(any(path in roots for path, _ in host.chmods))
@@ -1078,6 +1118,8 @@ class Stages(unittest.TestCase):
 
                 self.assertEqual(code, 1, output.getvalue())
                 self.assertIn("verify: refuse — fictitious relay is unhealthy", output.getvalue())
+                self.assertNotIn("sample-texts:", output.getvalue())
+                self.assertFalse(any(sql and "FROM public.index_generations" in sql for _, sql in host.inputs))
                 self.assertIn(f"logs {relays[-1]}", output.getvalue())
                 declared = host_stack.declared_services(host, sibling.project_dir)
                 assert isinstance(declared, tuple)
@@ -1145,6 +1187,7 @@ class Stages(unittest.TestCase):
             patch.object(cistack_run, "_start_stage", record("start", StageResult("start", True, "", ""))),
             patch.object(cistack_run, "_manifest_stage", record("apply-manifest", StageResult("apply-manifest", True, "", ""))),
             patch.object(cistack_run, "_verify_stage", record("verify", StageResult("verify", True, "", ""))),
+            patch.object(cistack_run, "_sample_texts_stage", record("sample-texts", StageResult("sample-texts", True, "", ""))),
         ):
             self.assertEqual(cistack_run.up(ci_stack(), host, site_path=SITE_PATH), 0)
             first = tuple(events)
@@ -1153,14 +1196,20 @@ class Stages(unittest.TestCase):
         self.assertEqual(tuple(events), first)
         self.assertEqual(
             first,
-            ("preconditions", "secrets", "render", "stores", "start", "apply-manifest", "verify"),
+            ("preconditions", "secrets", "render", "stores", "start", "apply-manifest", "verify", "sample-texts"),
         )
 
     def test_compose_and_exec_argv_use_the_ci_project_directory(self) -> None:
         host = FakeHost()
-        with patch.object(cistack_run.apply, "wait_for_services", return_value=(True, "", "postgres")):
-            with patch.object(cistack_run.stores, "converge", return_value=type("Report", (), {"ok": True})()):
-                self.assertTrue(cistack_run._stores_stage(ci_stack(), host, sleep=lambda _: None).ok)
+        sibling = ci_stack()
+        with (
+            patch.object(cistack_run.secrets, "SECRETS_DIR", sibling.secrets_dir),
+            patch.object(cistack_run.apply, "wait_for_services", return_value=(True, "", "postgres")),
+            patch.object(cistack_run.stores, "converge", return_value=cistack_run.stores.ConvergeReport()),
+        ):
+            host.files.update(empty_store_secrets())
+            host.files.update(turn_reader_secrets())
+            self.assertTrue(cistack_run._stores_stage(sibling, host, site_path=SITE_PATH, sleep=lambda _: None).ok)
             self.assertTrue(cistack_run._start_stage(ci_stack(), host).ok)
         for command in host.commands:
             if command[:2] == ("docker", "compose"):
@@ -1168,7 +1217,6 @@ class Stages(unittest.TestCase):
                 self.assertEqual(command[3], CI_ROOT)
                 self.assertEqual(command[5], f"{CI_ROOT}/compose.yaml")
 
-        sibling = ci_stack()
         password = "fictitious-sibling-turn-password"
         host.files[str(sibling.secrets_dir / OPENSEARCH_TURN_SECRET_NAME)] = password + "\n"
         host.files[str(sibling.project_dir / "open-webui" / "manifest.yaml")] = "models: []\n"
@@ -1181,11 +1229,13 @@ class Stages(unittest.TestCase):
                 sibling, host, inputs(), client_factory=lambda **_: cast(owui.Client, client), sleep=lambda _: None
             )
         self.assertTrue(result.ok)
-        authinfo = tuple(
-            host_stack.exec_argv(CI_ROOT, OPENSEARCH_SERVICE_NAME, "curl", "-s", "-S", "-K", "-")
-        )
-        self.assertEqual(host.commands.count(authinfo), 1)
-        self.assertIn(password, dict(host.inputs)[authinfo] or "")
+        self.assertIn("turn readers read 1 generation(s) in opensearch, 1 generation(s) in qdrant", result.detail)
+        authinfo = [
+            request for argv, request in host.inputs
+            if opensearch_authinfo_result(argv, request, CI_ROOT) is not None
+        ]
+        self.assertEqual(len(authinfo), 1)
+        self.assertIn(password, authinfo[0] or "")
         self.assertIn(
             tuple(
                 host_stack.exec_argv(
@@ -1200,6 +1250,60 @@ class Stages(unittest.TestCase):
         )
         self.assertNotIn("/etc/gideon/rendered", " ".join(" ".join(command) for command in host.commands))
         self.assertNotIn("/data/backup-staging", " ".join(" ".join(command) for command in host.commands))
+
+    def test_stores_stage_starts_and_awaits_the_tier_before_ensuring_matters(self) -> None:
+        sibling = ci_stack()
+        space = inputs().profile.embedding_space
+        assert space is not None
+        name = matters.generation_name(space.id)
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                host = FakeHost()
+                if refused:
+                    host.matters_stores.unconfirmed_fields.add("kb_id")
+                events: list[str] = []
+
+                def sleep(_: float) -> None:
+                    self.fail("stores unexpectedly slept")
+
+                def wait(
+                    *args: object, host: FakeHost = host, events: list[str] = events, **kwargs: object,
+                ) -> tuple[bool, str, str]:
+                    events.append("ready")
+                    self.assertEqual(host.commands, [
+                        tuple(host_stack.compose_argv(CI_ROOT, "up", "-d", *cistack_run.STORE_SERVICES)),
+                    ])
+                    return True, "", "postgres"
+
+                def converge(
+                    *args: object, events: list[str] = events, **kwargs: object,
+                ) -> cistack_run.stores.ConvergeReport:
+                    events.append("record convergence")
+                    return cistack_run.stores.ConvergeReport()
+
+                with (
+                    patch.object(cistack_run.secrets, "SECRETS_DIR", sibling.secrets_dir),
+                    patch.object(cistack_run.apply, "wait_for_services", side_effect=wait) as awaited,
+                    patch.object(cistack_run.stores, "converge", side_effect=converge) as migrated,
+                ):
+                    host.files.update(empty_store_secrets())
+                    result = cistack_run._stores_stage(sibling, host, site_path=SITE_PATH, sleep=sleep)
+                awaited.assert_called_once_with(
+                    host, sibling.project_dir, cistack_run.STORE_SERVICES, sleep,
+                    exact=False, require_healthy=True, wait_seconds=cistack_run.apply.STORE_TIER_WAIT_SECONDS,
+                )
+                migrated.assert_called_once_with(host, sibling.project_dir, root=sibling.checkout)
+                self.assertEqual(events, ["ready", "record convergence"])
+                self.assertEqual(result.ok, not refused)
+                if refused:
+                    self.assertIn("qdrant payload index kb_id could not be confirmed", result.detail)
+                    self.assertIn("sudo python3 -m tools.cistack up", result.fix)
+                    self.assertNotIn(report.command("apply"), result.fix)
+                    self.assertEqual(host.matters_rows[name].state, "building")
+                    self.assertNotIn("record make live", host.matters_stores.events)
+                else:
+                    self.assertIn(f"matters {name}: created and live", result.detail)
+                    self.assertEqual(host.matters_rows[name].state, "live")
 
     def test_turn_reader_refusal_names_the_sibling_rebuild_commands(self) -> None:
         host = FakeHost()
@@ -1227,6 +1331,36 @@ class Stages(unittest.TestCase):
             f"{cistack_run.command('index promote <generation>')} with the generation the build names.",
         )
         self.assertNotIn(password, repr(result))
+
+    def test_generation_reader_refusal_names_the_sibling_rebuild_commands(self) -> None:
+        sibling = ci_stack()
+        host = FakeHost()
+        render_inputs = inputs()
+        host.files[str(sibling.project_dir / "compose.yaml")] = yaml.safe_dump(ci_compose_document(render_inputs))
+        with (
+            patch.object(cistack_run.secrets, "SECRETS_DIR", sibling.secrets_dir),
+            patch.object(cistack_run.stores, "converge", return_value=cistack_run.stores.ConvergeReport()),
+        ):
+            host.files.update(empty_store_secrets())
+            host.files.update(turn_reader_secrets())
+            self.assertTrue(cistack_run._stores_stage(sibling, host, site_path=SITE_PATH, sleep=lambda _: None).ok)
+            [name] = host.matters_rows
+            host.matters_stores.reader_refused.add(name)
+
+            def unexpected_frontend() -> owui.Client:
+                self.fail("frontend readiness ran after the reader refusal")
+
+            result = cistack_run._verify_stage(
+                sibling, host, render_inputs, client_factory=unexpected_frontend, sleep=lambda _: None,
+            )
+        self.assertFalse(result.ok)
+        self.assertIn(f"turn reader cannot read {name}", result.detail)
+        self.assertEqual(
+            result.fix,
+            "Run sudo python3 -m tools.cistack down --wipe, then sudo python3 -m tools.cistack up. "
+            f"Run {cistack_run.command('index build caselaw --sample')}, then "
+            f"{cistack_run.command('index promote <generation>')} with the generation the build names.",
+        )
 
 
 class VerifyListing(unittest.TestCase):
@@ -1287,7 +1421,8 @@ class VerifyListing(unittest.TestCase):
         self.assertEqual(result, StageResult(
             "verify", True,
             "CI services are running and healthy; frontend and gideon-api are ready, "
-            f"{GENERAL_MODEL_ID} appeared in the Open WebUI live model listing on reading 2",
+            f"{GENERAL_MODEL_ID} appeared in the Open WebUI live model listing on reading 2; "
+            "turn readers read 0 generation(s) in opensearch, 0 generation(s) in qdrant",
             "",
         ))
         self.assertEqual(self.frontend.calls, [("GET", "/ready"), ("GET", "/api/models"), ("GET", "/api/models")])
@@ -1352,11 +1487,186 @@ class VerifyListing(unittest.TestCase):
         self.assertEqual(self.sleeps, [])
 
 
+class SampleTexts(unittest.TestCase):
+    def setUp(self) -> None:
+        # Each case answers the generations read itself, its failures included,
+        # which the shared matters record fake does not model.
+        shared = patch(f"{__name__}.matters_record_result", return_value=None)
+        shared.start()
+        self.addCleanup(shared.stop)
+        self.host = FakeHost()
+        base = row_for()
+        at = base.lexical_built_at
+        assert at is not None
+        self.live = replace(
+            base, gen_id=sample_name(base.gen_id), state="live", dense_built_at=at,
+            built_at=at, promoted_at=at,
+        )
+        self.host.generation_reply = (0, json.dumps(asdict(self.live)))
+        self.texts = ("Fictitious shared opinion text.", "Fictitious second opinion text.")
+        self.digests = tuple(hashlib.sha256(text.encode()).hexdigest() for text in self.texts)
+        self.paths = tuple(cas.object_path(digest, CI_CASELAW_CAS_ROOT) for digest in self.digests)
+        self.manifest = "\n".join(json.dumps({
+            "source_id": f"fictitious-opinions:opinion:{number}", "doc_id": f"{number:064x}",
+            "canonical_text_sha256": digest,
+        }) for number, digest in enumerate((*self.digests, self.digests[0]), 1))
+        self.host.manifest_replies[self.live.gen_id] = (0, self.manifest)
+
+    def stage(self) -> StageResult:
+        return cistack_run._sample_texts_stage(ci_stack(), self.host)
+
+    def assert_manifest_read(self) -> None:
+        self.assertEqual(self.host.commands, [tuple(worker.psql_argv(CI_ROOT))] * 2)
+        generation_sql, manifest_sql = (sql for _, sql in self.host.inputs)
+        assert generation_sql is not None and manifest_sql is not None
+        self.assertIn("FROM public.index_generations", generation_sql)
+        self.assertIn("FROM public.generation_documents", manifest_sql)
+        self.assertIn(worker.bind("v_name", self.live.gen_id), manifest_sql)
+
+    def test_no_live_sample_needs_no_manifest_or_stat(self) -> None:
+        for rows in ((), (replace(self.live, state="built", promoted_at=None),
+                          replace(self.live, gen_id=row_for().gen_id))):
+            with self.subTest(rows=rows):
+                self.host.generation_reply = (0, "\n".join(json.dumps(asdict(row)) for row in rows))
+                self.host.commands.clear()
+                with patch.object(self.host, "stat", side_effect=AssertionError("unexpected stat")):
+                    result = self.stage()
+                self.assertEqual(result, StageResult("sample-texts", True, "no live sample", ""))
+                self.assertEqual(self.host.commands, [tuple(worker.psql_argv(CI_ROOT))])
+
+    def test_whole_sample_stats_each_distinct_text_in_the_sibling_alone(self) -> None:
+        for path, text in zip(self.paths, self.texts, strict=True):
+            self.host.files[str(path)] = text
+        before = self.host.files.copy()
+        with (
+            patch.object(self.host, "stat", wraps=self.host.stat) as check,
+            patch.object(self.host, "read_text", side_effect=AssertionError("unexpected read")),
+        ):
+            result = self.stage()
+        self.assertEqual(result, StageResult("sample-texts", True, f"{self.live.gen_id}: 2 texts present", ""))
+        self.assertEqual([entry.args[0] for entry in check.call_args_list], sorted(self.paths))
+        self.assert_manifest_read()
+        self.assertEqual(self.host.files, before)
+        self.assertEqual((self.host.writes, self.host.mkdirs), ([], []))
+
+    def test_one_absent_text_refuses_with_the_refill_and_up(self) -> None:
+        self.host.files[str(self.paths[0])] = self.texts[0]
+        # A production object with the same name cannot satisfy the sibling's check.
+        self.host.files[str(cas.object_path(self.digests[1], cas.ROOT))] = self.texts[1]
+        before = self.host.files.copy()
+        with (
+            patch.object(self.host, "stat", wraps=self.host.stat) as check,
+            patch.object(self.host, "read_text", side_effect=AssertionError("unexpected read")),
+        ):
+            result = self.stage()
+        refill = report.command(f"index build caselaw --sample --lockfile {self.live.corpus_lockfile}")
+        self.assertEqual(result, StageResult(
+            "sample-texts", False, f"{self.live.gen_id}: 1 of 2 texts absent",
+            f"Run {refill}, then run sudo python3 -m tools.cistack up.",
+        ))
+        self.assertEqual([entry.args[0] for entry in check.call_args_list], sorted(self.paths))
+        self.assert_manifest_read()
+        self.assertEqual(self.host.files, before)
+        self.assertEqual((self.host.writes, self.host.mkdirs), ([], []))
+
+    def test_all_live_sample_manifests_are_checked(self) -> None:
+        for path, text in zip(self.paths, self.texts, strict=True):
+            self.host.files[str(path)] = text
+        label = "corpus-2099-02-03"
+        assert self.live.corpus_lockfile is not None
+        second = replace(self.live, gen_id=self.live.gen_id.replace(self.live.corpus_lockfile, label),
+                         corpus_lockfile=label, lockfiles=(label,))
+        self.host.generation_reply = (0, "\n".join(json.dumps(asdict(row)) for row in (self.live, second)))
+        self.host.manifest_replies[second.gen_id] = (0, self.manifest)
+        result = self.stage()
+        self.assertEqual(result, StageResult(
+            "sample-texts", True, f"{self.live.gen_id}: 2 texts present, {second.gen_id}: 2 texts present", "",
+        ))
+        self.assertEqual(self.host.commands, [tuple(worker.psql_argv(CI_ROOT))] * 3)
+        for row, (_, sql) in zip((self.live, second), self.host.inputs[1:], strict=True):
+            assert sql is not None
+            self.assertIn(worker.bind("v_name", row.gen_id), sql)
+
+    def test_unreadable_text_stat_refuses_without_echoing_the_path_or_diagnostic(self) -> None:
+        self.host.files[str(self.paths[0])] = self.texts[0]
+        self.host.stats[str(self.paths[1])] = PermissionError("FICTITIOUS PRIVATE DIAGNOSTIC")
+        result = self.stage()
+        self.assertEqual(result, StageResult(
+            "sample-texts", False, f"{self.live.gen_id}: case-law text stat failed (PermissionError)",
+            "Repair the sibling's case-law store. Run sudo python3 -m tools.cistack up, then retry.",
+        ))
+        self.assert_manifest_read()
+
+    def test_unreadable_generation_record_refuses_before_the_manifest(self) -> None:
+        valid = self.host.generation_reply[1]
+        for code, stdout, detail in (
+            (3, valid, "generation record read failed (exit 3)"),
+            (127, valid, "generation record command is unavailable (exit 127)"),
+            (0, "FICTITIOUS PRIVATE DIAGNOSTIC", "generation record row is invalid"),
+        ):
+            with self.subTest(code=code):
+                self.host.generation_reply = (code, stdout)
+                self.host.commands.clear()
+                with patch.object(self.host, "stat", side_effect=AssertionError("unexpected stat")):
+                    result = self.stage()
+                self.assertEqual((result.name, result.ok, result.detail), ("sample-texts", False, detail))
+                self.assertIn("sudo python3 -m tools.cistack up", result.fix)
+                self.assertNotIn(report.command("index build caselaw --sample"), result.fix)
+                if code == 127:
+                    self.assertIn("Restore Docker Compose and psql", result.fix)
+                else:
+                    self.assertIn(host_stack.logs_fix(CI_ROOT, "postgres"), result.fix)
+                self.assertEqual(self.host.commands, [tuple(worker.psql_argv(CI_ROOT))])
+
+    def test_unreadable_manifest_refuses_before_any_stat(self) -> None:
+        for code, stdout, detail in (
+            (3, self.manifest, "generation manifest read failed (exit 3)"),
+            (0, "FICTITIOUS PRIVATE DIAGNOSTIC", "generation manifest row is invalid"),
+        ):
+            with self.subTest(code=code):
+                self.host.manifest_replies[self.live.gen_id] = (code, stdout)
+                self.host.commands.clear()
+                self.host.inputs.clear()
+                with patch.object(self.host, "stat", side_effect=AssertionError("unexpected stat")):
+                    result = self.stage()
+                self.assertEqual(result, StageResult(
+                    "sample-texts", False, detail,
+                    f"Run {host_stack.logs_fix(CI_ROOT, 'postgres')}, then run sudo python3 -m tools.cistack up again.",
+                ))
+                self.assert_manifest_read()
+
+    def test_up_and_smoke_return_the_texts_refusal_after_verify(self) -> None:
+        self.host.files[str(self.paths[0])] = self.texts[0]
+        success = StageResult("fixture-stage", True, "ready", "")
+        verify = StageResult("verify", True, "ready", "")
+        with (
+            patch.object(cistack_run, "_secrets_stage", return_value=(success, cast(RenderInputs, object()))),
+            patch.object(cistack_run, "_render_stage", return_value=success),
+            patch.object(cistack_run, "_stores_stage", return_value=success),
+            patch.object(cistack_run, "_start_stage", return_value=success),
+            patch.object(cistack_run, "_manifest_stage", return_value=success),
+            patch.object(cistack_run, "_verify_stage", return_value=verify),
+            patch.object(cistack_run.evaluation_command, "run_eval") as evaluate,
+        ):
+            for run in (cistack_run.up, cistack_run.smoke):
+                with self.subTest(command=run.__name__):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        code = run(ci_stack(), self.host, site_path=SITE_PATH)
+                    self.assertEqual(code, 1, output.getvalue())
+                    rows = output.getvalue().splitlines()
+                    self.assertEqual(rows[-2], "verify: ok — ready")
+                    self.assertIn(f"sample-texts: refuse — {self.live.gen_id}: 1 of 2 texts absent", rows[-1])
+                    self.assertEqual(self.host.locks, {})
+            evaluate.assert_not_called()
+
+
 class DownAndSecrets(unittest.TestCase):
     def test_down_keeps_data_without_wipe_and_wipes_only_named_paths(self) -> None:
         host = FakeHost()
         store_paths = (
             CI_CAS_ROOT,
+            CI_CASELAW_CAS_ROOT,
             CI_QDRANT_DATA_ROOT,
             CI_OPENSEARCH_DATA_ROOT,
             CI_OPENSEARCH_RENDERED_DIR,
@@ -1364,6 +1674,9 @@ class DownAndSecrets(unittest.TestCase):
         )
         self.assertTrue(set(store_paths) <= set(CI_WIPE_PATHS))
         host.directories.update(store_paths)
+        text = "Fictitious case-law object."
+        object_path = str(cas.object_path(hashlib.sha256(text.encode()).hexdigest(), CI_CASELAW_CAS_ROOT))
+        host.files[object_path] = text
         host.directories.update(CI_SPOOL_DIRECTORIES)
         settings_path = f"{CI_OPENSEARCH_RENDERED_DIR}/opensearch.yml"
         host.files[settings_path] = "fixture settings\n"
@@ -1384,6 +1697,7 @@ class DownAndSecrets(unittest.TestCase):
         self.assertIn(generated, host.files)
         self.assertIn(court_path, host.files)
         self.assertTrue(set(store_paths) <= host.directories)
+        self.assertEqual(host.files[object_path], text)
         self.assertTrue(set(CI_SPOOL_DIRECTORIES) <= host.directories)
         self.assertTrue(any(command[:2] == ("docker", "compose") for command in host.commands))
         host.commands.clear()
@@ -1395,6 +1709,7 @@ class DownAndSecrets(unittest.TestCase):
         self.assertNotIn(court_path, host.files)
         self.assertNotIn(f"{CI_ROOT}/{API_SERVICE_NAME}", host.directories)
         self.assertFalse(set(store_paths) & host.directories)
+        self.assertNotIn(object_path, host.files)
         self.assertFalse(set(CI_SPOOL_DIRECTORIES) & host.directories)
         self.assertNotIn(settings_path, host.files)
         wipe_commands = [command for command in host.commands if command[0] == "rm"]

@@ -28,6 +28,7 @@ from gideon.turn.prompt import (
     PromptProvenance,
 )
 from gideon.turn.provenance import (
+    AmendmentRun,
     CaseCiteOutcome,
     RequestSpan,
     StatusLineFacts,
@@ -352,6 +353,51 @@ class TurnProvenance(unittest.TestCase):
                 self.assertEqual(provenance["support"]["question"], {
                     "kind": "law", "decided_by": "default", "every_instance": every_instance,
                 })
+                self.assertEqual(provenance["amendment_search"], {
+                    "ran": False, "triggering_objects": [], "dense_returned": 0, "lexical_returned": 0,
+                    "controlling_returned": 0, "later_copies_substituted": 0, "candidates_read": 0,
+                    "amendment_candidates": 0, "amendment_seated": 0, "amendment_under_floor": 0,
+                    "amendment_repeats": 0, "appended": 0,
+                })
+                self.assertEqual(timing_ms["amendment_search"], 0.0)
+
+    def test_reply_appends_amendment_entries_and_counts_only_own_hits_for_support(self) -> None:
+        config = effective_config({"amendment_search": "on", "abstention.thin_below": 2}, reranker=True)
+        assert isinstance(config, dict)
+        generation = PinnedGeneration(
+            "fixture-generation", "fixture-caselaw", "fixture-space", self.lockfiles, FICTITIOUS_PIPELINE,
+            StoreNames("fixture-lexical", "fixture-dense"),
+        )
+        own = PoolEntry(_SELECTED.chunk_id, 1, 0.5, (("dense", 1),), _SELECTED.dupe_cluster, False, "persuasive", rank=1)
+        appended = PoolEntry("fixture-change", 2, 0.4, (), "fixture-change-cluster", False, "persuasive", rank=2,
+                             stage2_score=0.9, appended=True)
+        hit = FinalHit(2, appended.chunk_id, 2, 2, 0.9, "persuasive", "amendment", None, "fixture-change-doc", 10)
+        counts = {"amendment_candidates": 4, "amendment_seated": 1, "amendment_under_floor": 2,
+                  "amendment_repeats": 1, "own_hits": 1}
+        final_set = replace(self.final_set, hits=(*self.final_set.hits, hit), appended_entries=(appended,),
+                            counts={**self.final_set.counts, **counts, "size": 2})
+        run = AmendmentRun(True, (0, 6), 3, 4, 1, 2, 4)
+        timings = TurnTimings(record=0, extraction=0, plan=0, embedding=0, dense=(), controlling=None, lexical=(),
+                              objects=None, fusion=0, rerank_passages=0, rerank_queue=0, rerank=0, passages=0,
+                              total=1, amendment_search=0.25)
+        reply = reply_body(
+            generation, FusionResult((own,), {}), final_set, config=config, legs={}, objects=(), stated_scope=None,
+            object_leg=ObjectLegResult({}, None, 3, 0, 0, {}, cap=0, past_cap=(), past_cap_legs=0),
+            retrieval_config_hash="fixture-config-hash", timings=timings, plan_outcome=None, route=None,
+            sub_queries=(), exemption=None, out_of_corpus_scope=False, history_counts=HistoryCounts(0, 0),
+            every_instance=False, amendment_run=run, carry=self.carry,
+        )
+        self.assertEqual(reply["pool"], [own.to_wire(), appended.to_wire()])
+        self.assertEqual(reply["final_set"], [item.to_wire() for item in final_set.hits])
+        provenance = reply["provenance"]
+        assert isinstance(provenance, dict)
+        self.assertEqual(provenance["amendment_search"], {
+            "ran": True, "triggering_objects": [0, 6], "dense_returned": 3, "lexical_returned": 4,
+            "controlling_returned": 1, "later_copies_substituted": 2, "candidates_read": 4,
+            **{key: value for key, value in counts.items() if key != "own_hits"}, "appended": 1,
+        })
+        self.assertEqual((provenance["support"]["count"], provenance["support"]["level"]), (1, "thin"))
+        self.assertEqual(reply["timings_ms"], timings.to_milliseconds())
 
     def test_scope_input_and_rule_fact_are_recorded_even_without_dropped_hits(self) -> None:
         config = effective_config(reranker=False)
@@ -422,11 +468,12 @@ class TurnProvenance(unittest.TestCase):
             "record": 500, "extraction": 250, "history": 125, "plan": 1000, "embedding": 1500,
             "dense": 2000, "controlling": 1000, "lexical": 2000, "objects": 1000, "later_copies": 0, "carry": 0, "fusion": 250,
             "rerank_passages": 500, "rerank_queue": 125, "rerank": 750, "passages": 250, "total": 12000,
-            "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
+            "amendment_search": 0, "retrieval": 5250,  # [0, 4] and [5, 6] plus fusion
         }
         self.assertEqual(stages.to_milliseconds(), expected)
         guarded = replace(stages, servable=(RequestSpan(3, 7), RequestSpan(6, 8)))
         self.assertEqual(guarded.to_milliseconds(), {**expected, "retrieval": 8250})  # [0, 8] plus fusion
+        self.assertEqual(replace(stages, amendment_search=0.75).to_milliseconds(), {**expected, "amendment_search": 750})
 
     def test_prompt_uses_the_plan_outcomes_mode(self) -> None:
         plan = QueryPlan("lookup", ("Fictitious moonbell question",), (), 0, 0, None)

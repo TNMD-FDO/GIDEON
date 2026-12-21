@@ -4,14 +4,18 @@ import json
 import os
 import subprocess
 import unittest
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from derivedstores_fake import OPENSEARCH_AUTHINFO_PATH, opensearch_snapshot_entry
+from derivedstores_fake import (
+    OPENSEARCH_AUTHINFO_PATH,
+    opensearch_snapshot_entry,
+    turn_search_reply,
+)
 
 from gideon.host import derivedstores, report, secrets, stack
 from gideon.host.render.opensearch import (
@@ -26,6 +30,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_USER,
 )
 from gideon.host.render.qdrant import (
+    QDRANT_READ_ONLY_SECRET_NAME,
     QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
     QDRANT_SNAPSHOTS_TEMP_DIR,
@@ -38,6 +43,7 @@ NOW = datetime(2026, 10, 11, 12, 34, 56, tzinfo=UTC)
 Q_KEY = "fictitious-qdrant-key"
 OS_PASSWORD = 'fictitious\\"password'
 TURN_PASSWORD = "fictitious-turn-reader-password"
+Q_READ_KEY = "fictitious-qdrant-read-only-key"
 
 
 def q_reply(data: object, status: int = 200, *, length: int | None = None) -> str:
@@ -74,6 +80,7 @@ class FakeHost:
                     secrets.secret_path(OPENSEARCH_PASSWORD_SECRET_NAME)
                 ): OS_PASSWORD + "\n",
                 os.fspath(secrets.secret_path(OPENSEARCH_TURN_SECRET_NAME)): TURN_PASSWORD + "\n",
+                os.fspath(secrets.secret_path(QDRANT_READ_ONLY_SECRET_NAME)): Q_READ_KEY + "\n",
             }
             if secrets_present
             else {}
@@ -544,6 +551,147 @@ class Counts(unittest.TestCase):
                     self.assertEqual(host.steps, [])
 
 
+class LayoutRequests(unittest.TestCase):
+    NAME = "fictitious-generation"
+    INDEX = f"/{NAME}"
+    COLLECTION = f"/collections/{NAME}"
+    PAYLOAD_INDEX = f"{COLLECTION}/index?wait=true"
+    INDEX_BODY = {"mappings": {"_meta": {"layout_number": 73}}}
+    COLLECTION_BODY = {"vectors": {"size": 123, "distance": "Cosine"}}
+    SCHEMA = {"type": "keyword", "is_tenant": True}
+
+    def operations(self) -> tuple[tuple[Callable[[FakeHost], object], Step, object, object | None], ...]:
+        reported = {"params": {"vectors": self.COLLECTION_BODY["vectors"]}}
+        schema = {"fixture_tenant": {"data_type": "keyword", "params": self.SCHEMA}}
+        return (
+            (
+                lambda host: derivedstores.opensearch_layout_number(host, RENDERED, OS_PASSWORD, self.NAME),
+                os_step("GET", self.INDEX + "/_mapping", {self.NAME: self.INDEX_BODY}),
+                73, None,
+            ),
+            (
+                lambda host: derivedstores.create_opensearch_index(host, RENDERED, OS_PASSWORD, self.NAME, self.INDEX_BODY),
+                os_step("PUT", self.INDEX, {"acknowledged": True}),
+                None, self.INDEX_BODY,
+            ),
+            (
+                lambda host: derivedstores.qdrant_collection_info(host, RENDERED, Q_KEY, self.NAME),
+                q_step("GET", self.COLLECTION, {"status": "ok", "result": {"config": reported, "payload_schema": schema}}),
+                derivedstores.QdrantCollection(reported, schema), None,
+            ),
+            (
+                lambda host: derivedstores.create_qdrant_collection(host, RENDERED, Q_KEY, self.NAME, self.COLLECTION_BODY),
+                q_step("PUT", self.COLLECTION, {"status": "ok", "result": True}), None, self.COLLECTION_BODY,
+            ),
+            (
+                lambda host: derivedstores.create_qdrant_payload_index(
+                    host, RENDERED, Q_KEY, self.NAME, "fixture_tenant", self.SCHEMA,
+                ),
+                q_step("PUT", self.PAYLOAD_INDEX, {"status": "ok", "result": {"status": "completed"}}), None,
+                {"field_name": "fixture_tenant", "field_schema": self.SCHEMA},
+            ),
+        )
+
+    def test_request_bodies_credentials_and_success_replies(self) -> None:
+        for operation, step, expected, body in self.operations():
+            with self.subTest(service=step.service, path=step.path):
+                host = FakeHost([step])
+                self.assertEqual(operation(host), expected)
+                argv, request, _ = host.calls[0]
+                assert request is not None
+                if step.service == OPENSEARCH_SERVICE_NAME:
+                    options = dict(line.split(" = ", 1) for line in request.splitlines())
+                    self.assertEqual(json.loads(options["user"]), f"{OPENSEARCH_USER}:{OS_PASSWORD}")
+                    actual = json.loads(json.loads(options["data"])) if "data" in options else None
+                else:
+                    headers, _, payload = request.partition("\r\n\r\n")
+                    self.assertIn(f"api-key: {Q_KEY}", headers)
+                    self.assertIn(f"Content-Length: {len(payload.encode())}", headers)
+                    actual = json.loads(payload) if payload else None
+                self.assertEqual(actual, body)
+                self.assertNotIn(OS_PASSWORD, str(argv))
+                self.assertNotIn(Q_KEY, str(argv))
+                self.assertEqual(len(host.calls), 1)
+                self.assertEqual(host.steps, [])
+
+    def test_read_absence_and_malformed_layout_or_schema(self) -> None:
+        for operation, step, _, _ in self.operations():
+            if step.method != "GET":
+                continue
+            reply = os_reply if step.service == OPENSEARCH_SERVICE_NAME else q_reply
+            self.assertIsNone(operation(FakeHost([replace(step, stdout=reply({}, 404))])))
+            bodies: tuple[object, ...] = (None, [], {}, {"result": []})
+            if step.service == OPENSEARCH_SERVICE_NAME:
+                bodies += tuple(
+                    {self.NAME: {"mappings": {"_meta": {"layout_number": value}}}}
+                    for value in (None, 0, -1, True, "73", 73.5)
+                ) + ({"another-name": self.INDEX_BODY}, {self.NAME: {"mappings": {}}})
+            else:
+                bodies += (
+                    {"status": "ok", "result": {"config": {}, "payload_schema": []}},
+                    {"status": "ok", "result": {"config": [], "payload_schema": {}}},
+                    {"status": "ok", "result": {"config": {}}},
+                    {"status": "error", "result": {"config": {}, "payload_schema": {}}},
+                )
+            for body in bodies:
+                with self.subTest(path=step.path, body=body):
+                    result = operation(FakeHost([replace(step, stdout=reply(body))]))
+                    assert isinstance(result, report.Problem)
+                    self.assertEqual(result.fix, stack.logs_fix(RENDERED, step.service))
+
+    def test_write_refuses_unconfirmed_operation(self) -> None:
+        bodies: tuple[object, ...] = (
+            None, [], {}, {"acknowledged": False}, {"acknowledged": 1},
+            {"status": "ok", "result": False}, {"status": "ok", "result": 1},
+            {"status": "ok", "result": {"status": "acknowledged"}},
+            {"status": "error", "result": True},
+            {"status": "error", "result": {"status": "completed"}},
+        )
+        for operation, step, _, _ in self.operations():
+            if step.method != "PUT":
+                continue
+            reply = os_reply if step.service == OPENSEARCH_SERVICE_NAME else q_reply
+            for body in bodies:
+                with self.subTest(path=step.path, body=body):
+                    result = operation(FakeHost([replace(step, stdout=reply(body))]))
+                    assert isinstance(result, report.Problem)
+                    self.assertEqual(result.fix, stack.logs_fix(RENDERED, step.service))
+
+    def test_request_failures_refuse_without_retry_or_diagnostics(self) -> None:
+        sentinel = "fictitious-private-response"
+        for operation, step, _, _ in self.operations():
+            stdout = (
+                os_reply({"error": sentinel}, 500) if step.service == OPENSEARCH_SERVICE_NAME
+                else q_reply({"status": {"error": sentinel}}, 500)
+            )
+            for failed in (
+                replace(step, stdout=stdout),
+                replace(step, stdout="malformed"),
+                replace(step, returncode=127, stderr=sentinel),
+                replace(step, returncode=3, stderr=sentinel),
+                replace(step, error=FileNotFoundError(sentinel)),
+                replace(step, error=subprocess.TimeoutExpired("fixture-command", 1)),
+            ):
+                with self.subTest(path=step.path, code=failed.returncode, error=failed.error):
+                    host = FakeHost([failed])
+                    result = operation(host)
+                    assert isinstance(result, report.Problem)
+                    self.assertNotIn(sentinel, repr(result))
+                    self.assertEqual(result.fix, stack.logs_fix(RENDERED, step.service))
+                    self.assertEqual(len(host.calls), 1)
+                    self.assertEqual(host.steps, [])
+
+    def test_unsafe_names_refuse_before_a_request(self) -> None:
+        for name in ("", ".", "..", "../escape", "a/b", "a?query", "a\nb"):
+            with self.subTest(name=name), patch.object(self, "NAME", name):
+                for operation, _, _, _ in self.operations():
+                    host = FakeHost([])
+                    result = operation(host)
+                    assert isinstance(result, report.Problem)
+                    self.assertIn("unsafe name", result.problem)
+                    self.assertEqual(host.calls, [])
+
+
 class Clients(unittest.TestCase):
     def test_qdrant_request_uses_http10_on_stdin(self) -> None:
         host = FakeHost(
@@ -756,12 +904,15 @@ class Clients(unittest.TestCase):
         self.assertNotIn(Q_KEY, repr(reply))
 
 
-class TurnReaderSignIn(unittest.TestCase):
+class TurnReaders(unittest.TestCase):
     def test_sign_in_checks_the_reader_with_its_password_on_stdin(self) -> None:
         host = FakeHost([
             os_step("GET", OPENSEARCH_AUTHINFO_PATH, {"user_name": OPENSEARCH_TURN_USER})
         ])
-        self.assertIsNone(derivedstores.verify_opensearch_turn_reader(host, RENDERED))
+        self.assertEqual(
+            derivedstores.verify_turn_readers(host, RENDERED, ()),
+            derivedstores.ReadersCheck(0, 0, ()),
+        )
         self.assertEqual(host.reads, [str(secrets.secret_path(OPENSEARCH_TURN_SECRET_NAME))])
         argv, request, _ = host.calls[0]
         self.assertEqual(
@@ -774,26 +925,26 @@ class TurnReaderSignIn(unittest.TestCase):
         self.assertNotIn("data =", request)
         self.assertEqual(len(host.calls), 1)
 
-    def test_plain_text_401_has_the_reseed_fix_in_both_command_forms(self) -> None:
+    def test_sign_in_refusal_has_the_reseed_fix_in_both_command_forms(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
         for installed, prefix in ((False, "sudo python3 -m gideon"), (True, "gideon")):
             with self.subTest(installed=installed):
                 report.set_installed_form(installed)
-                host = FakeHost([
-                    Step(OPENSEARCH_SERVICE_NAME, "GET", OPENSEARCH_AUTHINFO_PATH,
-                         "Unauthorized\ngideon-status:401\n"),
-                ])
-                result = derivedstores.verify_opensearch_turn_reader(host, RENDERED)
-                self.assertEqual(result, report.Problem(
-                    "the lexical store's turn reader cannot sign in",
-                    f"Run {prefix} index reseed, then run {prefix} apply again.",
-                ))
-                self.assertNotIn(TURN_PASSWORD, repr(result))
+                for status in (401, 403):
+                    host = FakeHost([
+                        Step(OPENSEARCH_SERVICE_NAME, "GET", OPENSEARCH_AUTHINFO_PATH,
+                             f"Unauthorized\ngideon-status:{status}\n"),
+                    ])
+                    result = derivedstores.verify_turn_readers(host, RENDERED, ())
+                    self.assertEqual(result, report.Problem(
+                        "the lexical store's turn reader cannot sign in",
+                        f"Run {prefix} index reseed, then run {prefix} apply again.",
+                    ))
+                    self.assertNotIn(TURN_PASSWORD, repr(result))
 
     def test_other_statuses_use_the_logs_fix_without_decoding_the_body(self) -> None:
         for status, body in (
             (503, "OpenSearch Security not initialized."),
-            (403, TURN_PASSWORD),
             (500, '{"error":{"type":"repository_verification_exception"}}'),
         ):
             with self.subTest(status=status):
@@ -801,7 +952,7 @@ class TurnReaderSignIn(unittest.TestCase):
                     OPENSEARCH_SERVICE_NAME, "GET", OPENSEARCH_AUTHINFO_PATH,
                     f"{body}\ngideon-status:{status}\n",
                 )])
-                result = derivedstores.verify_opensearch_turn_reader(host, RENDERED)
+                result = derivedstores.verify_turn_readers(host, RENDERED, ())
                 self.assertEqual(result, report.Problem(
                     f"opensearch GET {OPENSEARCH_AUTHINFO_PATH} returned HTTP {status}",
                     stack.logs_fix(RENDERED, OPENSEARCH_SERVICE_NAME),
@@ -817,7 +968,7 @@ class TurnReaderSignIn(unittest.TestCase):
                     OPENSEARCH_SERVICE_NAME, "GET", OPENSEARCH_AUTHINFO_PATH,
                     f"{body}\ngideon-status:200\n", returncode, stderr,
                 )])
-                result = derivedstores.verify_opensearch_turn_reader(host, RENDERED)
+                result = derivedstores.verify_turn_readers(host, RENDERED, ())
                 assert isinstance(result, report.Problem)
                 self.assertIn(words, result.problem)
                 self.assertEqual(result.fix, stack.logs_fix(RENDERED, OPENSEARCH_SERVICE_NAME))
@@ -825,10 +976,153 @@ class TurnReaderSignIn(unittest.TestCase):
 
     def test_missing_reader_secret_refuses_before_the_request(self) -> None:
         host = FakeHost([], secrets_present=False)
-        result = derivedstores.verify_opensearch_turn_reader(host, RENDERED)
+        result = derivedstores.verify_turn_readers(host, RENDERED, ())
         assert isinstance(result, report.Problem)
         self.assertIn(str(secrets.secret_path(OPENSEARCH_TURN_SECRET_NAME)), result.problem)
         self.assertEqual(host.calls, [])
+
+    def test_both_readers_count_present_generations_and_report_absent_pairs(self) -> None:
+        names = ("fictitious-first", "fictitious-second", "fictitious-third")
+        first, second, third = names
+        host = FakeHost([
+            os_step("GET", OPENSEARCH_AUTHINFO_PATH, {"user_name": OPENSEARCH_TURN_USER}),
+            os_step("POST", f"/{first}/_search", turn_search_reply(0)),
+            Step(OPENSEARCH_SERVICE_NAME, "POST", f"/{second}/_search",
+                 "fictitious missing index\ngideon-status:404\n"),
+            os_step("POST", f"/{third}/_search", turn_search_reply(27)),
+            q_step("POST", f"/collections/{first}/points/count", {"status": {"error": "missing"}}, 404),
+            q_step("POST", f"/collections/{second}/points/count", {"result": {"count": 0}}),
+            q_step("POST", f"/collections/{third}/points/count", {"result": {"count": 37}}),
+        ])
+        result = derivedstores.verify_turn_readers(host, RENDERED, names)
+        self.assertEqual(result, derivedstores.ReadersCheck(
+            2, 2, ((second, OPENSEARCH_SERVICE_NAME), (first, QDRANT_SERVICE_NAME)),
+        ))
+        assert isinstance(result, derivedstores.ReadersCheck)
+        self.assertIn(f"{second} in {OPENSEARCH_SERVICE_NAME}", result.clause)
+        self.assertIn(f"{first} in {QDRANT_SERVICE_NAME}", result.clause)
+        self.assertEqual(host.reads, [
+            str(secrets.secret_path(OPENSEARCH_TURN_SECRET_NAME)),
+            str(secrets.secret_path(QDRANT_READ_ONLY_SECRET_NAME)),
+        ])
+        self.assertEqual(host.steps, [])
+        for index, (argv, request, _) in enumerate(host.calls):
+            assert request is not None
+            if index <= len(names):
+                options = dict(line.split(" = ", 1) for line in request.splitlines())
+                self.assertEqual(json.loads(options["user"]), f"{OPENSEARCH_TURN_USER}:{TURN_PASSWORD}")
+                if index:
+                    self.assertEqual(json.loads(json.loads(options["data"])), {"size": 0, "track_total_hits": True})
+            else:
+                headers, _, payload = request.partition("\r\n\r\n")
+                self.assertIn(f"api-key: {Q_READ_KEY}\r\n", headers + "\r\n")
+                self.assertEqual(json.loads(payload), {"exact": True})
+            for secret in (TURN_PASSWORD, Q_READ_KEY, Q_KEY, OS_PASSWORD):
+                self.assertNotIn(secret, str(argv))
+
+    def test_each_half_alone_uses_only_its_own_credential(self) -> None:
+        name = "fictitious-generation"
+        for store, key, credential, steps, expected in (
+            (
+                OPENSEARCH_SERVICE_NAME, OPENSEARCH_TURN_SECRET_NAME, TURN_PASSWORD,
+                [os_step("GET", OPENSEARCH_AUTHINFO_PATH, {}),
+                 os_step("POST", f"/{name}/_search", turn_search_reply(0))],
+                derivedstores.ReadersCheck(1, None, ()),
+            ),
+            (
+                QDRANT_SERVICE_NAME, QDRANT_READ_ONLY_SECRET_NAME, Q_READ_KEY,
+                [q_step("POST", f"/collections/{name}/points/count", {"result": {"count": 0}})],
+                derivedstores.ReadersCheck(None, 1, ()),
+            ),
+        ):
+            with self.subTest(store=store):
+                host = FakeHost(
+                    steps, secrets_present=False,
+                    files={str(secrets.secret_path(key)): credential + "\n"},
+                )
+                result = derivedstores.verify_turn_readers(host, RENDERED, (name,), stores=(store,))
+                self.assertEqual(result, expected)
+                self.assertEqual(host.reads, [str(secrets.secret_path(key))])
+                self.assertEqual(host.steps, [])
+
+    def test_lexical_search_permission_refusal_uses_the_callers_fix(self) -> None:
+        name = "fictitious-forbidden-generation"
+        for status in (401, 403):
+            for fix in (None, "Fictitious sibling repair."):
+                with self.subTest(status=status, fix=fix):
+                    host = FakeHost([
+                        os_step("GET", OPENSEARCH_AUTHINFO_PATH, {}),
+                        Step(OPENSEARCH_SERVICE_NAME, "POST", f"/{name}/_search",
+                             f"fictitious private error\ngideon-status:{status}\n"),
+                    ])
+                    result = derivedstores.verify_turn_readers(host, RENDERED, (name,), lexical_fix=fix)
+                    assert isinstance(result, report.Problem)
+                    self.assertIn(name, result.problem)
+                    self.assertIn(f"HTTP {status}", result.problem)
+                    self.assertEqual(result.fix, fix or (
+                        f"Run {report.command('index reseed')}, then run {report.command('apply')} again."
+                    ))
+                    self.assertNotIn("fictitious private error", repr(result))
+                    self.assertEqual(host.steps, [])
+                    self.assertEqual(host.reads, [str(secrets.secret_path(OPENSEARCH_TURN_SECRET_NAME))])
+
+    def test_malformed_or_failed_lexical_search_refuses_with_logs_fix(self) -> None:
+        name = "fictitious-generation"
+        path = f"/{name}/_search"
+        good = turn_search_reply(7)
+        bodies: tuple[object, ...] = (
+            {}, {**good, "timed_out": True}, {**good, "_shards": {"failed": 1}},
+            {**good, "hits": {"total": {"value": 7, "relation": "gte"}, "hits": []}},
+            {**good, "hits": {"total": {"value": True, "relation": "eq"}, "hits": []}},
+        )
+        for step in (
+            *(os_step("POST", path, body) for body in bodies),
+            Step(OPENSEARCH_SERVICE_NAME, "POST", path, "private text\ngideon-status:500\n"),
+            replace(os_step("POST", path, good), returncode=127, stderr="private text"),
+            replace(os_step("POST", path, good), error=FileNotFoundError()),
+        ):
+            with self.subTest(step=step):
+                host = FakeHost([os_step("GET", OPENSEARCH_AUTHINFO_PATH, {}), step])
+                result = derivedstores.verify_turn_readers(host, RENDERED, (name,))
+                assert isinstance(result, report.Problem)
+                self.assertEqual(result.fix, stack.logs_fix(RENDERED, OPENSEARCH_SERVICE_NAME))
+                self.assertNotIn("private text", repr(result))
+                self.assertEqual(host.steps, [])
+
+    def test_failed_vector_read_refuses_with_its_own_logs_fix(self) -> None:
+        name = "fictitious-generation"
+        path = f"/collections/{name}/points/count"
+        for step in (
+            *(q_step("POST", path, {"status": {"error": "private text"}}, status)
+              for status in (401, 403, 500)),
+            q_step("POST", path, {"result": {"count": True}}),
+            replace(q_step("POST", path, {"result": {"count": 0}}), returncode=127, stderr="private text"),
+            replace(q_step("POST", path, {}), error=FileNotFoundError()),
+        ):
+            with self.subTest(step=step):
+                host = FakeHost([
+                    os_step("GET", OPENSEARCH_AUTHINFO_PATH, {}),
+                    os_step("POST", f"/{name}/_search", turn_search_reply(0)),
+                    step,
+                ])
+                result = derivedstores.verify_turn_readers(host, RENDERED, (name,))
+                assert isinstance(result, report.Problem)
+                self.assertEqual(result.fix, stack.logs_fix(RENDERED, QDRANT_SERVICE_NAME))
+                self.assertNotIn("private text", repr(result))
+                self.assertEqual(host.steps, [])
+
+    def test_missing_read_only_key_refuses_without_using_the_admin_key(self) -> None:
+        name = "fictitious-generation"
+        host = FakeHost([
+            os_step("GET", OPENSEARCH_AUTHINFO_PATH, {}),
+            os_step("POST", f"/{name}/_search", turn_search_reply(0)),
+        ])
+        del host.files[str(secrets.secret_path(QDRANT_READ_ONLY_SECRET_NAME))]
+        result = derivedstores.verify_turn_readers(host, RENDERED, (name,))
+        assert isinstance(result, report.Problem)
+        self.assertIn(str(secrets.secret_path(QDRANT_READ_ONLY_SECRET_NAME)), result.problem)
+        self.assertNotIn(str(secrets.secret_path(QDRANT_SECRET_NAME)), host.reads)
+        self.assertEqual(host.steps, [])
 
 
 class SnapshotAll(unittest.TestCase):

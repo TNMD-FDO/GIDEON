@@ -16,6 +16,7 @@ from test_turn_hold import (
     CLEAN_DATE,
     CLEAN_DEADLINE,
     DEADLINE_PASSAGE,
+    PARAGRAPH_CONFIG,
     TAGGED_DATE,
     TAGGED_DEADLINE,
     citation_inputs,
@@ -32,7 +33,7 @@ from gideon.turn.citation import CanonicalSpan, TagReader, render_citation
 from gideon.turn.generator import GeneratorSampling
 from gideon.turn.history import USER_ROLE
 from gideon.turn.hold import CheckCounts, ParagraphHold
-from gideon.turn.research import ANALYSIS_REPAIR, REPAIR_THINKING, RESEARCH_CONFIG
+from gideon.turn.research import ANALYSIS_REPAIR, REPAIR_THINKING
 
 QUESTION = "What did the fictitious harbor board require?"
 CHAT_ID = "fixture-repair-chat"
@@ -61,7 +62,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
 
     def finished_hold(
-        self, text: str, *parts: str, messages: tuple[str, ...] = (), config: Mapping[str, object] = RESEARCH_CONFIG,
+        self, text: str, *parts: str, messages: tuple[str, ...] = (), config: Mapping[str, object] = PARAGRAPH_CONFIG,
     ) -> ParagraphHold[object]:
         reader = TagReader(self.hits)
         hold = ParagraphHold[object](self.hits, config, **citation_inputs(messages=messages))
@@ -89,7 +90,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
 
     async def call(
         self, hold: ParagraphHold[object], response: httpx.Response | httpx.HTTPError, *,
-        config: Mapping[str, object] = RESEARCH_CONFIG, question: str = QUESTION,
+        config: Mapping[str, object] = PARAGRAPH_CONFIG, question: str = QUESTION,
     ) -> repair.RepairOutcome:
         def reply(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)
@@ -116,7 +117,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
                 rewrites = [entry["text"] for entry in self.rewrites] + [""] * (count - len(self.rewrites))
                 stream = FixtureStream(self.completion(*rewrites))
                 result = await self.call(
-                    hold, httpx.Response(200, stream=stream), config={**RESEARCH_CONFIG, REPAIR_THINKING: arm},
+                    hold, httpx.Response(200, stream=stream), config={**PARAGRAPH_CONFIG, REPAIR_THINKING: arm},
                 )
                 (request,) = self.requests
                 self.assertEqual((request.method, request.url.path), ("POST", "/v1/chat/completions"))
@@ -273,7 +274,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         for bound in (0, 2, True, None):
             with self.subTest(bound=bound):
                 with self.assertRaisesRegex(ValueError, "unsupported repair_bound"):
-                    await self.call(hold, httpx.Response(200), config={**RESEARCH_CONFIG, "repair_bound": bound})
+                    await self.call(hold, httpx.Response(200), config={**PARAGRAPH_CONFIG, "repair_bound": bound})
                 self.assertEqual(self.requests, [])
 
     async def test_sends_at_most_the_cap_and_removes_the_unsent_sentence(self) -> None:
@@ -297,7 +298,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         first_break = "The fictitious log charged $719."
         unsent_breaks = ("The fictitious log charged $723.", "The fictitious log charged $751.")
         draft = "\n\n".join((first_break, *claims, *unsent_breaks))
-        config = {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"}
+        config = {**PARAGRAPH_CONFIG, ANALYSIS_REPAIR: "on"}
         hold = self.finished_hold(draft, config=config)
         self.assertEqual(len(hold.held_sentences), len(claims) + 1 + len(unsent_breaks))
 

@@ -25,6 +25,7 @@ FILE_SOURCE_PARENTS = tuple(sorted({
 }))
 SHARED_TURN_SOURCES = (
     "gideon/turn/__init__.py", "gideon/turn/instruction.py", "gideon/turn/config.py",
+    "gideon/turn/amendment.py",
     "gideon/turn/fusion.py", "gideon/turn/tier.py", "gideon/turn/states.py", "gideon/host/index/serving.py",
     "gideon/api/errors.py", "gideon/turn/events.py", "gideon/turn/prompt.py",
     "gideon/turn/generator.py", "gideon/turn/research.py", "gideon/turn/history.py", "gideon/turn/finalset.py",
@@ -423,6 +424,22 @@ class ServiceImportBoundary(unittest.TestCase):
         self.assertTrue(errors)
         self.assertIn("gideon.guardrail", errors[0])
         self.assertIn("service's declared sources", errors[0])
+
+    def test_hook_can_import_the_allowlist_alone_from_parse(self) -> None:
+        path = REPO_ROOT / "gideon/api/process.py"
+        sources = declared_sources()[API_SERVICE_NAME]
+        modules = declared_modules(sources)
+        self.assertEqual({module for module in modules if module.startswith("gideon.parse")},
+                         {"gideon.parse.allowlist"})
+        statement = "from gideon.parse.allowlist import accepted_sentence"
+        self.assertEqual(import_violations(path, statement, modules), [])
+        without_allowlist = tuple(source for source in sources if source != "gideon/parse/allowlist.py")
+        error, = import_violations(path, statement, declared_modules(without_allowlist))
+        self.assertIn("gideon.parse.allowlist", error)
+        self.assertIn("service's declared sources", error)
+        for statement in ("from gideon.parse.limits import BOUND_REASONS", "from gideon.parse import filetype"):
+            with self.subTest(statement=statement):
+                self.assertTrue(import_violations(path, statement, modules))
 
     def test_parent_initializer_rejects_an_added_statement(self) -> None:
         for path in (PARENT_INITIALIZER, *FILE_SOURCE_PARENTS):

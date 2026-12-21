@@ -1,4 +1,4 @@
-"""Install fixed read wrappers and the root-owned release copy they run."""
+"""Install fixed session wrappers and the root-owned release copy they run."""
 
 import contextlib
 import shlex
@@ -11,7 +11,7 @@ from os import stat_result
 from pathlib import Path
 from typing import Final, Literal, cast
 
-from gideon.host import releasetag, report
+from gideon.host import releasetag, report, siblingtree
 from gideon.host.steps import (
     CheckResult,
     Disposition,
@@ -39,7 +39,7 @@ class WrapperSpec:
     name: str
     purpose: str
     command: tuple[str, ...]
-    grammar: Literal["tables-read", "window-show", "logs", "locks"]
+    grammar: Literal["tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down"]
     passes_stdin: bool
 
 
@@ -48,6 +48,9 @@ WRAPPERS: Final = (
     WrapperSpec("gideon-dev-window-show", "read the maintenance window", ("window", "show"), "window-show", False),
     WrapperSpec("gideon-dev-logs", "scheduled job and sibling log reader", ("logs",), "logs", False),
     WrapperSpec("gideon-dev-locks", "read bounded lock records", (), "locks", False),
+    WrapperSpec("gideon-dev-ci-up", "converge the CI sibling", (), "ci-up", False),
+    WrapperSpec("gideon-dev-ci-smoke", "smoke the CI sibling", (), "ci-smoke", False),
+    WrapperSpec("gideon-dev-ci-down", "tear down the CI sibling", (), "ci-down", False),
 )
 _GRAMMARS: Final = {
     "tables-read": ('''\
@@ -154,6 +157,17 @@ def wrapper_text(
 
     if spec.grammar == "locks":
         return locks_text(spec)
+    if spec.grammar in {"ci-up", "ci-smoke", "ci-down"}:
+        source = Path(siblingtree.__file__)
+        try:
+            program = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise StepFailure(
+                f"cannot read the release's sibling wrapper source {source}",
+                "Restore the sibling wrapper source in the release checkout, then re-run provision.",
+            ) from exc
+        verb = spec.grammar.removeprefix("ci-")
+        return f"#!/usr/bin/python3 -I\n{_HEADER}{program.rstrip()}\nraise SystemExit(main({verb!r}, sys.argv[1:]))\n"
 
     def refuse(problem: str, fix: str) -> str:
         return f"{{ printf '%s\\n' {shlex.quote(f'{spec.name}: {problem} Fix: {fix}')} >&2; exit 2; }}"
@@ -219,12 +233,20 @@ def _root_mode(details: stat_result, mode: int) -> bool:
     return (details.st_uid, details.st_gid, stat.S_IMODE(details.st_mode)) == (0, 0, mode)
 
 
+# The product's entry and the sibling's, each a regular file in a real directory.
+_ENTRYPOINTS: Final = (Path("gideon/__main__.py"), Path("tools/cistack/__main__.py"))
+
+
 def _has_entrypoint(host: LstatHost, copy: Path) -> bool:
-    package = _lstat(host, copy / "gideon")
-    if package is None or not stat.S_ISDIR(package.st_mode):
-        return False
-    entrypoint = _lstat(host, copy / "gideon/__main__.py")
-    return entrypoint is not None and stat.S_ISREG(entrypoint.st_mode)
+    for entrypoint in _ENTRYPOINTS:
+        for directory in reversed(entrypoint.parents[:-1]):
+            details = _lstat(host, copy / directory)
+            if details is None or not stat.S_ISDIR(details.st_mode):
+                return False
+        details = _lstat(host, copy / entrypoint)
+        if details is None or not stat.S_ISREG(details.st_mode):
+            return False
+    return True
 
 
 def _closed_to_others(host: Host, copy: Path) -> bool:
@@ -342,7 +364,7 @@ def _export(host: LstatHost, state: _State) -> None:
 
 class DevWrappersStep(Step):
     name = "dev-wrappers"
-    summary = "install fixed read wrappers from a root-owned copy of the installed release"
+    summary = "install fixed session wrappers and a root-owned copy of the installed release"
     build_box_only = True
     requires = ("session-hook",)
 

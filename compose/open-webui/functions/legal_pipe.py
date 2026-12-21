@@ -15,7 +15,6 @@ from collections.abc import (
     Callable,
     Iterator,
     Mapping,
-    Set,
 )
 from typing import Any, Literal, NamedTuple
 
@@ -427,6 +426,22 @@ def _read_spans(
     return text, spans
 
 
+def _offset_spans(spans: list[_CheckedSpan], offset: int) -> list[_CheckedSpan]:
+    return [
+        span._replace(
+            start=span.start + offset,
+            end=span.end + offset,
+            details=tuple((first + offset, last + offset) for first, last in span.details),
+            citations=tuple(citation._replace(offset=citation.offset + offset) for citation in span.citations),
+            quotations=tuple(
+                quotation._replace(start=quotation.start + offset, end=quotation.end + offset)
+                for quotation in span.quotations
+            ),
+        )
+        for span in spans
+    ]
+
+
 def _merged_details(details: tuple[tuple[int, int], ...]) -> Iterator[tuple[int, int]]:
     # The page underlines only an unnested pair.
     ordered = iter(sorted(details))
@@ -618,15 +633,13 @@ def _same_paragraph(gap: str) -> bool:
 
 def _cards_body(
     text: str, spans: list[_CheckedSpan], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
-    *, boxed: Set[_SourceKey] = frozenset(),
-) -> tuple[str, set[_SourceKey]]:
+) -> str:
     blocks: list[str] = []
     prose: list[str] = []
-    boxed_here: set[_SourceKey] = set()
     risks = {
         key: (passage.risk_state, _TREATMENT_SIGNAL % (names[key], passage.risk_parenthetical))
         for key, passage in _first_passages(passages).items()
-        if key not in boxed and passage.risk_parenthetical is not None
+        if passage.risk_parenthetical is not None
     }
     leading = ""
     cursor = index = 0
@@ -678,7 +691,6 @@ def _cards_body(
         subject = _CARD_NAME_SEPARATOR.join(names[key] for key in sources)
         blocks.append(_source_card(subject, "".join(run)))
         new_risks = {key: risks.pop(key) for key in sources if key in risks}
-        boxed_here.update(new_risks)
         for state, alert in (("negative", _CAUTION), ("caution", _WARNING)):
             paragraphs = [paragraph for risk, paragraph in new_risks.values() if risk == state]
             if paragraphs:
@@ -687,28 +699,18 @@ def _cards_body(
     prose.append(text[cursor:])
     tail = "".join(prose)
     if not blocks:
-        return tail, boxed_here
+        return tail
     if tail.strip():
         blocks.append(tail.lstrip())
         tail = ""
-    return leading + "\n\n".join(blocks) + tail.lstrip(" \t"), boxed_here
+    return leading + "\n\n".join(blocks) + tail.lstrip(" \t")
 
 
-def _stream_paragraph(text: str, trailing: str) -> tuple[str, str]:
-    whitespace = " \t\r\n"
-    content = text.lstrip(whitespace)
-    if not content:
-        return text, trailing + text
-
-    leading = text[:len(text) - len(content)]
-    gap = (trailing + leading).replace("\r\n", "\n").replace("\r", "\n")
-    missing = max(0, 2 - gap.count("\n"))
-    if trailing.endswith((" ", "\t")) and not leading.lstrip(" \t").startswith(("\r", "\n")):
-        missing = max(1, missing)
-    # An inserted LF immediately after CR completes that break.
-    if missing and trailing.endswith("\r") and not leading.startswith("\n"):
-        missing += 1
-    return "\n" * missing + text, text[len(text.rstrip(whitespace)):]
+def _draw_cards_body(
+    text: str, spans: list[_CheckedSpan], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
+) -> str:
+    # The answer so far and the finished answer share this layout, so the last drawing equals the finished body.
+    return _cards_body(text, spans, passages, names).strip("\r\n")
 
 
 def _source_notes(badges: tuple[str, ...], *, no_pincite: bool) -> str:
@@ -760,7 +762,7 @@ def _cards_answer(
         return _alert(_NOTE, text.strip(), parts.get("reach", ""))
 
     names = _shown_names(spans, passages, names)
-    body, _ = _cards_body(text, spans, passages, names)
+    body = _draw_cards_body(text, spans, passages, names)
     closing = (
         _alert(_CAUTION, parts["refusal"]) if "refusal" in parts else _alert(_WARNING, parts.get("cut_short", ""))
     )
@@ -851,8 +853,8 @@ async def _turn(
     retrieve_line = None
     passages: dict[int, _Passage] | None = {} if look == "cards" else None
     names: dict[_SourceKey, str] | None = None
-    boxed: set[_SourceKey] = set()
-    trailing = "\n\n"  # The first block can start at the beginning of the message.
+    answer_text = ""
+    answer_spans: list[_CheckedSpan] = []
     saw_generate = False
     result: str | _Error = _error(_INCOMPLETE_ERROR)
     try:
@@ -891,16 +893,16 @@ async def _turn(
                         if emit is not None:
                             await emit(_status(line, done=False))
                     case "text":
-                        if passages is not None and names is not None:
-                            clean, spans = _read_spans(data, passages=passages)
-                            text, boxed_here = _cards_body(clean, spans, passages, names, boxed=boxed)
-                            if streamed and emit is not None:
-                                text, trailing = _stream_paragraph(text, trailing)
-                                boxed.update(boxed_here)
-                        else:
-                            text = _marked_text(data)
+                        clean, spans = _read_spans(data, passages=passages)
+                        answer_spans.extend(_offset_spans(spans, len(answer_text)))
+                        answer_text += clean
                         if streamed and emit is not None:
-                            await emit({"type": "message", "data": {"content": text}})
+                            if passages is not None and names is not None:
+                                shown_names = _shown_names(answer_spans, passages, names)
+                                drawing = _draw_cards_body(answer_text, answer_spans, passages, shown_names)
+                            else:
+                                drawing = _insert_marks(answer_text, answer_spans)
+                            await emit({"type": "replace", "data": {"content": drawing}})
                     case "answer":
                         if passages is not None and names is not None:
                             result = _cards_answer(data, passages, names, saw_generate=saw_generate)

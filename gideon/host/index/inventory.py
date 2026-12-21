@@ -12,6 +12,7 @@ from gideon.host.index.treatment import RISK_STATES
 from gideon.host.render.worker import (
     PRECEDENTIAL_VALUES,
     TEXT_SOURCES,
+    UPLOAD_COLLECTION_NAMES,
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike, RealHost
@@ -106,8 +107,9 @@ def _print_generations(rows: Sequence[record.GenerationRow]) -> None:
         state = row.state
         if row.failure_reason is not None:
             state += f", {row.failure_reason}"
+        inputs = "uploads" if row.corpus_lockfile is None else f"lockfiles {', '.join(row.lockfiles)}"
         line = (
-            f"{row.gen_id}: {state}; {row.collection}; lockfiles {', '.join(row.lockfiles)}; "
+            f"{row.gen_id}: {state}; {row.collection}; {inputs}; "
             f"documents ready {row.counts.get('ready', 0)}; "
             f"chunks {row.counts.get('indexed', 0) + row.counts.get('present', 0)}; "
             f"bytes {row.bytes}; created {row.created_at}; "
@@ -164,9 +166,12 @@ def _print_court(court: str, entry: buildreport.CourtEntry, accounted: buildrepo
 
 def _print_inventory(row: record.GenerationRow, build_report: buildreport.BuildReport | None) -> None:
     _print_line(f"{HEADERS[2]} {row.gen_id}")
+    inputs = (
+        "uploads" if row.corpus_lockfile is None else
+        f"lockfile {row.corpus_lockfile}, served {', '.join(row.lockfiles)}; pipeline {row.pipeline}"
+    )
     _print_line(
-        f"{row.gen_id}: {row.state}; {row.collection}; lockfile {row.corpus_lockfile}, "
-        f"served {', '.join(row.lockfiles)}; pipeline {row.pipeline}; "
+        f"{row.gen_id}: {row.state}; {row.collection}; {inputs}; "
         f"embedding space {row.embedding_space}"
     )
     counts = row.counts
@@ -198,6 +203,9 @@ def _print_inventory(row: record.GenerationRow, build_report: buildreport.BuildR
             f"reused {'yes' if counts.get('cluster_reused', 0) == 1 else 'no'}; "
             f"clustered {row.clustered_at or 'not clustered'}"
         )
+    if row.corpus_lockfile is None:
+        _print_line("uploads feed this generation; no build report exists")
+        return
     if build_report is None:
         line = "report: none; no build report is recorded for this generation"
         if row.state in {"building", "built", "failed"}:
@@ -261,7 +269,7 @@ def run_index_report(
     *,
     host: Host | None = None,
     rendered_dir: PathLike = "/etc/gideon/rendered",
-    collections: Sequence[generations.Collection] = generations.COLLECTIONS,
+    collections: Sequence[generations.Collection] = generations.ALL_COLLECTIONS,
 ) -> int:
     """Print recorded lockfiles, generations, and the selected inventories."""
 
@@ -305,14 +313,21 @@ def run_index_report(
             if live:
                 subjects.extend(live)
             else:
+                fix = (
+                    f"run {report.command('apply')} to create it" if collection.name in UPLOAD_COLLECTION_NAMES
+                    else "name a generation to report it"
+                )
                 subjects.append(
-                    f"{HEADERS[2]} {collection.name}: no live generation; name a generation to report it"
+                    f"{HEADERS[2]} {collection.name}: no live generation; {fix}"
                 )
     for item in subjects:
         if isinstance(item, str):
             _print_line(item)
             continue
-        build_report = buildreport.read_report(io, rendered_dir, item.gen_id, command_path=COMMAND_PATH)
+        build_report = (
+            buildreport.read_report(io, rendered_dir, item.gen_id, command_path=COMMAND_PATH)
+            if item.corpus_lockfile is not None else None
+        )
         if isinstance(build_report, Problem):
             print(report.refusal(COMMAND_PATH, build_report.problem, build_report.fix), file=sys.stderr)
             return 2

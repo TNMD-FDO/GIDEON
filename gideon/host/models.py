@@ -2,7 +2,7 @@
 
 The models lock is release data, not site configuration. It names evaluated
 hardware profiles, corpus lines, chunk guards, model pins, optional co-tenant
-reserves, and candidates.
+reserves, candidates, and unserved models.
 """
 
 import difflib
@@ -98,6 +98,17 @@ class CandidatePin:
 
 
 @dataclass(frozen=True, slots=True)
+class UnservedPin:
+    """One named model loaded directly by a service from the weights tree."""
+
+    name: str
+    repo: str
+    revision: str
+    follows: str
+    files: tuple[PinnedFile, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AdmittedCard:
     """One card family admitted by a hardware profile."""
 
@@ -185,12 +196,13 @@ class HardwareProfile:
 
 @dataclass(frozen=True, slots=True)
 class ModelsLock:
-    """The version, reference profile, profiles, and candidates in ``models.lock``."""
+    """The version, reference, profiles, candidates, and unserved models in ``models.lock``."""
 
     version: int
     reference: str
     profiles: tuple[HardwareProfile, ...]
     candidates: tuple[CandidatePin, ...] = ()
+    unserved: tuple[UnservedPin, ...] = ()
 
     def profile(self, name: str) -> HardwareProfile | None:
         """Return the profile named *name*, or ``None`` when it is absent."""
@@ -268,7 +280,10 @@ _GUARDS_FIX: Final = _MEMORY_FIX
 _CANDIDATE_CLASH_FIX: Final = (
     "Rename the candidate in models.lock; consult docs/runbooks/release-files.md §4."
 )
-_ROOT_KEYS: Final =("version", "reference", "profiles", "candidates")
+_UNSERVED_CLASH_FIX: Final = (
+    "Rename the unserved model in models.lock; consult docs/runbooks/release-files.md §4."
+)
+_ROOT_KEYS: Final =("version", "reference", "profiles", "candidates", "unserved")
 _PROFILE_KEYS: Final = (
     "requires", "memory", "models", "embedding_space", "cotenant_reserve_gb",
     "client_reserve_seqs", "chunk_guards", "corpus_line",
@@ -278,6 +293,7 @@ _GPU_KEYS: Final = ("cards", "count", "vram_gb")
 _CARD_KEYS: Final = ("model", "architecture", "compute_capability")
 _MODEL_KEYS: Final = ("repo", "revision", "gpu", "serve", "files")
 _CANDIDATE_KEYS: Final = ("role", "repo", "revision", "serve", "files")
+_UNSERVED_KEYS: Final = ("repo", "revision", "follows", "files")
 _SERVE_KEYS: Final = ("served_name", "env", "flags")
 _FILE_KEYS: Final = ("sha256", "size")
 _MEMORY_ROW_KEYS: Final = ("gb", "role")
@@ -320,6 +336,9 @@ HF_REPO: Final = re.compile(
 
 REVISION: Final = re.compile(r"^[0-9a-f]{40}$")
 """A lowercase forty-character revision commit."""
+
+FOLLOWS: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+"""A branch or tag name without slashes, beginning with a letter or digit."""
 
 FILE_PATH: Final = re.compile(
     r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$"
@@ -539,6 +558,36 @@ def _validate_files(
     return files
 
 
+def _validate_repository(
+    model_path: str,
+    model: Mapping[str, object],
+    errors: list[ModelsLockError],
+) -> tuple[str, str] | None:
+    """Validate the repository and revision shared by every model pin."""
+
+    start = len(errors)
+    repo = _string(model, "repo", errors, error_path=f"{model_path}.repo")
+    if repo is not None and HF_REPO.fullmatch(repo) is None:
+        errors.append(_error(f"{model_path}.repo", f"expected an owner/name repository (got {repo!r})"))
+    revision = _string(model, "revision", errors, error_path=f"{model_path}.revision")
+    if revision is not None and REVISION.fullmatch(revision) is None:
+        errors.append(_error(f"{model_path}.revision", "expected a 40-character lowercase hexadecimal revision"))
+    if len(errors) == start and repo is not None and revision is not None:
+        return repo, revision
+    return None
+
+
+def _validate_pin_files(
+    model_path: str,
+    model: Mapping[str, object],
+    errors: list[ModelsLockError],
+) -> tuple[PinnedFile, ...]:
+    if "files" not in model:
+        errors.append(_error(f"{model_path}.files", "missing required key"))
+        return ()
+    return tuple(_validate_files(model_path, model["files"], errors).values())
+
+
 def _validate_model_body(
     model_path: str,
     model: Mapping[str, object],
@@ -546,12 +595,7 @@ def _validate_model_body(
 ) -> tuple[str, str, ServeBaseline, tuple[PinnedFile, ...]] | None:
     """Validate the repository, revision, serving baseline, and files."""
 
-    repo = _string(model, "repo", errors, error_path=f"{model_path}.repo")
-    if repo is not None and HF_REPO.fullmatch(repo) is None:
-        errors.append(_error(f"{model_path}.repo", f"expected an owner/name repository (got {repo!r})"))
-    revision = _string(model, "revision", errors, error_path=f"{model_path}.revision")
-    if revision is not None and REVISION.fullmatch(revision) is None:
-        errors.append(_error(f"{model_path}.revision", "expected a 40-character lowercase hexadecimal revision"))
+    repository = _validate_repository(model_path, model, errors)
     serve = _check_mapping(model, "serve", errors, error_path=f"{model_path}.serve")
     serve_baseline: ServeBaseline | None = None
     if serve is not None:
@@ -567,18 +611,9 @@ def _validate_model_body(
         if served_name is not None and "env" in serve and "flags" in serve:
             serve_baseline = ServeBaseline(served_name, env, flags)
 
-    files = _validate_files(model_path, model.get("files"), errors) if "files" in model else {}
-    if "files" not in model:
-        errors.append(_error(f"{model_path}.files", "missing required key"))
-    if (
-        repo is not None
-        and HF_REPO.fullmatch(repo) is not None
-        and revision is not None
-        and REVISION.fullmatch(revision) is not None
-        and serve_baseline is not None
-        and files
-    ):
-        return repo, revision, serve_baseline, tuple(files.values())
+    files = _validate_pin_files(model_path, model, errors)
+    if repository is not None and serve_baseline is not None and files:
+        return *repository, serve_baseline, files
     return None
 
 
@@ -627,6 +662,31 @@ def _validate_candidate(
     body = _validate_model_body(path, candidate, errors)
     if name_valid and role is not None and ROLE_NAME.fullmatch(role) is not None and body is not None:
         return CandidatePin(cast(str, name), role, *body)
+    return None
+
+
+def _validate_unserved(
+    name: object,
+    value: object,
+    errors: list[ModelsLockError],
+) -> UnservedPin | None:
+    path = _path("unserved", name)
+    start = len(errors)
+    name_valid = isinstance(name, str) and ROLE_NAME.fullmatch(name) is not None
+    if not name_valid:
+        errors.append(_error(path, "expected a lowercase hyphenated unserved model name"))
+    if not isinstance(value, Mapping):
+        errors.append(_mapping_error(path, value))
+        return None
+    model = cast(Mapping[str, object], value)
+    _walk_unknown(model, _UNSERVED_KEYS, path, errors)
+    repository = _validate_repository(path, model, errors)
+    files = _validate_pin_files(path, model, errors)
+    follows = _string(model, "follows", errors, error_path=f"{path}.follows")
+    if follows is not None and FOLLOWS.fullmatch(follows) is None:
+        errors.append(_error(f"{path}.follows", "expected a branch or tag name matching [A-Za-z0-9][A-Za-z0-9._-]*"))
+    if len(errors) == start and repository is not None and files and follows is not None:
+        return UnservedPin(cast(str, name), *repository, follows, files)
     return None
 
 
@@ -964,19 +1024,20 @@ def validate_models_lock(document: Mapping[str, object]) -> list[ModelsLockError
             else:
                 _validate_chunk_guards(profile_path, profile["chunk_guards"], memory, errors)
 
+    profile_roles: dict[str, object] = {}
+    for profile_name, profile_value in (profiles_value or {}).items():
+        if isinstance(profile_value, Mapping):
+            models_value = profile_value.get("models")
+            if isinstance(models_value, Mapping):
+                for role in models_value:
+                    if isinstance(role, str):
+                        profile_roles.setdefault(role, profile_name)
+
+    candidates_value = document.get("candidates", {})
     if "candidates" in document:
-        candidates_value = document["candidates"]
         if not isinstance(candidates_value, Mapping):
             errors.append(_mapping_error("candidates", candidates_value))
         else:
-            profile_roles: dict[str, object] = {}
-            for profile_name, profile_value in (profiles_value or {}).items():
-                if isinstance(profile_value, Mapping):
-                    models_value = profile_value.get("models")
-                    if isinstance(models_value, Mapping):
-                        for role in models_value:
-                            if isinstance(role, str):
-                                profile_roles.setdefault(role, profile_name)
             for name, value in candidates_value.items():
                 _validate_candidate(name, value, errors)
                 if isinstance(name, str) and name in profile_roles:
@@ -985,6 +1046,30 @@ def validate_models_lock(document: Mapping[str, object]) -> list[ModelsLockError
                             _path("candidates", name),
                             f"the name is a model role of profile {profile_roles[name]!r}",
                             fix=_CANDIDATE_CLASH_FIX,
+                        )
+                    )
+
+    if "unserved" in document:
+        unserved_value = document["unserved"]
+        if not isinstance(unserved_value, Mapping):
+            errors.append(_mapping_error("unserved", unserved_value))
+        else:
+            for name, value in unserved_value.items():
+                _validate_unserved(name, value, errors)
+                if isinstance(name, str) and name in profile_roles:
+                    errors.append(
+                        _error(
+                            _path("unserved", name),
+                            f"the name is a model role of profile {profile_roles[name]!r}",
+                            fix=_UNSERVED_CLASH_FIX,
+                        )
+                    )
+                elif isinstance(candidates_value, Mapping) and name in candidates_value:
+                    errors.append(
+                        _error(
+                            _path("unserved", name),
+                            "the name is a candidate in models.lock",
+                            fix=_UNSERVED_CLASH_FIX,
                         )
                     )
 
@@ -1064,8 +1149,13 @@ def _construct(document: Mapping[str, object]) -> ModelsLock:
         _construct_candidate(cast(str, name), cast(Mapping[str, object], value))
         for name, value in candidates_value.items()
     )
+    unserved_value = cast(Mapping[str, object], document.get("unserved", {}))
+    unserved = tuple(
+        _construct_unserved(cast(str, name), cast(Mapping[str, object], value))
+        for name, value in unserved_value.items()
+    )
     return ModelsLock(
-        cast(int, document["version"]), cast(str, document["reference"]), tuple(profiles), candidates
+        cast(int, document["version"]), cast(str, document["reference"]), tuple(profiles), candidates, unserved
     )
 
 
@@ -1079,11 +1169,20 @@ def _construct_candidate(name: str, document: Mapping[str, object]) -> Candidate
     return CandidatePin(name, cast(str, document["role"]), repo, revision, serve, files)
 
 
+def _construct_unserved(name: str, document: Mapping[str, object]) -> UnservedPin:
+    return UnservedPin(
+        name,
+        cast(str, document["repo"]),
+        cast(str, document["revision"]),
+        cast(str, document["follows"]),
+        _construct_files(document),
+    )
+
+
 def _construct_model_body(
     document: Mapping[str, object],
 ) -> tuple[str, str, ServeBaseline, tuple[PinnedFile, ...]]:
     serve = cast(Mapping[str, object], document["serve"])
-    files = cast(Mapping[str, object], document["files"])
     return (
         cast(str, document["repo"]),
         cast(str, document["revision"]),
@@ -1092,14 +1191,19 @@ def _construct_model_body(
             env=cast(Mapping[str, str], serve["env"]),
             flags=cast(Mapping[str, str | int | float | bool], serve["flags"]),
         ),
-        tuple(
-            PinnedFile(
-                path=cast(str, path),
-                sha256=cast(str, cast(Mapping[str, object], value)["sha256"]),
-                size=cast(int, cast(Mapping[str, object], value)["size"]),
-            )
-            for path, value in files.items()
-        ),
+        _construct_files(document),
+    )
+
+
+def _construct_files(document: Mapping[str, object]) -> tuple[PinnedFile, ...]:
+    files = cast(Mapping[str, object], document["files"])
+    return tuple(
+        PinnedFile(
+            path=cast(str, path),
+            sha256=cast(str, cast(Mapping[str, object], value)["sha256"]),
+            size=cast(int, cast(Mapping[str, object], value)["size"]),
+        )
+        for path, value in files.items()
     )
 
 

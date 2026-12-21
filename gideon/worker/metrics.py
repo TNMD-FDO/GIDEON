@@ -1,14 +1,16 @@
-"""Expose queue depth and worker liveness as Prometheus text metrics."""
+"""Expose queue depth, worker liveness, and parse measures as Prometheus text."""
 
 import logging
 import threading
 from collections.abc import Callable, Iterable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from itertools import accumulate
 from typing import Any, Final
 
 import psycopg
 
+from . import parsing
 from .caselaw import CASELAW_QUEUE
 from .fetch import FETCH_QUEUE
 from .health import CONNECT_TIMEOUT
@@ -31,6 +33,12 @@ HEARTBEAT_AGE_METRIC: Final = "gideon_worker_heartbeat_age_seconds"
 HEARTBEAT_AGE_HELP: Final = "Age of the newest worker heartbeat in seconds."
 CONCURRENCY_METRIC: Final = "gideon_worker_concurrency"
 CONCURRENCY_HELP: Final = "Number of worker job slots."
+PARSE_TOTAL_METRIC: Final = "gideon_worker_parse_total"
+PARSE_TOTAL_HELP: Final = "M37 Ended parses by reader and outcome."
+PARSE_HISTOGRAMS: Final = tuple(
+    (figure, f"gideon_worker_parse_{figure}", f"M37 Parse {figure.replace('_', ' ')}.")
+    for figure in parsing.FIGURES
+)
 # exempt: mechanics; three seconds to connect plus two statements at 2.5
 # seconds each leaves two seconds under the ten-second scrape timeout.
 STATEMENT_TIMEOUT_MS: Final = 2500
@@ -79,8 +87,9 @@ def format_metrics(
     rows: Iterable[tuple[str, str, int]],
     heartbeat_age: float | None,
     concurrency: int,
+    parses: parsing.ParseSnapshot,
 ) -> str:
-    """Format queue and worker gauges as stable Prometheus exposition text."""
+    """Format queue, worker, and parse measures as stable Prometheus exposition text."""
 
     counts = {(queue, status): count for queue, status, count in rows}
     other_queues = sorted({queue for queue, _ in counts} - set(KNOWN_QUEUES))
@@ -106,6 +115,24 @@ def format_metrics(
         f"# TYPE {CONCURRENCY_METRIC} gauge",
         f"{CONCURRENCY_METRIC} {concurrency}",
     ))
+    lines.extend((f"# HELP {PARSE_TOTAL_METRIC} {PARSE_TOTAL_HELP}", f"# TYPE {PARSE_TOTAL_METRIC} counter"))
+    for (reader, outcome), count in parses.counts.items():
+        lines.append(
+            f'{PARSE_TOTAL_METRIC}{{reader="{_escape_label(reader)}",outcome="{_escape_label(outcome)}"}} {count}'
+        )
+    readers = sorted({reader for reader, _ in parses.counts})
+    for figure, metric, help_text in PARSE_HISTOGRAMS:
+        lines.extend((f"# HELP {metric} {help_text}", f"# TYPE {metric} histogram"))
+        edges = parsing.FIGURES[figure].edges
+        for reader in readers:
+            label = f'reader="{_escape_label(reader)}"'
+            histogram = parses.histograms[reader, figure]
+            for edge, count in zip((*edges, "+Inf"), accumulate(histogram.buckets), strict=True):
+                lines.append(f'{metric}_bucket{{{label},le="{edge}"}} {count}')
+            lines.extend((
+                f"{metric}_sum{{{label}}} {histogram.total}",
+                f"{metric}_count{{{label}}} {sum(histogram.buckets)}",
+            ))
     return "\n".join(lines) + "\n"
 
 
@@ -115,6 +142,7 @@ def start_metrics_server(
     host: str = "0.0.0.0",
     port: int = METRICS_PORT,
     read: Callable[[Settings], MetricsRead] = read_metrics,
+    read_parse: Callable[[], parsing.ParseSnapshot] = parsing.read_measures,
 ) -> HTTPServer:
     """Serve one scrape at a time on a daemon thread."""
 
@@ -127,7 +155,7 @@ def start_metrics_server(
                 return
             try:
                 rows, age = read(settings)
-                body = format_metrics(rows, age, settings.concurrency).encode("utf-8")
+                body = format_metrics(rows, age, settings.concurrency, read_parse()).encode("utf-8")
             except Exception as exc:  # noqa: BLE001 - a failed scrape is unavailable.
                 logger.error("Metrics read failed: %s", type(exc).__name__)
                 self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)

@@ -9,6 +9,7 @@ from gideon.host import derivedstores, report
 from gideon.host.index import aliases, record
 from gideon.host.render.opensearch import OPENSEARCH_PASSWORD_SECRET_NAME
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME
+from gideon.host.render.worker import UPLOAD_COLLECTION_NAMES
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 
@@ -21,9 +22,17 @@ _WHOLE_CLAUSE = (
     "level {name}: {state}, whole (opensearch {lexical_count} of {lexical_expected}, "
     "qdrant {dense_count} of {dense_expected})"
 )
-_ALIASED_CLAUSE = _WHOLE_CLAUSE + ", alias lexical {lexical_alias}, dense {dense_alias}"
+_ALIAS_FOLLOWS = ", alias lexical {lexical_alias}, dense {dense_alias}"
+_ALIASED_CLAUSE = _WHOLE_CLAUSE + _ALIAS_FOLLOWS
 _DEMOTED_CLAUSE = "level {name}: {state} -> building, {lexical_reading}, {dense_reading}{standing}"
 _ABSENT_CLAUSE = "level {name}: absent in qdrant and opensearch, now building{standing}"
+_UPLOAD_WHOLE_CLAUSE = (
+    "level {name}: {state}, whole, present in both stores (opensearch {lexical_count}, qdrant {dense_count}){following}"
+)
+_UPLOAD_DEMOTED_CLAUSE = (
+    "level {name}: {state} -> building, missing store object "
+    "(opensearch {lexical_reading}, qdrant {dense_reading}){standing}"
+)
 _STORE_WHOLE = "whole in {store} ({count} of {expected})"
 _STORE_SHORT = "short in {store} ({count} of {expected})"
 _STORE_ABSENT = "absent in {store} (expected {expected})"
@@ -32,7 +41,7 @@ _ALIAS_STANDS = ", alias {store} stands"
 
 @dataclass(frozen=True, slots=True)
 class LevelOutcome:
-    """One generation's prior state, store readings, and levelling outcome."""
+    """A generation's prior state and store readings, with expected counts for corpus rows."""
 
     name: str
     collection: str | None
@@ -49,11 +58,15 @@ class LevelOutcome:
 
 @dataclass(frozen=True, slots=True)
 class LevelReport:
-    """Ordered outcomes and the builds and promotions needed after a restore."""
+    """Ordered outcomes and the corpus builds and promotions needed after a restore."""
 
     outcomes: tuple[LevelOutcome, ...]
     next_builds: tuple[tuple[str, str], ...]
     next_promotes: tuple[str, ...]
+
+
+def _short(count: int | None, expected: int | None) -> bool:
+    return count is None or (expected is not None and count < expected)
 
 
 def level_all(
@@ -91,16 +104,19 @@ def level_all(
     password: str | None = None
     key: str | None = None
     for row in rows:
+        uploads = row.collection in UPLOAD_COLLECTION_NAMES
         lexical_expected = (
             row.counts["indexed"] + row.counts["present"]
-            if "indexed" in row.counts and "present" in row.counts else None
+            if not uploads and "indexed" in row.counts and "present" in row.counts else None
         )
-        dense_expected = row.counts.get("dense_total")
+        dense_expected = None if uploads else row.counts.get("dense_total")
         outcome = LevelOutcome(
             row.gen_id, row.collection, row.state, "left", None, lexical_expected,
             None, dense_expected, None, None, row.corpus_lockfile,
         )
-        if row.state in ("built", "live") and lexical_expected is not None and dense_expected is not None:
+        if row.state in ("built", "live") and (
+            uploads or (lexical_expected is not None and dense_expected is not None)
+        ):
             if password is None:
                 secret = derivedstores.store_secret(io, OPENSEARCH_PASSWORD_SECRET_NAME)
                 if isinstance(secret, Problem):
@@ -117,7 +133,7 @@ def level_all(
             dense = derivedstores.qdrant_point_count(io, rendered_dir, key, row.gen_id)
             if isinstance(dense, Problem):
                 return dense
-            short = lexical is None or lexical < lexical_expected or dense is None or dense < dense_expected
+            short = _short(lexical, lexical_expected) or _short(dense, dense_expected)
             current = targets[row.collection]
             outcome = replace(
                 outcome, lexical_count=lexical, dense_count=dense,
@@ -141,15 +157,16 @@ def level_all(
     for outcome in outcomes:
         if outcome.outcome != "demoted":
             continue
-        assert outcome.lexical_expected is not None and outcome.dense_expected is not None
         demoted = record.demote_generation(
             io, rendered_dir, outcome.name,
-            lexical_short=outcome.lexical_count is None or outcome.lexical_count < outcome.lexical_expected,
-            dense_short=outcome.dense_count is None or outcome.dense_count < outcome.dense_expected,
+            lexical_short=_short(outcome.lexical_count, outcome.lexical_expected),
+            dense_short=_short(outcome.dense_count, outcome.dense_expected),
             command_path=command_path,
         )
         if isinstance(demoted, Problem):
             return demoted
+        if outcome.collection in UPLOAD_COLLECTION_NAMES:
+            continue
         assert outcome.collection is not None and outcome.corpus_lockfile is not None
         build = (outcome.collection, outcome.corpus_lockfile)
         if build not in builds:
@@ -179,7 +196,8 @@ def level_all(
 
 
 def _store_reading(store: str, count: int | None, expected: int | None) -> str:
-    assert expected is not None
+    if expected is None:
+        return "absent" if count is None else str(count)
     template = _STORE_ABSENT if count is None else _STORE_SHORT if count < expected else _STORE_WHOLE
     return template.format(store=store, count=count, expected=expected)
 
@@ -194,12 +212,15 @@ def level_clause(outcome: LevelOutcome) -> str:
             _BUILDING_CLAUSE if outcome.state == "building" else
             _UNREADABLE_CLAUSE if outcome.state in ("built", "live") else _LEFT_CLAUSE
         )
-    elif outcome.outcome == "whole":
-        template = _WHOLE_CLAUSE
-    elif outcome.outcome == "aliased":
-        template = _ALIASED_CLAUSE
+    elif outcome.outcome in ("whole", "aliased"):
+        if outcome.collection in UPLOAD_COLLECTION_NAMES:
+            template = _UPLOAD_WHOLE_CLAUSE
+            values["following"] = _ALIAS_FOLLOWS.format(**values) if outcome.outcome == "aliased" else ""
+        else:
+            template = _ALIASED_CLAUSE if outcome.outcome == "aliased" else _WHOLE_CLAUSE
     else:
         template = (
+            _UPLOAD_DEMOTED_CLAUSE if outcome.collection in UPLOAD_COLLECTION_NAMES else
             _ABSENT_CLAUSE if outcome.lexical_count is None and outcome.dense_count is None
             else _DEMOTED_CLAUSE
         )
@@ -244,6 +265,7 @@ def level_clause_patterns() -> tuple[re.Pattern[str], ...]:
         for field, store in (("lexical_reading", "opensearch"), ("dense_reading", "qdrant"))
     }
     counts = dict.fromkeys(("lexical_count", "lexical_expected", "dense_count", "dense_expected"), r"\d+")
+    upload_counts = dict.fromkeys(("lexical_count", "dense_count"), r"\d+")
     return tuple(re.compile(pattern) for pattern in (
         expression(_NO_GENERATIONS),
         expression(_BUILDING_CLAUSE, name=name),
@@ -254,6 +276,19 @@ def level_clause_patterns() -> tuple[re.Pattern[str], ...]:
         expression(_ALIASED_CLAUSE, name=name, state="live", lexical_alias=alias, dense_alias=alias, **counts),
         expression(_DEMOTED_CLAUSE, name=name, state="(?:built|live)", standing=standing, **readings),
         expression(_ABSENT_CLAUSE, name=name, standing=standing),
+        expression(_UPLOAD_WHOLE_CLAUSE, name=name, state="built", following="", **upload_counts),
+        expression(
+            _UPLOAD_WHOLE_CLAUSE, name=name, state="live",
+            following=expression(_ALIAS_FOLLOWS, lexical_alias=alias, dense_alias=alias), **upload_counts,
+        ),
+        expression(
+            _UPLOAD_DEMOTED_CLAUSE, name=name, state="(?:built|live)", standing=standing,
+            lexical_reading="absent", dense_reading=r"(?:\d+|absent)",
+        ),
+        expression(
+            _UPLOAD_DEMOTED_CLAUSE, name=name, state="(?:built|live)", standing=standing,
+            lexical_reading=r"\d+", dense_reading="absent",
+        ),
     ))
 
 
@@ -262,7 +297,7 @@ def level_audit(result: LevelReport) -> Mapping[str, object]:
 
     return {
         outcome.name: {
-            "state": outcome.state, "outcome": outcome.outcome,
+            "collection": outcome.collection, "state": outcome.state, "outcome": outcome.outcome,
             "lexical_count": outcome.lexical_count, "lexical_expected": outcome.lexical_expected,
             "dense_count": outcome.dense_count, "dense_expected": outcome.dense_expected,
             "lexical_alias": outcome.lexical_alias, "dense_alias": outcome.dense_alias,
@@ -272,7 +307,7 @@ def level_audit(result: LevelReport) -> Mapping[str, object]:
 
 
 def next_commands(result: LevelReport) -> tuple[str, ...]:
-    """Return command paths for builds with their recorded lockfiles, then promotions."""
+    """Return corpus builds with their recorded lockfiles, then corpus promotions."""
 
     return (
         *(f"index build {collection} --lockfile {label}" for collection, label in result.next_builds),

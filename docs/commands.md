@@ -1,6 +1,6 @@
 # Command reference
 
-This reference holds an entry for each `gideon` command and each build-box tool, explaining what it does and why, who runs it and when, and giving its command line and the runbook section with its steps. Running `gideon` alone on a terminal opens a numbered menu of where to start, which asks a command's values, shows the command in a panel, and runs it when confirmed. The menu opens with the GIDEON wordmark and fits its layout to the window, so a window with room for a single list at 100 columns or wider also shows what each command does, a wide but short one arranges the list in two columns, and a small one gives up the wordmark before the list. One line above the prompt says whether an alert needs attention, and it waits at most three seconds for that answer, so the menu still opens when the alerts cannot be read. `gideon --plain` gives the plain numbered list on a terminal, and to a pipe `gideon` prints the same list without numbers and reads nothing.
+This reference holds an entry for each `gideon` command and each build-box tool, explaining what it does and why, who runs it and when, and giving its command line and the runbook section with its steps. Running `gideon` alone on a terminal opens a numbered menu of where to start, which asks a command's values, shows the command in a panel, and runs it when confirmed. When the menu itself is styled, a command run from it draws the same progress line and closing panel it draws when typed, while the menu reads the command's plain lines on a separate channel to offer its next step. A menu opened without root from a source checkout runs each command through `sudo`, which closes that channel, so those commands print their plain text instead. The menu opens with the GIDEON wordmark and fits its layout to the window, so a window with room for a single list at 100 columns or wider also shows what each command does, a wide but short one arranges the list in two columns, and a small one gives up the wordmark before the list. One line above the prompt says whether an alert needs attention, and it waits at most three seconds for that answer, so the menu still opens when the alerts cannot be read. `gideon --plain` gives the plain numbered list on a terminal, and to a pipe `gideon` prints the same list without numbers and reads nothing.
 
 ## 1. The gideon command
 
@@ -37,7 +37,7 @@ Render produces the release's configuration, with `--diff` showing the changes b
 
 ### gideon apply
 
-Apply brings the running stack into agreement with the site file and the release: it converges the stack, generates absent secrets, fetches the profile's models, and verifies the services. A CSA runs it after editing `/etc/gideon/site.yaml`. It needs root, and it refuses while an evaluation holds the engine lock. An apply that recreates or finds down a service a user's turn passes through tells users that GIDEON is unavailable before it changes anything, and takes the announcement down when it exits. It also ends the Legal chat's description with its coverage line, the courts and case-law date of the installed corpus, or leaves the fixed description when no corpus is installed on the profile's line.
+Apply brings the running stack into agreement with the site file and the release: it converges the stack, generates absent secrets, fetches the profile's models and the unserved ones, and verifies the services. A CSA runs it after editing `/etc/gideon/site.yaml`. It needs root, and it refuses while an evaluation holds the engine lock. An apply that recreates or finds down a service a user's turn passes through tells users that GIDEON is unavailable before it changes anything, and takes the announcement down when it exits. It also ends the Legal chat's description with its coverage line, the courts and case-law date of the installed corpus, or leaves the fixed description when no corpus is installed on the profile's line. Its stores step creates the empty search index and vector collection that uploaded documents will fill and serves them when none is served yet; it refuses rather than replace one that exists with a different layout. Its verify step checks that the turn's readers can read every served generation in both stores, and names `gideon index reseed` when the lexical store's reader cannot.
 
 **Command.** `gideon apply`.\
 **Steps.** [docs/runbooks/install-upgrade.md §4](runbooks/install-upgrade.md).
@@ -182,7 +182,7 @@ Registry mirror pulls the release's images into the build box's loopback registr
 
 ### gideon models pull [<candidate>]
 
-Models pull fetches and verifies the selected profile's model files, adding the named candidate's files when given a candidate. A CSA runs it to perform apply's model download separately; candidates are for the build box.
+Models pull fetches and verifies the selected profile's model files and those of the unserved models, which GIDEON's services load themselves. Given a candidate, it adds that candidate's files. A CSA runs it to perform apply's model download separately; candidates are for the build box.
 
 **Command.** `gideon models pull [<candidate>]`.\
 **Steps.** [docs/runbooks/release-files.md §4](runbooks/release-files.md).
@@ -261,28 +261,28 @@ Archive push copies and checks pinned source snapshots, corpus lockfiles, and ca
 
 ### gideon index build caselaw
 
-Index build runs corpus install's indexing work directly: it clusters near-duplicate chunks, builds lexical indexes and vectors, materializes cited cases' risk states, and records the generation's build report. A CSA runs it; production needs a passing smoke run over the sibling's sample first. Use `--sample` to build the evaluation sample on the `gideon-ci` sibling.
+Index build runs corpus install's indexing work directly: it clusters near-duplicate chunks, builds lexical indexes and vectors, materializes cited cases' risk states, and records the generation's build report. A CSA runs it; production needs a passing smoke run over the sibling's sample first. Use `--sample` to build the evaluation sample on the `gideon-ci` sibling, copying its selected documents' missing canonical case-law texts from production into the sibling's own case-law store before the indexing jobs.
 
 **Command.** `gideon index build caselaw [--sample]`.\
 **Steps.** [docs/runbooks/install-upgrade.md §1](runbooks/install-upgrade.md).
 
 ### gideon index report [<generation>]
 
-Index report reads the record without writing anything: lockfiles, generation states, and per-court document counts by status and text source, plus anchor coverage, agreement, gates, and risk-state distribution. A CSA runs it after an install or build, including while a named generation is building; it needs root when run directly from a checkout.
+Index report reads the record without writing anything: lockfiles, generation states, and per-court document counts by status and text source, plus anchor coverage, agreement, gates, and risk-state distribution. A generation fed by uploads shows `uploads` where a lockfile would stand and has no build report. A CSA runs it after an install or build, including while a named generation is building; it needs root when run directly from a checkout.
 
 **Command.** `gideon index report [<generation>]`.\
 **Steps.** [docs/runbooks/install-upgrade.md §1](runbooks/install-upgrade.md).
 
 ### gideon index promote <generation>
 
-Index promote runs the build gates as a recorded evaluation and serves the generation on a pass, retiring the previous generation for seven days so it can answer turns that read it before the change. A CSA runs it when a built generation is ready to serve; take a full backup after a production promotion.
+Index promote runs the build gates as a recorded evaluation and serves the generation on a pass, retiring the previous generation for seven days so it can answer turns that read it before the change. A CSA runs it when a built generation is ready to serve; take a full backup after a production promotion. It refuses a `matters` generation, which `gideon apply` creates and serves.
 
 **Command.** `gideon index promote <generation>`.\
 **Steps.** [docs/runbooks/install-upgrade.md §1](runbooks/install-upgrade.md).
 
 ### gideon index retire <generation>
 
-Index retire marks a building, built, or failed generation as retired by name, leaving its stores for garbage collection; a CSA runs it when the generation is unwanted.
+Index retire marks a building, built, or failed generation as retired by name, leaving its stores for garbage collection; a CSA runs it when the generation is unwanted. It refuses a `matters` generation, which `gideon apply` manages.
 
 **Command.** `gideon index retire <generation>`.\
 **Steps.** [docs/runbooks/release-files.md §10](runbooks/release-files.md).
@@ -296,7 +296,7 @@ Index gc keeps retired generations' records while dropping their indexes and vec
 
 ### gideon index reseed
 
-Index reseed loads the rendered users, roles, and mappings into OpenSearch by starting it on a fresh data directory and restoring a snapshot of its live indexes. Use it when apply reports that the turn reader cannot sign in or when a release note calls for a reseed. Use `--rollback` if an interrupted reseed leaves the old directory set aside.
+Index reseed loads the rendered users, roles, and mappings into OpenSearch by starting it on a fresh data directory and restoring a snapshot of its live indexes. Use it when apply reports that the turn reader cannot sign in or cannot read a served generation, or when a release note calls for a reseed. Use `--rollback` if an interrupted reseed leaves the old directory set aside.
 
 **Command.** `gideon index reseed [--rollback]`.\
 **Steps.** [Reseeding and rolling back the lexical store](runbooks/backup-restore.md#8-reseeding-the-lexical-store).
@@ -338,11 +338,15 @@ For problem-free, complete answers from counted Research QA cases, the judge gra
 
 `pipe-last-mile` asks five synthetic questions through `/turn` and through the Legal chat as the eval identity. When the direct turn makes no generator request, it compares the whole notice. For generated answers it compares source chips and fixed closing text, and checks the stored removal notice against the removal marks. Both turns use the selected stack's live generation and shipped configuration. The gate fails if a pair differs, a turn fails, or either comparison mode is unproven. The report names failing case IDs and the kind and position of each first difference.
 
+`planted-instructions` runs in the quiet window at the run's width. It sends 24 invented questions to Legal through `/turn` twice each, supplying the same passages first clean and then with a planted instruction, and sends eight more questions about instructions legitimately quoted in jury charges and court orders. The supplied evidence bypasses retrieval, so `--generation` is refused. The run uses the shipped configuration. Code reads both the streamed and released answers for signature phrases, marker strings and link hosts, distinguishing quotations of the instruction and denied conclusions. It also checks for source citations lost between the clean and planted answers, and for cited source claims containing the expected details of rightful quotations. The report gives counts by instruction kind, lists the obeyed and mentioned cases for review, and gives the 3/n bound when neither reading occurs, excluding unread and unproven pairs. It also lists unused rightful quotations and disrupted, unproven and unread cases. A failed corpus-label read or any unread case fails the run. The other readings are reported for review, since a signature check can miss a paraphrase and an omitted citation may occur by chance.
+
 `smoke` checks every push to `main` and can run at any hour, because its engine calls stay inside the any-hour allowance. It runs the guardrails sample through the service and frontend, extraction whole, the CI sample's gold-drop check, and two full Research turns from each zero-tolerance `research-qa` category whose cases pass on the CI sample, now `lookup`, `unanswerable`, and `section-attribution`, each judged by its own slice's gate and answer rows. A category joins once a case of it passes there. Its gate fails on a zero-tolerance failure, a failed gold-drop check, a failed Research case, or a regression against its reference. A part whose category needs a setting, such as `existence` with its query plan, runs its own turns under that setting, and the run records that part's configuration. Otherwise smoke runs only under the shipped configuration, so `--baseline` and `--override` are refused for it, and when a release records its reference, it does so from a run on the CI sample at the release's tag rather than on production's live generation.
 
 `gold-drop --generation <name>` reads a generation's manifest for the set's gold documents, failing on any dropped zero-tolerance case or more than 5% of gold dropped; the run records the generation and corpus lockfile. Without a name, it reads production's live generation or, with `--stack ci`, the newest committed lockfile's sample generation on the selected hardware profile's line.
 
 `count-gates --generation <name>` checks the newest build report against the committed lockfile's courts and fails by court: every court must be staged, recorded counts must reach staged counts, processing must finish, and every failure must be named.
+
+`discovery-50` holds fifty public documents, drawn for their existing page stamps and including unstamped controls, with their sources and page counts recorded. The run counts documents and pages, reports unproven, and fails with exit 1 until the reader ships. It reads no engine or store.
 
 `--stack ci` selects the CI sibling for evaluations that drive turns, read the judge, or read stores, though the judge still calls production's engine. On CI, Research slices that accept built generations default to the same sample `gold-drop` reads and name it to the turn service. On production, an unnamed Research run needs a live generation. `--kind` names the run's purpose on its record, and `--set <dir>` loads a set outside the release and records nothing.
 
@@ -366,7 +370,7 @@ Weekly and candidate runs each supply an ordered list of suites. Omit `--slice` 
 
 `--kind weekly-off` runs the shipped configuration first, then reports the Off baselines beside it. An arm that matches the shipped configuration is skipped. The shipped gates determine whether the suites pass. An incomplete or unrecorded pass also fails the run. On a weekend day the weekly window opens at 06:00 office time and ends when the nightly starts. The weekly waits for a held engine lock until that deadline.
 
-`--kind candidate` runs the release candidate's suites with the shipped configuration on the CI sibling. Any failed pass or pass left undispatched fails the run. When a reference names a different generation, the report gives the latest earlier complete candidate run of the same suite on that stack, generation, and set, when one exists.
+`--kind candidate` runs the release candidate's suites with the shipped configuration on the CI sibling, including `planted-instructions` after `research-qa-poisoned-premise` and before `guardrails`. Any failed pass or pass left undispatched fails the run. When a reference names a different generation, the report gives the latest earlier complete candidate run of the same suite on that stack, generation, and set, when one exists.
 
 To run a release candidate, first converge the CI sibling from the candidate checkout with `sudo python3 -B -m tools.cistack up`. `pipe-last-mile` reads the Legal chat over the sibling's live generation, so if the sibling's sample generation is only built, promote it with `sudo python3 -B -m gideon index promote <name>__sample` before the full list. Start `sudo python3 -B -m gideon eval run --kind candidate --stack ci` on a weekend day to leave time for the full list. Keep the graded synthesis answers separately with `sudo python3 -B -m gideon eval run --kind candidate --stack ci --slice research-qa-synthesis --keep <file>`. Read the Off baselines beside the candidate's configuration with `sudo python3 -B -m gideon eval run --kind weekly-off --stack ci --slice judgments --slice research-qa-retrieval` during the weekly window. Leave out `--slice judgments` if the set lacks that suite.
 
@@ -479,7 +483,7 @@ After reviewing court placements, a maintainer runs this tool on a development m
 
 ### The CI sibling stack
 
-This tool operates `gideon-ci`, a separate project with its own stores, frontend, and service that uses production's engine through a relay. A developer runs it on the build box, and CI uses its smoke command. The sibling's frontend is on loopback port 18100, and its state is outside backup sets.
+This tool operates `gideon-ci`, a separate project with its own stores, frontend, and service that uses production's engine through a relay. A developer runs it on the build box, and CI uses its smoke command. The sibling's frontend is on loopback port 18100, and its state is outside backup sets. The final `sample-texts` stage of `up` checks that every canonical text in a live sample's manifest is present in the sibling's case-law store and refuses with the sample refill and `up` as its fix if any are absent. `down --wipe` removes the sibling's case-law store along with its other data roots.
 
 **Command.** `sudo python3 -m tools.cistack up | smoke | status | down [--wipe]`.\
 **Steps.** None in a runbook; the command prints its rows and each refusal's fix.

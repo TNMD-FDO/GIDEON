@@ -75,10 +75,12 @@ def _json(url: str, response: Response, description: str) -> object:
         raise FetchError(url, f"{description} is not valid JSON: {exc}") from None
 
 
-def model_head(fetcher: Fetcher, repo: str) -> str:
-    """Return the default-branch commit hash recorded by the Hub."""
+def model_head(fetcher: Fetcher, repo: str, ref: str | None = None) -> str:
+    """Return the commit hash of the given ref or the default branch."""
 
     url = _model_url(repo)
+    if ref is not None:
+        url += f"/revision/{quote(ref, safe='')}"
     document = _json(url, fetcher.get(url), "model response")
     if not isinstance(document, Mapping):
         raise FetchError(url, "model response is not an object")

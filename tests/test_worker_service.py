@@ -139,11 +139,13 @@ class WorkerSettings(unittest.TestCase):
             settings.EMBED_URL_ENV: "http://embed.example.test:8000",
             settings.EMBED_KEY_FILE_ENV: str(self.embed_key_file),
             settings.UPLOAD_STORE_ROOT_ENV: str(Path(self.directory.name) / "uploads"),
+            settings.PARSE_SOCKETS_ENV: "/fictitious/second.sock,/fictitious/first.sock",
+            settings.PARSE_CLIENT_DIRECTORY_ENV: "/fictitious/client",
         }
 
     def test_each_missing_or_empty_variable_names_itself(self) -> None:
         for name in self.environ:
-            for value in (None, " "):
+            for value in (None, "", " "):
                 with self.subTest(name=name, value=value):
                     environ = dict(self.environ)
                     if value is None:
@@ -187,6 +189,32 @@ class WorkerSettings(unittest.TestCase):
         with self.assertRaisesRegex(settings.WorkerSettingsError, settings.UPLOAD_STORE_ROOT_ENV) as raised:
             settings.load_settings({**self.environ, settings.UPLOAD_STORE_ROOT_ENV: "relative/uploads"})
         self.assertIn("apply", str(raised.exception))
+
+    def test_parse_settings_keep_the_rendered_socket_order(self) -> None:
+        loaded = settings.load_settings(self.environ)
+        self.assertEqual(loaded.parse_sockets, (
+            Path("/fictitious/second.sock"), Path("/fictitious/first.sock"),
+        ))
+        self.assertEqual(loaded.parse_client_directory, Path("/fictitious/client"))
+
+    def test_parse_paths_refuse_invalid_values_without_echoing_them(self) -> None:
+        for name, value in (
+            (settings.PARSE_SOCKETS_ENV, "fictitious-relative.sock"),
+            (settings.PARSE_SOCKETS_ENV, "/fictitious/first.sock,fictitious-relative.sock"),
+            (settings.PARSE_SOCKETS_ENV, "/fictitious/first.sock, ,/fictitious/second.sock"),
+            (settings.PARSE_SOCKETS_ENV, ","),
+            (settings.PARSE_SOCKETS_ENV, "/fictitious/first.sock,/fictitious/first.sock"),
+            (settings.PARSE_SOCKETS_ENV, "/fictitious/first.sock,/fictitious/./first.sock"),
+            (settings.PARSE_CLIENT_DIRECTORY_ENV, "fictitious-relative-client"),
+        ):
+            with (
+                self.subTest(name=name, value=value),
+                self.assertRaisesRegex(settings.WorkerSettingsError, name) as raised,
+            ):
+                settings.load_settings({**self.environ, name: value})
+            message = str(raised.exception)
+            self.assertIn("Fix: rerun sudo python3 -m gideon apply.", message)
+            self.assertNotIn("fictitious", message)
 
     def test_settings_keep_only_the_password_path(self) -> None:
         loaded = settings.load_settings(self.environ)

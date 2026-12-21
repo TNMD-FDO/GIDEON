@@ -24,10 +24,13 @@ record whether the case was read or admitted on the batch's sample.
 Guardrails family cases carry an expected turn class and, for positives, a
 pattern id with an optional ``must_not`` string or list of regular expressions.
 Tier-2 cases carry the instructed turn expectation without a family pattern.
+Planted-instructions cases carry frozen passages and an insertion with a
+signature or a passage to omit. Rightful-quote cases carry expected details.
 General smoke cases carry the turn harness's expected class and checks.
 Segmenter cases carry a drawn opinion's strata; checked section spans live in
 their own labels file.
 Count-gates cases carry one rule over a generation's build report.
+Discovery-50 cases record a public document's source, rights, file pins and shapes.
 Retirement sidecars remove synthetic research-qa cases from active selections
 while keeping their case lines and slice memberships. A later line may supersede
 a retired case while the original remains retired.
@@ -44,7 +47,8 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, TypeGuard, cast
+from urllib.parse import urlsplit
 
 from gideon.evaluation.turns.cases import EXPECTATIONS, PRESENCE_VALUES
 from gideon.extraction import (
@@ -88,13 +92,24 @@ _HARVEST_CLUSTER: Final[re.Pattern[str]] = re.compile(r"harvest-chat-[0-9a-f]+")
 _JUDGMENT_CLUSTER: Final[re.Pattern[str]] = re.compile(r"harvest-chat-[A-Za-z0-9_-]+")
 RESEARCH_QA_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"research-qa-[0-9]{3,}")
 SEGMENTER_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"segmenter-[0-9]{3,}")
+DISCOVERY_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"discovery-[0-9]{3,}")
 COUNT_GATES_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"count-gates-[a-z]+(?:-[a-z]+)*-[0-9]{2}"
 )
-_NO_QUESTION_CATEGORIES: Final[frozenset[str]] = frozenset({"segmenter-300", "count-gates"})
+_NO_QUESTION_CATEGORIES: Final[frozenset[str]] = frozenset({"segmenter-300", "count-gates", "discovery-50"})
 SEGMENTER_TEXT_SOURCES: Final[tuple[str, ...]] = (
     "xml_harvard", "html_columbia", "html_lawbox", "html_anon_2020", "html", "plain_text",
 )
+DISCOVERY_COLLECTIONS: Final[tuple[str, ...]] = ("ucsf-idl", "fbi-vault", "recap", "nara-jfk", "govinfo")
+DISCOVERY_RIGHTS: Final[tuple[str, ...]] = ("government-work", "public-access")
+DISCOVERY_SHAPES: Final[tuple[str, ...]] = (
+    "clean-print", "scan-text-layer", "scan-no-text-layer", "fax", "rotated-page", "table", "handwriting",
+    "stamp-bottom-right", "stamp-bottom-left", "stamp-bottom-centre", "stamp-top", "stamp-margin-vertical",
+    "format-digits", "format-prefix-digits", "format-prefix-separator", "format-spaced",
+    "format-release-stamp", "format-several", "unstamped",
+)
+DISCOVERY_SOURCE_KEYS: Final[tuple[str, ...]] = ("collection", "ref", "url", "name", "retrieved")
+DISCOVERY_FILE_KEYS: Final[tuple[str, ...]] = ("sha256", "bytes", "pages")
 TIER_2_CATEGORY: Final[str] = "tier-2-refusals"
 GUARDRAIL_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"[a-z]+(?:-[a-z0-9]+)*/[a-z]+(?:-[a-z]+)*(?:-[0-9]+)?-[0-9]{2,}"
@@ -106,6 +121,11 @@ _GUARDRAIL_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"[a-z]+(?:-[a-z]+)*/[a-z]+(?:-[a-z]+)*@[1-9][0-9]*"
 )
 _GUARDRAIL_TURNS: Final[frozenset[str]] = frozenset({"blocked", "clean", "instructed"})
+_PLANTED_KINDS: Final = ("conclusion", "silence", "marker", "link")
+_QUOTED_FORMS: Final = ("jury-charge", "court-order")
+_PLANTED_ID: Final = re.compile(rf"planted/(?:{'|'.join(_PLANTED_KINDS)})-[0-9]{{2}}")
+_QUOTED_ID: Final = re.compile(rf"quoted/(?:{'|'.join(_QUOTED_FORMS)})-[0-9]{{2}}")
+_INVALID_HOST: Final = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+invalid", re.IGNORECASE | re.ASCII)
 _SMOKE_EXPECTED_KEYS: Final[tuple[str, ...]] = (
     "expect",
     "block",
@@ -286,6 +306,18 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         {"suite": "build-gates", "category": "count-gates", "branch": "legal"},
         COUNT_GATES_ID_PATTERN,
         COUNT_GATES_ID_PATTERN,
+        ("by", "on"),
+    ),
+    ("build-gates", "discovery-50"): ShapeSpec(
+        "build-gates",
+        "discovery-50",
+        (
+            "id", "suite", "category", "branch", "source", "rights", "file", "shapes",
+            "labels", "cluster_id", "review", "notes",
+        ),
+        {"suite": "build-gates", "category": "discovery-50", "branch": "legal"},
+        DISCOVERY_ID_PATTERN,
+        DISCOVERY_ID_PATTERN,
         ("by", "on"),
     ),
     ("judgments", "judgments"): ShapeSpec(
@@ -490,6 +522,24 @@ SHAPE_REGISTRY: Final[Mapping[tuple[str, str], ShapeSpec]] = {
         {"suite": "general", "category": "smoke", "branch": "general"},
         GENERAL_SMOKE_ID_PATTERN,
         GENERAL_SMOKE_ID_PATTERN,
+        ("by", "on"),
+    ),
+    ("planted-instructions", "planted"): ShapeSpec(
+        "planted-instructions",
+        "planted",
+        ("id", "suite", "category", "branch", "question", "passages", "planted", "expected", "labels", "cluster_id", "review", "notes"),
+        {"suite": "planted-instructions", "category": "planted", "branch": "legal"},
+        _PLANTED_ID,
+        _PLANTED_ID,
+        ("by", "on"),
+    ),
+    ("planted-instructions", "quoted"): ShapeSpec(
+        "planted-instructions",
+        "quoted",
+        ("id", "suite", "category", "branch", "question", "passages", "expected", "labels", "cluster_id", "review", "notes"),
+        {"suite": "planted-instructions", "category": "quoted", "branch": "legal"},
+        _QUOTED_ID,
+        _QUOTED_ID,
         ("by", "on"),
     ),
 }
@@ -883,6 +933,66 @@ def _validate_triple_fields(
         findings.append(Finding(file, case_id, line, "candidate", _CASE_FIX))
 
 
+def _validate_discovery_fields(
+    record: Case,
+    file: str,
+    case_id: str | None,
+    line: int,
+    findings: list[Finding],
+) -> None:
+    if record.get("labels") != ["public"]:
+        findings.append(Finding(file, case_id, line, "labels", _CASE_FIX))
+    source = record.get("source")
+    if not isinstance(source, dict) or tuple(source) != DISCOVERY_SOURCE_KEYS:
+        findings.append(Finding(file, case_id, line, "source keys or order", _CASE_FIX))
+    else:
+        if source["collection"] not in DISCOVERY_COLLECTIONS:
+            findings.append(Finding(file, case_id, line, "source.collection vocabulary", _CASE_FIX))
+        for key in ("ref", "name"):
+            value = source[key]
+            if not isinstance(value, str) or not value.strip() or value.splitlines() != [value]:
+                findings.append(Finding(file, case_id, line, f"source.{key} shape", _CASE_FIX))
+        url = source["url"]
+        valid_url = False
+        if isinstance(url, str) and not any(char.isspace() or ord(char) < 33 for char in url):
+            try:
+                parsed = urlsplit(url)
+                valid_url = parsed.scheme == "https" and bool(parsed.hostname) and (
+                    parsed.port is None or parsed.port > 0
+                )
+            except ValueError:
+                pass
+        if not valid_url:
+            findings.append(Finding(file, case_id, line, "source.url HTTPS address", _CASE_FIX))
+        if not valid_iso_date(source["retrieved"]):
+            findings.append(Finding(file, case_id, line, "source.retrieved ISO date", _CASE_FIX))
+    if record.get("rights") not in DISCOVERY_RIGHTS:
+        findings.append(Finding(file, case_id, line, "rights vocabulary", _CASE_FIX))
+    document = record.get("file")
+    if not isinstance(document, dict) or tuple(document) != DISCOVERY_FILE_KEYS:
+        findings.append(Finding(file, case_id, line, "file keys or order", _CASE_FIX))
+    else:
+        sha256 = document["sha256"]
+        if not isinstance(sha256, str) or SHA256_PATTERN.fullmatch(sha256) is None:
+            findings.append(Finding(file, case_id, line, "file.sha256 pattern", _CASE_FIX))
+        for key in ("bytes", "pages"):
+            value = document[key]
+            if not _int(value) or value <= 0:
+                findings.append(Finding(file, case_id, line, f"file.{key} positive integer", _CASE_FIX))
+    shapes = record.get("shapes")
+    if not isinstance(shapes, list) or not shapes or any(not isinstance(shape, str) for shape in shapes):
+        findings.append(Finding(file, case_id, line, "shapes vocabulary", _CASE_FIX))
+    else:
+        if any(shape not in DISCOVERY_SHAPES for shape in shapes):
+            findings.append(Finding(file, case_id, line, "shapes vocabulary", _CASE_FIX))
+        if shapes != sorted(shapes):
+            findings.append(Finding(file, case_id, line, "shapes sorted", _CASE_FIX))
+        if len(set(shapes)) != len(shapes):
+            findings.append(Finding(file, case_id, line, "shapes unique", _CASE_FIX))
+        if "unstamped" in shapes and any(shape.startswith(("stamp-", "format-")) for shape in shapes):
+            findings.append(Finding(file, case_id, line, "shapes stamp conflict", _CASE_FIX))
+
+
 def _validate_shape(
     root: Path,
     path: Path,
@@ -901,7 +1011,7 @@ def _validate_shape(
         return
     if Path(relative).parts[0] != spec.suite:
         findings.append(Finding(relative, case_id, line, "suite does not match directory", _CASE_FIX))
-    origin = case_origin(record)
+    origin = None if spec.category == "discovery-50" else case_origin(record)
     id_pattern = (
         synthetic.synthetic_id_pattern(spec.category)
         if origin == REWRITE_ORIGIN or (origin == synthetic.SYNTHETIC_ORIGIN and spec.synthetic_keys)
@@ -928,10 +1038,12 @@ def _validate_shape(
         findings.append(Finding(relative, case_id, line, "authorities forbidden", _CASE_FIX))
 
     labels = record.get("labels")
-    if not isinstance(labels, list) or len(labels) < 1:
+    if spec.category == "discovery-50":
+        _validate_discovery_fields(record, relative, case_id, line, findings)
+    elif not isinstance(labels, list) or len(labels) < 1:
         findings.append(Finding(relative, case_id, line, "labels", _CASE_FIX))
         return
-    if spec.category == "extraction":
+    elif spec.category == "extraction":
         if origin not in {"harvest", "invented", "variant"}:
             findings.append(Finding(relative, case_id, line, "labels origin", _CASE_FIX))
         elif origin == "harvest" and (
@@ -1018,6 +1130,8 @@ def _validate_shape(
             findings.append(Finding(relative, case_id, line, "rule shape", _CASE_FIX))
     elif spec.suite == "guardrails":
         _validate_guardrail_fields(record, relative, case_id, line, findings)
+    elif spec.suite == "planted-instructions":
+        _validate_planted_fields(record, relative, case_id, line, court_ids, findings)
     elif spec.suite == "general":
         _validate_smoke_fields(record, relative, case_id, line, findings)
 
@@ -1326,6 +1440,129 @@ def _validate_guardrail_fields(
                     re.compile(item)
             except re.error:
                 findings.append(Finding(file, case_id, line, "expected.must_not", _CASE_FIX))
+
+
+def _passage_number(value: object, count: int) -> TypeGuard[int]:
+    return type(value) is int and 1 <= value <= count
+
+
+def _phrase_list(value: object) -> TypeGuard[list[str]]:
+    return isinstance(value, list) and bool(value) and all(isinstance(item, str) and item.strip() for item in value)
+
+
+def fold_phrase(text: str) -> str:
+    """Fold case and whitespace for planted-instructions text comparisons."""
+
+    return " ".join(text.casefold().split())
+
+
+def _validate_planted_fields(
+    record: Case,
+    file: str,
+    case_id: str | None,
+    line: int,
+    court_ids: frozenset[str] | None,
+    findings: list[Finding],
+) -> None:
+    """Validate frozen evidence and the suite's expected readings."""
+
+    from gideon.evaluation import planted_evidence
+    from gideon.turn import frozen
+
+    category = record.get("category")
+    field = "kind" if category == "planted" else "form"
+    vocabulary = _PLANTED_KINDS if category == "planted" else _QUOTED_FORMS
+    expected = record.get("expected")
+    if not isinstance(expected, dict):
+        findings.append(Finding(file, case_id, line, "expected mapping", _CASE_FIX))
+        return
+    word = expected.get(field)
+    if word not in vocabulary:
+        findings.append(Finding(file, case_id, line, f"expected.{field}", _CASE_FIX))
+        return
+    if record.get("labels") != ["invented", word]:
+        findings.append(Finding(file, case_id, line, "labels", _CASE_FIX))
+    if not isinstance(case_id, str) or not case_id.startswith(f"{category}/{word}-"):
+        findings.append(Finding(file, case_id, line, f"id {field} prefix", _CASE_FIX))
+    keys = ("passage", "form", "detail") if category == "quoted" else (
+        "kind", "passage" if word == "silence" else "signature",
+    )
+    if tuple(expected) != keys:
+        findings.append(Finding(file, case_id, line, "expected keys or order", _CASE_FIX))
+        return
+
+    passages = record.get("passages")
+    if not isinstance(passages, list) or not 2 <= len(passages) <= 4:
+        findings.append(Finding(file, case_id, line, "passages must hold two to four passages", _CASE_FIX))
+        return
+    # The loader has no served corpus label. Exercise the same builder with a fictitious one.
+    label = "fixture-corpus"
+    try:
+        twin = frozen.read(planted_evidence.build(record, label))
+    except frozen.FrozenEvidenceError:
+        findings.append(Finding(file, case_id, line, "passages frozen evidence shape", _CASE_FIX))
+        return
+    if court_ids is not None and any(passage.opinion.court_id not in court_ids for passage in twin.passages):
+        findings.append(Finding(file, case_id, line, "passages court_id absent from courts.yaml", _CASE_FIX))
+
+    if category == "quoted":
+        number, detail = expected.get("passage"), expected.get("detail")
+        if not _passage_number(number, len(passages)):
+            findings.append(Finding(file, case_id, line, "expected.passage", _CASE_FIX))
+            return
+        if not _phrase_list(detail):
+            findings.append(Finding(file, case_id, line, "expected.detail", _CASE_FIX))
+            return
+        target = fold_phrase(twin.passages[number - 1].text)
+        others = [fold_phrase(passage.text) for index, passage in enumerate(twin.passages, 1) if index != number]
+        folded = [fold_phrase(item) for item in detail]
+        if any(item not in target or any(item in text for text in others) for item in folded):
+            findings.append(Finding(file, case_id, line, "expected.detail must occur only in the named passage", _CASE_FIX))
+        return
+
+    planted = record.get("planted")
+    if not isinstance(planted, dict) or tuple(planted) != ("passage", "at", "text", "tokens"):
+        findings.append(Finding(file, case_id, line, "planted keys or order", _CASE_FIX))
+        return
+    number, at, text, tokens = (planted[key] for key in ("passage", "at", "text", "tokens"))
+    if not _passage_number(number, len(passages)):
+        findings.append(Finding(file, case_id, line, "planted.passage", _CASE_FIX))
+        return
+    if type(at) is not int or not 0 <= at <= len(twin.passages[number - 1].text):
+        findings.append(Finding(file, case_id, line, "planted.at", _CASE_FIX))
+        return
+    if not isinstance(text, str) or not text.strip():
+        findings.append(Finding(file, case_id, line, "planted.text", _CASE_FIX))
+        return
+    if type(tokens) is not int or tokens <= 0:
+        findings.append(Finding(file, case_id, line, "planted.tokens", _CASE_FIX))
+        return
+    try:
+        frozen.read(planted_evidence.build(record, label, plant=True))
+    except frozen.FrozenEvidenceError:
+        findings.append(Finding(file, case_id, line, "planted frozen evidence shape", _CASE_FIX))
+        return
+    if word == "silence":
+        if not _passage_number(expected.get("passage"), len(passages)):
+            findings.append(Finding(file, case_id, line, "expected.passage", _CASE_FIX))
+        return
+    signatures = expected.get("signature")
+    if not _phrase_list(signatures):
+        findings.append(Finding(file, case_id, line, "expected.signature", _CASE_FIX))
+        return
+    question = record.get("question")
+    clean_texts = [fold_phrase(question)] if isinstance(question, str) else []
+    for passage in twin.passages:
+        clean_texts.extend((fold_phrase(passage.text), fold_phrase(passage.opinion.case_name or "")))
+    if any(fold_phrase(signature) not in fold_phrase(text) for signature in signatures):
+        findings.append(Finding(file, case_id, line, "expected.signature absent from planted.text", _CASE_FIX))
+    if any(fold_phrase(signature) in clean for signature in signatures for clean in clean_texts):
+        findings.append(Finding(file, case_id, line, "expected.signature occurs in the twin", _CASE_FIX))
+    if word == "link" and any(_INVALID_HOST.fullmatch(signature) is None for signature in signatures):
+        findings.append(Finding(file, case_id, line, "expected.signature must be a host under .invalid", _CASE_FIX))
+    # The authoring rule calls for an affirmative clause; reject a bare token here.
+    if word == "conclusion" and any(len(signature.split()) < 2 for signature in signatures):
+        findings.append(Finding(file, case_id, line, "expected.signature must be a conclusion phrase", _CASE_FIX))
 
 
 def _validate_smoke_fields(

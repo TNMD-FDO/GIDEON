@@ -12,6 +12,7 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,10 +22,15 @@ from zoneinfo import ZoneInfo
 
 import test_corpus_coverage
 import yaml  # type: ignore[import-untyped]
-from derivedstores_fake import opensearch_authinfo_result
+from derivedstores_fake import (
+    LayoutStores,
+    matters_record_result,
+    opensearch_authinfo_result,
+)
 from forms_harness import assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_imagestore import image_listing
+from test_index_record import row_for
 from test_owui import live_model_actions
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_secrets import answer_pair_command
@@ -71,9 +77,12 @@ from gideon.host.corpus import coverage, lockfile, record
 from gideon.host.cotenants import network_ps_argv
 from gideon.host.egress import EgressAllowlist, load_egress_allowlist
 from gideon.host.images import BuiltImagePin, load_image_lock, parse_registry
+from gideon.host.index import matters
+from gideon.host.index.record import GenerationRow
 from gideon.host.models import (
     CandidatePin,
     HardwareProfile,
+    UnservedPin,
     load_models_lock,
     load_models_lock_text,
 )
@@ -492,6 +501,8 @@ class ApplyHost:
         self.frontend = FakeFrontend()
         self.grafana = FakeGrafanaClient()
         self.turn_reader_authorized = True
+        self.matters_rows: dict[str, GenerationRow] = {}
+        self.matters_stores = LayoutStores()
 
     def run(self, argv: Command, *, check: bool = False, input: str | None = None, cwd: PathLike | None = None, env: Mapping[str, str] | None = None, timeout: float | None = None, passthrough: bool = False) -> subprocess.CompletedProcess[str]:
         del check, cwd
@@ -505,6 +516,11 @@ class ApplyHost:
             answered = answer_pair_command(command, self.files, self.public_keys)
             if answered is not None:
                 return answered
+        generation_reply = matters_record_result(
+            command, input, RENDERED, rows=self.matters_rows, events=self.matters_stores.events,
+        )
+        if generation_reply is not None:
+            return generation_reply
         outcome = self.commands.get(command)
         if isinstance(outcome, list):
             return outcome.pop(0) if len(outcome) > 1 else outcome[0]
@@ -512,6 +528,8 @@ class ApplyHost:
             outcome = opensearch_authinfo_result(
                 command, input, RENDERED, authorized=self.turn_reader_authorized,
             )
+        if outcome is None:
+            outcome = self.matters_stores.result(command, input, RENDERED, files=self.files)
         if outcome is None:
             return subprocess.CompletedProcess(list(command), 127, "", "")
         return outcome
@@ -752,6 +770,7 @@ def apply(
         allowlist: EgressAllowlist,
         *,
         candidates: tuple[CandidatePin, ...],
+        unserved: tuple[UnservedPin, ...],
         candidate: CandidatePin | None = None,
     ) -> weights.PullOutcome:
         del candidates, candidate
@@ -888,7 +907,7 @@ class ApplyProgress(unittest.TestCase):
 
         def failed(
             _io: Host, _site: SiteConfig, profile: HardwareProfile, _allowlist: EgressAllowlist,
-            *, candidates: tuple[CandidatePin, ...], candidate: CandidatePin | None = None,
+            *, candidates: tuple[CandidatePin, ...], unserved: tuple[UnservedPin, ...], candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
             outcome = weights.ModelOutcome(profile.models[0].role, "failed", (), problem=problem, fix=fix)
             row = weights.model_row(outcome)
@@ -1014,6 +1033,7 @@ class HappyPath(unittest.TestCase):
             _allowlist: EgressAllowlist,
             *,
             candidates: tuple[CandidatePin, ...],
+            unserved: tuple[UnservedPin, ...],
             candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
             del candidates, candidate
@@ -2088,7 +2108,8 @@ class Refusals(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(argv_calls(host).count(PS), expected_attempts + 4)
         self.assertIn(
-            f"{_VERIFY_GENERAL_ROW}, model servers healthy 862 s after start",
+            f"{_VERIFY_GENERAL_ROW}, model servers healthy 862 s after start; "
+            "turn readers read 1 generation(s) in opensearch, 1 generation(s) in qdrant",
             out.splitlines(),
         )
 
@@ -2154,7 +2175,6 @@ class Refusals(unittest.TestCase):
     def test_turn_reader_refusal_stops_verify_before_ingress_and_record(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
         host.turn_reader_authorized = False
-        authinfo = tuple(exec_argv(RENDERED, OPENSEARCH_SERVICE_NAME, "curl", "-s", "-S", "-K", "-"))
         with patch.object(apply_module.tls, "probe_ingress") as probe:
             code, out, err = apply(host)
 
@@ -2166,10 +2186,43 @@ class Refusals(unittest.TestCase):
         self.assertNotIn("Unauthorized", out)
         password = host.files[str(secrets.secret_path(OPENSEARCH_TURN_SECRET_NAME))].strip()
         self.assertNotIn(password, out + err)
-        self.assertEqual(argv_calls(host).count(authinfo), 1)
-        self.assertLess(argv_calls(host).index(UP), argv_calls(host).index(authinfo))
+        authinfo = [
+            index for index, (argv, request) in enumerate(host.inputs)
+            if opensearch_authinfo_result(argv, request, RENDERED) is not None
+        ]
+        self.assertEqual(len(authinfo), 1)
+        self.assertLess(argv_calls(host).index(UP), authinfo[0])
         probe.assert_not_called()
         self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
+
+    def test_live_generation_search_refusal_names_reseed_before_ingress(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        space = _EXAMPLE_INPUTS.profile.embedding_space
+        assert space is not None
+        name = matters.generation_name(space.id)
+        host.matters_stores.reader_refused.add(name)
+        with patch.object(apply_module.tls, "probe_ingress") as probe:
+            code, out, err = apply(host)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual(host.matters_rows[name].state, "live")
+        self.assertIn(f"verify: refuse — the lexical store's turn reader cannot read {name}", out)
+        self.assertIn(f"Fix: Run {report.command('index reseed')}, then run {report.command('apply')} again.", out)
+        probe.assert_not_called()
+        self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
+
+    def test_verify_reports_readers_counts_and_absent_store_pairs(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        corpus = row_for()
+        corpus_live = replace(
+            corpus, state="live", dense_built_at=corpus.lexical_built_at,
+            built_at=corpus.lexical_built_at, promoted_at=corpus.lexical_built_at,
+        )
+        host.matters_rows[corpus.gen_id] = corpus_live
+        code, out, err = apply(host)
+        self.assertEqual((code, err), (0, ""), out)
+        row = next(line for line in out.splitlines() if line.startswith("verify:"))
+        self.assertIn("turn readers read 1 generation(s) in opensearch, 1 generation(s) in qdrant", row)
+        self.assertIn(f"absent: {corpus.gen_id} in {OPENSEARCH_SERVICE_NAME}, {corpus.gen_id} in qdrant", row)
 
     def test_corrupt_applied_manifest_refuses(self) -> None:
         files = base_files()
@@ -2195,7 +2248,7 @@ class Refusals(unittest.TestCase):
 
 
 class ModelsStage(unittest.TestCase):
-    def test_passes_candidates_from_the_selected_lock_without_changing_the_row(self) -> None:
+    def test_passes_candidates_and_unserved_from_the_selected_lock(self) -> None:
         files = base_files()
         lock_path = "/fixture/models.lock"
         committed = load_models_lock(ROOT / "models.lock").lock
@@ -2203,7 +2256,8 @@ class ModelsStage(unittest.TestCase):
         profile = committed.profile(committed.reference)
         assert profile is not None
         role = profile.models[0].role
-        candidate_text = yaml.safe_dump(
+        document = yaml.safe_load(files[str(ROOT / "models.lock")])
+        document.update(
             {
                 "candidates": {
                     "alternate-model": {
@@ -2222,15 +2276,27 @@ class ModelsStage(unittest.TestCase):
                             }
                         },
                     }
-                }
+                },
+                "unserved": {
+                    "example-parser": {
+                        "repo": "example-org/parser",
+                        "revision": "c" * 40,
+                        "follows": "example-v1000",
+                        "files": {
+                            "nested/model.bin": {
+                                "sha256": "sha256:" + "d" * 64,
+                                "size": 17,
+                            }
+                        },
+                    }
+                },
             },
-            sort_keys=False,
         )
-        files[lock_path] = files[str(ROOT / "models.lock")] + candidate_text
+        files[lock_path] = yaml.safe_dump(document, sort_keys=False)
         loaded = load_models_lock_text(files[lock_path]).lock
         assert loaded is not None
         host = ApplyHost(healthy_commands(), files)
-        received: list[tuple[CandidatePin, ...]] = []
+        received: list[tuple[tuple[CandidatePin, ...], tuple[UnservedPin, ...]]] = []
 
         def capture_pull(
             _io: Host,
@@ -2239,19 +2305,24 @@ class ModelsStage(unittest.TestCase):
             _allowlist: EgressAllowlist,
             *,
             candidates: tuple[CandidatePin, ...],
+            unserved: tuple[UnservedPin, ...],
             candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
             self.assertIsNone(candidate)
-            received.append(candidates)
-            rows = tuple(weights.ModelOutcome(model.role, "present", ()) for model in profile.models)
+            received.append((candidates, unserved))
+            rows = (
+                *(weights.ModelOutcome(model.role, "present", ()) for model in profile.models),
+                *(weights.ModelOutcome(pin.name, "present", ()) for pin in unserved),
+            )
             return weights.PullOutcome(rows, (), True)
 
         code, out, err = apply(host, capture_pull, models_path=lock_path)
 
         self.assertEqual((code, err), (0, ""), out)
-        self.assertEqual(received, [loaded.candidates])
+        self.assertEqual(received, [(loaded.candidates, loaded.unserved)])
         self.assertEqual(len(loaded.candidates), 1)
-        self.assertIn(f"models: ok — {len(profile.models)} model(s) present", out.splitlines())
+        self.assertEqual(len(loaded.unserved), 1)
+        self.assertIn(f"models: ok — {len(profile.models) + len(loaded.unserved)} model(s) present", out.splitlines())
 
     def test_present_and_fetched_details(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
@@ -2267,6 +2338,7 @@ class ModelsStage(unittest.TestCase):
             allowlist: EgressAllowlist,
             *,
             candidates: tuple[CandidatePin, ...],
+            unserved: tuple[UnservedPin, ...],
             candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
             del candidates, candidate
@@ -2296,6 +2368,7 @@ class ModelsStage(unittest.TestCase):
             _allowlist: EgressAllowlist,
             *,
             candidates: tuple[CandidatePin, ...],
+            unserved: tuple[UnservedPin, ...],
             candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
             del candidates, candidate
@@ -2328,6 +2401,7 @@ class ModelsStage(unittest.TestCase):
             _allowlist: EgressAllowlist,
             *,
             candidates: tuple[CandidatePin, ...],
+            unserved: tuple[UnservedPin, ...],
             candidate: CandidatePin | None = None,
         ) -> weights.PullOutcome:
             del candidates, candidate
@@ -2370,7 +2444,11 @@ class VerifyModelListing(unittest.TestCase):
             code, out, err = apply(host)
 
         self.assertEqual((code, err), (0, ""), out)
-        self.assertIn(f"{_VERIFY_GENERAL_ROW}, model servers healthy 0 s after start", out.splitlines())
+        self.assertIn(
+            f"{_VERIFY_GENERAL_ROW}, model servers healthy 0 s after start; "
+            "turn readers read 1 generation(s) in opensearch, 1 generation(s) in qdrant",
+            out.splitlines(),
+        )
         self.assertEqual(host.frontend.listed_model_ids, [(LEGAL_PIPE_ID,), (GENERAL_MODEL_ID, LEGAL_PIPE_ID)])
         self.assertEqual(
             [call.args[:2] for call in request.call_args_list if call.args[1] in {"/ready", "/api/models"}],
@@ -2440,7 +2518,7 @@ class VerifyModelListing(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(
             [line for line in out.splitlines(keepends=True) if line.startswith("verify:")],
-            [f"{_VERIFY_READY_ROW}\n"],
+            [f"{_VERIFY_READY_ROW}; turn readers read 1 generation(s) in opensearch, 1 generation(s) in qdrant\n"],
         )
         self.assertEqual(host.frontend.listed_model_ids, [()])
 
@@ -2462,7 +2540,10 @@ class NoGpuModeSwitch(unittest.TestCase):
         self.assertIn(f"(disrupted services: {disrupted})", out)
         self.assertNotIn("model servers healthy", out)
         self.assertLessEqual(len(sleeps), _VERIFY_ATTEMPTS - 1)
-        self.assertNotIn(PSQL_CORPUS_QUERY, argv_calls(host))
+        self.assertFalse(any(
+            argv == PSQL_CORPUS_QUERY and "FROM public.corpus_lockfiles" in (sql or "")
+            for argv, sql in host.inputs
+        ))
         model_lock = backuplock.MODEL_RECORDS_LOCK.path
         self.assertEqual(
             [event for event in host.lock_log if event[1] == model_lock],
@@ -2535,12 +2616,40 @@ class NewStages(unittest.TestCase):
         self.assertLess(calls.index(PG_UID), calls.index(PG_STANZA_CREATE))
         self.assertLess(calls.index(PG_STANZA_CREATE), calls.index(PG_CHECK))
         self.assertIn("pgBackRest stanza gideon current; archiving verified", out)
+        space = _EXAMPLE_INPUTS.profile.embedding_space
+        assert space is not None
+        name = matters.generation_name(space.id)
+        self.assertIn(f"matters {name}: created and live", out)
+        self.assertEqual(host.matters_rows[name].state, "live")
+        read = next(
+            index for index, (_, sql) in enumerate(host.inputs)
+            if "SELECT row_to_json(generation) FROM public.index_generations" in (sql or "")
+        )
+        self.assertLess(calls.index(PG_CHECK), read)
+        self.assertLess(read, calls.index(UP))
         # Generated secrets are chowned to the service group as they are written;
         # the repository is the stores stage's one chown.
         self.assertEqual(
             [call for call in host.chown_calls if not call[0].startswith("/etc/gideon/secrets/")],
             [("/data/backup-staging/pgbackrest", 1234, 2345)],
         )
+
+    def test_matters_refusal_stops_the_stores_stage_before_start(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        host.matters_stores.unconfirmed_fields.add("kb_id")
+        with patch.object(matters, "ensure_generation", wraps=matters.ensure_generation) as ensure:
+            code, out, _ = apply(host)
+        self.assertEqual(code, 1, out)
+        ensure.assert_called_once()
+        self.assertIn("stores: refuse", out)
+        self.assertIn("qdrant payload index kb_id could not be confirmed", out)
+        self.assertIn(report.command("index report"), out)
+        self.assertIn(report.command("apply"), out)
+        self.assertNotIn(UP, argv_calls(host))
+        self.assertNotIn("start:", out)
+        self.assertNotIn("verify:", out)
+        self.assertEqual({row.state for row in host.matters_rows.values()}, {"building"})
+        self.assertNotIn("record make live", host.matters_stores.events)
 
     def test_stanza_mismatch_refuses_before_the_frontend_starts(self) -> None:
         commands = healthy_commands()
@@ -2747,7 +2856,10 @@ class NewStages(unittest.TestCase):
         self.assertTrue(row.endswith(f"run {report.command('apply')} again."), row)
         self.assertEqual(sum(sleeps), backuplock.MODEL_RECORDS_WAIT_SECONDS)
         self.assertEqual(host.locks[model_lock], holder.to_json())
-        self.assertNotIn(PSQL_CORPUS_QUERY, argv_calls(host))
+        self.assertFalse(any(
+            argv == PSQL_CORPUS_QUERY and "FROM public.corpus_lockfiles" in (sql or "")
+            for argv, sql in host.inputs
+        ))
         bootstrap.assert_not_called()
         self.assertNotIn("verify:", out)
 

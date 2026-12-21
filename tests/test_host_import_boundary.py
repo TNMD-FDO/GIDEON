@@ -14,6 +14,10 @@ rules, checked against the AST so nothing has to be imported to be caught:
 - Shared package modules (currently ``gideon/guardrail/``) obey the
   module-level rule: their imports resolve to the standard library, ``yaml``,
   or the checked set itself.
+- ``eval run`` also runs as root under the bare host's ``python3``, so every
+  module ``gideon/evaluation/command.py`` reaches through module-level
+  imports, typing-only ones aside, resolves to the standard library,
+  ``yaml``, or ``gideon`` itself.
 """
 
 import ast
@@ -130,6 +134,61 @@ def violations(files: frozenset[Path], *, module_level_only: bool) -> list[str]:
     return problems
 
 
+EVAL_ENTRY = PACKAGE / "evaluation" / "command.py"
+
+
+def runtime_imports(tree: ast.Module):
+    """Import nodes that run when the module loads: no function body, no TYPE_CHECKING block."""
+
+    def walk(node: ast.AST):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if isinstance(child, ast.If) and "TYPE_CHECKING" in ast.unparse(child.test):
+                for statement in child.orelse:
+                    yield from walk_one(statement)
+                continue
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                yield child
+            yield from walk(child)
+
+    def walk_one(node: ast.stmt):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            yield node
+        yield from walk(node)
+
+    yield from walk(tree)
+
+
+def closure_violations(entry: Path) -> tuple[int, list[str]]:
+    """The module count reached from ``entry`` at load, and each non-stdlib, non-yaml import there."""
+    seen: set[Path] = set()
+    pending = [entry]
+    problems = []
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        package = path.parent
+        while package != PACKAGE.parent and (package / "__init__.py").is_file():
+            pending.append(package / "__init__.py")
+            package = package.parent
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in runtime_imports(tree):
+            for dotted in absolute_targets(node, path):
+                top = dotted.partition(".")[0]
+                if top == "gideon":
+                    target = resolve_internal(dotted)
+                    if target is not None:
+                        pending.append(target)
+                elif top not in ALLOWED_EXTERNAL:
+                    problems.append(
+                        f"{path.relative_to(REPO_ROOT)}:{node.lineno}: `{dotted}` is neither stdlib nor yaml"
+                    )
+    return len(seen), problems
+
+
 class ImportBoundary(unittest.TestCase):
     def test_checked_files_exist(self) -> None:
         # Guard against a rename quietly emptying the checked set.
@@ -147,3 +206,9 @@ class ImportBoundary(unittest.TestCase):
 
     def test_shared_modules_are_module_level_self_contained(self) -> None:
         self.assertEqual(violations(SHARED_MODULES, module_level_only=True), [])
+
+    def test_eval_run_loads_on_the_bare_host(self) -> None:
+        reached, problems = closure_violations(EVAL_ENTRY)
+        # A rename emptying the walk would pass vacuously.
+        self.assertGreater(reached, 100)
+        self.assertEqual(problems, [])

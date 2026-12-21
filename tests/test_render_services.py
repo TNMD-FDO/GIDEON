@@ -164,10 +164,11 @@ class Registry(unittest.TestCase):
             {
                 API_SERVICE_NAME: (
                     "gideon/api", "gideon/guardrail", "gideon/turn", "gideon/extraction", "gideon/casecite",
+                    "gideon/parse/allowlist.py",
                     "gideon/host/index/serving.py", "gideon/host/cas.py", "gideon/host/sysio.py", "gideon/host/report.py",
                 ),
                 WORKER_SERVICE_NAME: (
-                    "gideon/worker", "gideon/host/cas.py", "gideon/host/sysio.py",
+                    "gideon/worker", "gideon/parse", "gideon/host/cas.py", "gideon/host/sysio.py",
                     "gideon/host/report.py", "gideon/casecite", "gideon/extraction",
                     "gideon/host/index/sample.py", "gideon/host/index/header.py",
                 ),

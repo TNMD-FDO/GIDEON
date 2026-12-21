@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import subprocess
 import time
 from argparse import Namespace
@@ -29,7 +30,10 @@ from gideon.host import (
     stores,
 )
 from gideon.host.images import load_image_lock
+from gideon.host.index import matters, record
 from gideon.host.index.lexical import live_index_job
+from gideon.host.index.record import read_generations, read_manifest_rows
+from gideon.host.index.sample import SAMPLE_SUFFIX
 from gideon.host.lock import load_host_lock
 from gideon.host.models import load_models_lock
 from gideon.host.render import ARTIFACTS
@@ -41,6 +45,7 @@ from gideon.host.render.api import (
 )
 from gideon.host.render.ci import (
     CI_CAS_ROOT,
+    CI_CASELAW_CAS_ROOT,
     CI_OPENSEARCH_DATA_ROOT,
     CI_OPENSEARCH_RENDERED_DIR,
     CI_PROJECT,
@@ -63,7 +68,7 @@ from gideon.host.render.ci import (
     ci_relays,
 )
 from gideon.host.render.command import load_render_inputs
-from gideon.host.render.compose import container_name, network_name
+from gideon.host.render.compose import STORE_SERVICES, container_name, network_name
 from gideon.host.render.courts import ApiCourtsArtifact
 from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import ENGINE_PORT, INTEGRATION_NETWORK_NAME
@@ -103,7 +108,8 @@ CI_SERVICES: Final[tuple[str, ...]] = (
     *parse_service_names(),
 )
 _ROOT_FIX: Final = "Run sudo python3 -m tools.cistack <up|smoke|down|status>, then retry."
-_UP_FIX: Final = "Run sudo python3 -m tools.cistack up, then retry."
+_UP_COMMAND: Final = "sudo python3 -m tools.cistack up"
+_UP_FIX: Final = f"Run {_UP_COMMAND}, then retry."
 _DOWN_ROOT_FIX: Final = "Run sudo python3 -m tools.cistack down, then retry."
 _SMOKE_ROOT_FIX: Final = "Run sudo python3 -B -m tools.cistack smoke, then retry."
 _SMOKE_FAILED_FIX: Final = "Read the eval run rows above, the gate's first, then retry."
@@ -150,6 +156,7 @@ _PERSISTENT_DIRECTORY_NAMES: Final[frozenset[str]] = frozenset(
         PurePosixPath(CI_WORK_ROOT).name,
         PurePosixPath(CI_SPOOL_ROOT).name,
         PurePosixPath(CI_CAS_ROOT).name,
+        PurePosixPath(CI_CASELAW_CAS_ROOT).name,
         PurePosixPath(CI_QDRANT_DATA_ROOT).name,
         PurePosixPath(CI_OPENSEARCH_DATA_ROOT).name,
     }
@@ -508,7 +515,11 @@ def _render_stage(
         if not io.exists(opensearch_root):
             io.mkdir(opensearch_root, mode=0o700)
             io.chown(opensearch_root, OPENSEARCH_UID, OPENSEARCH_GID)
-        for root, mode in ((CI_WORK_ROOT, DIR_MODE), (CI_CAS_ROOT, cas.DIRECTORY_MODE)):
+        for root, mode in (
+            (CI_WORK_ROOT, DIR_MODE),
+            (CI_CAS_ROOT, cas.DIRECTORY_MODE),
+            (CI_CASELAW_CAS_ROOT, cas.DIRECTORY_MODE),
+        ):
             data_root = ci_stack.project_dir / PurePosixPath(root).name
             if not io.exists(data_root):
                 gid = secrets.service_group_gid(io)
@@ -535,7 +546,7 @@ def _render_stage(
         True,
         "wrote the CI Compose document, Open WebUI env file and manifest, API instruction and court file, "
         "and OpenSearch settings and security files; prepared Qdrant and OpenSearch data roots, "
-        "worker work root, upload store, and parse spool",
+        "worker work root, upload store, case-law store, and parse spool",
         "",
     )
 
@@ -544,25 +555,19 @@ def _stores_stage(
     ci_stack: CiStack,
     io: Host,
     *,
+    site_path: PathLike,
     sleep: Callable[[float], None],
 ) -> StageResult:
     started = stages.run_stage(
         io,
         "stores",
-        stack.compose_argv(ci_stack.project_dir, "up", "-d", "postgres"),
-        "started CI Postgres",
-        stack.logs_fix(ci_stack.project_dir, "postgres"),
+        stack.compose_argv(ci_stack.project_dir, "up", "-d", *STORE_SERVICES),
+        "started the CI store tier",
+        stack.logs_fix(ci_stack.project_dir, *STORE_SERVICES),
     )
     if not started.ok:
         return started
-    ready, detail, service = apply.wait_for_services(
-        io,
-        ci_stack.project_dir,
-        ("postgres",),
-        sleep,
-        exact=False,
-        require_healthy=True,
-    )
+    ready, detail, service = apply.wait_for_store_tier(io, ci_stack.project_dir, sleep)
     if not ready:
         return StageResult("stores", False, detail, stack.logs_fix(ci_stack.project_dir, service))
     try:
@@ -576,10 +581,17 @@ def _stores_stage(
             converged.problem or "store convergence failed",
             converged.fix or stack.logs_fix(ci_stack.project_dir, "postgres"),
         )
+    generation = matters.ensure_generation(
+        io, ci_stack.project_dir, ci_stack.checkout, site_path, command_path="apply",
+        retry_command=_UP_COMMAND,
+        repair_fix=f"Run sudo python3 -m tools.cistack down --wipe, then {_UP_COMMAND}.",
+    )
+    if generation.problem is not None:
+        return StageResult("stores", False, generation.problem.problem, generation.problem.fix)
     return StageResult(
         "stores",
         True,
-        "CI roles, databases, and migrations are current",
+        f"CI roles, databases, and migrations are current; {generation.clause}",
         "",
     )
 
@@ -651,17 +663,21 @@ def _verify_stage(
     )
     if not ready:
         return StageResult("verify", False, detail, apply.service_fix(ci_stack.project_dir, service, expected))
-    reader = derivedstores.verify_opensearch_turn_reader(
+    rows = record.read_generations(io, ci_stack.project_dir, command_path="apply")
+    if isinstance(rows, Problem):
+        return StageResult("verify", False, rows.problem, rows.fix.replace(command("apply"), _UP_COMMAND))
+    readers = derivedstores.verify_turn_readers(
         io,
         ci_stack.project_dir,
-        unauthorized_fix=(
+        tuple(row.gen_id for row in rows if row.state == "live"),
+        lexical_fix=(
             "Run sudo python3 -m tools.cistack down --wipe, then sudo python3 -m tools.cistack up. "
             f"Run {command('index build caselaw --sample')}, then "
             f"{command('index promote <generation>')} with the generation the build names."
         ),
     )
-    if reader is not None:
-        return StageResult("verify", False, reader.problem, reader.fix)
+    if isinstance(readers, Problem):
+        return StageResult("verify", False, readers.problem, readers.fix.replace(command("apply"), _UP_COMMAND))
     frontend_logs = stack.logs_fix(ci_stack.project_dir, "open-webui")
     try:
         frontend_ready = client_factory().ready()
@@ -714,7 +730,53 @@ def _verify_stage(
             fix,
         )
     detail = "CI services are running and healthy; frontend and gideon-api are ready" + listing.success_clause()
+    detail += f"; {readers.clause}"
     return StageResult("verify", True, detail, "")
+
+
+def _sample_texts_stage(ci_stack: CiStack, io: Host) -> StageResult:
+    """Check the live samples' canonical texts by stat in the sibling's store."""
+
+    refill = "index build caselaw --sample"
+    up_command = "sudo python3 -m tools.cistack up"
+    # The record readers render a gideon retry. Keep their repair instructions
+    # and name this tool's up command as the retry.
+    generations = read_generations(io, ci_stack.project_dir, command_path=refill)
+    if isinstance(generations, Problem):
+        return StageResult("sample-texts", False, generations.problem,
+                           generations.fix.replace(command(refill), up_command))
+
+    root = ci_stack.project_dir / PurePosixPath(CI_CASELAW_CAS_ROOT).name
+    checked: list[str] = []
+    for generation in generations:
+        if generation.state != "live" or not generation.gen_id.endswith(f"__{SAMPLE_SUFFIX}"):
+            continue
+        manifest = read_manifest_rows(io, ci_stack.project_dir, generation.gen_id, refill)
+        if isinstance(manifest, Problem):
+            return StageResult("sample-texts", False, manifest.problem,
+                               manifest.fix.replace(command(refill), up_command))
+        texts = {digest for _, digest, _ in manifest}
+        absent = 0
+        for digest in sorted(texts):
+            try:
+                state = io.stat(cas.object_path(digest, root))
+            except FileNotFoundError:
+                absent += 1
+            except OSError as error:
+                return StageResult(
+                    "sample-texts", False, f"{generation.gen_id}: case-law text stat failed ({type(error).__name__})",
+                    f"Repair the sibling's case-law store. {_UP_FIX}",
+                )
+            else:
+                if not stat.S_ISREG(state.st_mode):
+                    absent += 1
+        if absent:
+            return StageResult(
+                "sample-texts", False, f"{generation.gen_id}: {absent} of {len(texts)} texts absent",
+                f"Run {command(f'{refill} --lockfile {generation.corpus_lockfile}')}, then run {up_command}.",
+            )
+        checked.append(f"{generation.gen_id}: {len(texts)} texts present")
+    return StageResult("sample-texts", True, ", ".join(checked) or "no live sample", "")
 
 
 def _up_stages(
@@ -745,7 +807,7 @@ def _up_stages(
     print_stage(render_result)
     if not render_result.ok:
         return 1
-    stores_result = _stores_stage(ci_stack, io, sleep=sleep)
+    stores_result = _stores_stage(ci_stack, io, site_path=site_path, sleep=sleep)
     print_stage(stores_result)
     if not stores_result.ok:
         return 1
@@ -770,7 +832,11 @@ def _up_stages(
         sleep=sleep,
     )
     print_stage(verify_result)
-    return int(not verify_result.ok)
+    if not verify_result.ok:
+        return 1
+    texts_result = _sample_texts_stage(ci_stack, io)
+    print_stage(texts_result)
+    return int(not texts_result.ok)
 
 
 def up(

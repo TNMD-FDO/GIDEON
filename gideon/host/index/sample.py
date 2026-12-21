@@ -6,7 +6,7 @@ library alone and is the one home of the sample's names and bounds.
 
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from typing import Final
 
@@ -57,6 +57,15 @@ def source_id(source: str, opinion_id: int) -> str:
     """Name an opinion independently of its source snapshot."""
 
     return f"{source}:opinion:{opinion_id}"
+
+
+def in_sample(
+    label: str, source_ids: Set[str], fill_per_million: int,
+    source: str, opinion_id: int, doc_id: str,
+) -> bool:
+    """Keep a gold or cited opinion, or a document in the label-seeded fill."""
+
+    return source_id(source, opinion_id) in source_ids or in_fill(label, doc_id, fill_per_million)
 
 
 def sample_name(name: str) -> str:

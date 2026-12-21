@@ -14,11 +14,13 @@ import subprocess
 import unittest
 from collections.abc import Mapping
 from dataclasses import asdict, replace
+from typing import Literal
 
 # Imported first: render, then caselaw, since caselaw first meets the cycle through index.generations.
 import gideon.host.render  # noqa: F401  # isort: skip
 from gideon.host import caselaw, report, stack, worker
 from gideon.host.corpus.record import database_fix
+from gideon.host.index import matters
 from gideon.host.index.generations import GenerationInputs, generation_name
 from gideon.host.index.record import (
     BuildingOutcome,
@@ -28,6 +30,7 @@ from gideon.host.index.record import (
     PromotionOutcome,
     RetirementOutcome,
     demote_generation,
+    make_matters_live,
     promote_generation,
     read_cited_opinions,
     read_generation,
@@ -36,15 +39,18 @@ from gideon.host.index.record import (
     read_manifest,
     read_manifest_rows,
     read_promoted,
+    read_scope,
     retire_generation,
     write_building,
     write_footprint,
     write_gold,
+    write_matters_building,
 )
-from gideon.host.index.sample import SOURCE_ID_MAX_LENGTH
+from gideon.host.index.sample import SOURCE_ID_MAX_LENGTH, source_id
 from gideon.host.render.worker import GENERATION_FAILURE_REASONS, PIPELINE_VERSION
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
+from gideon.worker.lexical import DOCUMENTS_SQL
 
 RENDERED = "/fictitious-rendered"
 LABEL = "corpus-2099-01-03"
@@ -68,6 +74,14 @@ def row_for() -> GenerationRow:
         {"ready": 3, "indexed": 7}, 4096,
         "2099-01-03T12:00:00+00:00", None, None, None, None,
         "2099-01-03T11:00:00+00:00", clustered_at=None,
+    )
+
+
+def matters_row() -> GenerationRow:
+    return replace(
+        row_for(), gen_id=matters.generation_name(SPACE), collection="matters",
+        corpus_lockfile=None, lockfiles=(), pipeline=None, inputs_hash=matters.inputs_hash(SPACE),
+        counts={}, bytes=0, lexical_built_at=None,
     )
 
 
@@ -172,6 +186,103 @@ class Writer(unittest.TestCase):
         assert isinstance(result, Problem)
         self.assertIn("exit 3", result.problem)
         self.assertNotIn("private text sentinel", result.problem + result.fix)
+
+
+class MattersWriter(unittest.TestCase):
+    def test_insert_and_found_outcomes_bind_only_the_upload_identity(self) -> None:
+        row = matters_row()
+        cases: tuple[tuple[Literal["created", "found"], str], ...] = (
+            ("created", "building"), ("found", "building"), ("found", "built"),
+            ("found", "live"), ("found", "retired"), ("found", "failed"),
+        )
+        for outcome, state in cases:
+            with self.subTest(outcome=outcome, state=state):
+                host = FakeHost(stderr=notice_for(outcome, row.gen_id, state))
+                self.assertEqual(
+                    write_matters_building(host, RENDERED, matters.generation_name(SPACE), matters.inputs_hash(SPACE), SPACE),
+                    BuildingOutcome(outcome, row.gen_id, state),
+                )
+                argv, sql = host.calls[0]
+                self.assertEqual(argv, worker.psql_argv(RENDERED))
+                assert sql is not None
+                payload = json.loads(sql.split("\n", 1)[0].removeprefix("\\set v_payload '").removesuffix("'"))
+                self.assertEqual(payload, {
+                    "name": row.gen_id, "collection": row.collection,
+                    "embedding_space": SPACE, "inputs_hash": row.inputs_hash,
+                })
+                self.assertNotIn(row.gen_id, " ".join(argv))
+                self.assertIn("payload->>'collection', NULL, ARRAY[]::text[], NULL", sql)
+                self.assertIn("ON CONFLICT (collection, inputs_hash) DO NOTHING", sql)
+                self.assertIn("WHERE collection = payload->>'collection' AND inputs_hash = payload->>'inputs_hash'", sql)
+                self.assertNotIn("UPDATE public.index_generations", sql)
+                self.assertTrue(sql.endswith("COMMIT;\n"))
+
+    def test_make_live_serializes_the_conditional_write_and_returns_the_row(self) -> None:
+        building = matters_row()
+        stamp = "2099-02-03T12:00:00+00:00"
+        live = replace(building, state="live", lexical_built_at=stamp, dense_built_at=stamp,
+                       built_at=stamp, promoted_at=stamp)
+        for row in (building, live):
+            with self.subTest(state=row.state):
+                host = FakeHost(stdout=json.dumps(asdict(row)))
+                self.assertEqual(make_matters_live(host, RENDERED, row.gen_id), row)
+                self.assertEqual(len(host.calls), 1)
+                argv, sql = host.calls[0]
+                self.assertEqual(argv, worker.psql_argv(RENDERED))
+                assert sql is not None
+                self.assertTrue(sql.startswith(worker.bind("v_name", row.gen_id) + "\n"))
+                self.assertNotIn(row.gen_id, " ".join(argv))
+                begin = sql.index("BEGIN ISOLATION LEVEL READ COMMITTED;")
+                lock = sql.index("LOCK TABLE public.index_generations IN SHARE ROW EXCLUSIVE MODE;")
+                update = sql.index("UPDATE public.index_generations")
+                read = sql.index("SELECT row_to_json(generation)")
+                commit = sql.index("COMMIT;")
+                self.assertLess(begin, lock)
+                self.assertLess(lock, update)
+                self.assertLess(update, read)
+                self.assertLess(read, commit)
+                self.assertIn("WHERE gen_id = :'v_name' AND collection = 'matters' AND state = 'building'", sql)
+                self.assertIn("AND NOT EXISTS (", sql)
+                self.assertIn("SELECT 1 FROM public.index_generations WHERE collection = 'matters' AND state = 'live'", sql)
+                for half in ("lexical", "dense"):
+                    self.assertIn(f"{half}_built_at = COALESCE({half}_built_at, now())", sql)
+                self.assertIn("built_at = now(), promoted_at = now()", sql)
+                self.assertNotIn("state = 'retired'", sql)
+
+    def test_write_refusals_and_wrong_identity(self) -> None:
+        row = matters_row()
+        for name in (NAME, matters.generation_name("another-fixture-space")):
+            host = FakeHost(stderr=notice_for("found", name))
+            self.assertIsInstance(write_matters_building(host, RENDERED, matters.generation_name(SPACE), matters.inputs_hash(SPACE), SPACE), Problem)
+        for stdout in ("", "broken", json.dumps(asdict(row_for())), json.dumps(asdict(
+            replace(row, gen_id=matters.generation_name("another-fixture-space")),
+        ))):
+            self.assertIsInstance(make_matters_live(FakeHost(stdout=stdout), RENDERED, row.gen_id), Problem)
+        for code, error in ((3, None), (127, None), (0, FileNotFoundError()), (0, subprocess.SubprocessError())):
+            for operation in (
+                lambda host: write_matters_building(host, RENDERED, matters.generation_name(SPACE), matters.inputs_hash(SPACE), SPACE),
+                lambda host: make_matters_live(host, RENDERED, row.gen_id),
+            ):
+                with self.subTest(code=code, error=error):
+                    host = FakeHost(code=code, error=error, stderr=notice_for("created", row.gen_id),
+                                    stdout=json.dumps(asdict(row)))
+                    result = operation(host)
+                    self.assertIsInstance(result, Problem)
+                    assert isinstance(result, Problem)
+                    self.assertIn(report.command("apply"), result.fix)
+                    self.assertEqual(len(host.calls), 1)
+
+    def test_retire_and_demote_accept_matters_names(self) -> None:
+        name = matters_row().gen_id
+        retired = RetirementOutcome(name, "building", None, "2099-02-03T12:00:00+00:00")
+        self.assertEqual(retire_generation(
+            FakeHost(stdout=json.dumps(asdict(retired))), RENDERED, name, command_path="index retire",
+        ), retired)
+        demoted = DemotionOutcome(name, "live", True, False)
+        self.assertEqual(demote_generation(
+            FakeHost(stdout=json.dumps(asdict(demoted))), RENDERED, name,
+            lexical_short=True, dense_short=False, command_path="restore",
+        ), demoted)
 
 
 class Promotion(unittest.TestCase):
@@ -515,6 +626,24 @@ class RetirementWriter(unittest.TestCase):
 
 
 class Reader(unittest.TestCase):
+    def test_upload_identity_and_nullable_pair_are_coupled_to_collection(self) -> None:
+        row = matters_row()
+        corpus = row_for()
+        self.assertEqual(
+            read_generation(FakeHost(stdout=json.dumps(asdict(row))), RENDERED, row.gen_id), row,
+        )
+        for invalid in (
+            replace(row, corpus_lockfile=LABEL), replace(row, pipeline=PIPELINE_VERSION),
+            replace(row, lockfiles=(LABEL,)), replace(row, gen_id=NAME),
+            replace(row, collection=corpus.collection),
+            replace(corpus, corpus_lockfile=None), replace(corpus, pipeline=None),
+            replace(corpus, corpus_lockfile=None, pipeline=None, lockfiles=()),
+            replace(corpus, gen_id=row.gen_id), replace(corpus, collection="unknown"),
+        ):
+            with self.subTest(row=invalid):
+                host = FakeHost(stdout=json.dumps(asdict(invalid)))
+                self.assertIsInstance(read_generation(host, RENDERED, invalid.gen_id), Problem)
+
     def test_reads_by_inputs_with_both_values_bound_on_stdin(self) -> None:
         row = row_for()
         host = FakeHost(stdout=json.dumps(asdict(row)) + "\n")
@@ -648,7 +777,7 @@ class GenerationsReader(unittest.TestCase):
         first = replace(row_for(), corpus_lockfile="corpus-2099-02-03",
                         lockfiles=("corpus-2099-02-03",),
                         gen_id=generation_name("caselaw", "corpus-2099-02-03", SPACE))
-        rows = (first, row_for())
+        rows = (first, row_for(), matters_row())
         host = FakeHost(stdout="".join(json.dumps(asdict(row)) + "\n" for row in rows))
         self.assertEqual(read_generations(host, RENDERED, command_path="index report"), rows)
         self.assertEqual(host.calls, [(worker.psql_argv(RENDERED),
@@ -961,6 +1090,105 @@ class CitedOpinionsReader(unittest.TestCase):
                 assert isinstance(result, Problem)
                 if code == 3:
                     self.assertEqual(result, Problem("cited opinions read failed (exit 3)", database_fix(RENDERED, command)))
+                else:
+                    self.assertIn("Restore Docker Compose and psql", result.fix)
+                self.assertIn(report.command(command), result.fix)
+                self.assertNotIn(host.stdout, result.problem + result.fix)
+                self.assertNotIn(host.stderr, result.problem + result.fix)
+                self.assertEqual(len(host.calls), 1)
+
+
+class ScopeReader(unittest.TestCase):
+    def test_scope_statement_matches_worker_conditions_and_returns_document_identities(self) -> None:
+        collection, source, snapshot_date = "caselaw", "fictitious-source", "2099-01-02"
+        courts = ("court1", "court2")
+        rows = (
+            {"doc_id": "a" * 64, "source": source, "opinion_id": 17, "canonical_text_sha256": "c" * 64},
+            {"doc_id": "b" * 64, "source": source, "opinion_id": 29, "canonical_text_sha256": "c" * 64},
+        )
+        host = FakeHost(stdout="\n".join(json.dumps(row) for row in rows))
+        production = "/fictitious-production-rendered"
+
+        self.assertEqual(read_scope(host, production, collection, source, snapshot_date, courts, "index build"), tuple(
+            (row["doc_id"], row["source"], row["opinion_id"], row["canonical_text_sha256"]) for row in rows
+        ))
+        [(argv, sql)] = host.calls
+        self.assertEqual(argv, worker.psql_argv(production))
+        assert sql is not None
+        binds = (
+            ("v_collection", collection), ("v_source", source), ("v_snapshot_date", snapshot_date),
+            ("v_courts", json.dumps(courts, separators=(",", ":"))),
+        )
+        lines = sql.splitlines()
+        self.assertEqual(lines[:len(binds)], [worker.bind(name, value) for name, value in binds])
+        worker_scope = "FROM " + DOCUMENTS_SQL.split(" FROM ", 1)[1]
+        worker_scope = worker_scope.replace("FROM documents", "FROM public.documents").replace(
+            "JOIN opinions", "JOIN public.opinions",
+        )
+        for expression in (
+            ":'v_collection'", ":'v_source'", ":'v_snapshot_date'::date",
+            "ARRAY(SELECT jsonb_array_elements_text(:'v_courts'::jsonb))",
+        ):
+            worker_scope = worker_scope.replace("%s", expression, 1)
+        self.assertEqual(" ".join(" ".join(lines[len(binds):]).split()), (
+            "SELECT row_to_json(document) FROM ( "
+            "SELECT d.doc_id, d.source, o.opinion_id, d.canonical_text_sha256 "
+            + worker_scope + " ) AS document;"
+        ))
+        for value in (source, snapshot_date, *courts, *(name for name, _ in binds)):
+            self.assertNotIn(value, " ".join(argv))
+
+    def test_empty_scope_and_source_id_length_boundary(self) -> None:
+        source = "a" * (SOURCE_ID_MAX_LENGTH - len(source_id("", 17)))
+        row = {"doc_id": "a" * 64, "source": source, "opinion_id": 17, "canonical_text_sha256": "c" * 64}
+        host = FakeHost(stdout=json.dumps(row))
+        self.assertEqual(read_scope(host, RENDERED, "caselaw", source, "2099-01-02", ("court1",), "index build"), (
+            (row["doc_id"], source, 17, row["canonical_text_sha256"]),
+        ))
+        host = FakeHost()
+        self.assertEqual(read_scope(host, RENDERED, "caselaw", source, "2099-01-02", ("court1",), "index build"), ())
+        self.assertEqual(len(host.calls), 1)
+
+    def test_invalid_or_repeated_rows_refuse_the_whole_scope(self) -> None:
+        source = "fictitious-source"
+        row = {"doc_id": "a" * 64, "source": source, "opinion_id": 17, "canonical_text_sha256": "c" * 64}
+        next_row = {**row, "doc_id": "b" * 64, "opinion_id": 29}
+        invalid: tuple[object, ...] = (
+            None, [], {}, {**next_row, "unexpected": "Fictitious private diagnostic"},
+            *({key: value for key, value in next_row.items() if key != missing} for missing in next_row),
+            {**next_row, "source": None}, {**next_row, "source": 17}, {**next_row, "source": ""},
+            {**next_row, "source": "FICTITIOUS PRIVATE SENTINEL"},
+            {**next_row, "source": "a" * SOURCE_ID_MAX_LENGTH}, {**next_row, "source": "fictitious-other"},
+            {**next_row, "opinion_id": True}, {**next_row, "opinion_id": 29.0}, {**next_row, "opinion_id": "29"},
+            row, {**next_row, "doc_id": row["doc_id"]}, {**next_row, "opinion_id": row["opinion_id"]},
+            *({**next_row, key: invalid_hash} for key in ("doc_id", "canonical_text_sha256")
+              for invalid_hash in (None, 17, "", "a" * 63, "a" * 65, "A" * 64, "g" * 64)),
+        )
+        command = "index build caselaw --sample"
+        for line in ("FICTITIOUS INVALID JSON", *(json.dumps(value) for value in invalid)):
+            with self.subTest(line=line):
+                host = FakeHost(stdout=f"{json.dumps(row)}\n{line}")
+                result = read_scope(host, RENDERED, "caselaw", source, "2099-01-02", ("court1",), command)
+                self.assertEqual(result, Problem("document scope row is invalid", database_fix(RENDERED, command)))
+                self.assertEqual(len(host.calls), 1)
+        # Invalid source ids must also be refused when the row matches the bound source.
+        for invalid_source in ("", "FICTITIOUS PRIVATE SENTINEL", "a" * SOURCE_ID_MAX_LENGTH):
+            with self.subTest(source=invalid_source):
+                host = FakeHost(stdout=json.dumps({**row, "source": invalid_source}))
+                result = read_scope(host, RENDERED, "caselaw", invalid_source, "2099-01-02", ("court1",), command)
+                self.assertEqual(result, Problem("document scope row is invalid", database_fix(RENDERED, command)))
+
+    def test_nonzero_exit_and_unavailable_tools_refuse_without_retry(self) -> None:
+        command = "index build caselaw --sample"
+        source = "fictitious-source"
+        row = {"doc_id": "a" * 64, "source": source, "opinion_id": 17, "canonical_text_sha256": "c" * 64}
+        for code, error in ((3, None), (127, None), (0, FileNotFoundError()), (0, subprocess.SubprocessError())):
+            with self.subTest(code=code, error=error):
+                host = FakeHost(code=code, error=error, stdout=json.dumps(row), stderr="Fictitious database diagnostics")
+                result = read_scope(host, RENDERED, "caselaw", source, "2099-01-02", ("court1",), command)
+                assert isinstance(result, Problem)
+                if code == 3:
+                    self.assertEqual(result, Problem("document scope read failed (exit 3)", database_fix(RENDERED, command)))
                 else:
                     self.assertIn("Restore Docker Compose and psql", result.fix)
                 self.assertIn(report.command(command), result.fix)

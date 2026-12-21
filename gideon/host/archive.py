@@ -242,8 +242,8 @@ def _lockfile_files(io: Host, directory: Path, prefix: str = "") -> tuple[Archiv
     return tuple(files)
 
 
-def _model_pins(lock: models.ModelsLock) -> tuple[models.ModelPin | models.CandidatePin, ...]:
-    return (*[pin for profile in lock.profiles for pin in profile.models], *lock.candidates)
+def _model_pins(lock: models.ModelsLock) -> tuple[models.ModelPin | models.CandidatePin | models.UnservedPin, ...]:
+    return (*[pin for profile in lock.profiles for pin in profile.models], *lock.candidates, *lock.unserved)
 
 
 def inventory(

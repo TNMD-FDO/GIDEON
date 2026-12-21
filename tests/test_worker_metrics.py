@@ -1,4 +1,4 @@
-"""Worker queue metrics, bounded reads, and HTTP scrape responses."""
+"""Worker queue and parse metrics, bounded reads, and HTTP scrape responses."""
 
 import logging
 import re
@@ -14,7 +14,19 @@ from socketserver import ThreadingMixIn
 
 import psycopg
 
-from gideon.worker import caselaw, fetch, health, lexical, metrics, staging, tasks
+from gideon.parse import limits
+from gideon.parse.protocol import Usage
+from gideon.parse.readers import READERS
+from gideon.worker import (
+    caselaw,
+    fetch,
+    health,
+    lexical,
+    metrics,
+    parsing,
+    staging,
+    tasks,
+)
 from gideon.worker.settings import Settings, connection_kwargs
 
 
@@ -90,9 +102,10 @@ class WorkerMetrics(unittest.TestCase):
             corpus_database_role="example-reader",
             corpus_password_file=password_file,
         )
+        self.measures = parsing.ParseMeasures()
 
     def test_formatter_emits_known_zeros_and_optional_heartbeat(self) -> None:
-        body = metrics.format_metrics([], None, self.settings.concurrency)
+        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot())
         for queue in (
             tasks.VERIFY_QUEUE, tasks.RECOVERY_QUEUE, fetch.FETCH_QUEUE,
             staging.STAGE_QUEUE, caselaw.CASELAW_QUEUE, lexical.LEXICAL_QUEUE,
@@ -119,8 +132,9 @@ class WorkerMetrics(unittest.TestCase):
             (extra, "doing", 3),
             (tasks.VERIFY_QUEUE, "todo", 2),
         ]
-        body = metrics.format_metrics(rows, 12.5, self.settings.concurrency)
-        self.assertEqual(body, metrics.format_metrics(reversed(rows), 12.5, self.settings.concurrency))
+        snapshot = self.measures.snapshot()
+        body = metrics.format_metrics(rows, 12.5, self.settings.concurrency, snapshot)
+        self.assertEqual(body, metrics.format_metrics(reversed(rows), 12.5, self.settings.concurrency, snapshot))
         self.assertIn(
             f'{metrics.QUEUE_JOBS_METRIC}{{queue="extra\\\\path\\"\\nqueue",status="doing"}} 3\n',
             body,
@@ -131,8 +145,8 @@ class WorkerMetrics(unittest.TestCase):
         )
         self.assertIn(f"{metrics.HEARTBEAT_AGE_METRIC} 12.5\n", body)
 
-    def test_stable_body_includes_the_index_queue_with_zero_depth(self) -> None:
-        self.assertEqual(metrics.format_metrics([], None, self.settings.concurrency), (
+    def test_stable_body_includes_the_index_queue_and_all_parse_zeros(self) -> None:
+        expected = (
             "# HELP gideon_worker_queue_jobs M15 worker queue depth by queue and status.\n"
             "# TYPE gideon_worker_queue_jobs gauge\n"
             'gideon_worker_queue_jobs{queue="verify",status="todo"} 0\n'
@@ -152,7 +166,65 @@ class WorkerMetrics(unittest.TestCase):
             "# HELP gideon_worker_concurrency Number of worker job slots.\n"
             "# TYPE gideon_worker_concurrency gauge\n"
             f"gideon_worker_concurrency {self.settings.concurrency}\n"
-        ))
+        )
+        lines = [
+            "# HELP gideon_worker_parse_total M37 Ended parses by reader and outcome.",
+            "# TYPE gideon_worker_parse_total counter",
+        ]
+        for reader in sorted(READERS):
+            for outcome in ("success", *limits.REASON_CODES):
+                lines.append(f'gideon_worker_parse_total{{reader="{reader}",outcome="{outcome}"}} 0')
+        for figure in (
+            "wall_seconds", "cpu_seconds", "peak_resident_bytes", "written_bytes",
+            "peak_scratch_bytes", "peak_processes", "peak_threads",
+        ):
+            name = f"gideon_worker_parse_{figure}"
+            lines.extend((f"# HELP {name} M37 Parse {figure.replace('_', ' ')}.", f"# TYPE {name} histogram"))
+            for reader in sorted(READERS):
+                for edge in (*parsing.FIGURES[figure].edges, "+Inf"):
+                    lines.append(f'{name}_bucket{{reader="{reader}",le="{edge}"}} 0')
+                lines.extend((f'{name}_sum{{reader="{reader}"}} 0', f'{name}_count{{reader="{reader}"}} 0'))
+        self.assertEqual(
+            metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot()),
+            expected + "\n".join(lines) + "\n",
+        )
+
+    def test_parse_histograms_are_cumulative_and_include_sum_and_count(self) -> None:
+        reader = next(iter(READERS))
+        edges = parsing.FIGURES["wall_seconds"].edges
+        edge_ms = round(edges[0] * 1000)
+        over_ms = limits.WALL_SECONDS * 1000 + 1
+        zero_body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot())
+        for outcome, value in (("success", edge_ms), ("local", edge_ms + 1), ("written", over_ms)):
+            self.measures.observe(reader, outcome, Usage(wall_ms=value))
+        self.measures.observe(reader, "busy", None)
+        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot())
+        for outcome in ("success", "local", "written", "busy"):
+            self.assertIn(f'gideon_worker_parse_total{{reader="{reader}",outcome="{outcome}"}} 1\n', body)
+        name = "gideon_worker_parse_wall_seconds"
+        counts = (1, *(2,) * (len(edges) - 1), 3)
+        for edge, count in zip((*edges, "+Inf"), counts, strict=True):
+            self.assertIn(f'{name}_bucket{{reader="{reader}",le="{edge}"}} {count}\n', body)
+        total_line = next(line for line in body.splitlines() if line.startswith(f'{name}_sum{{reader="{reader}"}} '))
+        self.assertAlmostEqual(float(total_line.rsplit(" ", 1)[1]), (2 * edge_ms + 1 + over_ms) / 1000)
+        self.assertIn(f'{name}_count{{reader="{reader}"}} 3\n', body)
+        # Every series has the same place before and after the first observations.
+        def series(text: str) -> list[str]:
+            return [line if line.startswith("#") else line.rsplit(" ", 1)[0] for line in text.splitlines()]
+
+        self.assertEqual(series(body), series(zero_body))
+
+    def test_parse_reader_labels_are_escaped_in_every_family(self) -> None:
+        reader = 'extra\\path"\nreader'
+        escaped = 'extra\\\\path\\"\\nreader'
+        self.measures.observe(reader, "success", Usage())
+        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot())
+        self.assertIn(f'gideon_worker_parse_total{{reader="{escaped}",outcome="success"}} 1\n', body)
+        for figure in parsing.FIGURES:
+            name = f"gideon_worker_parse_{figure}"
+            self.assertIn(f'{name}_bucket{{reader="{escaped}",le="+Inf"}} 1\n', body)
+            self.assertIn(f'{name}_count{{reader="{escaped}"}} 1\n', body)
+            self.assertIn(f'{name}_sum{{reader="{escaped}"}} ', body)
 
     def test_read_uses_two_bounded_statements_on_one_connection(self) -> None:
         rows = [(tasks.VERIFY_QUEUE, "todo", 2)]
@@ -206,11 +278,18 @@ class WorkerMetrics(unittest.TestCase):
     def test_server_answers_scrapes_and_logs_only_a_read_failure(self) -> None:
         rows = [(tasks.VERIFY_QUEUE, "todo", 2)]
         failing = False
+        snapshots = 0
+        self.measures.observe(next(iter(READERS)), "success", Usage(wall_ms=250))
 
         def read(_settings: Settings) -> metrics.MetricsRead:
             if failing:
                 raise ValueError("private database detail")
             return rows, 12.5
+
+        def read_parse() -> parsing.ParseSnapshot:
+            nonlocal snapshots
+            snapshots += 1
+            return self.measures.snapshot()
 
         before = set(threading.enumerate())
         server = metrics.start_metrics_server(
@@ -218,6 +297,7 @@ class WorkerMetrics(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             read=read,
+            read_parse=read_parse,
         )
         serve_threads = set(threading.enumerate()) - before
         try:
@@ -233,7 +313,7 @@ class WorkerMetrics(unittest.TestCase):
                     self.assertEqual(response.headers["Content-Type"], metrics.CONTENT_TYPE)
                     self.assertEqual(
                         response.read().decode("utf-8"),
-                        metrics.format_metrics(rows, 12.5, self.settings.concurrency),
+                        metrics.format_metrics(rows, 12.5, self.settings.concurrency, self.measures.snapshot()),
                     )
                 with self.assertRaises(urllib.error.HTTPError) as missing:
                     opener.open(address + "/missing", timeout=2)
@@ -251,6 +331,7 @@ class WorkerMetrics(unittest.TestCase):
                 [record.getMessage() for record in captured.records],
                 ["Metrics read failed: ValueError"],
             )
+            self.assertEqual(snapshots, 1)
         finally:
             server.shutdown()
             server.server_close()

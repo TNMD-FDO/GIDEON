@@ -14,7 +14,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
-from derivedstores_fake import opensearch_authinfo_result
+from derivedstores_fake import (
+    LayoutStores,
+    matters_record_result,
+    opensearch_authinfo_result,
+)
 from forms_harness import assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_apply import (
@@ -58,7 +62,8 @@ from gideon.host import (
 from gideon.host.apply import run_apply
 from gideon.host.egress import EgressAllowlist
 from gideon.host.images import load_image_lock
-from gideon.host.models import CandidatePin, HardwareProfile
+from gideon.host.index.record import GenerationRow
+from gideon.host.models import CandidatePin, HardwareProfile, UnservedPin
 from gideon.host.owui import Response
 from gideon.host.render import ARTIFACTS, RenderInputs
 from gideon.host.render.api import (
@@ -77,6 +82,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_TURN_SECRET_NAME,
 )
 from gideon.host.render.owui import BANNERS_ROUTE, OWUI_COLLECTION_NAMES
+from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.render.services import all_service_names, store_services
 from gideon.host.render.services.prometheus import PrometheusService
 from gideon.host.render.stackroots import PRODUCTION_STACK
@@ -523,6 +529,8 @@ class ApplyHost:
         self.frontend = FakeFrontend()
         self.grafana = FakeGrafanaClient()
         self.grafana_credentials: list[tuple[str, str] | None] = []
+        self.matters_rows: dict[str, GenerationRow] = {}
+        self.matters_stores = LayoutStores()
 
     def run(
         self,
@@ -544,6 +552,11 @@ class ApplyHost:
             answered = answer_pair_command(command, self.files, self.public_keys)
             if answered is not None:
                 return answered
+        generation_reply = matters_record_result(
+            command, input, RENDERED, rows=self.matters_rows, events=self.matters_stores.events,
+        )
+        if generation_reply is not None:
+            return generation_reply
         outcome = self.commands.get(command)
         if isinstance(outcome, (OSError, subprocess.SubprocessError)):
             raise outcome
@@ -551,6 +564,8 @@ class ApplyHost:
             return outcome.pop(0) if len(outcome) > 1 else outcome[0]
         if outcome is None:
             outcome = opensearch_authinfo_result(command, input, RENDERED)
+        if outcome is None:
+            outcome = self.matters_stores.result(command, input, RENDERED, files=self.files)
         if outcome is None:
             return subprocess.CompletedProcess(list(command), 127, "", "")
         return outcome
@@ -790,6 +805,7 @@ def fake_pull(
     _allowlist: EgressAllowlist,
     *,
     candidates: tuple[CandidatePin, ...],
+    unserved: tuple[UnservedPin, ...],
     candidate: CandidatePin | None = None,
 ) -> weights.PullOutcome:
     del candidates, candidate
@@ -1797,7 +1813,11 @@ class OtherRotations(RealStack):
                 self.assertNotIn(new_value, environment.values())
         for command, input_text in host.inputs[baseline:]:
             self.assertNotIn(new_value, command)
-            self.assertNotIn(new_value, input_text or "")
+            prefix = tuple(exec_argv(RENDERED, QDRANT_SERVICE_NAME))
+            if command[:len(prefix)] == prefix and "/points/count HTTP/1.0\r\n" in (input_text or ""):
+                self.assertIn(f"api-key: {new_value}\r\n", input_text or "")
+            else:
+                self.assertNotIn(new_value, input_text or "")
         assert_no_secret_text(self, out + err, (new_value,))
 
     def test_opensearch_password_rotation_recreates_the_store_and_worker(self) -> None:
@@ -1848,17 +1868,24 @@ class OtherRotations(RealStack):
                     if environment is not None:
                         self.assertNotIn(new_value, environment.values())
                 authinfo_inputs = []
+                search_inputs = []
+                curl = tuple(exec_argv(RENDERED, OPENSEARCH_SERVICE_NAME, "curl", "-s", "-S", "-K", "-"))
                 for command, input_text in host.inputs[baseline_inputs:]:
                     self.assertNotIn(new_value, command)
                     if opensearch_authinfo_result(command, input_text, RENDERED) is not None:
                         authinfo_inputs.append(input_text)
+                    elif command == curl and 'request = "POST"' in (input_text or "") and '/_search"' in (input_text or ""):
+                        search_inputs.append(input_text)
                     else:
                         self.assertNotIn(new_value, input_text or "")
                 self.assertEqual(len(authinfo_inputs), 1)
+                self.assertEqual(len(search_inputs), sum(row.state == "live" for row in host.matters_rows.values()))
                 if name == OPENSEARCH_TURN_SECRET_NAME:
-                    self.assertIn(new_value, authinfo_inputs[0] or "")
+                    for request in authinfo_inputs + search_inputs:
+                        self.assertIn(new_value, request or "")
                 else:
-                    self.assertNotIn(new_value, authinfo_inputs[0] or "")
+                    for request in authinfo_inputs + search_inputs:
+                        self.assertNotIn(new_value, request or "")
                 assert_no_secret_text(self, out + err, (new_value,))
 
     def test_opensearch_key_rotation_reissues_certificate_and_recreates_once(self) -> None:
@@ -1945,7 +1972,11 @@ class OtherRotations(RealStack):
         for command, input_text in host.inputs[baseline:]:
             self.assertNotIn(new_value, command)
             self.assertNotIn(token, command)
-            self.assertNotIn(new_value, input_text or "")
+            prefix = tuple(exec_argv(RENDERED, QDRANT_SERVICE_NAME))
+            if command[:len(prefix)] == prefix and "/points/count HTTP/1.0\r\n" not in (input_text or ""):
+                self.assertIn(f"api-key: {new_value}\r\n", input_text or "")
+            else:
+                self.assertNotIn(new_value, input_text or "")
             self.assertNotIn(token, input_text or "")
         assert_no_secret_text(self, out + err, (new_value, token))
 

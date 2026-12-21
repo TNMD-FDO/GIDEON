@@ -31,7 +31,14 @@ from gideon.host import (
     tree,
 )
 from gideon.host.index.generations import valid_generation_name
-from gideon.host.sysio import MergedStreamingHost, RealHost, TerminalHost
+from gideon.host.sysio import (
+    CommandStream,
+    MergedStreamingHost,
+    RealHost,
+    TerminalEvent,
+    TerminalHost,
+    TerminalStreamingHost,
+)
 from gideon.host.upgrade import Version
 
 type _Command = tuple[list[str], argparse.Namespace]
@@ -83,7 +90,7 @@ def _subparsers(parser: argparse.ArgumentParser) -> argparse._SubParsersAction[a
     return next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
 
 
-class MenuHost(MergedStreamingHost, TerminalHost, Protocol):
+class MenuHost(MergedStreamingHost, TerminalStreamingHost, TerminalHost, Protocol):
     """The host operations for streamed and terminal-attached menu commands."""
 
 
@@ -212,9 +219,27 @@ def _with_options(
             return amended, amended_parse
 
 
+def _read_suggestion(
+    line: str, *, status: bool, refusal_prefix: str | None,
+    fixes: list[_StepText], next_steps: list[_StepText],
+) -> None:
+    if refusal_prefix is not None and not line.startswith(refusal_prefix):
+        return
+    if not status and (command := report.next_step_command(line)) is not None:
+        next_steps.append(_StepText(command, is_next_step=True))
+        return
+    _, marker, sentence = line.partition("Fix:")
+    if marker:
+        fix = _StepText(sentence.strip(), is_next_step=False)
+        if status:
+            fixes.append(fix)
+        else:
+            fixes[:] = [fix]
+
+
 def _run_child(
     argv: Sequence[str], parsed: argparse.Namespace, *,
-    host: MenuHost, root: Path, stdout: TextIO, sudo: bool,
+    host: MenuHost, root: Path, stdout: TextIO, sudo: bool, styled: bool,
 ) -> list[_StepText]:
     child = [sys.executable, "-u"]
     if sys.flags.dont_write_bytecode:
@@ -232,11 +257,16 @@ def _run_child(
         return []
 
     code = 126
-    stream = None
+    screen_needs_newline = False
+    stream: CommandStream[str | TerminalEvent] | None = None
     with ExitStack() as contexts:
         try:
             if attached:
                 code = host.run_attached(child, cwd=root, env=os.environ)
+            elif styled and not sudo:
+                stream = contexts.enter_context(host.stream_terminal(
+                    child, cwd=root, env=os.environ, window=lambda: style.terminal_window(stdout),
+                ))
             else:
                 stream = contexts.enter_context(host.stream_merged(child, cwd=root, env=os.environ))
         except OSError:
@@ -249,20 +279,19 @@ def _run_child(
             while True:
                 # The interrupt can land while a line is printed as well as while one is read.
                 try:
-                    line = next(stream)
-                    print(line, end="" if line.endswith("\n") else "\n", file=stdout, flush=True)
-                    if refusal_prefix is not None and not line.startswith(refusal_prefix):
-                        continue
-                    if not status and (command := report.next_step_command(line)) is not None:
-                        next_steps.append(_StepText(command, is_next_step=True))
-                        continue
-                    _, marker, sentence = line.partition("Fix:")
-                    if marker:
-                        fix = _StepText(sentence.strip(), is_next_step=False)
-                        if status:
-                            fixes.append(fix)
-                        else:
-                            fixes[:] = [fix]
+                    event = next(stream)
+                    if isinstance(event, str):
+                        line = event
+                        print(line, end="" if line.endswith("\n") else "\n", file=stdout, flush=True)
+                    else:
+                        source, line = event
+                        if source == "screen":
+                            stdout.write(line)
+                            if line:
+                                screen_needs_newline = not line.endswith("\n")
+                            stdout.flush()
+                            continue
+                    _read_suggestion(line, status=status, refusal_prefix=refusal_prefix, fixes=fixes, next_steps=next_steps)
                 except StopIteration:
                     assert stream.returncode is not None
                     code = stream.returncode
@@ -273,6 +302,8 @@ def _run_child(
                     interrupted = True
                     continue
 
+    if screen_needs_newline:
+        print(file=stdout)
     print(f"\nexit code {code}", file=stdout)
     if code == 0 and next_steps:
         return next_steps
@@ -539,7 +570,7 @@ def _open_entry(
         if confirmed is None:
             return
         argv, parsed = confirmed
-        suggestions = _run_child(argv, parsed, host=host, root=root, stdout=stdout, sudo=sudo)
+        suggestions = _run_child(argv, parsed, host=host, root=root, stdout=stdout, sudo=sudo, styled=styled)
         if parsed.command_path == "upgrade":
             for suggestion in suggestions:
                 print(suggestion.text, file=stdout)

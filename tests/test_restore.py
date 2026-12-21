@@ -19,6 +19,7 @@ from unittest.mock import patch
 from derivedstores_fake import (
     empty_store_secrets,
     level_store_result,
+    matters_generation,
     recovery_store_result,
 )
 from forms_harness import assert_logs_fix, command_form
@@ -2475,7 +2476,7 @@ class IndexRestore(RenderedRestoreCase):
             self.assertTrue(any(pattern.fullmatch(clause) for pattern in level.level_clause_patterns()), clause)
         expected_level = {
             row.gen_id: {
-                "state": row.state, "outcome": "aliased" if row == live else "demoted",
+                "collection": row.collection, "state": row.state, "outcome": "aliased" if row == live else "demoted",
                 "lexical_count": lexical[row.gen_id], "lexical_expected": lexical[row.gen_id],
                 "dense_count": dense[row.gen_id], "dense_expected": row.counts["dense_total"],
                 "lexical_alias": f"{built.gen_id} -> {live.gen_id}" if row == live else "stands",
@@ -2509,6 +2510,49 @@ class IndexRestore(RenderedRestoreCase):
             if argv == tuple(worker.psql_argv(RENDERED)):
                 self.assertIsNotNone(request)
                 self.assertNotIn(live.gen_id, " ".join(argv))
+
+    def test_matters_presence_clauses_are_matched_and_audited_by_restore(self) -> None:
+        live = matters_generation("fictitious-live-space", "live")
+        built = matters_generation("fictitious-built-space", "built")
+        fake = make_host(
+            generations=(asdict(live), asdict(built)),
+            index_counts={
+                "opensearch": {live.gen_id: 0, built.gen_id: None},
+                "qdrant": {live.gen_id: 7, built.gen_id: 0},
+            },
+            index_aliases={"qdrant": {"matters": (built.gen_id,)}},
+        )
+        code, output = self._run(fake)
+        self.assertEqual(code, 0, output)
+        stores_line = next(line for line in output.splitlines() if line.startswith("stores:"))
+        clauses = [clause for clause in stores_line.split("; ") if clause.startswith("level ")]
+        self.assertEqual(clauses, [
+            f"level {live.gen_id}: live, whole, present in both stores (opensearch 0, qdrant 7), "
+            f"alias lexical none -> {live.gen_id}, dense {built.gen_id} -> {live.gen_id}",
+            f"level {built.gen_id}: built -> building, missing store object "
+            "(opensearch absent, qdrant 0), alias dense stands",
+        ])
+        for clause in clauses:
+            self.assertTrue(any(pattern.fullmatch(clause) for pattern in level.level_clause_patterns()), clause)
+        self.assertEqual(self._detail(fake)["level"], {
+            live.gen_id: {
+                "collection": live.collection, "state": "live", "outcome": "aliased",
+                "lexical_count": 0, "lexical_expected": None, "dense_count": 7, "dense_expected": None,
+                "lexical_alias": f"none -> {live.gen_id}", "dense_alias": f"{built.gen_id} -> {live.gen_id}",
+            },
+            built.gen_id: {
+                "collection": built.collection, "state": "built", "outcome": "demoted",
+                "lexical_count": None, "lexical_expected": None, "dense_count": 0, "dense_expected": None,
+                "lexical_alias": None, "dense_alias": "stands",
+            },
+        })
+        self.assertEqual(fake.generations, [
+            asdict(live), asdict(replace(built, state="building", lexical_built_at=None, built_at=None)),
+        ])
+        self.assertEqual(fake.index_aliases, {store: {"matters": (live.gen_id,)} for store in ("opensearch", "qdrant")})
+        self.assertEqual([line for line in output.splitlines() if line.startswith("Next:")], [
+            report.next_step(path) for path in ("host provision", "apply", "backup run --full")
+        ])
 
     def test_level_refusals_keep_the_tier_and_replaced_staging_without_restore_audit(self) -> None:
         row = generation("live")
@@ -2563,6 +2607,7 @@ class IndexRestore(RenderedRestoreCase):
 
     def test_next_commands_resume_each_label_then_promote_with_and_without_ids(self) -> None:
         rows = (generation("built"), generation("live", label="corpus-2099-02-03"))
+        matter = matters_generation("fictitious-matter-space", "live")
         self.addCleanup(report.set_installed_form, report.installed_form())
         report.set_installed_form(False)
         for has_ids in (False, True):
@@ -2571,14 +2616,15 @@ class IndexRestore(RenderedRestoreCase):
                 if has_ids:
                     value = replace(value, gideon_ids=DEFAULT_GIDEON_IDS)
                 fake = make_host(
-                    manifest_value=value, generations=tuple(asdict(row) for row in rows),
+                    manifest_value=value, generations=tuple(asdict(row) for row in (*rows, matter)),
                     index_counts={
                         "opensearch": {row.gen_id: row.counts["indexed"] + row.counts["present"] for row in rows},
-                        "qdrant": {row.gen_id: None for row in rows},
+                        "qdrant": {row.gen_id: None for row in (*rows, matter)},
                     },
                 )
                 code, output = self._run(fake)
                 self.assertEqual(code, 0, output)
+                self.assertEqual(fake.generations[-1]["state"], "building")
                 commands = [
                     "apply",
                     *(f"index build {row.collection} --lockfile {row.corpus_lockfile}" for row in rows),

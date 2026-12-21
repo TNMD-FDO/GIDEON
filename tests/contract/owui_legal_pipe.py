@@ -62,6 +62,7 @@ _PASSAGES = (
      "The filing was delayed.", _BARE_CITATION_B, ("unpublished",)),
 )
 _PREVIEW = f"{_ANALYSIS} {notice.VERIFYING_PLACEHOLDER}\n\n"
+_MARKED_PREVIEW = f"{notice.ANALYSIS_LABEL} {_PREVIEW}"
 _SUPPORTED = "The log is quoted in"
 _REMOVAL_REASON = "source_not_found"
 _CUT_SHORT = "Fictitious length-limit notice."
@@ -85,6 +86,7 @@ def _passage_payload(chunk: str) -> dict[str, str]:
 class _Group:
     data: bytes
     checkpoint: str | None = None
+    expected_value: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,14 +200,19 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             problem = owuiturn.delete_chat(client, chat_id)
             self.assertIsNone(problem, "Legal contract chat cleanup failed")
 
-    def _checkpoint(self, chat_id: str, assistant_id: str, field: str) -> Mapping[str, object]:
+    def _checkpoint(
+        self, chat_id: str, assistant_id: str, field: str, expected_value: str | None = None,
+    ) -> Mapping[str, object]:
         deadline = time.monotonic() + _CHECKPOINT_SECONDS
         while time.monotonic() < deadline:
             messages = owuiturn.candidate_messages(self.client, chat_id)
             message = messages.get(assistant_id) if messages is not None else None
-            if isinstance(message, dict) and message.get(field):
-                self.assertIs(message.get("done"), False)
-                return message
+            if isinstance(message, dict):
+                value = message.get(field)
+                reached = bool(value) if expected_value is None else value == expected_value
+                if reached:
+                    self.assertIs(message.get("done"), False)
+                    return message
             time.sleep(_POLL_INTERVAL)
         self.fail(f"Stored assistant message did not reach the {field} checkpoint.")
 
@@ -258,7 +265,9 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 for gate, group in zip(gates, groups, strict=True):
                     gate.touch()
                     if group.checkpoint is not None:
-                        checkpoints.append(self._checkpoint(chat_id, assistant_id, group.checkpoint))
+                        checkpoints.append(self._checkpoint(
+                            chat_id, assistant_id, group.checkpoint, group.expected_value,
+                        ))
                 response = pending.result()
             finally:
                 # Release held groups before the worker joins, even on a failed checkpoint.
@@ -333,7 +342,10 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         )
         return (
             _Group(passages + events.phase("retrieve", {}, line=_RETRIEVE), "statusHistory"),
-            _Group(events.phase("generate", 1, line=_GENERATE) + events.text(_PREVIEW, [analysis, placeholder]), "content"),
+            _Group(
+                events.phase("generate", 1, line=_GENERATE) + events.text(_PREVIEW, [analysis, placeholder]),
+                "content", _MARKED_PREVIEW,
+            ),
             _Group(events.phase("repair", 1, line=_REPAIR) + terminal),
         )
 
@@ -437,8 +449,32 @@ class LegalPipeContract(manifest_contract.FrontendContract):
 
     def test_held_text_preserves_the_placeholder_and_marks_analysis(self) -> None:
         _, held = self._research_turn().checkpoints
-        self.assertEqual(held.get("content"), f"{notice.ANALYSIS_LABEL} {_PREVIEW}")
+        self.assertEqual(held.get("content"), _MARKED_PREVIEW)
         self.assertFalse(held.get("output"))
+
+    def test_shared_box_grows_in_stored_content_at_each_checkpoint(self) -> None:
+        self._set_look("cards")
+        case = json.loads(_ANSWER_LOOKS.with_name("answer-drawings.json").read_text(encoding="utf-8"))["shared-box"]
+        first, second = case["texts"]
+        first_drawing, second_drawing = case["cards"]["streamed"]
+        turn = self._play(
+            _Group(
+                b"".join(events.encode("passage", passage) for passage in case["passages"])
+                + events.phase("retrieve", {}, line="Searched the fictitious collection · 1 passage")
+                + events.phase("generate", 1, line="Writing the answer from 1 passage")
+                + events.encode("text", first),
+                "content", first_drawing,
+            ),
+            _Group(events.encode("text", second), "content", second_drawing),
+            _Group(events.encode("answer", case["answer"])),
+        )
+        held, grown = turn.checkpoints
+        self.assertEqual(held.get("content"), first_drawing)
+        self.assertEqual(grown.get("content"), second_drawing)
+        self.assertEqual(second_drawing.count(":::source{"), 1)
+        self.assertIn(first["text"], second_drawing)
+        self.assertIn(second["text"].strip(), second_drawing)
+        self._assert_answer(turn, _fixture_text(case, "cards", "stored"))
 
     def test_final_answer_replaces_held_text_in_content_and_output(self) -> None:
         turn = self._research_turn()
@@ -554,13 +590,14 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self._assert_answer(third, answer)
 
     def test_cut_short_stream_keeps_the_prefix_and_stores_an_error(self) -> None:
-        prefix = f"Fictitious held paragraph. {notice.VERIFYING_PLACEHOLDER}\n\n"
-        turn = self._play(_Group(events.text(prefix)))
+        first = "Fictitious held paragraph. "
+        second = f"{notice.VERIFYING_PLACEHOLDER}\n\n"
+        turn = self._play(_Group(events.text(first) + events.text(second)))
         error = turn.assistant.get("error")
         assert isinstance(error, dict) and isinstance(error.get("content"), dict)
         self.assertIsInstance(error["content"].get("detail"), str)
         self.assertTrue(error["content"]["detail"])
-        self.assertEqual(turn.assistant.get("content"), prefix)
+        self.assertEqual(turn.assistant.get("content"), first + second)
         self.assertEqual(turn.assistant.get("output"), [])
         # The frontend can close the stream and still record an unsuccessful turn.
         self.assertIsNotNone(turn.problem)

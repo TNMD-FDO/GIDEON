@@ -25,7 +25,7 @@ from gideon.host import (
     site,
     stack,
 )
-from gideon.host.index import lexical, reserve
+from gideon.host.index import lexical, record, reserve
 from gideon.host.render.opensearch import (
     OPENSEARCH_DATA_ROOT,
     OPENSEARCH_PASSWORD_SECRET_NAME,
@@ -412,10 +412,12 @@ def _compare(io: Host, rendered_dir: PathLike, before: Reading) -> str:
             changed = sorted(name for name in before.aliases.keys() | after.aliases.keys()
                              if before.aliases.get(name) != after.aliases.get(name))
             raise _Refusal(Problem(f"restored alias targets differ for {', '.join(changed)}", ""))
-    _require(derivedstores.verify_opensearch_turn_reader(
-        io, rendered_dir, unauthorized_fix=f"{_rollback_fix()} Then run {report.command('apply')}.",
+    rows = _require(record.read_generations(io, rendered_dir, command_path=COMMAND_PATH))
+    readers = _require(derivedstores.verify_turn_readers(
+        io, rendered_dir, tuple(row.gen_id for row in rows if row.state == "live"),
+        stores=(OPENSEARCH_SERVICE_NAME,), lexical_fix=f"{_rollback_fix()} Then run {report.command('apply')}.",
     ))
-    return f"verified {len(before.counts)} indices, {len(before.aliases)} aliases, and turn reader sign-in"
+    return f"verified {len(before.counts)} indices, {len(before.aliases)} aliases; {readers.clause}"
 
 
 def _run_forward(

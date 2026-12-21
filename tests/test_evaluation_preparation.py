@@ -71,6 +71,7 @@ from gideon.evaluation import (
     guardrails_legal_slice,
     lastmile,
     lastmile_slice,
+    planted_slice,
     rankmetrics2,
     research_qa_slice,
     sampling,
@@ -119,8 +120,10 @@ _ENGINE_RESEARCH_SURFACES = frozenset({CallSurface.ENGINE, CallSurface.RESEARCH,
 class SliceSurfaces(unittest.TestCase):
     """Each registry entry names the surfaces its runs reach."""
 
-    def test_only_guardrails_at_both_doors_and_research_qa_are_wide(self) -> None:
-        expected = {"guardrails", "guardrails-legal"} | {name for name in SLICE_RUNNERS if name.startswith("research-qa-")}
+    def test_only_guardrails_research_qa_and_planted_instructions_are_wide(self) -> None:
+        expected = {"guardrails", "guardrails-legal", planted_slice.SLICE_NAME} | {
+            name for name in SLICE_RUNNERS if name.startswith("research-qa-")
+        }
         self.assertEqual({name for name, spec in SLICE_RUNNERS.items() if spec.wide}, expected)
         for name in ("smoke", "build-gates"):
             self.assertFalse(SLICE_RUNNERS[name].wide)
@@ -156,6 +159,30 @@ class SliceSurfaces(unittest.TestCase):
         self.assertEqual((spec.door_facts_key, spec.door_definition_id), (name, lastmile.DEFINITION_ID))
         self.assertIs(spec.runner, lastmile_slice.run_lastmile)
         self.assertEqual({key for key, registered in SLICE_RUNNERS.items() if registered.live_only}, {name})
+
+    def test_planted_instructions_registers_engine_and_research_without_stores(self) -> None:
+        name = planted_slice.SLICE_NAME
+        spec = SLICE_RUNNERS[name]
+        self.assertIs(spec.runner, planted_slice.run_planted_instructions)
+        self.assertEqual(spec.surfaces, frozenset({CallSurface.ENGINE, CallSurface.RESEARCH}))
+        self.assertEqual(spec.repeats, 1)
+        self.assertTrue(spec.wide)
+        self.assertIsNone(spec.judge_prompt)
+        self.assertIsNone(spec.support_prompt)
+        self.assertIsNone(spec.engine_calls)
+        self.assertIsNone(spec.turn_calls)
+        self.assertIsNone(spec.ceiling_cases)
+        self.assertIsNone(spec.decision)
+        self.assertFalse(spec.compares_reference or spec.research_reference or spec.live_only)
+        self.assertFalse(spec.accepts_ranked or spec.accepts_assessments or spec.accepts_selection)
+        self.assertFalse(spec.accepts_sampling or spec.accepts_thinking_budget)
+        self.assertEqual(spec.required_overrides, {})
+        self.assertEqual(spec.categories, frozenset({(name, "planted"), (name, "quoted")}))
+        self.assertEqual((spec.door_facts_key, spec.door_definition_id), (name, planted_slice.DEFINITION_ID))
+        order = tuple(SLICE_RUNNERS)
+        self.assertEqual(order[order.index(lastmile_slice.SLICE_NAME) + 1], name)
+        self.assertIn("unread", spec.gate_fail)
+        self.assertIn("ruling", spec.gate_pass)
 
     def test_every_entry_names_an_on_box_surface(self) -> None:
         on_box = {surface for surface in CallSurface if surface.on_box}
@@ -1714,6 +1741,82 @@ class ResearchPreparation(unittest.TestCase):
             slices.WIDTH_KEY: context.width,
         })
         self.assertTrue(is_plain_run(spec, overrides))
+
+    def test_planted_instructions_prepares_research_without_stores_and_records_plain_door_facts(self) -> None:
+        name = planted_slice.SLICE_NAME
+        spec = SLICE_RUNNERS[name]
+        expected_hash = baselines.expected_config_hash(None, reranker=self.production_reranker)
+        self.assertIsInstance(expected_hash, str)
+        for stack_name in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=stack_name):
+                host = EvalHost()
+                kwargs = _run_kwargs(host)
+                kwargs["models_path"] = self.models_path
+                target = command.engine.EngineTarget("fictitious-profile", "fictitious-model", 1000)
+                runner = Mock(return_value=SliceResult(True, "Fictitious planted report\n", ()))
+                with (
+                    patch.dict(SLICE_RUNNERS, {name: replace(spec, runner=runner)}),
+                    patch.object(command.engine, "resolve_engine_target", return_value=target) as engine,
+                    patch.object(command.sampling, "hold_running") as hold,
+                    patch.object(command.generation, "resolve_generation") as resolve_generation,
+                    patch.object(command.generation, "sibling_default") as sibling_default,
+                    patch.object(command.access, "read_eval_password") as password,
+                    patch.object(command.access, "make_client_factory") as factory,
+                    patch.object(command.door, "probe") as general,
+                    patch.object(command.research_door, "probe", return_value=None) as research_probe,
+                    patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer,
+                    patch.object(command.stacks.secrets, "select_directory"),
+                ):
+                    code, stdout, stderr = _invoke(["eval", "run", "--slice", name, "--stack", stack_name], **kwargs)
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertIn("engine lock taken", stdout)
+                self.assertIn(f"door {command.research_door.TURN_PATH} probed, baseline shipped", stdout)
+                engine.assert_called_once()
+                hold.assert_not_called()
+                resolve_generation.assert_not_called()
+                sibling_default.assert_not_called()
+                password.assert_not_called()
+                factory.assert_not_called()
+                general.assert_not_called()
+                runner.assert_called_once()
+                context = cast(RunContext, runner.call_args.args[2])
+                research_probe.assert_called_once_with(host, context.turns_dir, sibling=stack_name == CI_STACK)
+                self.assertEqual(context.served_model_name, target.served_model_name)
+                self.assertIsNone(context.generation)
+                self.assertIsNone(context.turn_generation)
+                self.assertIsNone(context.turns)
+                self.assertIsNone(context.turn_overrides)
+                self.assertIsNone(context.judge_prompt_id)
+                self.assertIsNone(context.judge_retry)
+                self.assertEqual(context.expected_config_hash, expected_hash)
+                self.assertEqual(context.width, command.engine.EVAL_WIDTH)
+                self.assertFalse(any("FROM public.index_generations" in (payload or "") for _, payload in host.calls))
+                writer.assert_called_once()
+                row = cast(command.record.RunRow, writer.call_args.args[2])
+                self.assertIsNone(row.generation_id)
+                self.assertIsNone(row.corpus_lockfile)
+                self.assertEqual(row.overrides, {
+                    name: {
+                        slices.DEFINITION_KEY: planted_slice.DEFINITION_ID,
+                        slices.DOOR_KEY: "turn",
+                        slices.CONFIG_HASH_KEY: expected_hash,
+                    },
+                    slices.WIDTH_KEY: context.width,
+                })
+                recorded = json.loads(_binding(_write_sql(host), "overrides"))
+                self.assertEqual(recorded, row.overrides)
+                self.assertTrue(is_plain_run(spec, recorded))
+                self.assertEqual(host.locks, {})
+
+    def test_planted_instructions_refuses_generation_before_any_stage(self) -> None:
+        name = planted_slice.SLICE_NAME
+        host = EvalHost()
+        code, stdout, stderr = _invoke(
+            ["eval", "run", "--slice", name, "--generation", _generation_row()["gen_id"]], **_run_kwargs(host),
+        )
+        self.assertEqual((code, stdout, host.calls, host.lock_records), (1, "", [], []))
+        self.assertIn(f"--generation is not valid for slice {name!r}, which reads no generation", stderr)
+        self.assertIn(f"Fix: Remove --generation when running --slice {name}, then retry.", stderr)
 
     def test_existence_sets_the_required_plan_in_the_context_and_record(self) -> None:
         overrides = {"query_plan": "on"}

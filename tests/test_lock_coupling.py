@@ -20,6 +20,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import test_models_lock
+
 from gideon.host.images import (
     BuiltImagePin,
     ImageLock,
@@ -181,6 +183,16 @@ def pinned_values(
             )
             for file in candidate.files
         )
+    for unserved in models_lock.unserved:
+        model_path = f"unserved.{unserved.name}"
+        values.extend((
+            PinnedValue(f"{model_path}.repo", unserved.repo),
+            PinnedValue(f"{model_path}.revision", unserved.revision),
+        ))
+        values.extend(
+            PinnedValue(f"{model_path}.files.{file.path}.sha256", _bare_digest(file.sha256))
+            for file in unserved.files
+        )
     return tuple(values)
 
 
@@ -295,15 +307,22 @@ class LockCouplingContracts(unittest.TestCase):
                     for file in candidate.files
                 ),
             ]
+        for unserved in models_lock.unserved:
+            model_path = f"unserved.{unserved.name}"
+            expected += [
+                f"{model_path}.repo",
+                f"{model_path}.revision",
+                *(f"{model_path}.files.{file.path}.sha256" for file in unserved.files),
+            ]
         self.assertEqual([pin.key_path for pin in values], expected)
         self.assertTrue(all(pin.value for pin in values))
         for pin in values:
             if pin.key_path.endswith((".digest", ".sha256")):
                 self.assertIsNotNone(HEX64.fullmatch(pin.value))
 
-    def test_fictitious_candidate_values_are_included(self) -> None:
+    def test_fictitious_candidate_and_unserved_values_are_included(self) -> None:
         image_lock, host_lock, _ = _committed_locks()
-        text = MODELS_LOCK_PATH.read_text(encoding="utf-8") + """
+        text = test_models_lock.VALID + """
 candidates:
   alternate-embed:
     role: embed
@@ -317,6 +336,15 @@ candidates:
       nested/config.json:
         sha256: sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
         size: 1
+unserved:
+  example-parser:
+    repo: example/parser
+    revision: cccccccccccccccccccccccccccccccccccccccc
+    follows: example-tag
+    files:
+      nested/model.bin:
+        sha256: sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+        size: 17
 """
         result = load_models_lock_text(text)
         self.assertTrue(result.ok, result.errors)
@@ -328,6 +356,14 @@ candidates:
             "candidates.alternate-embed.revision",
             "candidates.alternate-embed.files.nested/config.json.sha256",
         } <= paths)
+        model = result.lock.unserved[0]
+        file = model.files[0]
+        self.assertEqual([pin for pin in values if pin.key_path.startswith("unserved.")], [
+            PinnedValue(f"unserved.{model.name}.repo", model.repo),
+            PinnedValue(f"unserved.{model.name}.revision", model.revision),
+            PinnedValue(f"unserved.{model.name}.files.{file.path}.sha256", _bare_digest(file.sha256)),
+        ])
+        self.assertNotIn(model.follows, {pin.value for pin in values})
 
     def test_no_test_module_embeds_a_committed_pin(self) -> None:
         image_lock, host_lock, models_lock = _committed_locks()

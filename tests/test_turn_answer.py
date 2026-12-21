@@ -2,7 +2,7 @@
 
 import json
 import unittest
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,7 @@ from test_api_judged import seed_cases, seed_chunks, seed_documents
 from test_turn_hold import (
     CLEAN_DEADLINE,
     DEADLINE_PASSAGE,
+    PARAGRAPH_CONFIG,
     TAGGED_DEADLINE,
     citation_inputs,
 )
@@ -53,8 +54,8 @@ CITATION_HIT = CitationHit(
 )
 
 
-def mechanics_for(state: guardrail.StreamState) -> AnswerMechanics:
-    return AnswerMechanics(state, (CITATION_HIT,), **citation_inputs())
+def mechanics_for(state: guardrail.StreamState, config: Mapping[str, object] = RESEARCH_CONFIG) -> AnswerMechanics:
+    return AnswerMechanics(state, (CITATION_HIT,), config, **citation_inputs())
 
 
 def prompt_user_message(question: str, passage: str) -> str:
@@ -271,7 +272,7 @@ class TurnAnswer(unittest.TestCase):
                 self.assertEqual(events.compose_inline(terminal["text"], terminal["sentences"]), rendered + trailing)
 
     def test_a_whitespace_only_release_is_sent_but_is_no_paragraph(self) -> None:
-        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE), PARAGRAPH_CONFIG)
         step = mechanics.process(payload({"content": f"Supported [SRC:{CITATION_HIT.number}].\n\n\n"}, finish_reason="stop"))
         sent = [event_data(released, "text") for released in step.events]
         self.assertGreater(len(sent), 1)
@@ -282,6 +283,23 @@ class TurnAnswer(unittest.TestCase):
         terminal = event_data(final, "answer")
         self.assertEqual(
             "".join(events.compose_inline(data["text"], data["sentences"]) for data in sent),
+            events.compose_inline(terminal["text"], terminal["sentences"]),
+        )
+
+    def test_finish_joins_the_whitespace_tail_to_the_sentence_release(self) -> None:
+        mechanics = mechanics_for(stream_state(QUESTION, guardrail.EVAL_SOURCE))
+        step = mechanics.process(payload({"content": f"Supported [SRC:{CITATION_HIT.number}].\n\n\n"}, finish_reason="stop"))
+        (release,) = step.events
+        sent = event_data(release, "text")
+        self.assertEqual(sent["text"], "Supported.\n\n\n")
+        self.assertTrue(release.is_paragraph)
+        self.assertEqual(release.report.paragraphs_released, 1)
+        final = step.answer_event({})
+        assert final is not None
+        terminal = event_data(final, "answer")
+        self.assertEqual((terminal["text"], terminal["end"]), (sent["text"], "complete"))
+        self.assertEqual(
+            events.compose_inline(sent["text"], sent["sentences"]),
             events.compose_inline(terminal["text"], terminal["sentences"]),
         )
 
@@ -853,20 +871,22 @@ class TurnAnswer(unittest.TestCase):
             "before": " ", "text": render_citation(CITATION_HIT),
             "form": "full", "bare_text": CITATION_HIT.case_name or "", "unpinciteable_line": None,
         }
-        first, second = finish.events
+        (release,) = finish.events
         analysis = [sentence_payload(sentence, offset=start) for start in range(0, len(prefix), len(sentence))]
-        self.assertEqual(event_data(first, "text"), {
-            "text": prefix + notice.VERIFYING_PLACEHOLDER + "\n\n",
-            "sentences": [*analysis, sentence_payload(notice.VERIFYING_PLACEHOLDER, "source_claim", "placeholder", offset=len(prefix))],
-        })
-        self.assertEqual(event_data(second, "text"), {
-            "text": clean, "sentences": [
-                sentence_payload(sourced, "source_claim", citations=(placed,)),
-                sentence_payload(unfinished, offset=len(sourced)),
+        first_text = prefix + notice.VERIFYING_PLACEHOLDER + "\n\n"
+        self.assertEqual(event_data(release, "text"), {
+            "text": first_text + clean,
+            "sentences": [
+                *analysis,
+                sentence_payload(notice.VERIFYING_PLACEHOLDER, "source_claim", "placeholder", offset=len(prefix)),
+                sentence_payload(sourced, "source_claim", offset=len(first_text), citations=(
+                    {**placed, "offset": len(first_text) + placed["offset"]},
+                )),
+                sentence_payload(unfinished, offset=len(first_text) + len(sourced)),
             ],
         })
-        self.assertEqual([event.report.citations.resolved for event in finish.events], [0, 1])
-        self.assertIsNone(first.report.entries[0].end)
+        self.assertEqual(release.report.citations.resolved, 1)
+        self.assertIsNone(release.report.entries[0].end)
         assert finish.pending_hold is not None
         final = finish.pending_hold.resolve()
         assert final is not None
@@ -973,7 +993,7 @@ class TurnAnswer(unittest.TestCase):
                 # The seed is the guardrail input. Compare completed answers to the hold's
                 # rendering of that input without the streaming guardrail.
                 reader = TagReader((CITATION_HIT,))
-                hold = ParagraphHold[object]((CITATION_HIT,), **citation_inputs())
+                hold = ParagraphHold[object]((CITATION_HIT,), PARAGRAPH_CONFIG, **citation_inputs())
                 hold.feed(reader.feed(answer) + reader.finish())
                 hold.finish()
                 expected = hold.resolve()

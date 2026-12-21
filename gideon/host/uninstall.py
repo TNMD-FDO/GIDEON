@@ -23,7 +23,7 @@ from gideon.host.render.compose import PROJECT_NAME
 from gideon.host.report import StageResult, command_name, print_stage, refusal
 from gideon.host.stages import run_stage
 from gideon.host.steps import disk, network
-from gideon.host.steps.accounts import SSHD_POLICY
+from gideon.host.steps.accounts import SSHD_POLICY, SSHD_RANGE_POLICY
 from gideon.host.steps.command import COMMAND_PATH, INSTALL_HOME
 from gideon.host.steps.docker import JOURNALD_DROP_IN
 from gideon.host.steps.maintenance import AUTO_UPGRADES_DROP_IN, NEEDRESTART_DROP_IN
@@ -54,6 +54,7 @@ class PurgedDropIn:
 KEPT_DROP_INS: Final[tuple[KeptDropIn, ...]] = (
     KeptDropIn(JOURNALD_DROP_IN, "journald retention"),
     KeptDropIn(SSHD_POLICY, "key-only SSH login"),
+    KeptDropIn(SSHD_RANGE_POLICY, "SSH range limits"),
     KeptDropIn(AUTO_UPGRADES_DROP_IN, "automatic upgrades"),
 )
 PURGED_DROP_INS: Final[tuple[PurgedDropIn, ...]] = (

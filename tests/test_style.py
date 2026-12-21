@@ -7,18 +7,20 @@ import string
 import sys
 import unittest
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import (
     AbstractContextManager,
     contextmanager,
     nullcontext,
     redirect_stderr,
     redirect_stdout,
+    suppress,
 )
+from functools import partial
 from threading import Event, Thread, current_thread
 from unittest.mock import Mock, call, patch
 
-from gideon.host import report, style
+from gideon.host import report, style, sysio
 
 _SGR = re.compile(r"\x1b\[([0-9]+(?:;[0-9]+)*)m")
 _SAFE_CHARACTERS = frozenset(
@@ -104,6 +106,7 @@ class Screen:
 @contextmanager
 def terminal_output(
     stdout: FakeTerminal, stderr: FakeTerminal, *, width: int = 100, colour: bool = True,
+    copier: Callable[[str], None] | None = None,
 ) -> Iterator[None]:
     """Route styled stdout and stderr to fixture terminals of the same width."""
 
@@ -111,7 +114,7 @@ def terminal_output(
     with (
         redirect_stdout(stdout), redirect_stderr(stderr),
         patch("os.get_terminal_size", return_value=os.terminal_size((width, 24))),
-        style.styled_output(plain=False, environment=environment, foreign_stdout=False, bound=fixture_bound),
+        style.styled_output(plain=False, environment=environment, foreign_stdout=False, bound=fixture_bound, copier=copier),
     ):
         yield
 
@@ -421,6 +424,165 @@ class BufferedRows(unittest.TestCase):
             print("Fixture diagnostic.", file=sys.stderr)
             report.print_stage(_STAGE)
         self.assertEqual(sink, [self.drawn_stage(), "Fixture diagnostic.\n", self.drawn_stage()])
+
+
+class CopiedOutput(unittest.TestCase):
+    """The copy preserves the same text as an unstyled run."""
+
+    def assert_plain_copy(self, emit: Callable[[], None]) -> str:
+        plain = io.StringIO()
+        copied: list[str] = []
+        screen: list[str] = []
+        with patch.object(report, "_installed_form", True):
+            with redirect_stdout(plain), redirect_stderr(plain):
+                emit()
+            with terminal_output(FakeTerminal(sink=screen), FakeTerminal(102, sink=screen), copier=copied.append):
+                emit()
+        self.assertEqual("".join(copied), plain.getvalue())
+        return "".join(screen)
+
+    def test_copies_rows_on_both_streams_and_a_flushed_fragment_once(self) -> None:
+        def emit() -> None:
+            report.print_stage(_STAGE)
+            print("Fictitious diagnostic.", file=sys.stderr)
+            print("Fictitious unfinished ", end="", flush=True)
+            sys.stdout.write("line")
+
+        raw = self.assert_plain_copy(emit)
+        self.assertIn("√", strip_sgr(raw))
+        self.assertTrue(raw.endswith("Fictitious unfinished line"))
+
+    def test_copies_the_rows_and_next_steps_held_for_success_and_refusal_panels(self) -> None:
+        def emit(code: int) -> None:
+            stage = report.StageResult("sample", code == 0, "The fictitious check finished.",
+                                       "Retry the fictitious check." if code else "")
+            with style.live_run("fixture", "sampled", (stage.name,), clock=lambda: 0.0, threaded=False) as run:
+                report.start_stage(stage.name)
+                report.print_stage(stage)
+                print(report.next_step(_COMMAND_PATH))
+                run.finish(code)
+
+        for code in (0, 1):
+            with self.subTest(code=code):
+                raw = self.assert_plain_copy(partial(emit, code))
+                self.assertIn(f"exit {code}", strip_sgr(raw))
+                self.assertIn("Next: gideon fixture inspect-rows", strip_sgr(raw))
+                if code:
+                    self.assertIn("refused, below", raw)
+
+    def test_copies_folded_checks_and_does_not_repeat_replayed_checks(self) -> None:
+        fold = style.Fold("Fictitious summary:", _COMMAND_PATH)
+        folded = "fixture folded: pass — The fictitious folded check passed."
+        replayed = "fixture replayed: pass — The fictitious replayed check passed."
+
+        def emit() -> None:
+            with style.live_run("fixture", "sampled", ("collect", "compare"), clock=lambda: 0.0, threaded=False) as run:
+                report.start_stage("collect")
+                with run.nested(fold=fold):
+                    print(folded)
+                    print(f"{fold.summary_label} One check finished.")
+                report.print_stage(report.StageResult("collect", True, "The fictitious collection passed.", ""))
+                report.start_stage("compare")
+                with run.nested(fold=fold):
+                    print(replayed)
+                report.print_stage(report.StageResult("compare", True, "The fictitious comparison passed.", ""))
+                run.finish(0)
+
+        visible = strip_sgr(self.assert_plain_copy(emit))
+        self.assertIn("1 check: 1 pass", visible)
+        self.assertNotIn("The fictitious folded check passed.", visible)
+        self.assertIn("The fictitious replayed check passed.", visible)
+
+    def test_copies_a_nested_next_step_that_the_panel_omits(self) -> None:
+        def emit() -> None:
+            with style.live_run("fixture", "sampled", ("sample",), clock=lambda: 0.0, threaded=False) as run:
+                report.start_stage("sample")
+                with run.nested(omit_next="apply"):
+                    print(report.next_step("apply"))
+                    print(report.next_step(_COMMAND_PATH))
+                report.print_stage(report.StageResult("sample", True, "The fictitious sample passed.", ""))
+                run.finish(0)
+
+        visible = strip_sgr(self.assert_plain_copy(emit))
+        self.assertNotIn("Next: gideon apply", visible)
+        self.assertIn("Next: gideon fixture inspect-rows", visible)
+
+    def test_copies_plain_blocks_whether_drawing_succeeds_or_falls_back(self) -> None:
+        def fault(*_: object) -> str:
+            raise ValueError("Fictitious block drawing fault.")
+
+        def emit() -> None:
+            style.draw_block(("Fictitious plain heading.",), lambda *_: "Fictitious drawn heading.")
+            style.draw_block(("Fictitious fallback heading.",), fault)
+
+        self.assertEqual(self.assert_plain_copy(emit), "Fictitious drawn heading.\nFictitious fallback heading.\n")
+
+    def test_copies_a_row_once_when_drawing_raises(self) -> None:
+        with patch.object(style, "draw_row", side_effect=ValueError("Fictitious row drawing fault.")):
+            raw = self.assert_plain_copy(lambda: report.print_stage(_STAGE))
+        self.assertEqual(raw, report.stage_line(_STAGE) + "\n")
+
+    def test_foreign_and_ineligible_stdout_are_copied_without_drawing(self) -> None:
+        text = report.stage_line(_STAGE) + "\n"
+        environment = {"TERM": "xterm"}
+        for stdout, foreign in ((FakeTerminal(), True), (io.StringIO(), False)):
+            with self.subTest(foreign=foreign):
+                copied: list[str] = []
+                with (
+                    redirect_stdout(stdout), redirect_stderr(FakeTerminal(102)),
+                    style.styled_output(
+                        plain=False, environment=environment, foreign_stdout=foreign, bound=fixture_bound, copier=copied.append,
+                    ),
+                ):
+                    self.assertIsNot(sys.stdout, stdout)
+                    self.assertIsNone(style.styled_stdout())
+                    self.assertEqual(sys.stdout.write(text), len(text))
+                self.assertEqual(stdout.getvalue(), text)
+                self.assertEqual("".join(copied), text)
+
+    def test_plain_mode_copies_both_streams_without_drawing(self) -> None:
+        stdout, stderr = FakeTerminal(), FakeTerminal(102)
+        text = report.stage_line(_STAGE) + "\n"
+        diagnostic = "Fictitious diagnostic\n"
+        copied: list[str] = []
+        with (
+            redirect_stdout(stdout), redirect_stderr(stderr),
+            style.styled_output(
+                plain=True, environment={"TERM": "xterm"}, foreign_stdout=False, bound=fixture_bound, copier=copied.append,
+            ),
+        ):
+            self.assertIsNot(sys.stdout, stdout)
+            self.assertIsNot(sys.stderr, stderr)
+            self.assertIsNone(style.styled_stdout())
+            sys.stdout.write(text)
+            sys.stderr.write(diagnostic)
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), (text, diagnostic))
+        self.assertEqual("".join(copied), text + diagnostic)
+
+    def test_a_failed_copy_pipe_preserves_the_screen_and_result(self) -> None:
+        def render(copier: Callable[[str], None] | None) -> tuple[int, str]:
+            stdout, stderr = FakeTerminal(), FakeTerminal(102)
+            with (
+                terminal_output(stdout, stderr, copier=copier),
+                style.live_run("fixture", "sampled", (_STAGE.name,), clock=lambda: 0.0, threaded=False) as run,
+            ):
+                report.start_stage(_STAGE.name)
+                report.print_stage(_STAGE)
+                print("Fictitious final line.")
+                code = run.finish(7)
+            return code, stdout.getvalue()
+
+        baseline = render(None)
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            with sysio.plain_copy({sysio._PLAIN_COPY_FD: str(writer)}) as copier:
+                assert copier is not None
+                self.assertEqual(render(copier), baseline)
+        finally:
+            with suppress(OSError):
+                os.close(writer)
+        self.assertEqual(baseline[0], 7)
 
 
 class RowTimes(unittest.TestCase):

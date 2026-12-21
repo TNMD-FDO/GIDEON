@@ -886,14 +886,34 @@ class EntrypointTests(unittest.TestCase):
                 self.assertEqual(node.level, 0)
                 self.assertIn((node.module or "").partition(".")[0], sys.stdlib_module_names)
 
-    def test_only_root_and_the_install_home_owner_are_fenced(self) -> None:
+    def test_root_install_home_owner_and_sessions_account_are_fenced(self) -> None:
         def unreadable() -> int:
             raise PermissionError("fictitious unreadable install home")
 
-        self.assertTrue(sessionhook.fenced_caller(0, owner=lambda: 4242))
-        self.assertTrue(sessionhook.fenced_caller(4242, owner=lambda: 4242))
-        self.assertFalse(sessionhook.fenced_caller(4343, owner=lambda: 4242))
-        self.assertTrue(sessionhook.fenced_caller(4343, owner=unreadable))
+        def names(uid: int) -> str:
+            return {4343: sessionhook.SESSIONS_ACCOUNT, 4444: "fictitious-cotenant"}[uid]
+
+        def missing_record(uid: int) -> str:
+            raise KeyError(f"fictitious record missing or unread for {uid}")
+
+        def failed_lookup(uid: int) -> str:
+            raise OSError(f"fictitious account database failure for {uid}")
+
+        def unexpected_owner() -> int:
+            self.fail("root is fenced before the install home is read")
+
+        def unexpected_name(uid: int) -> str:
+            self.fail(f"the owner comparison must precede the name lookup for {uid}")
+
+        self.assertTrue(sessionhook.fenced_caller(0, owner=unexpected_owner, caller_name=unexpected_name))
+        self.assertTrue(sessionhook.fenced_caller(4242, owner=lambda: 4242, caller_name=unexpected_name))
+        self.assertTrue(sessionhook.fenced_caller(4343, owner=lambda: 4242, caller_name=names))
+        self.assertFalse(sessionhook.fenced_caller(4444, owner=lambda: 4242, caller_name=names))
+        # An absent sessions account leaves a co-tenant's own record readable, and it passes.
+        self.assertFalse(sessionhook.fenced_caller(4444, owner=lambda: 4242, caller_name=lambda _uid: "fictitious-cotenant"))
+        self.assertTrue(sessionhook.fenced_caller(4444, owner=lambda: 4242, caller_name=missing_record))
+        self.assertTrue(sessionhook.fenced_caller(4444, owner=lambda: 4242, caller_name=failed_lookup))
+        self.assertTrue(sessionhook.fenced_caller(4343, owner=unreadable, caller_name=unexpected_name))
 
     def test_another_account_passes_a_fenced_call_silently(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -911,9 +931,11 @@ class EntrypointTests(unittest.TestCase):
             journal = root / "missing-log"
             # The copy uses a temporary socket and install home, so no box path is contacted.
             source = SOURCE.read_text(encoding="utf-8")
+            account = "fictitious-sessions"
             constants = {
                 "SYSLOG_SOCKET": (sessionhook.SYSLOG_SOCKET, str(journal)),
                 "INSTALL_HOME": (sessionhook.INSTALL_HOME, str(root)),
+                "SESSIONS_ACCOUNT": (sessionhook.SESSIONS_ACCOUNT, account),
             }
             for name, (value, replacement) in constants.items():
                 line = f"{name}: Final = {json.dumps(value)}"
@@ -938,3 +960,40 @@ class EntrypointTests(unittest.TestCase):
                         self.assertIn("(packet)", result.stderr)
                         self.assertIn(f"It matched {writer}.", result.stderr)
                         self.assertIn("The journal line was not written.", result.stderr)
+
+            # Run the same copied program with fictitious kernel and account database ids.
+            # Both callers differ from root and the temporary install home's owner.
+            sessions_uid = root.stat().st_uid + 1
+            runner = """
+import os
+import pwd
+import runpy
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+program, account, sessions_uid, caller = sys.argv[1:]
+def lookup(uid):
+    if uid == int(sessions_uid):
+        return SimpleNamespace(pw_name=account)
+    if uid == int(sessions_uid) + 1:
+        return SimpleNamespace(pw_name="fictitious-cotenant")
+    raise KeyError(uid)
+
+with patch.object(os, "getuid", return_value=int(caller)), patch.object(pwd, "getpwuid", side_effect=lookup):
+    runpy.run_path(program, run_name="__main__")
+"""
+            payload = command(f"stat {backupset.FRONTEND_UPLOADS}/fictitious-private", str(root))
+            # The third caller's record cannot be read, so it is fenced.
+            for caller, expected in ((sessions_uid, 2), (sessions_uid + 1, 0), (sessions_uid + 2, 2)):
+                with self.subTest(caller=caller):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-c", runner, str(program), account, str(sessions_uid), str(caller)],
+                        input=json.dumps(payload), cwd=root, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    if expected == 2:
+                        self.assertIn("(data-path)", result.stderr)
+                    else:
+                        self.assertEqual(result.stderr, "")

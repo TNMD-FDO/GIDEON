@@ -1,9 +1,9 @@
 # Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 release: "fixture"
 inputs:
-  site_sha256: "94b7e9456f6e5680269315cc0d029069f6ff94c80abc22566850fafe5b309f2d"
+  site_sha256: "62746f8be38bc4cfbe87abdfcd5ec27e8abed4abe3cc453877717cd6a9306a0e"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
-  models_lock_sha256: "af67a6e88020a446d37be09e44dbb908f26920934f95bf991d5726b17de8198d"
+  models_lock_sha256: "11ef57b5fb7508db42e16c623fa9c4879692f0ec63efaad0b0ecc5f4991aed13"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
@@ -81,7 +81,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "a247f65a5d3fca7a28d56c4afc4d6b2dc8ce0b1c3c8828fe1c2a71a3b6f61e3d"
+    sha256: "18433bed9f14284370adee7414ce366553877f9549b2bf15a3de201b78b13180"
     mode: "0644"
     owners:
       - "grafana"
@@ -101,7 +101,7 @@ files:
     owners:
       - "postgres"
   "caddy/Caddyfile":
-    sha256: "8e75adb164b2420de1b8801a24ee41187e0598951b6aef5b20977f4335135ff0"
+    sha256: "1b6049ce76da815ca098eb3e9df2f5d15d48854f37fc41ed46be4bd91fedb640"
     mode: "0644"
     owners:
       - "caddy"
@@ -150,7 +150,7 @@ files:
     owners:
       - "opensearch"
   "opensearch/security/roles.yml":
-    sha256: "6de3a528a3ab2d520deb01e99050da38b650e7d0248adb99d749e8a57c42ddd9"
+    sha256: "b0445954e66f3de314b2845de9efa818c736a8dc5484213bfb677744638b7b15"
     mode: "0644"
     owners:
       - "opensearch"

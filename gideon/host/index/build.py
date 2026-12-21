@@ -1,8 +1,9 @@
 """Build a collection's near-duplicate clusters, indexes, and risk states, and append its report.
 
 Production builds check smoke evidence after preconditions and before generation.
-Samples record their given gold and cited ids before guard, reserve, both indexes, gold,
-treatment, and report across the corpus and sibling records.
+Samples record their given gold and cited ids before guard, reserve, copying canonical
+texts to the sibling's store, both indexes, gold, treatment, and report across the corpus
+and sibling records.
 """
 
 import argparse
@@ -39,6 +40,7 @@ from gideon.host.index import (
     guards,
     lexical,
     reserve,
+    sampletexts,
     smoke,
     treatment,
 )
@@ -882,11 +884,11 @@ def _build_sample(
     sleep: Callable[[float], None], monotonic: Callable[[], float],
     clock: Callable[[], datetime], active_stage: list[str], dense_limit: int | None = None,
 ) -> int:
-    """Run a sample's guard, reserve, cluster, build, counts, dense, gold, built, treatment, and report.
+    """Run a sample's guard, reserve, texts, cluster, build, counts, dense, gold, built, treatment, and report.
 
     The generation stage has already recorded the given gold and cited ids.
     Corpus reads use corpus_dir; generation reads and writes use rendered_dir.
-    Guard, reserve, and gold refusals return without a report; cluster, build, counts,
+    Guard, reserve, texts, and gold refusals return without a report; cluster, build, counts,
     dense, and built refusals run the finish stages under the engine lock.
     """
 
@@ -898,6 +900,14 @@ def _build_sample(
     result = _reserve(host, rendered_dir, inputs, command_path)
     if result:
         return result
+    active_stage[0] = "texts"
+    texts = sampletexts.copy_texts(host, corpus_dir, rendered_dir, inputs, command_path, monotonic=monotonic)
+    if isinstance(texts, Problem):
+        return _refuse("texts", texts, command_path=command_path)
+    report.print_stage(StageResult(
+        "texts", True, f"documents {texts.documents}, texts {texts.texts}, copied {texts.copied}, "
+        f"present {texts.present}, seconds {texts.seconds}", "",
+    ))
     active_stage[0] = "cluster"
     result = _cluster(host, rendered_dir, inputs, command_path, sleep, monotonic)
     lexical_result = _JobResult(0, False)

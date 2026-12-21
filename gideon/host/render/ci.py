@@ -1,7 +1,9 @@
 """Pure Compose and Open WebUI artifacts for the standing CI sibling stack.
 
 Four relays reach production's engine, corpus record, embedder, and reranker
-on their networks. The reranker relay follows the profile's pin.
+on their networks. The reranker relay follows the profile's pin. The worker
+and API mount the sibling's case-law store read-only and its upload store
+read-write.
 """
 
 import hashlib
@@ -98,6 +100,9 @@ STACKS: Final[tuple[str, str]] = (PRODUCTION_STACK, CI_STACK)
 CI_WORK_ROOT: Final[str] = f"{CI_ROOT}/work"
 CI_SPOOL_ROOT: Final[str] = f"{CI_ROOT}/{PARSE_SPOOL_ROOT.name}"
 CI_CAS_ROOT: Final[str] = f"{CI_ROOT}/cas"
+# Filled by index build caselaw --sample. Both the API and worker mount it
+# read-only at CAS_ROOT, the store's container path.
+CI_CASELAW_CAS_ROOT: Final[str] = f"{CI_ROOT}/caselaw-cas"
 CI_SECRETS_DIR: Final[str] = f"{CI_ROOT}/secrets"
 CI_CORPUS_SECRET_NAME: Final[str] = "postgres_corpus_password"
 CI_API_CORPUS_SECRET_NAME: Final[str] = "postgres_turn_corpus_password"
@@ -179,6 +184,7 @@ CI_WIPE_PATHS: Final[tuple[str, ...]] = (
     CI_WORK_ROOT,
     CI_SPOOL_ROOT,
     CI_CAS_ROOT,
+    CI_CASELAW_CAS_ROOT,
     CI_QDRANT_DATA_ROOT,
     CI_OPENSEARCH_DATA_ROOT,
     CI_OPENSEARCH_RENDERED_DIR,
@@ -311,7 +317,10 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     api = dict(api_service(inputs, target, rendered_root=CI_ROOT, store_writable=False))
     api_volumes = api["volumes"]
     assert isinstance(api_volumes, list)
-    api["volumes"] = [*api_volumes, f"{CI_CAS_ROOT}:{CI_CAS_ROOT}"]
+    api["volumes"] = [
+        f"{CI_CASELAW_CAS_ROOT}:{CAS_ROOT}:ro" if volume == f"{CAS_ROOT}:{CAS_ROOT}:ro" else volume
+        for volume in api_volumes
+    ] + [f"{CI_CAS_ROOT}:{CI_CAS_ROOT}"]
     api_labels = api["labels"]
     assert isinstance(api_labels, Mapping)
     api["labels"] = {
@@ -354,7 +363,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     assert isinstance(worker_volumes, list)
     worker["volumes"] = [
         *(volume for volume in worker_volumes if volume.startswith(f"{inputs.checkout}/")),
-        f"{CAS_ROOT}:{CAS_ROOT}:ro",
+        f"{CI_CASELAW_CAS_ROOT}:{CAS_ROOT}:ro",
         f"{CI_WORK_ROOT}:{WORK_ROOT}",
         f"{CI_SPOOL_ROOT}:{PARSE_SPOOL_ROOT}",
         f"{CI_CAS_ROOT}:{CI_CAS_ROOT}",

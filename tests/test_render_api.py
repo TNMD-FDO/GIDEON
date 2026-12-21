@@ -657,14 +657,17 @@ class ApiRender(unittest.TestCase):
 
 
 class SourceDigest(unittest.TestCase):
-    def test_turn_extraction_and_host_file_sources_move_the_api_digest(self) -> None:
+    def test_turn_extraction_allowlist_and_host_file_sources_move_the_api_digest(self) -> None:
         paths = (
             ROOT / "gideon/turn/__init__.py", ROOT / "gideon/extraction/contract.py",
             ROOT / "gideon/casecite/adapter.py", ROOT / "gideon/host/index/serving.py",
+            ROOT / "gideon/parse/allowlist.py",
             ROOT / "gideon/host/cas.py", ROOT / "gideon/host/sysio.py", ROOT / "gideon/host/report.py",
         )
         files = {**checkout_files(), **{str(path): path.read_text(encoding="utf-8") for path in paths}}
         sources = declared_sources()[API_SERVICE_NAME]
+        self.assertEqual({source for source in sources if source.startswith("gideon/parse")},
+                         {"gideon/parse/allowlist.py"})
         original = gather_sources_digest(DirHost(files), ROOT, sources)
         for path in paths:
             with self.subTest(path=path.relative_to(ROOT)):

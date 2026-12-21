@@ -21,7 +21,11 @@ from gideon.host.index import (
     serving,
 )
 from gideon.host.render.ci import CI_ROOT, CI_SECRETS_DIR, CI_STACK, PRODUCTION_STACK
-from gideon.host.render.worker import CLUSTER_BUDGET_SECONDS, GENERATION_PATTERN
+from gideon.host.render.worker import (
+    CLUSTER_BUDGET_SECONDS,
+    GENERATION_PATTERN,
+    MATTERS_GENERATION_PATTERN,
+)
 from gideon.host.report import Problem, StageResult
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
@@ -128,6 +132,12 @@ def run_index_promote(
             problem = Problem("root privileges are required.", report.root_fix(command_path))
             print(report.refusal(COMMAND_PATH, problem.problem, problem.fix), file=sys.stderr)
             return 2
+        if re.fullmatch(MATTERS_GENERATION_PATTERN, name) is not None and len(name.encode()) < 255:
+            report.print_stage(StageResult(
+                active_stage, False, f"{name}: matters generations are managed by apply",
+                f"Run {report.command('apply')} to create and level the matters generation.",
+            ))
+            return 1
         match = re.fullmatch(GENERATION_PATTERN, name)
         if match is None or len(name.encode()) >= 255:
             return _refuse(active_stage, Problem(
@@ -224,7 +234,11 @@ def run_index_promote(
                 f"{verdict.resident} ≤ serving ceiling {verdict.ceiling}"
             )
             if verdict.kind == "refused":
-                live = next((item.name for item in verdict.counted if item.state == "live"), None)
+                # The flip retires the live row of the candidate's collection alone.
+                live = next((
+                    item.name for item in verdict.counted
+                    if item.state == "live" and item.name.startswith(f"{row.collection}__")
+                ), None)
                 others = tuple(item for item in verdict.counted if item.name != name)
                 fix = guards.resident_fix(others, live=live, command_path=command_path)
                 if live is not None:

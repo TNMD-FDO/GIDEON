@@ -48,7 +48,8 @@ class Generation(unittest.TestCase):
                 self.assertEqual(raised.exception.state, state)
                 cursor.execute.assert_awaited_once_with(
                     "SELECT gen_id, collection, embedding_space, lockfiles, pipeline "
-                    "FROM public.index_generations WHERE state = 'live'",
+                    "FROM public.index_generations WHERE collection = %s AND state = 'live'",
+                    (TURN_COLLECTION,),
                 )
                 connection.close.assert_awaited_once()
 
@@ -75,10 +76,36 @@ class Generation(unittest.TestCase):
                 self.assertIs(pinned.named, True)
                 cursor.execute.assert_awaited_once_with(
                     "SELECT gen_id, collection, embedding_space, lockfiles, pipeline "
-                    "FROM public.index_generations WHERE gen_id = %s AND state IN ('built', 'live')",
-                    (name,),
+                    "FROM public.index_generations WHERE collection = %s AND gen_id = %s AND state IN ('built', 'live')",
+                    (TURN_COLLECTION, name),
                 )
                 connection.close.assert_awaited_once()
+
+    def test_live_matters_row_is_filtered_before_parsing(self) -> None:
+        name = "fixture-live-generation"
+        corpus = (name, TURN_COLLECTION, "fixture-space", ["fixture-lockfile"], self.pipeline)
+        matter: tuple[str, str, str, list[str], None] = ("matters__m23__fixture-space", "matters", "fixture-space", [], None)
+        for requested in (None, name, matter[0]):
+            with self.subTest(requested=requested):
+                connection, cursor = record_with_rows([])
+
+                async def execute(sql: str, params: tuple[str, ...], cursor: AsyncMock = cursor) -> None:
+                    self.assertIn("WHERE collection = %s", sql)
+                    self.assertEqual(params[0], TURN_COLLECTION)
+                    cursor.fetchall.return_value = [
+                        row for row in (corpus, matter)
+                        if row[1] == params[0] and (len(params) == 1 or row[0] == params[1])
+                    ]
+
+                cursor.execute.side_effect = execute
+                connect = AsyncMock(return_value=connection)
+                if requested == matter[0]:
+                    with self.assertRaises(TurnFailure) as raised:
+                        asyncio.run(read_generation(self.record, name=requested, connect=connect))
+                    self.assertEqual(raised.exception.state, "generation_not_readable")
+                else:
+                    pinned = asyncio.run(read_generation(self.record, name=requested, connect=connect))
+                    self.assertEqual(pinned.gen_id, name)
 
     def test_an_absent_filtered_or_foreign_named_row_is_not_readable(self) -> None:
         for reason in ("unknown", "retired", "building", "failed", "other-collection"):

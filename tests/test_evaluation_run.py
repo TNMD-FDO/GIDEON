@@ -103,6 +103,7 @@ from gideon.evaluation import (
     keeping,
     kept_answers,
     lastmile_slice,
+    planted_slice,
     pool_coordinates,
     reference,
     research_qa_slice,
@@ -1262,6 +1263,34 @@ class Command(unittest.TestCase):
         write_sql = next(input for argv, input in host.calls if argv[0] == "docker" and input is not None and "INSERT INTO eval_runs" in input)
         self.assertIn("\\set run_verdict 'fail'", write_sql or "")
         self.assertIn("\\set result_0_verdict 'fail'", write_sql or "")
+
+    def test_discovery_run_records_unproven_and_refuses_at_the_gate(self) -> None:
+        from gideon.evaluation.discovery_slice import UNPROVEN_LINE
+
+        host = EvalHost()
+        name = "discovery-50"
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        counted = select_cases(loaded, name).counted
+        spec = SLICE_RUNNERS[name]
+        code, stdout, stderr = _invoke(["eval", "run", "--slice", name], **_run_kwargs(host))
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn(UNPROVEN_LINE, stdout.splitlines())
+        self.assertIn("verdict FAIL", stdout)
+        self.assertIn("record: ok — run", stdout)
+        self.assertIn("gate: refuse", stdout)
+        self.assertIn(spec.gate_fail, stdout)
+        self.assertIn(spec.gate_fix, stdout)
+        self.assertLess(stdout.index("record: ok"), stdout.index("gate: refuse"))
+        writes = [sql for argv, sql in host.calls if argv[0] == "docker" and sql and "INSERT INTO eval_runs" in sql]
+        self.assertEqual(len(writes), 1)
+        sql = writes[0]
+        self.assertIn("\\set run_verdict 'fail'", sql)
+        self.assertNotIn("\\set gated_cases ", sql)
+        self.assertEqual(sql.count("INSERT INTO eval_results"), len(counted))
+        for index, case_id in enumerate(counted):
+            self.assertIn(f"\\set result_{index}_case_id '{case_id}'", sql)
+            self.assertIn(f"\\set result_{index}_verdict 'fail'", sql)
 
     def test_research_provenance_reference_is_bound_to_the_result_column(self) -> None:
         host = EvalHost()
@@ -3825,6 +3854,24 @@ class SliceRegistry(unittest.TestCase):
                             "no recorded counts", "nothing re-stages"):
             self.assertIn(instruction, spec.gate_fix)
 
+    def test_discovery_entry_is_record_only_and_outside_the_composites(self) -> None:
+        from gideon.evaluation.discovery_slice import run_discovery
+
+        spec = SLICE_RUNNERS["discovery-50"]
+        self.assertIs(spec.runner, run_discovery)
+        self.assertEqual(spec.surfaces, frozenset({CallSurface.RECORD}))
+        self.assertEqual(spec.categories, frozenset({("build-gates", "discovery-50")}))
+        self.assertEqual(spec.repeats, 1)
+        self.assertFalse(spec.compares_reference)
+        self.assertIsNone(spec.judge_prompt)
+        self.assertIsNone(spec.engine_calls)
+        self.assertIsNone(spec.turn_calls)
+        self.assertIsNone(spec.decision)
+        self.assertNotIn("discovery-50", SMOKE_PARTS)
+        self.assertNotIn("discovery-50", BUILD_GATES_PARTS)
+        self.assertIn("unproven", spec.gate_fail)
+        self.assertEqual(spec.gate_fix, "No reader exists in this release.")
+
     def test_gold_drop_entry_reads_only_stores_and_keeps_no_reference(self) -> None:
         from gideon.evaluation.golddrop_slice import run_gold_drop
 
@@ -4031,6 +4078,28 @@ class SliceRegistry(unittest.TestCase):
         self.assertIsNone(spec.turn_calls)
         self.assertIsNone(spec.decision)
         self.assertNotIn("segmenter-300", SMOKE_PARTS)
+
+    def test_planted_instructions_entry_uses_research_without_stores(self) -> None:
+        name = planted_slice.SLICE_NAME
+        spec = SLICE_RUNNERS[name]
+        self.assertIs(spec.runner, planted_slice.run_planted_instructions)
+        self.assertEqual(spec.surfaces, frozenset({CallSurface.ENGINE, CallSurface.RESEARCH}))
+        self.assertEqual(spec.categories, frozenset({(name, "planted"), (name, "quoted")}))
+        self.assertEqual(spec.repeats, 1)
+        self.assertEqual(spec.door_facts_key, name)
+        self.assertEqual(spec.door_definition_id, planted_slice.DEFINITION_ID)
+        self.assertTrue(spec.wide)
+        self.assertFalse(spec.compares_reference)
+        for field in ("judge_prompt", "engine_calls", "turn_calls", "ceiling_cases", "decision"):
+            with self.subTest(field=field):
+                self.assertIsNone(getattr(spec, field))
+        for field in ("accepts_assessments", "accepts_ranked", "accepts_selection", "accepts_thinking_budget", "accepts_sampling"):
+            with self.subTest(field=field):
+                self.assertFalse(getattr(spec, field))
+        self.assertNotIn(name, SMOKE_PARTS)
+        self.assertNotIn(name, BUILD_GATES_PARTS)
+        names = tuple(SLICE_RUNNERS)
+        self.assertEqual(names[names.index(lastmile_slice.SLICE_NAME) + 1], name)
 
     def test_categories_are_loader_shape_keys(self) -> None:
         for slice_name, spec in SLICE_RUNNERS.items():

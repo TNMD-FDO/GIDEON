@@ -21,6 +21,7 @@ RetrievalConfig = TypedDict(
         "dense.oversampling": float,
         "boilerplate_weight": float,
         "query_plan": Literal["on", "off"],
+        "amendment_search": Literal["on", "off"],
         "rerank.stage1": Literal["off"],
         "rerank.stage2": Literal["on", "off"],
         "stage2_depth": int,
@@ -59,6 +60,7 @@ RETRIEVAL_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     # E14's paired plan-on and plan-off reading lost recall@50 with planning on.
     # The release keeps planning off. An eval override runs the planned legs.
     "query_plan": "off",
+    "amendment_search": "off",  # E76's starting switch. An eval override runs the amendment search.
     "rerank.stage1": "off",  # E5 and E22 govern when stage 1 is built.
     "rerank.stage2": "on",  # E22's judgments and the M2 latency reading correct this starting switch.
     "stage2_depth": 40,  # E22 corrects the unpinned depth.
@@ -113,7 +115,7 @@ def _valid_override(key: str, value: object, *, reranker: bool) -> bool:
             return type(value) is int and 0 < value <= _HARD_CAP
         case "rrf.k":
             return type(value) is int and value > 0
-        case "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope" | "carry.last_answer":
+        case "collapse" | "dense.rescore" | "abstention.out_of_corpus_scope" | "carry.last_answer" | "amendment_search":
             return isinstance(value, str) and value in ("on", "off")
         case "rerank.stage2":
             return isinstance(value, str) and (value == "off" or (reranker and value == "on"))

@@ -25,8 +25,8 @@ _GENERATION_SQL: Final = (
     "SELECT gen_id, collection, embedding_space, lockfiles, pipeline "
     "FROM public.index_generations"
 )
-_LIVE_SQL: Final = _GENERATION_SQL + " WHERE state = 'live'"
-_NAMED_SQL: Final = _GENERATION_SQL + " WHERE gen_id = %s AND state IN ('built', 'live')"
+_LIVE_SQL: Final = _GENERATION_SQL + " WHERE collection = %s AND state = 'live'"
+_NAMED_SQL: Final = _GENERATION_SQL + " WHERE collection = %s AND gen_id = %s AND state IN ('built', 'live')"
 
 type Connect = Callable[..., Awaitable[AsyncConnection[tuple[object, ...]]]]
 
@@ -81,9 +81,9 @@ async def read_generation(
         )
         async with connection.cursor() as cursor:
             if name is None:
-                await cursor.execute(_LIVE_SQL)
+                await cursor.execute(_LIVE_SQL, (TURN_COLLECTION,))
             else:
-                await cursor.execute(_NAMED_SQL, (name,))
+                await cursor.execute(_NAMED_SQL, (TURN_COLLECTION, name))
             return tuple(_generation_row(row) for row in await cursor.fetchall())
 
     task = asyncio.create_task(read_rows())

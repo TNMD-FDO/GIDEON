@@ -492,7 +492,7 @@ class Registry(unittest.TestCase):
                 "grafana/dashboards/gpu.json",
                 "grafana/dashboards/retrieval.json",
                 "grafana/dashboards/generation.json",
-                "grafana/dashboards/evaluation.json",
+                "grafana/dashboards/gideon-evaluation.json",
                 "grafana/dashboards/corpus.json",
                 "grafana/dashboards/retention.json",
                 "loki/config.yaml",
@@ -1421,10 +1421,10 @@ class Caddyfile(unittest.TestCase):
         parameters = ("q", "shared", "redirect", "load-url", "youtube", "v")
         expected = [
             "\tlog default {",
-            "\t\texclude http.handlers.reverse_proxy",
+            "\t\texclude http.handlers.reverse_proxy http.log.error",
             "\t}",
             "\tlog proxy {",
-            "\t\tinclude http.handlers.reverse_proxy",
+            "\t\tinclude http.handlers.reverse_proxy http.log.error",
             "\t\toutput stderr",
             "\t\tformat filter {",
             "\t\t\twrap json",
@@ -1451,6 +1451,28 @@ class Caddyfile(unittest.TestCase):
                 start = lines.index("\tlog default {")
                 self.assertEqual(lines[start : start + len(expected)], expected)
                 self.assertEqual(text.count("http.handlers.reverse_proxy"), 2)
+                self.assertEqual(text.count("http.log.error"), 2)
+
+    def test_web_front_serves_http1_and_http2_alone(self) -> None:
+        expected = ["\tservers :443 {", "\t\tprotocols h1 h2", "\t}"]
+        for site_path in (EXAMPLE, SECOND):
+            for search in ("on", "off"):
+                with self.subTest(site=site_path.name, search=search):
+                    base = inputs(site_path)
+                    web = replace(base.site.web, search=search)
+                    text = CaddyfileArtifact().emit(replace(base, site=replace(base.site, web=web)))
+                    global_block = text[: text.index("\n}\n") + len("\n}\n")]
+                    lines = [
+                        line
+                        for line in global_block.splitlines()
+                        if not line.lstrip().startswith("#")
+                    ]
+                    start = lines.index("\tservers :443 {")
+                    self.assertEqual(lines[start : start + len(expected)], expected)
+                    self.assertEqual(text.count("servers "), 1)
+                    self.assertEqual(text.count("protocols"), 1)
+                    self.assertNotIn("h3", text)
+                    self.assertEqual(text.count("\nhttp://:2020 {\n\tmetrics\n}\n"), 1)
 
     def test_refuses_only_caller_url_fetch_paths_before_the_frontend_proxy(self) -> None:
         paths = (
@@ -2144,7 +2166,7 @@ class Core(unittest.TestCase):
                 "grafana/dashboards/gpu.json",
                 "grafana/dashboards/retrieval.json",
                 "grafana/dashboards/generation.json",
-                "grafana/dashboards/evaluation.json",
+                "grafana/dashboards/gideon-evaluation.json",
                 "grafana/dashboards/corpus.json",
                 "grafana/dashboards/retention.json",
                 "loki/config.yaml",

@@ -60,6 +60,19 @@ class ControllingLegRun(LegRun):
 
 
 @dataclass(frozen=True, slots=True)
+class AmendmentRun:
+    """The amendment search's triggering object indices and retrieval counts."""
+
+    ran: bool = False
+    triggering_objects: tuple[int, ...] = ()
+    dense_returned: int = 0
+    lexical_returned: int = 0
+    controlling_returned: int = 0
+    later_copies_substituted: int = 0
+    candidates_read: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class RequestSpan:
     """A retrieval request's start and end on the monotonic clock in seconds."""
 
@@ -114,6 +127,7 @@ class TurnTimings:
     servable: Sequence[RequestSpan] = ()
     later_copies: RequestSpan | None = None
     carry: float = 0.0
+    amendment_search: float = 0.0
 
     def to_milliseconds(self) -> dict[str, float]:
         return {
@@ -133,6 +147,7 @@ class TurnTimings:
             "rerank_queue": self.rerank_queue * 1000,
             "rerank": self.rerank * 1000,
             "passages": self.passages * 1000,
+            "amendment_search": self.amendment_search * 1000,
             "retrieval": retrieval_milliseconds(
                 (*self.dense, self.controlling, *self.lexical, self.objects, *self.servable, self.later_copies), self.fusion,
             ),
@@ -321,7 +336,7 @@ def _support_provenance(
 ) -> dict[str, object]:
     return {
         "level": final_set.support_level,
-        "count": len(final_set.hits) - final_set.carried_count,
+        "count": final_set.counts.get("own_hits", len(final_set.hits) - final_set.carried_count),
         "thin_below": config["abstention.thin_below"],
         "floor": final_set.counts.get("floor"),
         "dropped": final_set.counts.get("floor_dropped", 0),
@@ -329,6 +344,19 @@ def _support_provenance(
         "question": {"kind": "law", "decided_by": "default", "every_instance": every_instance},
         "exemption": exemption,
         "out_of_corpus_scope": out_of_corpus_scope,
+    }
+
+
+def _amendment_provenance(run: AmendmentRun | None, final_set: FinalSet) -> dict[str, object]:
+    run = run if run is not None else AmendmentRun()
+    counts = final_set.counts if run.ran else {}
+    return {
+        **asdict(run),
+        "triggering_objects": list(run.triggering_objects),
+        **{key: counts.get(key, 0) for key in (
+            "amendment_candidates", "amendment_seated", "amendment_under_floor", "amendment_repeats",
+        )},
+        "appended": sum(entry.appended for entry in final_set.appended_entries),
     }
 
 
@@ -340,6 +368,7 @@ def retrieval_provenance(
     carry: dict[str, object],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
+    amendment_run: AmendmentRun | None = None,
 ) -> dict[str, object]:
     """Describe how the turn's search queries produced the pool and final set."""
 
@@ -412,6 +441,7 @@ def retrieval_provenance(
         "tools": [],
         "later_copies": later_copies if later_copies is not None else {"read": 0, "substituted": 0, "substitutions": []},
         "carry": carry,
+        "amendment_search": _amendment_provenance(amendment_run, final_set),
         "fusion": dict(fusion.counts),
         "rerank": {
             "stage1": config["rerank.stage1"],
@@ -446,6 +476,7 @@ def reply_body(
     carry: dict[str, object],
     case_cite_outcomes: Mapping[int, CaseCiteOutcome] | None = None,
     later_copies: dict[str, object] | None = None,
+    amendment_run: AmendmentRun | None = None,
 ) -> dict[str, object]:
     """Build the JSON-ready reply for a turn that reached retrieval."""
 
@@ -466,7 +497,7 @@ def reply_body(
             plan_outcome=plan_outcome, route=route, sub_queries=sub_queries, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
             case_cite_outcomes=case_cite_outcomes,
-            later_copies=later_copies, carry=carry,
+            later_copies=later_copies, carry=carry, amendment_run=amendment_run,
         ),
         "retrieval_config_hash": retrieval_config_hash,
         "timings_ms": timings.to_milliseconds(),

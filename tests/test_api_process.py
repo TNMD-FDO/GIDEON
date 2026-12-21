@@ -41,8 +41,10 @@ from gideon.host.render.api import (
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost, StreamingBytesHost, StreamingReadBytesHost
+from gideon.parse import allowlist
+from gideon.parse.limits import BOUND_REASONS
 from gideon.turn.generation import Connect
-from gideon.worker.upload import document_id
+from gideon.worker.upload import ROW_FAILURE_REASONS, document_id
 
 NOW = datetime(2099, 1, 2, 12, 34, tzinfo=UTC)
 TEXT_MARKER = "FICTITIOUS_UPLOAD_TEXT_MARKER"
@@ -350,14 +352,34 @@ class Process(unittest.TestCase):
         self.assertNotIn((process.EXPIRE_SQL, (DOC_ID,)), record.calls)
 
     def test_failed_states_return_fixed_texts_without_reading_canonical_bytes(self) -> None:
-        for reason, status, text in (
+        sentence = allowlist.accepted_sentence()
+        cases = (
             ("undecodable", 422, "GIDEON could not read this file as text."),
             ("empty", 422, "This file holds no text."),
+            ("unparseable", 422, "GIDEON could not read this file."),
+            *((reason, 422, "This file is too large or too complex for GIDEON to read.")
+              for reason in sorted(BOUND_REASONS)),
+            ("media", 422, f"This is an audio or video file, which GIDEON does not read. {sentence}"),
+            ("case-file", 422, f"This is a phone extraction report, which GIDEON does not read in this release. {sentence}"),
+            ("database", 422, f"This is a database file, which GIDEON does not read. {sentence}"),
+            ("disk-image", 422, f"This is a disk image, which GIDEON does not read. {sentence}"),
+            ("program", 422, f"This is a program or a system file, which GIDEON does not read. {sentence}"),
+            ("unlisted", 422, f"GIDEON does not read this type of file in this release. {sentence}"),
+            ("encrypted", 422, f"This file is encrypted, so GIDEON cannot read it. {sentence}"),
+            ("zeros", 422, "This file holds only zero bytes, so there is nothing in it to read. "
+             "It may be an incomplete copy of the original."),
+            ("deadline", 504, f"GIDEON did not finish reading this file in {process.DEADLINE_SECONDS // 60} minutes. Upload it again to retry."),
+            ("no-text", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
             ("illegible", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
             ("interrupted", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
-        ):
+            ("fictitious-reason", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
+        )
+        self.assertEqual(process.BOUND_REASONS, BOUND_REASONS)
+        self.assertEqual(process.TYPE_REFUSAL_TEXTS.keys(), allowlist.REFUSAL_REASONS - {"empty"})
+        self.assertLessEqual(ROW_FAILURE_REASONS, {reason for reason, _, _ in cases})
+        for reason, status, text in cases:
             with self.subTest(reason=reason), patch.object(cas, "get_stream") as get:
-                steps = [self.open_row("failed", reason=reason)] if reason != "interrupted" else [
+                steps = [self.open_row("failed", reason=reason)] if reason not in {"interrupted", "media"} else [
                     self.open_row("opened", deadline=NOW + timedelta(seconds=process.DEADLINE_SECONDS)),
                     (process.STATE_SQL, self.clock.state("failed", reason=reason)),
                 ]
@@ -449,6 +471,27 @@ class Process(unittest.TestCase):
             answer = self.request(ready)
             self.assert_ready(answer)
             self.assertIn(TEXT_MARKER, answer.json()["page_content"])
+            marked_upload = b"%PDF-" + TEXT_MARKER.encode()
+            marked_sha256 = hashlib.sha256(marked_upload).hexdigest()
+            marked_doc_id = document_id(marked_sha256)
+            reason = allowlist.FORMAT_VERDICTS["pdf"]
+            assert isinstance(reason, str)
+            type_refused = Record([
+                (process.OPEN_SQL, (marked_doc_id, "opened", None, None,
+                                    NOW + timedelta(seconds=process.DEADLINE_SECONDS))),
+                (process.STATE_SQL, self.clock.state("failed", reason=reason)),
+            ])
+            type_answer = self.request(type_refused, content=marked_upload, headers=HEADERS)
+            self.assert_reply(type_answer, 422, process.TYPE_REFUSAL_TEXTS[reason])
+            self.assertEqual(type_refused.calls, [
+                (process.OPEN_SQL, (marked_sha256, process.DEADLINE_SECONDS)),
+                (process.STATE_SQL, (marked_doc_id,)),
+            ])
+            self.assertEqual(type_refused.closed, 1)
+            self.assertEqual(cas.get(RealHost(), marked_sha256, root=self.root), marked_upload)
+            for marker in MARKERS:
+                for surface in (type_answer.text, reason, repr(type_refused.calls)):
+                    self.assertNotIn(marker, surface)
             other = Record()
             with patch.object(cas, "put_stream", return_value=Problem(TEXT_MARKER, NAME_MARKER)):
                 refused = self.request(other)

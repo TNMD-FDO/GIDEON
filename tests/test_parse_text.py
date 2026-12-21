@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gideon.parse.limits import Limits
-from gideon.parse.readers import Reader
-from gideon.worker import uploadtext
+from gideon.parse import text
+from gideon.parse.limits import Limits, ReaderRefusal
+from gideon.parse.readers import READERS, Reader, load_reader
 
 READABLE = (
     (b"An invented note.", "An invented note."),
@@ -24,24 +24,23 @@ REFUSED = (
 )
 
 
-class UploadText(unittest.TestCase):
+class ParseText(unittest.TestCase):
     def test_reader_normalizes_and_preserves_text(self) -> None:
         for data, expected in READABLE:
             with self.subTest(data=data):
-                self.assertEqual(uploadtext.read_text(data), expected)
+                self.assertEqual(text.read_text(data), expected)
 
     def test_reader_refuses_invalid_and_empty_text(self) -> None:
         for data, reason in REFUSED:
-            with self.subTest(data=data), self.assertRaises(uploadtext.TextFailure) as raised:
-                uploadtext.read_text(data)
+            with self.subTest(data=data), self.assertRaises(ReaderRefusal) as raised:
+                text.read_text(data)
             self.assertEqual(raised.exception.reason, reason)
             self.assertEqual(str(raised.exception), reason)
             self.assertNotIn("fiction", repr(raised.exception))
-        with self.assertRaises(ValueError):
-            uploadtext.TextFailure("unknown")
 
     def test_path_reader_has_the_registry_shape_and_writes_only_on_success(self) -> None:
-        reader: Reader = uploadtext.read_path
+        reader: Reader = load_reader(READERS["text"])
+        self.assertIs(reader, text.read_path)
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "input"
             output = Path(directory) / "output"
@@ -54,7 +53,7 @@ class UploadText(unittest.TestCase):
             for data, reason in REFUSED:
                 with self.subTest(data=data):
                     source.write_bytes(data)
-                    with self.assertRaises(uploadtext.TextFailure) as raised:
+                    with self.assertRaises(ReaderRefusal) as raised:
                         reader(source, output, Limits())
                     self.assertEqual(raised.exception.reason, reason)
                     self.assertFalse(output.exists())

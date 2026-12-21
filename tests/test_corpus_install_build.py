@@ -434,6 +434,7 @@ class InstallBuild(unittest.TestCase):
         changed = replace(lockfile, pipeline=pipeline, reason="pipeline")
         (self.fixture.checkout / "corpus/lockfiles" / f"{second}.yaml").write_text(render_lockfile(changed))
         expected_name = generations.generation_name(old.collection, second, old.embedding_space)
+        assert old.pipeline is not None
         with patch.dict(worker.PIPELINE_CHUNK_SIZES, {pipeline: worker.PIPELINE_CHUNK_SIZES[old.pipeline]}):
             expected_hash = generations.inputs_hash(changed, old.collection, old.embedding_space,
                                                     sources=(self.fixture.source,))

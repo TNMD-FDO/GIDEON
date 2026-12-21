@@ -4,6 +4,7 @@ import ast
 import hashlib
 import io
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -29,7 +30,12 @@ from test_evaluation_run import (
     _run_kwargs,
 )
 from test_golddrop_slice import GoldDropHost, _context
-from test_research_door import envelope, turn_pool_fixture, turn_pool_reply
+from test_research_door import (
+    amendment_pool_reply,
+    envelope,
+    turn_pool_fixture,
+    turn_pool_reply,
+)
 
 from gideon.evaluation import (
     baselines,
@@ -1225,6 +1231,32 @@ class ResearchRunner(unittest.TestCase):
                      and line not in ("failed turns: none", "unresolved pools: none")],
                     [line for line in file_run.report.splitlines()[1:] if line != RANKED_FILE_OMISSION],
                 )
+
+    def test_amendment_tail_is_resolved_for_judgments_and_omission(self) -> None:
+        case_id = self.ids[0]
+        for appended in (False, True):
+            with self.subTest(appended=appended):
+                reply = amendment_pool_reply(appended=appended)
+                chunk = self.chunks[reply["final_set"][0]["chunk_id"]]
+                document = self.documents[chunk["doc_id"]]
+                coordinates = (document["source_id"], document["canonical_text_sha256"], chunk["char_start"], chunk["char_end"])
+                loaded = replace(self.loaded, slices={"judgments": (case_id,)}, judgments=(
+                    Judgment(case_id, *coordinates, RELEVANT_GRADE, "CHU-attorney-1", "primary"),
+                ))
+                context = replace(self.context, turn_overrides={"amendment_search": "on", "pool_cap": 2 if appended else 3},
+                                  expected_config_hash=reply["retrieval_config_hash"])
+                result = self._run(loaded, context, {case_id: envelope(reply, HTTPStatus.OK)})
+                self.assertTrue(result.verdict, result.report)
+                row, = result.results
+                change_rank = reply["pool"][-1]["rank"]
+                self.assertEqual(row.metrics["recall_at_50"], 1.0)
+                ndcg = row.metrics["ndcg_at_10"]
+                assert isinstance(ndcg, (int, float))
+                self.assertAlmostEqual(ndcg, 1 / math.log2(change_rank + 1), places=6)
+                self.assertEqual(row.metrics["omission"], omission.row_mapping(
+                    omission.Counts(counted_gold=1), depth=reply["provenance"]["rerank"]["depth"],
+                    scoped=False, scope_out_of_corpus=False, abstained=False,
+                ))
 
     def test_unscoped_omission_uses_held_relevant_gold_and_fused_order(self) -> None:
         mixed, all_absent, abstained, zero_gold = self.ids[:4]

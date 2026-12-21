@@ -4,11 +4,15 @@ import json
 import subprocess
 import unittest
 from fractions import Fraction
+from pathlib import Path
 
+import test_index_promote
+from derivedstores_fake import matters_generation
 from test_index_record import RENDERED, FakeHost
 
-from gideon.host import report, worker
+from gideon.host import report, secrets, worker
 from gideon.host.corpus.record import database_fix
+from gideon.host.index import lexical
 from gideon.host.index.guards import (
     CHUNK_PROJECTION_SQL,
     ChunkProjection,
@@ -17,6 +21,7 @@ from gideon.host.index.guards import (
     judge_guard,
     judge_promotion,
     read_chunk_projection,
+    read_resident,
     resident_fix,
 )
 from gideon.host.index.reserve import (
@@ -168,6 +173,29 @@ class ProjectionReader(unittest.TestCase):
 
 
 class Guard(unittest.TestCase):
+    def test_resident_reader_counts_matters_without_querying_corpus_jobs_for_it(self) -> None:
+        previous = secrets.current_directory()
+        secrets.select_directory(Path("/fictitious-reserve-secrets"))
+        try:
+            host = test_index_promote.FakeHost()
+            matter = matters_generation("fictitious-matter-space", "live")
+            host.rows[matter.gen_id] = matter
+            host.points[matter.gen_id] = 13
+            host.jobs = {prefix + matter.gen_id: (73, "doing") for prefix in lexical.JOB_SUBJECTS}
+            resident = read_resident(host, RENDERED, candidate=host.name, command_path=COMMAND_PATH)
+        finally:
+            secrets.select_directory(previous)
+        self.assertIsInstance(resident, tuple)
+        assert isinstance(resident, tuple)
+        self.assertEqual(resident, tuple(sorted((
+            ResidentCollection(host.name, 11, "built"),
+            ResidentCollection(host.old, 7, "live"),
+            ResidentCollection(matter.gen_id, 13, "live"),
+        ), key=lambda row: row.name)))
+        self.assertEqual([event for event in host.events if event.startswith("job:")],
+                         [f"job:{prefix}{host.old}" for prefix in lexical.JOB_SUBJECTS])
+        self.assertEqual(judge_promotion(resident, ChunkGuards(5, 3, 1300)).resident, 31)
+
     def test_skips_and_both_verdicts_include_the_one_percent_and_refusal_edges(self) -> None:
         guards = ChunkGuards(5, 3, 1300)
         for counts, kind, reason in (

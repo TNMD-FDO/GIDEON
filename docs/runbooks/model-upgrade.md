@@ -44,7 +44,7 @@ Who: The developer.\
 Command: `gideon logs eval-nightly` to find the run id. If needed, run `gideon eval run --slice guardrails` before the window.\
 Failure: Without a complete recorded comparand, do not swap.
 
-Before the swap, find a complete `guardrails` run under the outgoing model for the release's eval-set version. The nightly service's journal prints its `record` row, `run <run id> recorded (…)`; the Eval board also shows the newest run by suite and kind (`docs/runbooks/observability.md` §3). Record that id. If none qualifies, run the plain command on a night before the announced window and take the id from its `record` row. Check that the run is complete and recorded, not merely that its command exited.
+Before the swap, find a complete `guardrails` run under the outgoing model for the release's eval-set version. The nightly service's journal prints its `record` row, `run <run id> recorded (…)`; the Evaluation board also shows the newest run by suite and kind (`docs/runbooks/observability.md` §3). Record that id. If none qualifies, run the plain command on a night before the announced window and take the id from its `record` row. Check that the run is complete and recorded, not merely that its command exited.
 
 ## 6. The swap
 
@@ -151,7 +151,7 @@ Take in the completed file with its matching manifest. Intake refuses the frozen
 sudo python3 -B -m tools.panel.intake "<output directory>/manifest.json" "<grades file>"
 ```
 
-Check that intake reads back the recorded grades and reports M18. For each part, intake also lists the references marked wrong or incomplete by case ID, separating gold from evidence checks. It counts disagreements by reference arm and reports each reason code's count. Nothing reads these figures. A later sitting for the same release replaces the earlier sitting's figure on the Eval board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
+Check that intake reads back the recorded grades and reports M18. For each part, intake also lists the references marked wrong or incomplete by case ID, separating gold from evidence checks. It counts disagreements by reference arm and reports each reason code's count. Nothing reads these figures. A later sitting for the same release replaces the earlier sitting's figure on the Evaluation board. To try the kit, add `--rehearsal` to both commands. Rehearsal grades never count toward M18.
 
 After the M18 line, intake prints the judge's self-agreement for each decoding. For the random part, it prints the share of items whose regraded grade falls on the same side of M18's cut as the judge grade in the packet, with its 95 % Wilson interval, the regrade's failures, and the first eight characters of the regrade's run ID. The failure-enriched part's share follows on its own line without an interval, because that part was drawn from the judge's own low grades and estimates no rate. A decoding with no complete regrade prints `not measured`. Read beside M18, a judge that disagrees with itself nearly as often as with the attorney shows that M18 measures the judge's noise as much as its bias. Nothing reads these lines. Intake refuses, before writing, a regrade that lacks one of the packet's items, so regrade over the sitting's own kept file.
 

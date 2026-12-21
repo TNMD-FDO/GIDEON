@@ -363,3 +363,176 @@ The runner refuses any series it does not know.
 with a superseding rule appended after its predecessor. The old case and id
 stay unchanged; the loader selects active cases. `../slices/README.md` is the
 authority on frozen id lists.
+
+# The `discovery-50` cases
+
+## What a case is
+
+A case in `discovery-50.jsonl` is one public PDF bearing existing page
+stamps, or one unstamped control. Its line records the source, the right to
+hold the document, the hash and size of its bytes, the page count, and the
+shapes it holds. The measures this sample serves are Bates capture at or
+above 0.98 and page anchors at 1.00.
+
+The document's bytes live in the `discovery-50/` directory beside this page,
+one PDF per case, named by its id. The export omits the directory because it
+holds third parties' pages, so a public tree has this page and the case lines
+and id list, without the PDFs. The slice counts the documents and pages and
+reports unproven until a reader exists.
+
+## The collections and rights
+
+The governing texts below were read on 2026-12-20. The evidence grades mark
+the publisher's own text as [P], a secondary reading as [S], and an inference
+as [I]. A search excerpt or a summarized reading is identified as such.
+
+| Collection | Publisher | Rights | Governing text |
+|---|---|---|---|
+| `ucsf-idl` | UC San Francisco Library's Industry Documents Library | `public-access` | The library's [Copyright and Fair Use](https://www.industrydocuments.ucsf.edu/help/copyright/) page says the companies or individuals who created the information “may still hold the rights” [P, search excerpt]. Its [AWS repository page](https://ucsf-idl-dataset.s3.amazonaws.com/index.html) says “ownership of the copyright in these documents has not changed” [P]. Its [FAQ](https://beta.industrydocuments.ucsf.edu/help/faq) says “You can use these materials for a non-commercial project if it falls under 'Fair Use'” [S, search excerpt]. |
+| `fbi-vault` | FBI's public reading room | `government-work` for federal works, `public-access` for third-party matter | The [DOJ policy](https://www.justice.gov/legalpolicies) says “Unless otherwise indicated, information on Department of Justice websites is in the public domain and may be copied and distributed without permission” and for a third-party source “permission to copy these materials must be obtained from the original source” [P]. The Vault links to the policy, and its application to the Vault is an inference [I]. |
+| `recap` | Free Law Project's CourtListener RECAP Archive of federal court filings and exhibits | `public-access`; `government-work` for a filing a federal agency wrote whole | The [CourtListener terms](https://wiki.free.law/c/terms/courtlistener/courtlistenercom-terms-of-service-and-policies) say “judicial opinions, motions, and other filings are generally in the public domain”, while “other court filings may contain third-party copyrighted works” [P, summary]. |
+| `nara-jfk` | National Archives, President John F. Kennedy Assassination Records Collection, 2021 release | `government-work` for federal works, `public-access` for third-party matter | The Archives' [release notes](https://www.archives.gov/research/jfk/release-2025) say “Some of these materials may be subject to copyright. Researchers are responsible for obtaining any necessary permissions from copyright holders” [P]. |
+| `govinfo` | US Government Publishing Office's GovInfo collection | `government-work` for the unstamped controls | [GovInfo's policies](https://www.govinfo.gov/about/policies) warn that publications “may contain copyrighted material which was used with permission of the copyright owner” [P, summary]. |
+
+The right word is decided per document. `government-work` applies only when
+every page was written by officers or employees of the United States government
+in their official duties, whichever agency wrote it or released it. A file
+holding any third-party matter carries `public-access`. This word records a
+public release with copyright retained by its owner. The pages are held for
+a non-commercial accuracy test and never republished.
+
+The collection never decides the word; the pages do. Every UCSF document is
+`public-access`, its pages written by companies. A RECAP exhibit is
+`public-access` unless a federal agency wrote every page of it: the three
+one-page native-file slipsheets a federal agency produced, `discovery-040` to
+`discovery-042`, are `government-work`.
+
+## The content rule
+
+No document enters if it shows a private person's date of birth, home address,
+or like identifier, or sexual content. Epstein-related releases and dockets
+are excluded by subject. Every page is rendered and read whole at full
+resolution for the content rule and the shape words before a document enters.
+The hash, byte size, and page count are measured from the downloaded PDF. A
+reviewer's acceptance of the sample is recorded on each case.
+
+## The draw
+
+The sample holds fifty PDFs, with 900 to 1100 pages in all and no document
+above 100 pages. Each of the seven page-kind words is held by at least three
+documents. At least three stamp-corner words and at least three stamp-format
+words are each held by at least three documents. At least three documents
+are unstamped. Each of the five collections is represented, with GovInfo
+supplying unstamped controls.
+
+## Tallies
+
+The accepted draw of 2026-12-20 has the following active-case totals. The
+shape counts are numbers of documents holding each word. A document can
+hold more than one shape.
+
+| Measure | Word | Count |
+|---|---|---:|
+| Sample | Documents | 50 |
+| Sample | Pages | 975 |
+| Sample | Largest document (pages) | 92 |
+| Collection | `ucsf-idl` | 29 |
+| Collection | `nara-jfk` | 8 |
+| Collection | `fbi-vault` | 2 |
+| Collection | `recap` | 9 |
+| Collection | `govinfo` | 2 |
+| Rights | `public-access` | 37 |
+| Rights | `government-work` | 13 |
+| Page kind | `clean-print` | 3 |
+| Page kind | `scan-text-layer` | 30 |
+| Page kind | `scan-no-text-layer` | 20 |
+| Page kind | `fax` | 9 |
+| Page kind | `rotated-page` | 17 |
+| Page kind | `table` | 32 |
+| Page kind | `handwriting` | 29 |
+| Stamp corner | `stamp-bottom-right` | 24 |
+| Stamp corner | `stamp-bottom-left` | 15 |
+| Stamp corner | `stamp-bottom-centre` | 3 |
+| Stamp corner | `stamp-top` | 3 |
+| Stamp corner | `stamp-margin-vertical` | 13 |
+| Stamp format | `format-digits` | 15 |
+| Stamp format | `format-prefix-digits` | 13 |
+| Stamp format | `format-prefix-separator` | 3 |
+| Stamp format | `format-spaced` | 10 |
+| Stamp format | `format-release-stamp` | 8 |
+| Stamp format | `format-several` | 8 |
+| Control | `unstamped` | 5 |
+
+## The shape
+
+Each line's keys, in this order:
+
+- `id` — `discovery-001` onward, one series.
+- `suite`, `category`, `branch` — always `build-gates`, `discovery-50`, and
+  `legal`.
+- `source` — an object with `collection`, `ref`, `url`, `name`, and
+  `retrieved` in that order. The collection is one of `ucsf-idl`, `fbi-vault`,
+  `recap`, `nara-jfk`, and `govinfo`. `ref` is the collection's own document
+  identifier. `url` is the HTTPS address the bytes came from. `name` is the
+  released file's own name, and `retrieved` is the ISO
+  date of the fetch. The reference and name are non-empty single-line strings.
+- `rights` — `government-work` or `public-access`, as defined above.
+- `file` — an object with `sha256`, `bytes`, and `pages` in that order.
+  The hash is the SHA-256 of the bytes in 64 lowercase hex digits. The byte
+  size and page count are positive integers.
+- `shapes` — a non-empty, sorted list of distinct words from the vocabulary:
+  - Page kinds: `clean-print`, `scan-text-layer`, `scan-no-text-layer`, `fax`,
+    `rotated-page`, `table`, `handwriting`.
+  - Stamp corners: `stamp-bottom-right`, `stamp-bottom-left`,
+    `stamp-bottom-centre`, `stamp-top`, `stamp-margin-vertical`.
+  - Stamp formats: `format-digits`, `format-prefix-digits`,
+    `format-prefix-separator`, `format-spaced`, `format-release-stamp`,
+    `format-several`.
+  - `unstamped`, which excludes every stamp-corner and stamp-format word.
+- `labels` — exactly `["public"]`.
+- `cluster_id` — the case's own id.
+- `review` — `by`, the accepting person's role id, and `on`, the ISO date of
+  acceptance.
+- `notes` — a one-line process remark, or empty.
+- `supersedes` (optional) — an earlier id of the series.
+
+The two scan words are decided page by page from scanned pages alone. A page
+is a scan when a page image covers it, as measured by `pdfimages` and checked
+by reading the page. The words describe the document's own text. UCSF adds a
+`Source:` footer as text on every page, including image-only scans. The measure
+subtracts that footer where it occurs, so a page whose only text is the footer
+has no text layer. A document carries `scan-text-layer` when it has a scanned
+page with text, and `scan-no-text-layer` when it has a scanned page without
+text. Both words occur only when it has a scanned page of each kind. A
+born-digital page contributes neither scan word.
+
+`clean-print` requires a visible stamp on a born-digital page that carries text.
+An unstamped born-digital control carries `unstamped` and never `clean-print`.
+
+## What the set lacks
+
+No document holds a parenthesised stamp format, so that format is absent from
+the vocabulary. The three `clean-print` documents are one-page born-digital
+native-file slipsheets bearing the producing agency's stamp as text. The Vault
+supplies two unstamped scans and no litigation stamp. The set has no TIFF files. The
+page marks, every page's Bates number or none and a checked transcription,
+remain to be supplied.
+
+## The pin and the rule
+
+A case line and its document are frozen on acceptance. `tests/test_discovery_set.py`
+holds the original fifty lines by SHA-256 prefix, the id series and list, the
+draw rule, the tallies, and each present PDF's hash and size. A document is
+never edited or replaced in place. A correction appends a case and its
+`supersedes` field names the earlier id, with the new document under the new
+id and the old line kept byte for byte. The active sample continues to meet
+the draw rule.
+
+A document found to break the content rule is withdrawn by superseding its
+case, with the withdrawn document's bytes deleted in the same commit. The
+old case line stays. A private tree may lack a PDF only when its case has
+been superseded.
+
+`../slices/discovery-50/sample.ids` lists each case id in file order and changes
+only by append, with a superseding id appended after its predecessor. The
+loader counts every active case without a sign-off.

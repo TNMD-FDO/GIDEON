@@ -14,6 +14,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import patch
 
+from derivedstores_fake import matters_generation
 from test_corpus_install import NOW
 from test_index_record import NAME, RENDERED, row_for
 
@@ -192,6 +193,21 @@ class Retire(unittest.TestCase):
         self.assertEqual(self.host.rows, before)
         self.assertNotIn("retire", self.host.events)
         self.assertFalse(any("UPDATE public.index_generations" in (sql or "") for _, sql in self.host.calls))
+
+    def test_matters_refuses_at_preconditions_before_locks_or_reads(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "built")
+        self.host.rows[matter.gen_id] = matter
+        before = copy.deepcopy(self.host.rows)
+        code, out, err = self.run_retire(matter.gen_id)
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(out.splitlines(), [
+            f"preconditions: refuse — {matter.gen_id}: matters generations are managed by apply "
+            f"Fix: Run {report.command('apply')} to create and level the matters generation.",
+        ])
+        self.assertEqual(self.host.lock_paths, [])
+        self.assertEqual(self.host.reads, [])
+        self.assertEqual(self.host.calls, [])
+        self.assert_untouched(before)
 
     def test_each_eligible_state_retires_with_one_stdin_write_and_names_the_sweep(self) -> None:
         for sibling in (False, True):

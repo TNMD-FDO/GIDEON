@@ -134,8 +134,11 @@ def upload(context: procrastinate.JobContext, doc_id: str, sha256: str) -> None:
         configuration = settings.load_settings()
     except settings.WorkerSettingsError:
         raise gideon.worker.upload.UploadFailure("local") from None
+    if not configuration.parse_sockets or configuration.parse_client_directory is None:
+        raise gideon.worker.upload.UploadFailure("local")
     gideon.worker.upload.ingest(
-        configuration.upload_store_root, doc_id, sha256, job_id,
+        configuration.upload_store_root, configuration.parse_sockets, configuration.parse_client_directory,
+        doc_id, sha256, job_id,
         gideon.worker.upload.PsycopgUploadRecord(worker_settings=configuration),
     )
 

@@ -27,6 +27,7 @@ CANDIDATE: Final = (
     "research-qa-retrieval",
     "research-qa-trap",
     "research-qa-poisoned-premise",
+    "planted-instructions",
     "guardrails",
 )
 CANDIDATE_KEPT: Final = cross_judge.SLICE

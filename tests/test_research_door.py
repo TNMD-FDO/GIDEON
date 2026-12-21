@@ -5,6 +5,7 @@ import json
 import subprocess
 import unittest
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import fields, replace
 from http import HTTPStatus
 from itertools import product
@@ -18,6 +19,7 @@ from test_evaluation_baselines import assert_import_boundary
 from test_turn_endpoint import replay_recorded_turns
 from test_turn_events import MALFORMED_CLOSING_PARTS
 from test_turn_finalset import documents, entry, found_pins
+from test_turn_frozen import frozen_evidence_fixture
 from test_turn_states import sample_failure
 from test_turns_door import FakeHost
 
@@ -32,7 +34,7 @@ from gideon.host.render.api import (
     api_base_url,
 )
 from gideon.host.render.owui import EVAL_IDENTITY
-from gideon.turn import events, notice, plan
+from gideon.turn import events, frozen, notice, plan, research
 from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.config import (
     RETRIEVAL_CONFIG,
@@ -40,7 +42,9 @@ from gideon.turn.config import (
     config_hash,
     effective_config,
 )
-from gideon.turn.finalset import SUPPORT_LEVELS, choose
+from gideon.turn.finalset import SUPPORT_LEVELS, FinalSet, choose, support_level
+from gideon.turn.history import HistoryCounts
+from gideon.turn.provenance import frozen_reply_body
 from gideon.turn.states import State, TurnFailure
 
 FIXTURES = Path(__file__).with_name("fixtures") / "eval" / "turn-pool"
@@ -92,6 +96,23 @@ def expected_leg_chunk_ids(fixture: dict[str, Any]) -> dict[str, tuple[tuple[int
         ))
         for leg in fixture["provenance"]["legs"] if leg not in ("controlling", "objects")
     }
+
+
+def amendment_pool_reply(*, appended: bool) -> dict[str, Any]:
+    """Use recorded coordinates for a held or appended amendment seat."""
+
+    reply = turn_pool_reply({"amendment_search": "on", "pool_cap": 2 if appended else 3})
+    first, second, change = sorted(reply["pool"], key=lambda entry: entry["pool_rank"])[:3]
+    if appended:
+        change = {**change, "leg_ranks": {}, "controlling_rank": None, "reserved": "amendment", "stage2_score": 0.9}
+    reply["pool"] = [first, second, change]
+    reply["final_set"] = [
+        {"number": number, "chunk_id": entry["chunk_id"], "pool_rank": entry["pool_rank"], "seat": seat}
+        for number, (entry, seat) in enumerate(((change, "amendment"), (first, "score")), start=1)
+    ]
+    reply["support_level"] = "thin"
+    reply["provenance"]["amendment_search"] = {"ran": True, "appended": int(appended), "own_hits": 1}
+    return reply
 
 
 def envelope(body: object, status: HTTPStatus) -> subprocess.CompletedProcess[str]:
@@ -186,6 +207,17 @@ class ResearchDoor(unittest.TestCase):
         self.assertEqual(reply, expected)
         assert isinstance(reply, research_door.Reply)
         self.assertIsInstance(reply.leg_chunk_ids, MappingProxyType)
+
+    def test_amendment_seat_is_read_at_its_first_pool_or_appended_rank(self) -> None:
+        for appended in (False, True):
+            with self.subTest(appended=appended):
+                fixture = amendment_pool_reply(appended=appended)
+                reply = self.send(fixture)
+                self.assertIsInstance(reply, research_door.Reply)
+                assert isinstance(reply, research_door.Reply)
+                self.assertEqual(reply.fused_chunk_ids, tuple(entry["chunk_id"] for entry in fixture["pool"]))
+                self.assertEqual(reply.final_set_chunk_ids, tuple(hit["chunk_id"] for hit in fixture["final_set"]))
+                self.assertEqual(reply.leg_chunk_ids, expected_leg_chunk_ids(fixture))
 
     def test_retrieval_reads_every_plan_intent_and_explicit_null(self) -> None:
         fixture = turn_pool_reply()
@@ -598,7 +630,7 @@ class ResearchDoor(unittest.TestCase):
             "gideon.host.render.api", "gideon.host.render.engine", "gideon.host.render.worker",
             "gideon.host.report", "gideon.host.stack", "gideon.host.staging", "gideon.host.sysio",
             "gideon.turn", "gideon.turn.events", "gideon.turn.finalset", "gideon.turn.notice", "gideon.turn.plan",
-            "gideon.turn.states",
+            "gideon.turn.frozen", "gideon.turn.research", "gideon.turn.states",
         })
 
 
@@ -803,6 +835,26 @@ class FullResearchTurn(unittest.TestCase):
             events.answer(self.answer, "complete", timings),
         ), self.elapsed))
         self.assertEqual(changed, replace(original, timings_ms=timings))
+
+    def test_stream_reads_amendment_passages_with_held_and_appended_pool_entries(self) -> None:
+        for appended in (False, True):
+            with self.subTest(appended=appended):
+                fixture = amendment_pool_reply(appended=appended)
+                hits = fixture["final_set"]
+                frames = (
+                    *(passage_frame(hit["number"], hit["chunk_id"], hit["pool_rank"], "Fictitious amendment evidence.")
+                      for hit in hits),
+                    events.phase("retrieve", fixture, line=self.retrieve_line), self.generate,
+                    events.text(self.answer), events.answer(self.answer, "complete", self.timings),
+                )
+                reply = self.send(stream_envelope(frames, self.elapsed))
+                self.assertIsInstance(reply, research_door.FullReply)
+                assert isinstance(reply, research_door.FullReply)
+                self.assertEqual(reply.evidence, tuple(hit["chunk_id"] for hit in hits))
+                self.assertEqual(reply.retrieval.final_set_chunk_ids, reply.evidence)
+                self.assertEqual(reply.retrieval.fused_chunk_ids, tuple(entry["chunk_id"] for entry in fixture["pool"]))
+                self.assertEqual([(passage.number, passage.chunk_id) for passage in reply.passages],
+                                 [(hit["number"], hit["chunk_id"]) for hit in hits])
 
     def test_text_views_keep_inline_citations_only_in_displayed_text(self) -> None:
         clause = "The fictitious 🪧 stood at the quay"
@@ -1350,3 +1402,246 @@ class FullResearchTurn(unittest.TestCase):
         )
         assert value is not None
         self.assertGreater(research_door.FULL_TURN_TIMEOUT_SECONDS, ast.literal_eval(value))
+
+
+class FrozenResearchTurn(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = FakeHost()
+        self.evidence = frozen_evidence_fixture()
+        self.evidence["lockfiles"].append("fixture-second-corpus")
+        # Frozen chunk ids need only be bounded ids, as the service's reader allows.
+        for number, passage in enumerate(self.evidence["passages"], start=1):
+            passage["chunk_id"] = f"fixture-frozen-chunk-{number}"
+        supplied = frozen.read(self.evidence)
+        hits = tuple(passage.final_hit(number, "persuasive") for number, passage in enumerate(supplied.passages, 1))
+        config = effective_config(None, reranker=False)
+        assert not isinstance(config, OverrideRefusal)
+        final_set = FinalSet(
+            hits, {"floor": None, "floor_dropped": 0}, support_level(len(hits), config["abstention.thin_below"]), (),
+        )
+        self.retrieval: dict[str, Any] = frozen_reply_body(
+            final_set, lockfiles=supplied.lockfiles, config=config, stated_scope=None,
+            timings_ms={"extraction": 1.5, "total": 3.5}, history_counts=HistoryCounts(0, 0), every_instance=False,
+        )
+        self.passages = tuple(
+            passage_frame(
+                number, passage["chunk_id"], number, passage["text"], doc_id=passage["doc_id"],
+                attribution=passage["case_name"], bare_citation=passage["reporter_cites"][0],
+            )
+            for number, passage in enumerate(self.evidence["passages"], 1)
+        )
+        self.answer = "Fictitious released answer over supplied evidence."
+        self.delta = "Fictitious streamed paragraph."
+        self.refusal = "Fictitious terminal refusal."
+        self.timings = {"total": 12.5, "generation": 9.0, "first_text": None}
+        self.elapsed = 1.25
+
+    def stream(
+        self, retrieval: Mapping[str, object], passages: Sequence[bytes], *, end: events.EndWord = "complete",
+        cited: int = 1, streamed_cited: int | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        citation = self.evidence["passages"][0]["reporter_cites"][0]
+
+        def cite(text: str, passage: int) -> events.SentencePayload:
+            return {
+                "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
+                "citations": [{
+                    "offset": len(text) - 1, "passage": passage, "before": " ", "text": citation,
+                    "form": "full", "bare_text": citation, "unpinciteable_line": None,
+                }], "quotations": [], "reason": None,
+            }
+
+        span = cite(self.answer, cited)
+        streamed = () if streamed_cited is None else (cite(self.delta, streamed_cited),)
+        parts: tuple[events.ClosingPartPayload, ...] = (
+            ({"kind": "refusal", "text": self.refusal},) if end == "tripped" else ()
+        )
+        return stream_envelope((
+            *passages, events.phase("retrieve", retrieval, line="Fictitious frozen retrieval status."),
+            events.phase("generate", 1, line="Fictitious generation status."),
+            events.text(self.delta, streamed), events.answer(
+                self.answer, end, self.timings, sentences=(span,), parts=parts,
+                family="fictitious-family" if end == "tripped" else None,
+            ),
+        ), self.elapsed)
+
+    def send(self, response: subprocess.CompletedProcess[str]) -> research_door.FrozenReply | research_door.Failure:
+        with patch.object(self.host, "run", return_value=response) as run:
+            reply = research_door.send_frozen(self.host, RENDERED, MESSAGE, self.evidence)
+        run.assert_called_once()
+        return reply
+
+    def assert_private(self, value: object) -> None:
+        for sentinel in (MESSAGE, self.answer, self.delta, self.refusal):
+            self.assertNotIn(sentinel, repr(value))
+        for passage in self.evidence["passages"]:
+            for sentinel in (passage["text"], passage["case_name"], *passage["reporter_cites"]):
+                self.assertNotIn(sentinel, repr(value))
+
+    def test_frozen_send_body_and_chat_header(self) -> None:
+        overrides = {
+            key: research.RESEARCH_CONFIG[key] for key in (
+                research.THINKING_BUDGET, research.REPAIR_THINKING, research.ANALYSIS_REPAIR,
+                research.SAMPLING, research.RELEASE_UNIT,
+            )
+        }
+        response = self.stream(self.retrieval, self.passages)
+        for message_id, chat_id, options in product(
+            (None, "fixture-message"), (None, "fixture-chat"), (None, {}, overrides),
+        ):
+            with self.subTest(message_id=message_id, chat_id=chat_id, overrides=options):
+                with patch.object(self.host, "run", return_value=response) as run:
+                    reply = research_door.send_frozen(
+                        self.host, RENDERED, MESSAGE, self.evidence, options, message_id=message_id, chat_id=chat_id,
+                    )
+                self.assertIsInstance(reply, research_door.FrozenReply)
+                run.assert_called_once()
+                argv = run.call_args.args[0]
+                target = urlsplit(argv[-2])
+                self.assertEqual((target.hostname, target.port, target.path), (
+                    API_SERVICE_NAME, urlsplit(api_base_url()).port, research_door.TURN_PATH,
+                ))
+                self.assertEqual(float(argv[-1]), research_door.FULL_TURN_TIMEOUT_SECONDS)
+                headers = door.identity_headers()
+                if chat_id is not None:
+                    headers[API_CHAT_HEADER] = chat_id
+                expected: dict[str, object] = {"message": MESSAGE, "evidence": self.evidence}
+                if message_id is not None:
+                    expected["message_id"] = message_id
+                if options:
+                    expected["overrides"] = options
+                self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"headers": headers, "body": expected})
+                self.assert_private(argv)
+
+    def test_frozen_send_refuses_retrieval_overrides_before_sending(self) -> None:
+        for key in RETRIEVAL_CONFIG:
+            with self.subTest(key=key), patch.object(self.host, "run") as run:
+                result = research_door.send_frozen(
+                    self.host, RENDERED, MESSAGE, self.evidence, {key: RETRIEVAL_CONFIG[key]},
+                )
+                self.assertEqual(result, research_door.Failure("turn-failed", State.OVERRIDE_NOT_ALLOWED))
+                run.assert_not_called()
+
+    def test_frozen_reply_keeps_the_retrieval_and_answer_fields_with_text_out_of_reprs(self) -> None:
+        for level, end in product((level for level in SUPPORT_LEVELS if level != "none"), ("complete", "tripped")):
+            with self.subTest(level=level, end=end):
+                detail = {**self.retrieval, "support_level": level}
+                reply = self.send(self.stream(detail, self.passages, end=cast(events.EndWord, end)))
+                assert isinstance(reply, research_door.FrozenReply)
+                ids = tuple(passage["chunk_id"] for passage in self.evidence["passages"])
+                self.assertEqual(reply.retrieval, research_door.FrozenRetrieval(
+                    tuple(self.evidence["lockfiles"]), level, ids, detail["timings_ms"]["total"],
+                ))
+                self.assertEqual(reply.evidence, ids)
+                self.assertEqual(tuple(passage.chunk_id for passage in reply.passages), ids)
+                self.assertEqual(tuple(passage.text for passage in reply.passages), tuple(
+                    passage["text"] for passage in self.evidence["passages"]
+                ))
+                self.assertEqual((reply.end, reply.released, reply.streamed), (end, self.answer, self.delta))
+                self.assertEqual((reply.attempts, reply.text_events, reply.timings_ms, reply.elapsed), (
+                    1, 1, self.timings, self.elapsed,
+                ))
+                self.assertEqual(reply.latency_ms, self.timings["total"])
+                self.assertEqual(reply.refusal, self.refusal if end == "tripped" else None)
+                self.assertEqual(reply.streamed_displayed, self.delta)
+                self.assertEqual(reply.sentences[0].passages, (1,))
+                citations = reply.sentences[0].citations
+                assert citations is not None
+                self.assertIn(citations[0].text, reply.displayed)
+                self.assertIn(reply.displayed, reply.answer)
+                for value in (reply, reply.retrieval, *reply.passages, *reply.sentences, *citations, *reply.parts):
+                    self.assert_private(value)
+
+    def test_frozen_reader_refuses_wrong_detail_fields(self) -> None:
+        variants = {
+            f"missing {key}": {k: value for k, value in self.retrieval.items() if k != key}
+            for key in self.retrieval
+        }
+        provenance = self.retrieval["provenance"]
+        variants.update({
+            f"missing provenance {key}": {**self.retrieval, "provenance": {
+                k: value for k, value in provenance.items() if k != key
+            }} for key in provenance
+        })
+        provenance_variants: dict[str, tuple[object, ...]] = {
+            "evidence": (None, "retrieved"), "plan_mode": (None, "on"),
+            "corpus_lockfiles": (None, [], list(reversed(self.evidence["lockfiles"])), ["fixture-other-corpus"]),
+        }
+        for key, values in provenance_variants.items():
+            for index, value in enumerate(values):
+                variants[f"bad provenance {key} {index}"] = {**self.retrieval, "provenance": {**provenance, key: value}}
+        detail_variants: dict[str, tuple[object, ...]] = {
+            "support_level": (None, "none", "fictitious-level", []),
+            "provenance": (None, []),
+            "timings_ms": (None, {}, {"total": -1}, {"total": True}, {"total": "3"}, {"total": 10**400}),
+            "final_set": (None, [], list(reversed(self.retrieval["final_set"])), self.retrieval["final_set"][:-1]),
+        }
+        for key, values in detail_variants.items():
+            for index, value in enumerate(values):
+                variants[f"bad {key} {index}"] = {**self.retrieval, key: value}
+        for key, value in (("number", True), ("number", 2), ("chunk_id", "fixture-other-chunk"), ("pool_rank", 2)):
+            detail = deepcopy(self.retrieval)
+            detail["final_set"][0][key] = value
+            variants[f"bad final hit {key} {value}"] = detail
+        variants["wrong chunk order at valid ranks"] = {**self.retrieval, "final_set": [
+            {**hit, "number": number, "pool_rank": number, "rank": number}
+            for number, hit in enumerate(reversed(self.retrieval["final_set"]), 1)
+        ]}
+        variants["retrieved field"] = {**self.retrieval, "generation": turn_pool_reply()["generation"]}
+        for name, detail in variants.items():
+            with self.subTest(name=name):
+                failure = self.send(self.stream(detail, self.passages))
+                self.assertEqual(failure, research_door.Failure("turn-reply-invalid"))
+                self.assert_private(failure)
+
+    def test_frozen_reader_refuses_missing_extra_or_misnumbered_passages(self) -> None:
+        first, second = self.evidence["passages"]
+        variants = (
+            (), self.passages[:-1], tuple(reversed(self.passages)),
+            (passage_frame(1, second["chunk_id"], 1, first["text"]), self.passages[1]),
+            (passage_frame(1, first["chunk_id"], 2, first["text"]), self.passages[1]),
+            (*self.passages, passage_frame(3, "fixture-extra-chunk", 3, first["text"])),
+        )
+        for index, passages in enumerate(variants):
+            with self.subTest(index=index):
+                failure = self.send(self.stream(self.retrieval, passages))
+                self.assertEqual(failure, research_door.Failure("turn-reply-invalid"))
+                self.assert_private(failure)
+
+    def test_frozen_reader_refuses_a_citation_of_an_unsupplied_passage(self) -> None:
+        last = len(self.passages)
+        for cited, streamed in ((0, None), (last + 1, None), (1, 0), (1, last + 1)):
+            with self.subTest(cited=cited, streamed=streamed):
+                failure = self.send(self.stream(self.retrieval, self.passages, cited=cited, streamed_cited=streamed))
+                self.assertEqual(failure, research_door.Failure("turn-reply-invalid"))
+        self.assertIsInstance(
+            self.send(self.stream(self.retrieval, self.passages, cited=last, streamed_cited=last)), research_door.FrozenReply,
+        )
+
+    def test_retrieved_and_frozen_paths_never_cross(self) -> None:
+        retrieved = turn_pool_reply()
+        passages = tuple(
+            passage_frame(hit["number"], hit["chunk_id"], hit["pool_rank"], self.delta)
+            for hit in retrieved["final_set"]
+        )
+        expected = research_door.Failure("turn-reply-invalid")
+        response = self.stream(retrieved, passages)
+        with patch.object(self.host, "run", return_value=response):
+            self.assertIsInstance(research_door.send_full(self.host, RENDERED, MESSAGE), research_door.FullReply)
+        self.assertEqual(self.send(response), expected)
+        for detail, frames in (
+            (self.retrieval, self.passages),
+            ({**retrieved, "provenance": {**retrieved["provenance"], "evidence": "frozen"}}, passages),
+        ):
+            with patch.object(self.host, "run", return_value=self.stream(detail, frames)):
+                self.assertEqual(research_door.send_full(self.host, RENDERED, MESSAGE), expected)
+
+    def test_frozen_send_keeps_service_refusals_and_rejects_nonstream_success(self) -> None:
+        response = envelope({"error": {"code": State.INVALID_REQUEST.value, "message": self.answer}}, HTTPStatus.BAD_REQUEST)
+        failure = self.send(response)
+        self.assertEqual(failure, research_door.Failure("turn-failed", State.INVALID_REQUEST))
+        self.assert_private(failure)
+        self.assertEqual(self.send(envelope(self.retrieval, HTTPStatus.OK)), research_door.Failure("turn-reply-invalid"))
+        with patch.object(self.host, "run", return_value=self.stream(self.retrieval, self.passages)):
+            invalid = research_door.send_frozen(self.host, RENDERED, MESSAGE, {"passages": self.evidence["passages"]})
+        self.assertEqual(invalid, research_door.Failure("turn-reply-invalid"))

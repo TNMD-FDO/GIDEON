@@ -54,6 +54,14 @@ TEXT_RULE_EXEMPT = (
 # Files whose comments cite research notes, each leaving when reworded; none
 # is left, and the seeded case holds the mechanism.
 RESEARCH_NOTE_TEXT_EXEMPT: tuple[str, ...] = ()
+# A kept file whose behaviour checks a path under an omitted prefix, the one
+# prefix it may name, and why.
+TEXT_PREFIX_TOLERATED: dict[str, tuple[str, str]] = {
+    "gideon/host/siblingtree.py": (
+        ".claude",
+        "the sibling wrapper accepts only a worktree under the agent harness's worktrees directory",
+    ),
+}
 _TEXT_ROOTS = (Path("gideon"), Path("compose"), Path("config"), Path("tools"))
 _TEXT_FILES = (Path(".github/workflows/ci.yml"), Path("README.md"))
 _SKIP_DIRECTORIES = {
@@ -372,7 +380,8 @@ def rule_text(
 
     The scope is the source roots plus the two single files ci.yml and README.md,
     which holds the README to naming no path the export omits. The named research-
-    note citation allowlist is the rule's only other tolerance.
+    note citation allowlist and the one prefix a file's behaviour checks
+    (TEXT_PREFIX_TOLERATED) are the rule's only other tolerances.
     """
 
     findings: list[Finding] = []
@@ -389,9 +398,10 @@ def rule_text(
             text = path.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        tolerated = TEXT_PREFIX_TOLERATED.get(relative, ("", ""))[0]
         for line_number, line in enumerate(text.splitlines(), 1):
             for prefix, pattern in patterns.items():
-                if pattern.search(line) is None:
+                if prefix == tolerated or pattern.search(line) is None:
                     continue
                 findings.append(
                     _finding(
@@ -660,6 +670,14 @@ class CommittedTree(unittest.TestCase):
         if items:
             self.fail(render_findings(items))
 
+    def test_discovery_exports_cases_and_ids_without_documents(self) -> None:
+        documents = evalset.SET_ROOT / "build-gates" / "discovery-50"
+        self.assertIn(documents.as_posix(), EXCLUDED_PREFIXES)
+        self.assertTrue(is_excluded((documents / "discovery-001.pdf").as_posix()))
+        self.assertFalse(is_excluded(documents.with_suffix(".jsonl").as_posix()))
+        self.assertFalse(is_excluded((evalset.SET_ROOT / "slices" / "discovery-50" / "sample.ids").as_posix()))
+        self.assertIn(f"{documents.as_posix()}/ export-ignore", (ROOT / ATTRIBUTES_PATH).read_text().splitlines())
+
     def test_committed_archive(self) -> None:
         if in_export_tree(ROOT):
             self.skipTest("an exported tree has no Git history to archive")
@@ -693,6 +711,13 @@ class CommittedTree(unittest.TestCase):
         items = rule_text(ROOT)
         if items:
             self.fail(render_findings(items))
+
+    def test_each_tolerated_prefix_is_still_named_by_its_file(self) -> None:
+        for relative, (prefix, _) in TEXT_PREFIX_TOLERATED.items():
+            with self.subTest(path=relative):
+                text = (ROOT / relative).read_text(encoding="utf-8")
+                self.assertIn(prefix, EXCLUDED_PREFIXES)
+                self.assertIsNotNone(text_pattern(ROOT, prefix).search(text))
 
     def test_committed_links(self) -> None:
         items = rule_links(ROOT)

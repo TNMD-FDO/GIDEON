@@ -165,7 +165,10 @@ def select(
     thread: Thread, own: FinalSet, pool: Sequence[PoolEntry], found: Mapping[str, PassageWithMetadata],
     missing_ids: Set[str], *, courts: Sequence[str] | None, tier_for: Callable[[str, str], str], budget: int,
 ) -> Selection:
-    """Seat the eligible thread's prefix under the remaining token budget."""
+    """Seat the eligible thread's prefix under the remaining token budget.
+
+    ``pool`` is the reply's pool with any tail ``own`` appended, so the carried tail ranks after it.
+    """
 
     left_out = dict.fromkeys(LEFT_OUT_REASONS, 0)
     if own.support_level == "none":
@@ -218,6 +221,7 @@ def select(
         carried_passages.append(replace(passage, pool_rank=entry.pool_rank))
 
     final_set = replace(
-        own, hits=(*own.hits, *hits), carried_count=len(hits), appended_entries=tuple(appended_entries),
+        own, hits=(*own.hits, *hits), carried_count=len(hits),
+        appended_entries=(*own.appended_entries, *appended_entries),
     )
     return Selection(final_set, tuple(carried_passages), left_out)

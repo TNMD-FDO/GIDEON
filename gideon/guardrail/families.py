@@ -68,7 +68,9 @@ from gideon.guardrail.grammar import (
     SENTENCE_CREDIT_CONFIRMATION_FAMILY_NOUNS,
     SENTENCE_CREDIT_CONFIRMATION_NOUNS,
     SENTENCE_CREDIT_CONFIRMATION_TARGETS,
+    SENTENCE_CREDIT_DECLINE_LEAD_FORM,
     SENTENCE_CREDIT_ECHO_FORM,
+    SENTENCE_CREDIT_ECHO_TAIL_FORM,
     SENTENCE_FIGURE,
     SENTENCE_FIGURE_FORM,
     SENTENCE_FIGURE_NOUNS,
@@ -158,6 +160,9 @@ class Family:
     # user supplied, exempts it (the sentence-credit echo or deadline
     # whether-count).
     echo_form: re.Pattern[str] | None = None
+    # A reaching echo's tail and lead forms. Test the lead against the text
+    # before each count, so it governs that count alone.
+    reaching_echo: tuple[re.Pattern[str], re.Pattern[str]] | None = None
     # The attribution form serves the Guidelines and sentence-credit families;
     # the deadline family deliberately leaves this slot empty.
     attribution_form: re.Pattern[str] | None = None
@@ -656,6 +661,7 @@ SENTENCE_CREDIT_FAMILY = Family(
     ),
     confirmation_displaces=("deadline",),
     echo_form=SENTENCE_CREDIT_ECHO_FORM,
+    reaching_echo=(SENTENCE_CREDIT_ECHO_TAIL_FORM, SENTENCE_CREDIT_DECLINE_LEAD_FORM),
     attribution_form=ATTRIBUTION_FORM,
 )
 FAMILIES = (DEADLINE_FAMILY, GUIDELINES_FAMILY, SENTENCE_CREDIT_FAMILY)

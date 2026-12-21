@@ -10,25 +10,13 @@ from typing import Final
 import httpx
 
 from gideon.turn.fusion import PoolEntry
+from gideon.turn.passagevalue import Passage as Passage
 from gideon.turn.prompt import SECTION_LABELS
 from gideon.turn.states import StageWord, State, TurnFailure
 from gideon.turn.tier import PRECEDENTIAL_VALUES
 
 # exempt: a starting bound, corrected by the M1 reading.
 PASSAGES_TIMEOUT_SECONDS: Final = 2.0
-
-
-@dataclass(frozen=True, slots=True)
-class Passage:
-    """One ranked chunk and its text from the lexical serving copy."""
-
-    chunk_id: str
-    pool_rank: int
-    section_type: str
-    text: str = field(repr=False)
-    doc_id: str
-    section_id: str
-    token_count: int
 
 
 def _parse_reply(reply: object, entries: Sequence[PoolEntry], word: StageWord) -> tuple[Passage, ...]:

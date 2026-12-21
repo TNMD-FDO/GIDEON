@@ -15,6 +15,15 @@
 # line when absent), product behaviour constants, host facts read at install
 # (GPU UUIDs); OS and driver pins are host.lock's, image digests images.lock's.
 #
+# The top-level `unserved` section pins each model a GIDEON service loads
+# itself from the weights tree and no GPU server serves. It belongs to no
+# profile, since such a model is the same on every host. An entry holds exactly
+# `repo`, `revision`, `follows`, and `files`; `gpu` and `serve` have no place
+# there. Its name is neither a profile's model role nor a candidate's name.
+# `follows` is the branch or tag the package that reads the model asks for. A
+# person moves it with that package's pin. The pin watch resolves that ref and
+# moves `revision` and `files` alone.
+#
 # Each requires.gpu block has a non-empty cards list, with exactly model,
 # architecture, and a quoted compute_capability per entry. The count and
 # vram_gb minimums apply to the whole block. Each model is listed once and
@@ -930,3 +939,48 @@ profiles:
           vocab.json:
             sha256: sha256:ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910
             size: 2776833
+# Docling's layout and table models, for the parse service.
+unserved:
+  docling-layout:
+    repo: docling-project/docling-layout-heron
+    revision: 8f39ad3c0b4c58e9c2d2c84a38465abf757272d8
+    follows: main
+    files:
+      README.md:
+        sha256: sha256:175700839bc7808eac6af1d0c23e4f483606ab2276fe01122f4093e61a1a65b6
+        size: 3219
+      config.json:
+        sha256: sha256:fdea30805ce2f5666b147fca941dcdd27ad468e27d6ed21902207d3da056a97d
+        size: 3268
+      docling_heron_400.png:
+        sha256: sha256:e7f78610372b32a7938e480d2c7fa1c3037ee170bd82282a5bd026232f6e6f9e
+        size: 96925
+      model.safetensors:
+        sha256: sha256:00333a43451945aaf89db8ca9c0a17e75d1537c17db60fdb91aa95f4c7929e0c
+        size: 171658996
+      preprocessor_config.json:
+        sha256: sha256:cd38cd59999e7a95d68e487fbe5132df3d4e5c32a0836add57e6126ba0c4eaf1
+        size: 444
+  docling-tables:
+    repo: docling-project/docling-models
+    revision: fc0f2d45e2218ea24bce5045f58a389aed16dc23
+    follows: v2.3.0
+    files:
+      README.md:
+        sha256: sha256:d17f233378eff1240b623b36da76ee8b40afcca05d505949713bf03f7e00822a
+        size: 3413
+      config.json:
+        sha256: sha256:9c34024dc28ff47b75818f415e769809798c29bf9bde6f2ccc63a4acb62396d9
+        size: 41
+      model_artifacts/tableformer/accurate/tableformer_accurate.safetensors:
+        sha256: sha256:2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9
+        size: 212758388
+      model_artifacts/tableformer/accurate/tm_config.json:
+        sha256: sha256:984e122ceb8ccf84d84c9d2882f6f2302a44b4f1e577babd6289892c36f3cffd
+        size: 7060
+      model_artifacts/tableformer/fast/tableformer_fast.safetensors:
+        sha256: sha256:3119563aab5a7c96fda4d621119b63fd8806272b86c30936d15507616422f718
+        size: 145453276
+      model_artifacts/tableformer/fast/tm_config.json:
+        sha256: sha256:dca6762508dddfae6d57d6cb4ef822c6000119dff0f3b6489db7413118c2622a
+        size: 7060

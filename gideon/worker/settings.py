@@ -38,7 +38,7 @@ class WorkerSettingsError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Database and service coordinates, secret paths, and the upload store root."""
+    """Database and service coordinates, secret paths, and upload and parse paths."""
 
     database_host: str
     database_port: int
@@ -59,6 +59,8 @@ class Settings:
     corpus_database_role: str
     corpus_password_file: Path
     upload_store_root: Path = gideon.host.cas.ROOT
+    parse_sockets: tuple[Path, ...] = ()
+    parse_client_directory: Path | None = None
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -137,6 +139,16 @@ def _database_port(environ: Mapping[str, str], name: str) -> int:
     return port
 
 
+def _absolute_path(value: str, name: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        raise WorkerSettingsError(
+            f"Environment variable {name} must name absolute paths alone. "
+            "Fix: rerun sudo python3 -m gideon apply."
+        )
+    return path
+
+
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     """Validate the environment and mounted secrets without retaining their values."""
 
@@ -157,12 +169,21 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     embed_url = _http_url(values, EMBED_URL_ENV)
     embed_key_file = Path(_required(values, EMBED_KEY_FILE_ENV))
     read_password(embed_key_file)
-    upload_store_root = Path(_required(values, UPLOAD_STORE_ROOT_ENV))
-    if not upload_store_root.is_absolute():
+    upload_store_root = _absolute_path(
+        _required(values, UPLOAD_STORE_ROOT_ENV), UPLOAD_STORE_ROOT_ENV
+    )
+    parse_sockets = tuple(
+        _absolute_path(part.strip(), PARSE_SOCKETS_ENV)
+        for part in _required(values, PARSE_SOCKETS_ENV).split(",")
+    )
+    if len(set(parse_sockets)) != len(parse_sockets):
         raise WorkerSettingsError(
-            f"Environment variable {UPLOAD_STORE_ROOT_ENV} must be an absolute path. "
+            f"Environment variable {PARSE_SOCKETS_ENV} names a socket more than once. "
             "Fix: rerun sudo python3 -m gideon apply."
         )
+    parse_client_directory = _absolute_path(
+        _required(values, PARSE_CLIENT_DIRECTORY_ENV), PARSE_CLIENT_DIRECTORY_ENV
+    )
     return Settings(
         database_host=_required(values, DATABASE_HOST_ENV),
         database_port=port,
@@ -183,6 +204,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         corpus_database_role=_required(values, CORPUS_DATABASE_ROLE_ENV),
         corpus_password_file=corpus_password_file,
         upload_store_root=upload_store_root,
+        parse_sockets=parse_sockets,
+        parse_client_directory=parse_client_directory,
     )
 
 

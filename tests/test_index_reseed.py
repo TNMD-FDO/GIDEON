@@ -9,7 +9,7 @@ import stat
 import subprocess
 import unittest
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,13 +18,16 @@ from zoneinfo import ZoneInfo
 
 from derivedstores_fake import (
     OPENSEARCH_AUTHINFO_PATH,
+    matters_generation,
     opensearch_authinfo_result,
     opensearch_snapshot_entry,
+    turn_search_reply,
 )
 from forms_harness import assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_derivedstores import OS_PASSWORD, TURN_PASSWORD, os_reply
 from test_host_import_boundary import REPO_ROOT, absolute_targets, iter_imports
+from test_index_record import row_for
 from test_owui import ADMIN_KEY, Frontend, factory_for
 
 from gideon.cli import build_parser
@@ -39,7 +42,7 @@ from gideon.host import (
     stack,
     worker,
 )
-from gideon.host.index import reseed
+from gideon.host.index import record, reseed
 from gideon.host.index.reserve import DATA_DF_ARGV
 from gideon.host.render.opensearch import (
     OPENSEARCH_PASSWORD_SECRET_NAME,
@@ -131,6 +134,8 @@ class FakeHost:
         self.job: int | None = None
         self.target_appears = False
         self.reader_authorized = True
+        self.reader_refused: set[str] = set()
+        self.generation_rows: list[record.GenerationRow] = []
         self.original_inventory = Inventory({SECOND: 321, FIRST: 179}, {FIRST: 3, SECOND: 7}, {ALIAS: (SECOND, FIRST)})
         self.recovered_inventory = self.original_inventory
         self.restored = False
@@ -272,6 +277,11 @@ class FakeHost:
             return subprocess.CompletedProcess(command, 0, "", "")
         if command == worker.psql_argv(self.rendered):
             assert input is not None
+            if "SELECT row_to_json(generation) FROM public.index_generations" in input:
+                return self.reply(
+                    command, "generation-record",
+                    "".join(json.dumps(asdict(row)) + "\n" for row in self.generation_rows),
+                )
             binding, sql = input.split("\n", 1)
             assert binding == worker.bind("v_queue", LEXICAL_QUEUE)
             assert sql.startswith("SELECT id FROM procrastinate_jobs WHERE")
@@ -381,9 +391,22 @@ class FakeHost:
             result = opensearch_authinfo_result(command, request, self.rendered, authorized=self.reader_authorized)
             assert result is not None
             return result
-        assert json.loads(options["user"]) == f"{OPENSEARCH_USER}:{OS_PASSWORD}"
         new = self.active_inode != self.original.inode
         inventory = (self.recovered_inventory if self.restored else EMPTY) if new else self.original_inventory
+        if method == "POST" and path.endswith("/_search"):
+            assert new
+            assert json.loads(options["user"]) == f"{OPENSEARCH_TURN_USER}:{TURN_PASSWORD}"
+            assert json.loads(json.loads(options["data"])) == {"size": 0, "track_total_hits": True}
+            name = path.removeprefix("/").removesuffix("/_search")
+            if name in self.reader_refused:
+                response = os_reply({"error": "fictitious permission refusal"}, 403)
+            elif name not in inventory.counts:
+                response = os_reply({"error": "fictitious absent index"}, 404)
+            else:
+                response = os_reply(turn_search_reply(inventory.counts[name]))
+            self.reader_checked_at = self.elapsed
+            return self.reply(command, "reader-search", response)
+        assert json.loads(options["user"]) == f"{OPENSEARCH_USER}:{OS_PASSWORD}"
         if method == "GET" and path in (INDEX_LIST, SNAPSHOT_LIST):
             indices = [
                 {"index": name, "status": "close" if size is None else "open",
@@ -846,6 +869,49 @@ class ForwardReseed(ReseedTestCase):
         self.host.reader_authorized = False
         _, fix = self.refuse_with_aside("compare", "turn reader cannot sign in")
         self.assertLess(fix.index(report.command("index reseed --rollback")), fix.index(report.command("apply")))
+
+    def test_compare_reads_live_generations_with_lexical_reader_alone(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "live")
+        corpus = row_for()
+        corpus = replace(corpus, state="live", dense_built_at=corpus.lexical_built_at,
+                         built_at=corpus.lexical_built_at, promoted_at=corpus.lexical_built_at)
+        retired = matters_generation("fictitious-retired-space", "retired")
+        self.host.generation_rows = [corpus, matter, retired]
+        self.host.original_inventory = self.host.recovered_inventory = replace(
+            self.host.original_inventory,
+            sizes={**self.host.original_inventory.sizes, matter.gen_id: 123},
+            counts={**self.host.original_inventory.counts, matter.gen_id: 0},
+        )
+        code, out, err = self.run_reseed()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("turn readers read 1 generation(s) in opensearch", out)
+        self.assertIn(f"absent: {corpus.gen_id} in opensearch", out)
+        self.assertEqual(
+            [path for method, path in self.host.requests if method == "POST" and path.endswith("/_search")],
+            [f"/{corpus.gen_id}/_search", f"/{matter.gen_id}/_search"],
+        )
+        self.assertLess(self.host.events.index("generation-record"), self.host.events.index("reader"))
+        self.assertLess(self.host.events.index("reader-search"), self.host.events.index("remove-rename"))
+        self.assertFalse(any("qdrant" in command for command, _ in self.host.calls))
+
+    def test_generation_reader_refusal_preserves_aside_and_names_rollback(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "live")
+        self.host.generation_rows = [matter]
+        self.host.reader_refused.add(matter.gen_id)
+        self.host.original_inventory = self.host.recovered_inventory = replace(
+            self.host.original_inventory,
+            sizes={**self.host.original_inventory.sizes, matter.gen_id: 123},
+            counts={**self.host.original_inventory.counts, matter.gen_id: 0},
+        )
+        _, fix = self.refuse_with_aside("compare", f"turn reader cannot read {matter.gen_id}")
+        self.assertLess(fix.index(report.command("index reseed --rollback")), fix.index(report.command("apply")))
+        self.assertNotIn("remove-rename", self.host.events)
+
+    def test_unavailable_live_generation_record_refuses_before_reader_sign_in(self) -> None:
+        self.host.failures["generation-record"] = 3
+        self.refuse_with_aside("compare", "generation record read failed (exit 3)")
+        self.assertNotIn("reader", self.host.events)
+        self.assertNotIn("remove-rename", self.host.events)
 
     def test_primary_size_changes_do_not_fail_compare(self) -> None:
         original = self.host.original_inventory

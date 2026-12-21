@@ -1,6 +1,10 @@
-"""The host service account and CSA SSH policy steps."""
+"""The host account steps and shared SSH policy and range-limit readers."""
 
+import ipaddress
+import os
+import re
 import subprocess
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,8 +17,8 @@ from gideon.host.steps import (
     Step,
     StepFailure,
     box_wide_shortfall,
-    stderr_first_line,
 )
+from gideon.host.sysio import Host
 
 _NOLOGIN_SHELLS = frozenset({"/usr/sbin/nologin", "/sbin/nologin"})
 _CSA_FIX = (
@@ -24,10 +28,219 @@ _CSA_FIX = (
 # sshd keeps the first value it reads; the installer's 50-cloud-init.conf
 # restates the default, so this name must sort ahead of it.
 SSHD_POLICY = Path("/etc/ssh/sshd_config.d/00-gideon-key-only.conf")
+# This block must be the first Match block sshd reads.
+SSHD_RANGE_POLICY = Path("/etc/ssh/sshd_config.d/00-gideon-ssh-only.conf")
 _SSHD_POLICY_RETIRED = Path("/etc/ssh/sshd_config.d/99-gideon-key-only.conf")
 _SSHD_POLICY_TEXT = "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+_SSHD_CONFIG = Path("/etc/ssh/sshd_config")
+_SSHD_INCLUDE = str(SSHD_RANGE_POLICY.parent / "*.conf")
 _SSHD_EFFECTIVE = ("sshd", "-T")
-_SSHD_READ_FIX = "Repair the sshd configuration (sshd -t names the error), then re-run provision."
+SSHD_READ_FIX = "Repair the sshd configuration (sshd -t names the error), then re-run provision."
+_SSHD_DIRECTIVE = re.compile(
+    r'^\s*(?:"([a-z]+)"|([a-z]+))(?=[\s=]|$)\s*=?\s*(.*)$', re.IGNORECASE
+)
+
+
+def ssh_range_policy_text(ranges: Sequence[str]) -> str | None:
+    """Build the administrator-only Match block for canonical IPv4 ranges."""
+
+    if not ranges:
+        return None
+    return (
+        f"Match Address {','.join(ranges)}\n"
+        "    PermitRootLogin no\n"
+        "    AllowGroups sudo\n"
+        "    PasswordAuthentication no\n"
+        "    KbdInteractiveAuthentication no\n"
+        "    AuthenticationMethods publickey\n"
+    )
+
+
+def _sshd_run(host: Host, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return host.run(argv)
+    except OSError:
+        # Use the shell's failure status for a command that could not start.
+        return subprocess.CompletedProcess(argv, 126, "", "")
+
+
+def sshd_effective(
+    host: Host, *, address: str | None = None
+) -> dict[str, list[str]] | CheckResult:
+    """Read effective settings globally or for an SSH connection from an address.
+
+    Each keyword retains every printed value in order. On failure the refusal
+    carries the exit status alone (126 if the command could not start), since
+    sshd may quote a configuration line.
+    """
+
+    argv: tuple[str, ...] = _SSHD_EFFECTIVE
+    if address is not None:
+        argv = (*argv, "-C", f"addr={address},lport=22")
+    result = _sshd_run(host, argv)
+    if result.returncode != 0:
+        return CheckResult(
+            Disposition.UNFIXABLE,
+            f"sshd -T could not report the effective settings (exit status {result.returncode})",
+            SSHD_READ_FIX,
+        )
+    values: dict[str, list[str]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 1)
+        if len(fields) == 2:
+            values.setdefault(fields[0].lower(), []).append(fields[1].strip())
+    return values
+
+
+def ssh_range_shortfalls(settings: Mapping[str, list[str]]) -> list[tuple[str, str, str]]:
+    """Return (keyword, found, needed) for each unmet range login limit."""
+
+    needed = (
+        ("permitrootlogin", "no"),
+        ("allowgroups", "sudo"),
+        ("passwordauthentication", "no"),
+        ("kbdinteractiveauthentication", "no"),
+        ("authenticationmethods", "publickey"),
+        ("pubkeyauthentication", "yes"),
+    )
+    shortfalls = []
+    for keyword, value in needed:
+        found = settings.get(keyword, [])
+        if found != [value]:
+            shortfalls.append((keyword, " ".join(found) or "not set", value))
+    return shortfalls
+
+
+@dataclass(frozen=True, slots=True)
+class SshdConfigProblem:
+    """A file or directory preventing the SSH range limits from holding."""
+
+    path: Path
+    reason: str
+
+
+def _sshd_directives(text: str) -> Iterator[tuple[str, str]]:
+    for line in text.splitlines():
+        match = _SSHD_DIRECTIVE.match(line)
+        if match is not None:
+            yield (match[1] or match[2]).lower(), match[3].strip()
+
+
+def _sshd_config_files(host: Host) -> Iterator[tuple[Path, str] | SshdConfigProblem]:
+    path = _SSHD_CONFIG
+    try:
+        yield path, host.read_text(path)
+        path = SSHD_RANGE_POLICY.parent
+        names = sorted(host.listdir(path), key=os.fsencode)
+        for name in names:
+            if name.startswith(".") or not name.endswith(".conf"):
+                continue
+            path = SSHD_RANGE_POLICY.parent / name
+            if path != SSHD_RANGE_POLICY:
+                yield path, host.read_text(path)
+    except (OSError, UnicodeError):
+        yield SshdConfigProblem(path, "cannot read SSH configuration")
+
+
+def _directory_include(keyword: str, arguments: str) -> bool:
+    # The directory glob must be the sole argument, optionally quoted or
+    # followed by a comment separated from the argument by whitespace.
+    value = re.split(r"\s+#", arguments, maxsplit=1)[0].rstrip()
+    return keyword == "include" and value in {
+        _SSHD_INCLUDE, f'"{_SSHD_INCLUDE}"', f"'{_SSHD_INCLUDE}'",
+    }
+
+
+def ssh_range_precedence(host: Host) -> SshdConfigProblem | None:
+    """Check that the range policy will be the first Match block sshd reads."""
+
+    for entry in _sshd_config_files(host):
+        if isinstance(entry, SshdConfigProblem):
+            return entry
+        path, text = entry
+        directives = _sshd_directives(text)
+        if path == _SSHD_CONFIG:
+            controls = [
+                (keyword, arguments) for keyword, arguments in directives
+                if keyword in {"include", "match"}
+            ]
+            if not controls or not _directory_include(*controls[0]):
+                return SshdConfigProblem(
+                    path, f"the first Include or Match must include {_SSHD_INCLUDE} alone"
+                )
+            if any(keyword == "include" for keyword, _ in controls[1:]):
+                return SshdConfigProblem(path, "an additional Include stands in the main configuration")
+        else:
+            earlier = os.fsencode(path.name) < os.fsencode(SSHD_RANGE_POLICY.name)
+            for keyword, _ in directives:
+                if keyword == "include":
+                    return SshdConfigProblem(path, "an Include stands in a drop-in")
+                if keyword == "match" and earlier:
+                    return SshdConfigProblem(path, f"a Match block sorts ahead of {SSHD_RANGE_POLICY.name}")
+    return None
+
+
+def ssh_range_allowgroups(host: Host) -> SshdConfigProblem | None:
+    """Check that no other Match block can append to the range's allowed groups."""
+
+    for entry in _sshd_config_files(host):
+        if isinstance(entry, SshdConfigProblem):
+            return entry
+        path, text = entry
+        matched = False
+        for keyword, _ in _sshd_directives(text):
+            if keyword == "match":
+                matched = True
+            elif keyword == "allowgroups" and matched:
+                return SshdConfigProblem(path, "AllowGroups stands under a Match block")
+    return None
+
+
+def ssh_range_rate_limit(settings: Mapping[str, list[str]], ranges: Sequence[str]) -> str | None:
+    """Return the global penalty setting that fails for canonical IPv4 ranges, if any."""
+
+    penalties = settings.get("persourcepenalties", [])
+    if len(penalties) != 1:
+        return "persourcepenalties"
+    fields = penalties[0].split()
+    # A key the server refuses is never signed, so sshd charges that connection
+    # under noauth; authfail covers a signed attempt that fails. Both must bite.
+    for name in ("authfail", "noauth"):
+        durations = [field.removeprefix(f"{name}:") for field in fields if field.startswith(f"{name}:")]
+        try:
+            if "no" in fields or len(durations) != 1 or int(durations[0]) <= 0:
+                return "persourcepenalties"
+        except ValueError:
+            return "persourcepenalties"
+
+    # Penalties must fall on one address, or one device's retries refuse the whole pool.
+    blocks = settings.get("persourcenetblocksize", [])
+    if len(blocks) != 1 or blocks[0].partition(":")[0] != "32":
+        return "persourcenetblocksize"
+
+    exemptions = settings.get("persourcepenaltyexemptlist", [])
+    if exemptions == ["none"]:
+        return None
+    networks = [ipaddress.IPv4Network(cidr) for cidr in ranges]
+    for value in exemptions:
+        for entry in value.split(","):
+            if any(character in entry for character in ("*", "?", "!")):
+                return "persourcepenaltyexemptlist"
+            try:
+                exemption = ipaddress.ip_network(entry.strip())
+            except ValueError:
+                return "persourcepenaltyexemptlist"
+            if isinstance(exemption, ipaddress.IPv4Network) and any(
+                exemption.overlaps(network) for network in networks
+            ):
+                return "persourcepenaltyexemptlist"
+    return None
+
+
+def sshd_config_test(host: Host) -> int:
+    """Return sshd -t's exit status (126 if it could not start)."""
+
+    return _sshd_run(host, ("sshd", "-t")).returncode
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,34 +250,16 @@ class _SshLoginRule:
 
 
 def _ssh_login_rule(context: ProvisionContext) -> _SshLoginRule | CheckResult:
-    try:
-        result = context.host.run(_SSHD_EFFECTIVE)
-    except OSError as exc:
-        return CheckResult(
-            Disposition.UNFIXABLE,
-            f"sshd -T could not report the login rule: {exc}",
-            _SSHD_READ_FIX,
-        )
-    if result.returncode != 0:
-        return CheckResult(
-            Disposition.UNFIXABLE,
-            f"sshd -T could not report the login rule: {stderr_first_line(result.stderr)}",
-            _SSHD_READ_FIX,
-        )
-    values: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        fields = line.split(None, 1)
-        if len(fields) == 2 and fields[0] in {
-            "passwordauthentication", "kbdinteractiveauthentication"
-        }:
-            values[fields[0]] = fields[1]
-    password = values.get("passwordauthentication")
-    keyboard = values.get("kbdinteractiveauthentication")
+    values = sshd_effective(context.host)
+    if isinstance(values, CheckResult):
+        return values
+    password = values.get("passwordauthentication", [""])[-1]
+    keyboard = values.get("kbdinteractiveauthentication", [""])[-1]
     if password not in {"yes", "no"} or keyboard not in {"yes", "no"}:
         return CheckResult(
             Disposition.UNFIXABLE,
             "sshd -T could not report the complete login rule",
-            _SSHD_READ_FIX,
+            SSHD_READ_FIX,
         )
     return _SshLoginRule(password, keyboard)
 

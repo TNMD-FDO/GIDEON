@@ -51,9 +51,26 @@ REASON_CODES: Final = MappingProxyType(
         "invalid": 11,
         "reader": 12,
         "local": 13,
+        "undecodable": 14,
+        "empty": 15,
+        "media": 16,
+        "case-file": 17,
+        "database": 18,
+        "disk-image": 19,
+        "program": 20,
+        "encrypted": 21,
+        "zeros": 22,
+        "unlisted": 23,
     }
 )
 READER_LIMIT_REASONS: Final = frozenset({"pages", "nesting", "written"})
+READER_REFUSAL_REASONS: Final = frozenset(
+    {"undecodable", "empty", "media", "case-file", "database", "disk-image",
+     "program", "encrypted", "zeros", "unlisted"}
+)
+BOUND_REASONS: Final = frozenset(
+    {"memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting"}
+)
 
 
 @dataclass(frozen=True)
@@ -95,5 +112,15 @@ class LimitExceeded(Exception):
     def __init__(self, reason: str) -> None:
         if reason not in READER_LIMIT_REASONS:
             raise ValueError("unknown reader limit reason")
+        self.reason = reason
+        super().__init__(reason)
+
+
+class ReaderRefusal(Exception):
+    """A reader could not accept the supplied file for a named reason."""
+
+    def __init__(self, reason: str) -> None:
+        if reason not in READER_REFUSAL_REASONS:
+            raise ValueError("unknown reader refusal reason")
         self.reason = reason
         super().__init__(reason)

@@ -2,6 +2,10 @@
 # Windows would otherwise turn them into CRLF, which Git Bash cannot run).
 *.sh text eol=lf
 
+# PDFs are bytes pinned by SHA-256 (the discovery-50 cases); some read as text
+# to Git's heuristic, so core.autocrlf would otherwise rewrite their line ends.
+*.pdf binary
+
 # These prefixes and release-note patterns mirror tools/exportboundary.py.
 # The mirror is checked by tests/test_export_boundary.py.
 .scratch/ export-ignore
@@ -28,6 +32,7 @@ tools/briefing.py export-ignore
 tools/briefwaits.py export-ignore
 tools/awaits.py export-ignore
 tools/tracedreds/ export-ignore
+tools/personsteps/ export-ignore
 tools/archi.py export-ignore
 tools/settings.py export-ignore
 tools/settings_registry.py export-ignore
@@ -37,6 +42,7 @@ tests/test_cycles.py export-ignore
 tests/test_proofs.py export-ignore
 tests/test_awaits.py export-ignore
 tests/test_tracedreds.py export-ignore
+tests/test_personsteps.py export-ignore
 tests/test_archi.py export-ignore
 tests/test_settings.py export-ignore
 tests/test_upstream.py export-ignore
@@ -48,6 +54,8 @@ tests/test_release_git.py export-ignore
 tests/test_release_lock.py export-ignore
 tests/test_release_hold.py export-ignore
 tests/test_release_tag.py export-ignore
+tests/test_release_sign.py export-ignore
+tests/test_release_await.py export-ignore
 tests/test_export_tree_check.py export-ignore
 tests/test_venv_build.py export-ignore
 tests/test_worktree_claim.py export-ignore
@@ -82,6 +90,7 @@ tests/test_signoffs_kit.py export-ignore
 tests/test_signoffs_successors.py export-ignore
 eval/sets/eval-v1/build-gates/extraction.jsonl export-ignore
 eval/sets/eval-v1/build-gates/extraction-variants.jsonl export-ignore
+eval/sets/eval-v1/build-gates/discovery-50/ export-ignore
 eval/sets/eval-v1/slices/extraction/harvest.ids export-ignore
 eval/sets/eval-v1/slices/smoke/harvest.ids export-ignore
 eval/sets/eval-v1/slices/build-gates/harvest.ids export-ignore

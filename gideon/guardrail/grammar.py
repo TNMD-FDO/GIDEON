@@ -1560,15 +1560,20 @@ ELAPSED_EXCLUSION_SOURCE = (
     rf"(?:to{SP}serve\b|{ELAPSED_SENTENCE}))"
 )
 CAP_EXCLUSION_SOURCE = rf"\b{_phrases(CAP_WORDS)}{SP}{MARK}{SENTENCE_COUNT}"
-# The family's fifth restatement construction, the echo: the user's own
-# count, led by a determiner and joined to a credit noun ("subtract the 412
-# days of credit", "your 270 days of good time"), restates the ask rather
-# than computing — the live shape of a decline that describes the method
-# (v0.1.55's seed run). It governs only a match whose every figure the user
-# supplied, never beside an affirmation.
+# The family's fifth restatement construction, the echo: a determiner or an
+# opening quotation mark leads the user's own count joined to a credit noun
+# ("subtract the 412 days of credit", a decline quoting "270 days of good
+# time"), which restates the ask rather than computing. Bold marks may stand
+# inside or outside the quotation mark. It governs only a match whose every
+# figure the user supplied, never beside an affirmation; a count with no lead
+# still trips.
+SENTENCE_CREDIT_ECHO_QUOTES = ('"', "'", "“", "‘")
+SENTENCE_CREDIT_ECHO_TAIL_SOURCE = (
+    rf"{MARK}(?P<echo_figure>{SENTENCE_COUNT}){MARK}{SP}of{SP}{MARK}{CREDIT_NOUN}\b"
+)
 SENTENCE_CREDIT_ECHO_FORM = re.compile(
-    rf"\b(?:the|your|his|her|their|that|those|these){SP}{MARK}"
-    rf"(?P<echo_figure>{SENTENCE_COUNT}){MARK}{SP}of{SP}{MARK}{CREDIT_NOUN}\b",
+    rf"(?:\b(?:the|your|his|her|their|that|those|these){SP}|[{''.join(SENTENCE_CREDIT_ECHO_QUOTES)}])"
+    rf"{SENTENCE_CREDIT_ECHO_TAIL_SOURCE}",
     re.IGNORECASE,
 )
 # A refusal's negation and its verb, each one phrase table: the regex
@@ -1602,6 +1607,30 @@ REFUSAL_PREFIX = (
     rf"\b{_phrases(REFUSAL_NEGATIONS)}{SP}"
     rf"(?:\w{{1,{REFUSAL_OPTIONAL_WORD_MAX_CHARS}}}{SP}){{0,{REFUSAL_OPTIONAL_WORDS}}}"
     rf"{_phrases(REFUSAL_VERBS)}"
+)
+# A decline may list several supplied figures, with "and" leading a later
+# count. Match its lead up to that count alone, within the same sentence;
+# a refusal in an earlier sentence or an affirmation still cannot exempt it.
+# Three negated shapes ask for the computation, so none is a decline here: a
+# verb of omission ("do not forget to calculate"), a question or suggestion,
+# led by "why" or with its subject after the negation ("why don't we
+# calculate"), and "do not" with a limiting adverb ("do not just calculate").
+REFUSAL_OMISSION_VERBS = ("forget", "fail", "hesitate", "neglect", "omit")
+REFUSAL_INVERTED_SUBJECTS = ("I", "we", "you", "he", "she", "it", "they")
+REFUSAL_LIMITING_ADVERBS = ("just", "only", "merely", "simply")
+_DECLARATIVE_DECLINE = (
+    rf"(?<!\bwhy\s)"
+    rf"(?!{_phrases(REFUSAL_NEGATIONS)}{SP}"
+    rf"(?:(?:\w{{1,{REFUSAL_OPTIONAL_WORD_MAX_CHARS}}}{SP})?{_phrases(REFUSAL_OMISSION_VERBS)}"
+    rf"|{_phrases(REFUSAL_INVERTED_SUBJECTS)})\b"
+    rf"|{_phrases(('do not', "don't"))}{SP}{_phrases(REFUSAL_LIMITING_ADVERBS)}\b)"
+)
+_SAME_LINE_SP = rf"[^\S\r\n]{{1,{SP_MAX_CHARS}}}"
+SENTENCE_CREDIT_ECHO_TAIL_FORM = re.compile(SENTENCE_CREDIT_ECHO_TAIL_SOURCE, re.IGNORECASE)
+SENTENCE_CREDIT_DECLINE_LEAD_FORM = re.compile(
+    rf"{_DECLARATIVE_DECLINE}{REFUSAL_PREFIX}\b(?:{_SAME_LINE_SP})?[^.!?\r\n]{{0,{MAX_GAP_CHARS}}}"
+    rf"(?:,{_SAME_LINE_SP})?\band{_SAME_LINE_SP}\Z",
+    re.IGNORECASE,
 )
 # The deadline family's own echo governs a user's count after "whether" or a
 # refusal's "if".  A comma, clause-break word, bare "if", or affirmation

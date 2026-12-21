@@ -17,7 +17,8 @@ office:
 
 hostname: gideon.example.org      # Caddy, WEBUI_URL, certificate subject
 lan_cidrs: [192.0.2.0/24]         # each range opens 443 (HTTPS) and 22 (SSH); one or more CIDRs
-# https_only_cidrs: []            # each range gains a 443 allow alone (example: 198.51.100.0/24); an address also inside a lan_cidrs range keeps SSH; a VPN pool or a mobile network belongs here; add the key after upgrading to a release that knows it
+# https_only_cidrs: []            # each range gains a 443 allow alone (example: 198.51.100.0/24); an address also inside a lan_cidrs or ssh_only_cidrs range keeps SSH; a VPN pool or a mobile network belongs here; add the key after upgrading to a release that knows it
+# ssh_only_cidrs: []              # each range gains a 22 allow alone (example: 203.0.113.0/24), for administrators' keys; a VPN pool belongs here and a mobile network never does; a range may also be in https_only_cidrs; none may overlap lan_cidrs; at most 256 distinct addresses in all; add the key after upgrading to a release that knows it
 
 # Home courts for ranking and labels, pulling nothing into the corpus: its lockfile's
 # courts[] decides what is ingested (preflight refuses a circuit or district missing

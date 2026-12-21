@@ -195,17 +195,26 @@ class RecoveryTask(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as temporary:
-            configuration = SimpleNamespace(upload_store_root=Path(temporary))
+            configuration = SimpleNamespace(
+                upload_store_root=Path(temporary),
+                parse_sockets=(Path(temporary) / "second.sock", Path(temporary) / "first.sock"),
+                parse_client_directory=Path(temporary) / "client",
+            )
             with (
                 patch.object(settings, "load_settings", return_value=configuration),
                 patch.object(upload, "PsycopgUploadRecord") as record,
                 patch.object(upload, "ingest") as ingest,
             ):
-                def through_fake(root: Path, document: str, digest: str, job: int, writer: object) -> None:
+                def through_fake(
+                    root: Path, sockets: tuple[Path, ...], client_directory: Path,
+                    document: str, digest: str, job: int, writer: object,
+                ) -> None:
                     self.assertIsNot(threading.current_thread(), threading.main_thread())
                     self.assertEqual((root, document, digest), (configuration.upload_store_root, doc_id, sha256))
                     self.assertIs(writer, record.return_value)
                     self.assertEqual(job, job_id)
+                    self.assertEqual(sockets, configuration.parse_sockets)
+                    self.assertEqual(client_directory, configuration.parse_client_directory)
 
                 ingest.side_effect = through_fake
                 with ThreadPoolExecutor(max_workers=1) as pool:
@@ -217,6 +226,30 @@ class RecoveryTask(unittest.TestCase):
                 with self.assertRaises(upload.UploadFailure) as raised:
                     tasks.upload(context, doc_id, sha256)
                 self.assertEqual(str(raised.exception), "database")
+
+    def test_upload_refuses_settings_without_parse_sockets_or_client_directory(self) -> None:
+        sha256 = hashlib.sha256(b"An invented upload").hexdigest()
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=77, queue=upload.UPLOAD_QUEUE, lock=None,
+                                      queueing_lock=None, task_name=upload.UPLOAD_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        for sockets, directory in (((), Path("/fictitious/client")), ((Path("/fictitious/parse.sock"),), None)):
+            with (
+                self.subTest(sockets=sockets, directory=directory),
+                patch.object(settings, "load_settings", return_value=SimpleNamespace(
+                    upload_store_root=Path("/fictitious/cas"),
+                    parse_sockets=sockets, parse_client_directory=directory,
+                )),
+                patch.object(upload, "PsycopgUploadRecord") as record,
+                patch.object(upload, "ingest") as ingest,
+                self.assertRaises(upload.UploadFailure) as raised,
+            ):
+                tasks.upload(context, upload.document_id(sha256), sha256)
+            self.assertEqual(str(raised.exception), "local")
+            record.assert_not_called()
+            ingest.assert_not_called()
 
     def test_upload_refuses_invalid_arguments_before_settings_or_record(self) -> None:
         sha256 = hashlib.sha256(b"An invented upload").hexdigest()

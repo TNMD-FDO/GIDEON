@@ -16,7 +16,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from threading import Event
+from typing import BinaryIO
+from unittest.mock import MagicMock, patch
 
 from test_parse_service import ROOT, TEST_LIMITS, connect, running_server, send_header
 
@@ -31,8 +33,8 @@ def _caller(root: Path, reader: str, name: str, retry: bool) -> int:
     connected = root / f"{name}.connected"
     original_connect = client._connect_link
 
-    def observe(link: Path) -> socket.socket:
-        sock = original_connect(link)
+    def observe(link: Path, deadline: client._Deadline) -> socket.socket:
+        sock = original_connect(link, deadline)
         try:
             if not connected.exists():
                 info = link.stat()
@@ -277,6 +279,208 @@ class WireFraming(unittest.TestCase):
                 protocol.decode_response(invalid)
 
 
+class ClientDeadline(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory(prefix="parse-", dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.private = self.root / "private"
+        self.private.mkdir()
+        self.results = self.root / "results"
+        self.results.mkdir()
+        self.path = self.root / "parse.sock"
+        self.destination = self.results / "output"
+        self.payload = b"fictitious input"
+        self.output = b"fictitious output" * 100
+        self.usage = protocol.Usage(wall_ms=17, written_bytes=len(self.output))
+        self.frame = protocol.encode_response(protocol.Response(None, self.usage, len(self.output)))
+        self.digest = hashlib.sha256(self.output).digest()
+
+    def test_passed_deadline_at_entry_never_touches_the_lock_or_source(self) -> None:
+        source = MagicMock(spec=io.BytesIO)
+        with self.assertRaises(ParseFailure) as failure:
+            parse(self.path, self.private, "whole", source, self.destination,
+                  deadline=10.0, clock=lambda: 10.0)
+        self.assertEqual(failure.exception.reason, "cancelled")
+        self.assertFalse(failure.exception.admitted)
+        self.assertIsNone(failure.exception.usage)
+        self.assertEqual(source.mock_calls, [])
+        self.assertEqual(list(self.private.iterdir()), [])
+        self.assertEqual(list(self.results.iterdir()), [])
+
+    def _failure(
+        self, exchange: Callable[[socket.socket, BinaryIO, Event], None],
+        *, admitted: bool, usage: protocol.Usage | None = None, reason: str = "cancelled",
+        budget: float = 0.15, clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        done = Event()
+
+        def respond(listening: socket.socket) -> None:
+            peer, _ = listening.accept()
+            with peer, peer.makefile("rb") as stream:
+                peer.settimeout(0.7)
+                self.assertEqual(
+                    protocol.decode_header(stream.read(protocol.HEADER_SIZE)),
+                    protocol.Header(protocol.Operation.PARSE, "whole", len(self.payload)),
+                )
+                exchange(peer, stream, done)
+
+        with (
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listening,
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            listening.bind(str(self.path))
+            listening.listen()
+            listening.settimeout(0.7)
+            peer = executor.submit(respond, listening)
+            try:
+                with self.assertRaises(ParseFailure) as failure:
+                    parse(self.path, self.private, "whole", io.BytesIO(self.payload),
+                          self.destination, deadline=clock() + budget, clock=clock)
+            finally:
+                done.set()
+            peer.result(timeout=0.8)
+        self.assertEqual(failure.exception.reason, reason)
+        self.assertEqual(failure.exception.admitted, admitted)
+        self.assertEqual(failure.exception.usage, usage)
+        self.assertEqual(list(self.results.iterdir()), [])
+
+    def test_deadline_limits_connect_and_header_send(self) -> None:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listening:
+            listening.bind(str(self.path))
+            for operation in ("connect", "sendall"):
+                with self.subTest(operation=operation):
+                    sock = MagicMock(spec=socket.socket)
+                    sock.__enter__.return_value = sock
+                    getattr(sock, operation).side_effect = TimeoutError
+                    with (
+                        patch.object(client.socket, "socket", return_value=sock),
+                        self.assertRaises(ParseFailure) as failure,
+                    ):
+                        parse(self.path, self.private, "whole", io.BytesIO(self.payload),
+                              self.destination, deadline=0.05, clock=lambda: 0.0)
+                    self.assertEqual(failure.exception.reason, "cancelled")
+                    self.assertFalse(failure.exception.admitted)
+                    self.assertIsNone(failure.exception.usage)
+                    self.assertEqual(sock.settimeout.call_args.args, (0.05,))
+                    self.assertEqual(list(self.results.iterdir()), [])
+
+    def test_header_wait_uses_the_deadline_even_if_the_clock_is_early(self) -> None:
+        def no_answer(peer: socket.socket, stream: BinaryIO, done: Event) -> None:
+            self.assertEqual(stream.read(), b"")
+
+        # A timeout using the remaining time must cancel even if the clock
+        # still reads before the deadline when the kernel returns.
+        self._failure(no_answer, admitted=False, clock=lambda: 0.0, budget=0.05)
+
+    def test_stall_with_time_left_is_local(self) -> None:
+        def no_answer(peer: socket.socket, stream: BinaryIO, done: Event) -> None:
+            self.assertEqual(stream.read(), b"")
+
+        with patch.object(client, "STALL_SECONDS", 0.04):
+            self._failure(no_answer, admitted=False, reason="local", budget=0.5)
+
+    def test_input_send_cancels_when_peer_stops_reading(self) -> None:
+        self.payload = b"fictitious input" * (512 * 1024)
+
+        def stop_reading(peer: socket.socket, stream: BinaryIO, done: Event) -> None:
+            peer.sendall(protocol.encode_answer(None))
+            self.assertTrue(done.wait(0.65), "input send outlasted its deadline")
+            self.assertLess(len(stream.read()), len(self.payload))
+
+        self._failure(stop_reading, admitted=True)
+
+    def test_silence_after_input_is_cancelled(self) -> None:
+        def no_response(peer: socket.socket, stream: BinaryIO, done: Event) -> None:
+            peer.sendall(protocol.encode_answer(None))
+            self.assertEqual(stream.read(len(self.payload)), self.payload)
+            self.assertEqual(stream.read(), b"")
+
+        self._failure(no_response, admitted=True)
+
+    def test_trickled_response_cannot_extend_the_deadline(self) -> None:
+        for prefix, data, usage in (
+            (b"", self.frame[:25], None),
+            (self.frame, self.output[:25], self.usage),
+        ):
+            with self.subTest(usage=usage):
+                def trickle(
+                    peer: socket.socket, stream: BinaryIO, done: Event,
+                    prefix: bytes = prefix, data: bytes = data,
+                ) -> None:
+                    peer.sendall(protocol.encode_answer(None))
+                    self.assertEqual(stream.read(len(self.payload)), self.payload)
+                    if prefix:
+                        peer.sendall(prefix)
+                    for byte in data:
+                        try:
+                            peer.sendall(bytes([byte]))
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                        if done.wait(0.02):
+                            return
+                    self.fail("response trickle outlasted the deadline")
+
+                self._failure(trickle, admitted=True, usage=usage)
+                self.path.unlink()
+
+    def test_output_digest_and_end_waits_are_cancelled_with_figures(self) -> None:
+        for reply in (
+            self.frame + self.output[:1],
+            self.frame + self.output + self.digest[:1],
+            self.frame + self.output + self.digest,
+        ):
+            with self.subTest(length=len(reply)):
+                def incomplete(
+                    peer: socket.socket, stream: BinaryIO, done: Event, reply: bytes = reply,
+                ) -> None:
+                    peer.sendall(protocol.encode_answer(None))
+                    self.assertEqual(stream.read(len(self.payload)), self.payload)
+                    peer.sendall(reply)
+                    self.assertEqual(stream.read(), b"")
+
+                self._failure(incomplete, admitted=True, usage=self.usage)
+                self.path.unlink()
+
+    def test_deadline_after_whole_output_before_rename_prevents_publication(self) -> None:
+        now = 0.0
+        budget = 0.1
+        named_file = tempfile.NamedTemporaryFile
+
+        @contextmanager
+        def close_at_deadline(
+            *, mode: str, dir: Path, prefix: str, delete: bool,
+        ) -> Iterator[object]:
+            nonlocal now
+            with named_file(mode=mode, dir=dir, prefix=prefix, delete=delete) as file:
+                yield file
+            now = budget
+
+        def whole(peer: socket.socket, stream: BinaryIO, done: Event) -> None:
+            peer.sendall(protocol.encode_answer(None))
+            self.assertEqual(stream.read(len(self.payload)), self.payload)
+            peer.sendall(self.frame + self.output + self.digest)
+
+        with patch.object(client.tempfile, "NamedTemporaryFile", side_effect=close_at_deadline):
+            self._failure(whole, admitted=True, usage=self.usage, budget=budget, clock=lambda: now)
+
+    def test_cancelled_deadline_closes_real_server_connection_and_releases_slot(self) -> None:
+        logs: list[str] = []
+        with running_server(replace(TEST_LIMITS, wall_seconds=2), logs=logs) as root:
+            with self.assertRaises(ParseFailure) as failure:
+                parse(root / "spool" / "parse.sock", root / "private", "sleep",
+                      io.BytesIO(self.payload), self.destination, deadline=time.monotonic() + 0.3)
+            self.assertEqual(failure.exception.reason, "cancelled")
+            self.assertTrue(failure.exception.admitted)
+            self.assertIsNone(failure.exception.usage)
+            limit = time.monotonic() + 0.6
+            while list((root / "scratch").iterdir()):
+                self.assertLess(time.monotonic(), limit, "cancelled parse left scratch")
+                time.sleep(0.01)
+        self.assertIn("reader=sleep reason=cancelled", "\n".join(logs))
+        self.assertEqual(list(self.results.iterdir()), [])
+
+
 class ParseClient(unittest.TestCase):
     def test_short_output_and_altered_digest_leave_no_staging_file(self) -> None:
         payload = b"fictitious reader input"
@@ -327,6 +531,7 @@ class ParseClient(unittest.TestCase):
                 peer.result(timeout=3)
                 self.assertEqual(failure.exception.reason, "local")
                 self.assertEqual(failure.exception.usage, usage)
+                self.assertTrue(failure.exception.admitted)
                 self.assertFalse(destination.exists())
                 self.assertEqual(list(results.iterdir()), [])
 
@@ -371,6 +576,7 @@ class ParseClient(unittest.TestCase):
             peer.result(timeout=3)
             self.assertEqual(failure.exception.reason, "scratch")
             self.assertEqual(failure.exception.usage, usage)
+            self.assertTrue(failure.exception.admitted)
             self.assertFalse(destination.exists())
 
     def test_whole_output_published(self) -> None:
@@ -404,7 +610,11 @@ class ParseClient(unittest.TestCase):
                     destination,
                 )
             self.assertEqual(failure.exception.reason, "wall")
-            self.assertGreater(failure.exception.usage.wall_ms, 0)
+            usage = failure.exception.usage
+            self.assertIsNotNone(usage)
+            assert usage is not None
+            self.assertGreater(usage.wall_ms, 0)
+            self.assertTrue(failure.exception.admitted)
             self.assertEqual(list(destination.parent.iterdir()), [])
 
     def test_scratch_bound_during_upload_reaches_caller(self) -> None:
@@ -436,6 +646,8 @@ class ParseClient(unittest.TestCase):
                 )
             self.assertEqual(failure.exception.reason, "scratch")
             usage = failure.exception.usage
+            self.assertIsNotNone(usage)
+            assert usage is not None
             self.assertGreater(usage.peak_scratch_bytes, limits.scratch_bytes)
             self.assertEqual(usage.peak_processes, 0)
             self.assertGreater(source.tell(), 0)
@@ -465,6 +677,8 @@ class ParseClient(unittest.TestCase):
                     )
                 self.assertEqual(source.tell(), 0)
             self.assertEqual(failure.exception.reason, "busy")
+            self.assertFalse(failure.exception.admitted)
+            self.assertIsNone(failure.exception.usage)
             self.assertEqual(list(destination.parent.iterdir()), [])
 
     def test_two_callers_with_same_lock_second_is_busy(self) -> None:
@@ -485,6 +699,8 @@ class ParseClient(unittest.TestCase):
                     )
                 self.assertEqual(source.tell(), 0)
             self.assertEqual(failure.exception.reason, "busy")
+            self.assertFalse(failure.exception.admitted)
+            self.assertIsNone(failure.exception.usage)
             self.assertFalse(destination.exists())
             first.kill()
             self.assertEqual(first.wait(timeout=3), -signal.SIGKILL)
@@ -593,10 +809,93 @@ class ParseClient(unittest.TestCase):
                     path, private, "whole", io.BytesIO(b"fictitious input"), destination
                 )
             self.assertEqual(failure.exception.reason, "local")
+            self.assertFalse(failure.exception.admitted)
+            self.assertIsNone(failure.exception.usage)
             self.assertEqual(make_link.call_count, 1)
             self.assertFalse(list(private.glob("*.sock")))
             self.assertFalse(destination.exists())
             self.assertEqual(path.read_bytes(), b"fictitious non-socket")
+
+    def test_header_refusal_and_measured_failure_of_same_reason(self) -> None:
+        with running_server() as root:
+            destination = root / "results" / "output"
+            for payload, admitted in (
+                (b"x" * (TEST_LIMITS.written_bytes + 1), False),
+                (b"fictitious input", True),
+            ):
+                with (
+                    self.subTest(admitted=admitted),
+                    self.assertRaises(ParseFailure) as failure,
+                ):
+                    parse(
+                        root / "spool" / "parse.sock", root / "private",
+                        "expanded_written", io.BytesIO(payload), destination,
+                    )
+                self.assertEqual(failure.exception.reason, "written")
+                self.assertEqual(failure.exception.admitted, admitted)
+                if admitted:
+                    usage = failure.exception.usage
+                    self.assertIsNotNone(usage)
+                    assert usage is not None
+                    self.assertGreater(usage.wall_ms, 0)
+                else:
+                    self.assertIsNone(failure.exception.usage)
+                self.assertFalse(destination.exists())
+
+    def test_failed_connect_is_not_admitted_and_has_no_figures(self) -> None:
+        with (
+            tempfile.TemporaryDirectory(prefix="parse-", dir="/tmp") as directory,
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as closed,
+        ):
+            root = Path(directory)
+            path = root / "parse.sock"
+            private = root / "private"
+            private.mkdir()
+            closed.bind(str(path))
+            closed.close()
+            destination = root / "output"
+            with self.assertRaises(ParseFailure) as failure:
+                parse(path, private, "whole", io.BytesIO(b"fictitious input"), destination)
+            self.assertEqual(failure.exception.reason, "local")
+            self.assertFalse(failure.exception.admitted)
+            self.assertIsNone(failure.exception.usage)
+            self.assertFalse(destination.exists())
+
+    def test_lost_connection_after_go_is_admitted_without_figures(self) -> None:
+        payload = b"fictitious input"
+
+        def respond(listening: socket.socket) -> None:
+            peer, _ = listening.accept()
+            with peer, peer.makefile("rb") as stream:
+                peer.settimeout(2)
+                self.assertEqual(
+                    protocol.decode_header(stream.read(protocol.HEADER_SIZE)),
+                    protocol.Header(protocol.Operation.PARSE, "whole", len(payload)),
+                )
+                peer.sendall(protocol.encode_answer(None))
+                self.assertEqual(stream.read(len(payload)), payload)
+
+        with (
+            tempfile.TemporaryDirectory(prefix="parse-", dir="/tmp") as directory,
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listening,
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            root = Path(directory)
+            private = root / "private"
+            private.mkdir()
+            path = root / "parse.sock"
+            destination = root / "output"
+            listening.bind(str(path))
+            listening.listen()
+            listening.settimeout(2)
+            peer = executor.submit(respond, listening)
+            with self.assertRaises(ParseFailure) as failure:
+                parse(path, private, "whole", io.BytesIO(payload), destination)
+            peer.result(timeout=3)
+            self.assertEqual(failure.exception.reason, "local")
+            self.assertTrue(failure.exception.admitted)
+            self.assertIsNone(failure.exception.usage)
+            self.assertFalse(destination.exists())
 
     def test_next_caller_uses_same_link_after_socket_mode_restored(self) -> None:
         with running_server() as root:

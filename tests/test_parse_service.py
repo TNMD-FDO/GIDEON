@@ -25,11 +25,19 @@ from itertools import chain, repeat
 from pathlib import Path
 from unittest.mock import DEFAULT, patch
 
-from gideon.parse import health, protocol, server, settings
+from gideon.parse import allowlist, health, protocol, server, settings
 from gideon.parse.__main__ import SOCKET_MODE, install_stop_handlers, main
-from gideon.parse.child import OUTPUT_FILE
+from gideon.parse.child import CHILD_STATUS, OUTPUT_FILE
 from gideon.parse.client import ParseFailure, parse
-from gideon.parse.limits import WATCH_SECONDS, Limits
+from gideon.parse.limits import (
+    BOUND_REASONS,
+    READER_REFUSAL_REASONS,
+    REASON_CODES,
+    WATCH_SECONDS,
+    Limits,
+    ReaderRefusal,
+)
+from gideon.parse.readers import READERS
 from gideon.parse.server import ParseServer, ProcessWatch, bind_listener, protect_server
 from gideon.parse.watch import Child, Watch
 
@@ -79,6 +87,60 @@ TEST_READERS = {
         "protected_memory",
     )
 }
+TEST_READERS["refusal"] = "tests.test_parse_service:refuse"
+TEST_READERS.update(READERS)
+
+
+def refuse(input_path: Path, output_path: Path, limits: Limits) -> None:
+    raise ReaderRefusal(input_path.read_text(encoding="ascii"))
+
+
+class ReaderRefusals(unittest.TestCase):
+    def test_wire_codes_and_child_statuses_are_stable(self) -> None:
+        reasons = (
+            "memory", "cpu", "wall", "written", "scratch", "processes", "busy",
+            "cancelled", "pages", "nesting", "invalid", "reader", "local",
+            "undecodable", "empty",
+            "media", "case-file", "database", "disk-image", "program",
+            "encrypted", "zeros", "unlisted",
+        )
+        self.assertEqual(
+            dict(REASON_CODES), dict(zip(reasons, range(1, len(reasons) + 1), strict=True))
+        )
+        self.assertEqual(
+            dict(CHILD_STATUS),
+            {
+                "pages": 80, "nesting": 81, "written": 82, "reader": 83,
+                "local": 84, "undecodable": 85, "empty": 86,
+                "media": 87, "case-file": 88, "database": 89, "disk-image": 90,
+                "program": 91, "encrypted": 92, "zeros": 93, "unlisted": 94,
+            },
+        )
+        self.assertEqual(
+            BOUND_REASONS,
+            {"memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting"},
+        )
+        for code, reason in enumerate(reasons, 1):
+            with self.subTest(reason=reason):
+                answer = protocol.encode_answer(reason)
+                self.assertEqual(answer, bytes([code]))
+                self.assertEqual(protocol.decode_answer(answer), reason)
+                response = protocol.Response(reason, protocol.Usage(wall_ms=17), 0)
+                frame = protocol.encode_response(response)
+                self.assertEqual(frame[:2], bytes([1, code]))
+                self.assertEqual(protocol.decode_response(frame), response)
+
+    def test_refusal_exception_accepts_only_reader_refusal_reasons(self) -> None:
+        self.assertEqual(READER_REFUSAL_REASONS, allowlist.REFUSAL_REASONS | {"undecodable"})
+        for reason in READER_REFUSAL_REASONS:
+            with self.subTest(reason=reason):
+                refusal = ReaderRefusal(reason)
+                self.assertEqual(refusal.reason, reason)
+                self.assertEqual(str(refusal), reason)
+        other_reasons = sorted(REASON_CODES.keys() - READER_REFUSAL_REASONS)
+        for reason in (*other_reasons, "fictitious reason", ""):
+            with self.subTest(reason=reason), self.assertRaises(ValueError):
+                ReaderRefusal(reason)
 
 
 class _EndingWatch(Watch):
@@ -552,6 +614,30 @@ class ParseService(unittest.TestCase):
             with self.subTest(reason=reason):
                 self._bound(reader, TEST_LIMITS, reason)
 
+    def test_reader_refusals_cross_the_wire_from_a_real_child(self) -> None:
+        for reason in sorted(READER_REFUSAL_REASONS):
+            with self.subTest(reason=reason):
+                self._bound(
+                    "refusal", TEST_LIMITS, reason, payload=reason.encode("ascii")
+                )
+
+    def test_filetype_reader_crosses_the_wire_from_a_real_child(self) -> None:
+        from parse_type_cases import TYPE_CASES
+
+        accepted = next(case for case in TYPE_CASES if isinstance(case.verdict, allowlist.AcceptedType))
+        refused = next(case for case in TYPE_CASES if case.verdict == "media")
+        assert isinstance(accepted.verdict, allowlist.AcceptedType)
+        assert isinstance(refused.verdict, str)
+        with running_server() as root:
+            response, output = self._convert(root, "filetype", accepted.data)
+            self.assertIsNone(response.reason)
+            self.assertEqual(output, accepted.verdict.key.encode("ascii"))
+            self.assertEqual(list((root / "scratch").iterdir()), [])
+            response, output = self._convert(root, "filetype", refused.data)
+            self.assertEqual(response.reason, refused.verdict)
+            self.assertEqual(output, b"")
+            self.assertEqual(list((root / "scratch").iterdir()), [])
+
     def test_cpu_accumulates_across_sequential_helpers(self) -> None:
         limits = replace(TEST_LIMITS, cpu_seconds=0.24, wall_seconds=2.5)
         usage = self._bound("helpers_in_turn", limits, "cpu")
@@ -642,9 +728,10 @@ class ParseService(unittest.TestCase):
                     destination,
                 )
             self.assertEqual(failure.exception.reason, "written")
-            self.assertGreater(
-                failure.exception.usage.written_bytes, limits.written_bytes
-            )
+            usage = failure.exception.usage
+            self.assertIsNotNone(usage)
+            assert usage is not None
+            self.assertGreater(usage.written_bytes, limits.written_bytes)
             self.assertEqual(list(destination.parent.iterdir()), [])
             self.assertEqual(list((root / "scratch").iterdir()), [])
 

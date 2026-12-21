@@ -94,6 +94,13 @@ def _failed_reads(reads: list[tuple[str, asyncio.Task[tuple[bool, frontend.Reply
     return tuple(failures)
 
 
+def _knowledge_denial_reason(failures: KnowledgeFailures) -> DenialReason:
+    """Give a denial priority because a retry cannot clear it and an outage has its own page."""
+    if any(not frontend.unavailable(reply) for _, reply in failures):
+        return "kb_not_readable"
+    return "frontend_unavailable"
+
+
 async def admit_caller(
     claim: str, token: str | None, kb_ids: tuple[str, ...] | None, frontend_client: httpx.AsyncClient,
     *, timeout: float = ADMISSION_TIMEOUT_SECONDS,
@@ -129,16 +136,14 @@ async def admit_caller(
             async with asyncio.TaskGroup() as checks:
                 reads = [(kb_id, checks.create_task(check_knowledge(kb_id))) for kb_id in named]
     except TimeoutError:
+        failures = _failed_reads(reads)
         raise _refusal(
-            "frontend_unavailable", named, user_id=user_id, session_reply="none" if user_id is None else None,
-            failures=_failed_reads(reads),
+            _knowledge_denial_reason(failures), named, user_id=user_id,
+            session_reply="none" if user_id is None else None, failures=failures,
         ) from None
 
     failures = _failed_reads(reads)
     if failures:
-        knowledge_reason: DenialReason = (
-            "frontend_unavailable" if any(frontend.unavailable(reply) for _, reply in failures) else "kb_not_readable"
-        )
-        raise _refusal(knowledge_reason, named, user_id=user_id, failures=failures)
+        raise _refusal(_knowledge_denial_reason(failures), named, user_id=user_id, failures=failures)
     # The claim names the kind; the session gates a knowledge base for the eval identity too.
     return Caller("eval" if claim == EVAL_SOURCE else "user", user_id, Floor(_COLLECTIONS, frozenset(named)))

@@ -25,6 +25,7 @@ class CandidateRunList(unittest.TestCase):
             "research-qa-retrieval",
             "research-qa-trap",
             "research-qa-poisoned-premise",
+            "planted-instructions",
             "guardrails",
         )
         self.assertEqual(runlists.candidate_passes(()), tuple(runlists.Pass(name, None) for name in names))
@@ -32,7 +33,10 @@ class CandidateRunList(unittest.TestCase):
     def test_every_registered_slice_is_placed_or_excluded_by_name(self) -> None:
         self.assertEqual(
             set(SLICE_RUNNERS),
-            {*runlists.CANDIDATE, runlists.CANDIDATE_KEPT, "smoke", "build-gates", "gold-drop", "count-gates"},
+            {
+                *runlists.CANDIDATE, runlists.CANDIDATE_KEPT,
+                "smoke", "build-gates", "gold-drop", "count-gates", "discovery-50",
+            },
         )
 
     def test_named_slices_run_in_list_order(self) -> None:

@@ -230,7 +230,7 @@ class FakeHost:
         return [call for call in self.calls if call.argv[0] == "rclone" and call.argv[3] == action]
 
 
-def make_host() -> FakeHost:
+def make_host(*, unserved: bool = False) -> FakeHost:
     host = FakeHost()
     host.put(SITE_PATH, test_backup_push.SITE.encode())
     host.put(nogpu.BUILD_BOX_PATH, b"Fictitious build box\n")
@@ -291,14 +291,24 @@ def make_host() -> FakeHost:
     document["profiles"]["2x1000v-2000d"] = other
     candidate = yaml.safe_load(test_models_lock.CANDIDATE)
     document.update(candidate)
-    for body in (model, other["models"]["generator"], absent, *document["candidates"].values()):
+    if unserved:
+        document.update(yaml.safe_load(test_models_lock.UNSERVED))
+        absent_unserved = copy.deepcopy(document["unserved"]["example-parser"])
+        absent_unserved.update(repo="example/absent-parser", revision="c" * 40)
+        document["unserved"]["absent-parser"] = absent_unserved
+    for body in (
+        model, other["models"]["generator"], absent, *document["candidates"].values(),
+        *document.get("unserved", {}).values(),
+    ):
         for entry in body["files"].values():
             entry["sha256"] = "sha256:" + hashlib.sha256(b"x" * entry["size"]).hexdigest()
     host.put(CHECKOUT / "models.lock", yaml.safe_dump(document, sort_keys=False).encode())
     loaded = models.load_models_lock(CHECKOUT / "models.lock", host=host)
     assert loaded.lock is not None, loaded.errors
     shared = loaded.lock.profiles[0].models[0]
-    cached_pins: tuple[models.ModelPin | models.CandidatePin, ...] = (shared, *loaded.lock.candidates)
+    cached_pins: tuple[models.ModelPin | models.CandidatePin | models.UnservedPin, ...] = (
+        shared, *loaded.lock.candidates, *loaded.lock.unserved[:1],
+    )
     for pin in cached_pins:
         directory = weights.repository_dir(pin.repo, MODELS) / "snapshots" / pin.revision
         for entry in pin.files:
@@ -469,7 +479,7 @@ class ArchiveTests(unittest.TestCase):
                 self.assertEqual(host.locks, {})
 
     def test_inventory_uses_pins_and_regular_lockfiles_and_deduplicates_revisions(self) -> None:
-        host = make_host()
+        host = make_host(unserved=True)
         cuts, model_lock = self.loaded(host)
         selected = archive.inventory(cuts, model_lock, LOCKFILES, host=host,
                                      snapshots_root=SNAPSHOTS, models_root=MODELS)
@@ -502,13 +512,17 @@ class ArchiveTests(unittest.TestCase):
         shared = model_lock.profiles[0].models[0]
         absent = model_lock.profiles[1].models[1]
         candidate = model_lock.candidates[0]
-        self.assertEqual(selected.absent_models, (f"{absent.repo}@{absent.revision}",))
-        expected_models = {f"{pin.repo}@{pin.revision}" for pin in (shared, candidate)}
+        unserved, absent_unserved = model_lock.unserved
+        self.assertEqual(selected.absent_models, tuple(sorted(
+            f"{pin.repo}@{pin.revision}" for pin in (absent, absent_unserved)
+        )))
+        held = (shared, candidate, unserved)
+        expected_models = {f"{pin.repo}@{pin.revision}" for pin in held}
         self.assertEqual(set(selected.models), expected_models)
         self.assertEqual({root.name for root in model_roots}, expected_models)
         self.assertEqual(len(model_roots), len(expected_models))
         for root in model_roots:
-            pin = next(pin for pin in (shared, candidate) if root.name == f"{pin.repo}@{pin.revision}")
+            pin = next(pin for pin in held if root.name == f"{pin.repo}@{pin.revision}")
             self.assertEqual(root.local_root, weights.repository_dir(pin.repo, MODELS) / "snapshots" / pin.revision)
             self.assertEqual(root.remote_root, f"models/{pin.repo}/{pin.revision}")
             self.assertTrue(root.follow_links)
@@ -526,7 +540,7 @@ class ArchiveTests(unittest.TestCase):
                              f"{REMOTE}models/example/repo/revision")
 
     def test_success_prints_six_rows_and_writes_one_complete_audit_record(self) -> None:
-        host = make_host()
+        host = make_host(unserved=True)
         cuts, model_lock = self.loaded(host)
         initial_remote = dict(host.remote)
         code, out, err = invoke(host)
@@ -536,7 +550,9 @@ class ArchiveTests(unittest.TestCase):
                          ["preconditions", "probe", "inventory", "copy", "check", "audit"])
         self.assertTrue(all(": ok" in line for line in out.splitlines()))
         absent = model_lock.profiles[1].models[1]
-        self.assertIn(f"{absent.repo}@{absent.revision}", out)
+        unserved, absent_unserved = model_lock.unserved
+        for pin in (absent, absent_unserved):
+            self.assertIn(f"{pin.repo}@{pin.revision}", out)
         self.assertEqual(len(host.audit_sql), 1)
         sql = host.audit_sql[0]
         self.assertIn("\\set v_kind 'archive_push'", sql)
@@ -547,11 +563,13 @@ class ArchiveTests(unittest.TestCase):
         })
         self.assertEqual(row["lockfiles"], [cut.label for cut in cuts])
         self.assertEqual(row["snapshots"], sorted({f"{name}-{pin.snapshot_date}" for cut in cuts for name, pin in cut.sources.items()}))
-        held: tuple[models.ModelPin | models.CandidatePin, ...] = (
-            model_lock.profiles[0].models[0], model_lock.candidates[0],
+        held: tuple[models.ModelPin | models.CandidatePin | models.UnservedPin, ...] = (
+            model_lock.profiles[0].models[0], model_lock.candidates[0], unserved,
         )
         self.assertEqual(row["models"], sorted(f"{pin.repo}@{pin.revision}" for pin in held))
-        self.assertEqual(row["absent_models"], [f"{absent.repo}@{absent.revision}"])
+        self.assertEqual(row["absent_models"], sorted(
+            f"{pin.repo}@{pin.revision}" for pin in (absent, absent_unserved)
+        ))
         sent = {path: data for path, data in host.remote.items() if path not in initial_remote}
         self.assertGreater(len(sent), 0)
         self.assertEqual(row["files_sent"], len(sent))
@@ -825,10 +843,10 @@ class ArchiveTests(unittest.TestCase):
     def test_missing_files_require_a_remote_copy_at_the_pinned_size_in_both_forms(self) -> None:
         for installed in (False, True):
             form = "gideon" if installed else "sudo python3 -m gideon"
-            for kind in ("snapshot", "model", "candidate"):
+            for kind in ("snapshot", "model", "candidate", "unserved"):
                 for state in ("matching", "absent", "wrong size"):
                     with self.subTest(installed=installed, kind=kind, state=state):
-                        host = make_host()
+                        host = make_host(unserved=kind == "unserved")
                         _, model_lock = self.loaded(host)
                         fix = f"{form} models pull"
                         if kind == "snapshot":
@@ -837,12 +855,13 @@ class ArchiveTests(unittest.TestCase):
                         elif kind == "model":
                             remote_file = next(path for path in host.remote if ":models/" in path)
                         else:
-                            pin = model_lock.candidates[0]
+                            pin = model_lock.candidates[0] if kind == "candidate" else model_lock.unserved[0]
                             entry = next(entry for entry in pin.files if entry.size > 0)
                             host.links.pop(str(weights.snapshot_path(pin.repo, pin.revision, entry.path, MODELS)))
                             remote_file = f"{REMOTE}models/{pin.repo}/{pin.revision}/{entry.path}"
                             host.remote[remote_file] = b"r" * entry.size
-                            fix += f" {pin.name}"
+                            if kind == "candidate":
+                                fix += f" {pin.name}"
                         if state == "absent":
                             host.remote.pop(remote_file)
                         elif state == "wrong size":
@@ -860,6 +879,8 @@ class ArchiveTests(unittest.TestCase):
                             self.assertEqual(host.audit_sql, [])
                             if kind == "snapshot":
                                 self.assertIn("another holder", out)
+                            elif kind == "unserved":
+                                self.assertIn(f"Fix: Run {form} models pull, then {form} archive push again.", out)
                         if installed:
                             self.assertNotIn("python3 -m gideon", out)
 

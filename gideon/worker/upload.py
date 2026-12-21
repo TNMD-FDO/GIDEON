@@ -1,20 +1,27 @@
 """Process a queued upload into its canonical document and chunks."""
 
 import hashlib
+import io
 import logging
+import math
 import re
+import secrets
 import time
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import gideon.host.cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
+from gideon.parse import allowlist
+from gideon.parse.client import ParseFailure
+from gideon.parse.limits import BOUND_REASONS, READER_REFUSAL_REASONS
 
-from . import documents, sections, uploadtext
+from . import documents, parsing, sections
 from .caselaw import MODELS_ROOT
 from .pipeline import PIPELINE_VERSION, PIPELINES, TokenizerPin
 from .tokens import Counter, TokenizerProblem, load_counter
@@ -25,10 +32,24 @@ UPLOAD_PRIORITY: Final = 1  # exempt: uploads precede the default-priority corpu
 DOC_ID_PREFIX: Final = b"matter\n"
 HASH_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 UPLOAD_FAILURE_REASONS: Final = frozenset({"invalid", "store", "database", "local", "chunker"})
-ROW_FAILURE_REASONS: Final = uploadtext.TEXT_FAILURE_REASONS | {"deadline", "interrupted"}
+# The row's reason for each way a parse fails.
+PARSE_ROW_REASONS: Final = MappingProxyType({
+    **{reason: reason for reason in BOUND_REASONS | READER_REFUSAL_REASONS},
+    "reader": "unparseable",
+    "busy": "deadline",
+    "cancelled": "interrupted",
+    "invalid": "interrupted",
+    "local": "interrupted",
+})
+ROW_FAILURE_REASONS: Final = frozenset(PARSE_ROW_REASONS.values())
 START_STATES: Final = frozenset({"run", "skip", "closed"})
 
 START_SQL: Final = "SELECT public.upload_start(%s, %s)"
+SECONDS_LEFT_SQL: Final = (
+    "SELECT EXTRACT(EPOCH FROM (deadline_at - clock_timestamp()))::double precision "
+    "FROM public.documents WHERE doc_id = %s AND profile = 'matter' "
+    "AND status = 'processing' AND job_id = %s"
+)
 FINISH_READY_SQL: Final = "SELECT public.upload_finish_ready(%s, %s, %s, %s, %s)"
 FINISH_FAILED_SQL: Final = "SELECT public.upload_finish_failed(%s, %s, %s, %s)"
 EXPIRE_SQL: Final = "SELECT * FROM public.upload_expire(%s)"
@@ -74,6 +95,19 @@ class PsycopgUploadRecord(documents.PsycopgDocumentRecord):
             raise documents.DocumentFailure("database")
         return rows[0][0]
 
+    def seconds_left(self, doc_id: str, job_id: int) -> float:
+        """The attempt's time left by the database's clock, none once the row is not this job's."""
+
+        rows = self._run(((SECONDS_LEFT_SQL, (doc_id, job_id)),), read=True)
+        if not rows:
+            return 0.0
+        if len(rows) != 1 or len(rows[0]) != 1:
+            raise documents.DocumentFailure("database")
+        seconds = rows[0][0]
+        if type(seconds) not in (int, float) or not math.isfinite(seconds):
+            raise documents.DocumentFailure("database")
+        return float(seconds)
+
     def finish_upload_failed(
         self, doc_id: str, job_id: int, reason: str, sha256: str | None,
     ) -> bool:
@@ -99,9 +133,12 @@ def _clock() -> datetime:
 
 
 def ingest(
-    store_root: Path, doc_id: str, sha256: str, job_id: int, record: PsycopgUploadRecord,
-    *, counter_loader: Callable[[TokenizerPin, Path], Counter] = load_counter,
+    store_root: Path, parse_sockets: tuple[Path, ...], parse_client_directory: Path,
+    doc_id: str, sha256: str, job_id: int, record: PsycopgUploadRecord,
+    *, parse_call: parsing.ParseFileCall = parsing.parse_file,
+    counter_loader: Callable[[TokenizerPin, Path], Counter] = load_counter,
     clock: Callable[[], datetime] = _clock,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> None:
     """Read one upload and commit its guarded ready update and child rows."""
 
@@ -109,7 +146,10 @@ def ingest(
     started = time.monotonic()
     try:
         try:
-            _ingest(store_root, doc_id, sha256, job_id, record, counter_loader, clock, started)
+            _ingest(
+                store_root, parse_sockets, parse_client_directory, doc_id, sha256, job_id,
+                record, parse_call, counter_loader, clock, monotonic, started,
+            )
         except BaseException:
             with suppress(documents.DocumentFailure):
                 record.close()
@@ -123,9 +163,11 @@ def ingest(
 
 
 def _ingest(
-    store_root: Path, doc_id: str, sha256: str, job_id: int, record: PsycopgUploadRecord,
+    store_root: Path, parse_sockets: tuple[Path, ...], parse_client_directory: Path,
+    doc_id: str, sha256: str, job_id: int, record: PsycopgUploadRecord,
+    parse_call: parsing.ParseFileCall,
     counter_loader: Callable[[TokenizerPin, Path], Counter], clock: Callable[[], datetime],
-    started: float,
+    monotonic: Callable[[], float], started: float,
 ) -> None:
     state = record.start(doc_id, job_id)
     if state != "run":
@@ -134,13 +176,46 @@ def _ingest(
         return
 
     original_name = None
+    parse_reason = None
+    # The clock is read before the query, so this deadline never falls after the row's.
+    deadline = monotonic()
     try:
+        deadline += record.seconds_left(doc_id, job_id)
+        if monotonic() >= deadline:
+            raise ParseFailure("cancelled")
         host = RealHost()
         original = gideon.host.cas.get(host, sha256, root=store_root)
         if isinstance(original, Problem):
             raise documents.DocumentFailure("store")
         original_name = sha256
-        text = uploadtext.read_text(original)
+        staging = gideon.host.cas.make_staging_directory(host, root=store_root)
+        if isinstance(staging, Problem):
+            raise documents.DocumentFailure("store")
+        # A job the recovery reruns can overlap an execution still alive, so each
+        # has its own outputs and removes no other's.
+        type_destination = staging / f"{doc_id}-{job_id}-{secrets.token_hex(8)}"
+        try:
+            with io.BytesIO(original) as source:
+                parse_call(
+                    parse_sockets, parse_client_directory, "filetype", source, type_destination,
+                    deadline=deadline, clock=monotonic,
+                )
+            try:
+                accepted = allowlist.ACCEPTED_TYPES[type_destination.read_bytes().decode("ascii")]
+            except (KeyError, UnicodeDecodeError):
+                raise documents.DocumentFailure("local") from None
+        finally:
+            type_destination.unlink(missing_ok=True)
+        destination = staging / f"{doc_id}-{job_id}-{secrets.token_hex(8)}"
+        try:
+            with io.BytesIO(original) as source:
+                parse_call(
+                    parse_sockets, parse_client_directory, accepted.reader_key, source, destination,
+                    deadline=deadline, clock=monotonic,
+                )
+            text = destination.read_bytes().decode("utf-8")
+        finally:
+            destination.unlink(missing_ok=True)
         pipeline = PIPELINES[PIPELINE_VERSION]
         try:
             count = counter_loader(pipeline.tokenizer, MODELS_ROOT)
@@ -156,17 +231,22 @@ def _ingest(
             doc_id, pipeline.version, sha256, canonical, at, section_rows, (), chunk_rows,
             update=(FINISH_READY_SQL, (doc_id, job_id, sha256, canonical, at)),
         )
-    except uploadtext.TextFailure as exc:
-        reason = exc.reason
-    except (documents.DocumentFailure, OSError) as exc:
+    except ParseFailure as exc:
+        parse_reason = exc.reason
+        reason = PARSE_ROW_REASONS[parse_reason]
+        if parse_reason == "cancelled" and monotonic() >= deadline:
+            reason = "deadline"
+    except (documents.DocumentFailure, OSError, UnicodeDecodeError) as exc:
         reason = "interrupted"
         _LOGGER.info("upload job_id=%d doc_id=%s reason=%s", job_id, doc_id,
                      exc.reason if isinstance(exc, documents.DocumentFailure) else "local")
     else:
-        _LOGGER.info("upload job_id=%d doc_id=%s state=ready chars=%d sections=%d chunks=%d seconds=%.3f",
-                     job_id, doc_id, len(text), len(section_rows), len(chunk_rows), time.monotonic() - started)
+        _LOGGER.info("upload job_id=%d doc_id=%s state=ready type=%s chars=%d sections=%d chunks=%d seconds=%.3f",
+                     job_id, doc_id, accepted.key, len(text), len(section_rows), len(chunk_rows),
+                     time.monotonic() - started)
         return
 
     wrote = record.finish_upload_failed(doc_id, job_id, reason, original_name)
-    _LOGGER.info("upload job_id=%d doc_id=%s state=%s requested_reason=%s seconds=%.3f",
-                 job_id, doc_id, "failed" if wrote else "skip", reason, time.monotonic() - started)
+    _LOGGER.info("upload job_id=%d doc_id=%s state=%s requested_reason=%s parse_reason=%s seconds=%.3f",
+                 job_id, doc_id, "failed" if wrote else "skip", reason, parse_reason,
+                 time.monotonic() - started)

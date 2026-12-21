@@ -1,4 +1,4 @@
-"""Read generation records, manifests, and cited opinions.
+"""Read generation records, manifests, cited opinions, and document scopes.
 
 Write generation identities, footprints, state, and given gold.
 """
@@ -12,12 +12,13 @@ from typing import Literal
 
 from gideon.host import report, staging, worker
 from gideon.host.corpus.record import database_fix
-from gideon.host.index.generations import GenerationInputs
+from gideon.host.index.generations import GenerationInputs, valid_generation_name
 from gideon.host.index.sample import SOURCE_ID_MAX_LENGTH, SOURCE_ID_PATTERN, source_id
 from gideon.host.render.worker import (
     GENERATION_FAILURE_REASONS,
-    GENERATION_PATTERN,
     GENERATION_STATES,
+    MATTERS_GENERATION_PATTERN,
+    UPLOAD_COLLECTION_NAMES,
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
@@ -29,9 +30,9 @@ class GenerationRow:
 
     gen_id: str
     collection: str
-    corpus_lockfile: str
+    corpus_lockfile: str | None
     lockfiles: tuple[str, ...]
-    pipeline: str
+    pipeline: str | None
     embedding_space: str
     inputs_hash: str
     state: str
@@ -130,6 +131,53 @@ BEGIN
     );
 END
 $generation$;
+COMMIT;
+"""
+
+_MATTERS_WRITE_SQL = """BEGIN;
+SELECT set_config('gideon.generation_payload', :'v_payload', true) AS stored \\gset
+DO $generation$
+DECLARE
+    payload jsonb := current_setting('gideon.generation_payload')::jsonb;
+    generation public.index_generations%ROWTYPE;
+    created boolean;
+BEGIN
+    INSERT INTO public.index_generations (
+        gen_id, collection, corpus_lockfile, lockfiles, pipeline,
+        embedding_space, inputs_hash, state
+    ) VALUES (
+        payload->>'name', payload->>'collection', NULL, ARRAY[]::text[], NULL,
+        payload->>'embedding_space', payload->>'inputs_hash', 'building'
+    ) ON CONFLICT (collection, inputs_hash) DO NOTHING
+    RETURNING * INTO generation;
+    created := FOUND;
+    IF NOT created THEN
+        SELECT * INTO STRICT generation FROM public.index_generations
+        WHERE collection = payload->>'collection' AND inputs_hash = payload->>'inputs_hash';
+    END IF;
+    RAISE NOTICE 'INDEX_GENERATION:%', jsonb_build_object(
+        'outcome', CASE WHEN created THEN 'created' ELSE 'found' END,
+        'name', generation.gen_id, 'state', generation.state
+    );
+END
+$generation$;
+COMMIT;
+"""
+
+# The table lock serializes the absence check across different candidate names,
+# including the case where there is no live row available to lock.
+_MATTERS_LIVE_SQL = """\\set QUIET on
+BEGIN ISOLATION LEVEL READ COMMITTED;
+LOCK TABLE public.index_generations IN SHARE ROW EXCLUSIVE MODE;
+UPDATE public.index_generations
+SET state = 'live', lexical_built_at = COALESCE(lexical_built_at, now()),
+    dense_built_at = COALESCE(dense_built_at, now()), built_at = now(), promoted_at = now()
+WHERE gen_id = :'v_name' AND collection = 'matters' AND state = 'building'
+  AND NOT EXISTS (
+      SELECT 1 FROM public.index_generations WHERE collection = 'matters' AND state = 'live'
+  );
+SELECT row_to_json(generation) FROM public.index_generations AS generation
+WHERE gen_id = :'v_name' AND collection = 'matters';
 COMMIT;
 """
 
@@ -292,7 +340,31 @@ def write_building(
         "pipeline": inputs.pipeline, "embedding_space": inputs.embedding_space,
         "inputs_hash": inputs.inputs_hash,
     }
-    sql = worker.bind("v_payload", json.dumps(payload, separators=(",", ":"))) + "\n" + _WRITE_SQL
+    return _building_write(host, rendered_dir, payload, _WRITE_SQL, command_path)
+
+
+def write_matters_building(
+    host: Host, rendered_dir: PathLike, name: str, inputs_hash: str, space_id: str,
+    *, command_path: str = "apply",
+) -> BuildingOutcome | Problem:
+    """Create the release's upload-fed identity or find its existing row."""
+
+    if not valid_generation_name(name) or re.fullmatch(MATTERS_GENERATION_PATTERN, name) is None:
+        return Problem(
+            "invalid matters generation name",
+            f"Check the embedding space, then run {report.command(command_path)} again.",
+        )
+    payload = {
+        "name": name, "collection": UPLOAD_COLLECTION_NAMES[0],
+        "embedding_space": space_id, "inputs_hash": inputs_hash,
+    }
+    return _building_write(host, rendered_dir, payload, _MATTERS_WRITE_SQL, command_path)
+
+
+def _building_write(
+    host: Host, rendered_dir: PathLike, payload: dict[str, str], statement: str, command_path: str,
+) -> BuildingOutcome | Problem:
+    sql = worker.bind("v_payload", json.dumps(payload, separators=(",", ":"))) + "\n" + statement
     result = _run(host, rendered_dir, sql, command_path)
     if isinstance(result, Problem):
         return result
@@ -308,10 +380,11 @@ def write_building(
         not isinstance(value, dict) or set(value) != {"outcome", "name", "state"}
         or value["outcome"] not in ("created", "found")
         or not isinstance(value["name"], str)
-        or re.fullmatch(GENERATION_PATTERN, value["name"]) is None
-        or len(value["name"].encode()) >= 255
+        or not valid_generation_name(value["name"])
+        or not value["name"].startswith(payload["collection"] + "__")
         or value["state"] not in GENERATION_STATES
-        or value["outcome"] == "created" and value["name"] != inputs.name
+        or (value["outcome"] == "created" or payload["collection"] in UPLOAD_COLLECTION_NAMES)
+        and value["name"] != payload["name"]
     ):
         return Problem("generation record write returned an invalid outcome", fix)
     return BuildingOutcome(value["outcome"], value["name"], value["state"])
@@ -322,13 +395,14 @@ def _parse_row(value: object) -> GenerationRow | None:
         return None
     if (
         not all(isinstance(value[key], str) for key in (
-            "gen_id", "collection", "corpus_lockfile", "pipeline", "embedding_space",
+            "gen_id", "collection", "embedding_space",
             "inputs_hash", "state", "created_at",
         ))
         or value["state"] not in GENERATION_STATES
-        or not isinstance(value["lockfiles"], list) or not value["lockfiles"]
+        or not valid_generation_name(value["gen_id"])
+        or not value["gen_id"].startswith(value["collection"] + "__")
+        or not isinstance(value["lockfiles"], list)
         or not all(isinstance(label, str) for label in value["lockfiles"])
-        or value["corpus_lockfile"] not in value["lockfiles"]
         or type(value["bytes"]) is not int or value["bytes"] < 0
         or not isinstance(value["counts"], dict)
         or any(not isinstance(key, str) or type(count) is not int or count < 0
@@ -337,6 +411,15 @@ def _parse_row(value: object) -> GenerationRow | None:
             "failure_reason", "lexical_built_at", "dense_built_at", "built_at",
             "promoted_at", "retired_at", "clustered_at",
         ))
+    ):
+        return None
+    if value["collection"] in UPLOAD_COLLECTION_NAMES:
+        if value["corpus_lockfile"] is not None or value["pipeline"] is not None or value["lockfiles"]:
+            return None
+    elif (
+        not isinstance(value["corpus_lockfile"], str)
+        or not isinstance(value["pipeline"], str)
+        or value["corpus_lockfile"] not in value["lockfiles"]
     ):
         return None
     if (
@@ -378,6 +461,29 @@ def _read_row(
         row = None
     if row is None or not matches(row):
         return Problem("generation record row is invalid", fix)
+    return row
+
+
+def make_matters_live(
+    host: Host, rendered_dir: PathLike, name: str, *, command_path: str = "apply",
+) -> GenerationRow | Problem:
+    """Make a building matters row live if none is live, returning its recorded state."""
+
+    fix = database_fix(rendered_dir, command_path)
+    if not valid_generation_name(name) or re.fullmatch(MATTERS_GENERATION_PATTERN, name) is None:
+        return Problem("invalid matters generation name", fix)
+    sql = worker.bind("v_name", name) + "\n" + _MATTERS_LIVE_SQL
+    result = _run(host, rendered_dir, sql, command_path)
+    if isinstance(result, Problem):
+        return result
+    if result.returncode != 0:
+        return Problem(f"matters make-live write failed (exit {result.returncode})", fix)
+    try:
+        row = _parse_row(json.loads(result.stdout))
+    except ValueError:
+        row = None
+    if row is None or row.gen_id != name:
+        return Problem("matters make-live write returned an invalid row", fix)
     return row
 
 
@@ -533,8 +639,7 @@ def promote_generation(
         or not isinstance(value["retired"], list)
         or any(
             not isinstance(retired, str)
-            or re.fullmatch(GENERATION_PATTERN, retired) is None
-            or len(retired.encode()) >= 255 or retired == name
+            or not valid_generation_name(retired) or retired == name
             for retired in value["retired"]
         )
         or len(set(value["retired"])) != len(value["retired"])
@@ -554,6 +659,8 @@ def demote_generation(
         f"Run {report.command(f'index report {name}')} to read its state, "
         f"then run {report.command(command_path)} again."
     )
+    if not valid_generation_name(name):
+        return Problem("invalid generation name", state_fix)
     if not lexical_short and not dense_short:
         return Problem(f"{name}: demotion requires at least one short build half", state_fix)
     payload = {"name": name, "lexical_short": lexical_short, "dense_short": dense_short}
@@ -591,6 +698,8 @@ def retire_generation(
 ) -> RetirementOutcome | Problem:
     """Retire a building, built, or failed row and return its prior reason atomically."""
 
+    if not valid_generation_name(name):
+        return Problem("invalid generation name", database_fix(rendered_dir, command_path))
     payload = {"name": name}
     sql = worker.bind("v_payload", json.dumps(payload, separators=(",", ":"))) + "\n" + _RETIRE_SQL
     result = _run(host, rendered_dir, sql, command_path)
@@ -739,6 +848,70 @@ SELECT row_to_json(opinion) FROM (
         opinions.add(opinion_id)
         by_cluster.setdefault(cluster_id, []).append(identifier)
     return {cluster_id: tuple(sorted(by_cluster[cluster_id])) for cluster_id in sorted(by_cluster)}
+
+
+def read_scope(
+    host: Host, rendered_dir: PathLike, collection: str, source: str,
+    snapshot_date: str, courts: Sequence[str], command_path: str,
+) -> tuple[tuple[str, str, int, str], ...] | Problem:
+    """Read the worker's document scope in document id order, with canonical text names."""
+
+    sql = "\n".join((
+        worker.bind("v_collection", collection),
+        worker.bind("v_source", source),
+        worker.bind("v_snapshot_date", snapshot_date),
+        worker.bind("v_courts", json.dumps(list(courts), separators=(",", ":"))),
+        """SELECT row_to_json(document) FROM (
+    SELECT d.doc_id, d.source, o.opinion_id, d.canonical_text_sha256
+    FROM public.documents AS d
+    JOIN public.opinions AS o ON o.doc_id = d.doc_id
+    WHERE d.profile = :'v_collection' AND d.source = :'v_source'
+      AND d.source_snapshot = :'v_snapshot_date'::date
+      AND o.court = ANY(ARRAY(SELECT jsonb_array_elements_text(:'v_courts'::jsonb)))
+      AND d.status = 'ready' AND d.superseded_by IS NULL
+    ORDER BY d.doc_id
+) AS document;
+""",
+    ))
+    result = _run(host, rendered_dir, sql, command_path)
+    if isinstance(result, Problem):
+        return result
+    fix = database_fix(rendered_dir, command_path)
+    if result.returncode != 0:
+        return Problem(f"document scope read failed (exit {result.returncode})", fix)
+    rows: list[tuple[str, str, int, str]] = []
+    documents: set[str] = set()
+    opinions: set[int] = set()
+    for line in result.stdout.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            value = None
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"doc_id", "source", "opinion_id", "canonical_text_sha256"}
+            or not isinstance(value["source"], str) or not value["source"]
+            or type(value["opinion_id"]) is not int
+            or any(
+                not isinstance(value[key], str) or staging.DIGEST_PATTERN.fullmatch(value[key]) is None
+                for key in ("doc_id", "canonical_text_sha256")
+            )
+        ):
+            return Problem("document scope row is invalid", fix)
+        doc_id, row_source, opinion_id, digest = (
+            value["doc_id"], value["source"], value["opinion_id"], value["canonical_text_sha256"],
+        )
+        identifier = source_id(row_source, opinion_id)
+        if (
+            row_source != source or len(identifier) > SOURCE_ID_MAX_LENGTH
+            or re.fullmatch(SOURCE_ID_PATTERN, identifier) is None
+            or doc_id in documents or opinion_id in opinions
+        ):
+            return Problem("document scope row is invalid", fix)
+        documents.add(doc_id)
+        opinions.add(opinion_id)
+        rows.append((doc_id, row_source, opinion_id, digest))
+    return tuple(rows)
 
 
 def read_manifest_rows(

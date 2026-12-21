@@ -50,6 +50,7 @@ EXCLUDED_PREFIXES = (
     "tools/briefwaits.py",  # the morning brief's window waits
     "tools/awaits.py",  # the notes lines' awaited-run reader
     "tools/tracedreds",  # the traced-reds register and its reader
+    "tools/personsteps",  # the person's-step register and its reader
     "tools/archi.py",  # the architecture index check
     "tools/settings.py",  # the settings board
     "tools/settings_registry.py",  # the settings board's registry
@@ -59,6 +60,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_proofs.py",  # the proofs queue's tests
     "tests/test_awaits.py",  # the awaited-run reader's tests
     "tests/test_tracedreds.py",  # the traced-reds register and reader's tests
+    "tests/test_personsteps.py",  # the person's-step register and reader's tests
     "tests/test_archi.py",  # the architecture index check's tests
     "tests/test_settings.py",  # the settings board's tests
     "tests/test_upstream.py",  # the upstream registry tool's tests
@@ -70,6 +72,8 @@ EXCLUDED_PREFIXES = (
     "tests/test_release_lock.py",  # bin/release-lock's tests
     "tests/test_release_hold.py",  # bin/release-hold's tests
     "tests/test_release_tag.py",  # bin/release-tag's tests
+    "tests/test_release_sign.py",  # bin/release-sign's tests
+    "tests/test_release_await.py",  # bin/release-await's tests
     "tests/test_export_tree_check.py",  # bin/export-tree-check's tests
     "tests/test_venv_build.py",  # bin/venv-build's tests
     "tests/test_worktree_claim.py",  # bin/worktree-claim's tests
@@ -104,6 +108,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_signoffs_successors.py",  # the successor builder's tests, which import the kit
     "eval/sets/eval-v1/build-gates/extraction.jsonl",  # the labelled harvest questions pending the same ruling
     "eval/sets/eval-v1/build-gates/extraction-variants.jsonl",  # the harvest questions' variants, pending the same ruling
+    "eval/sets/eval-v1/build-gates/discovery-50",  # third parties' pages held privately, the cases carrying each source and hash
     "eval/sets/eval-v1/slices/extraction/harvest.ids",  # the harvest slice ids must leave with their excluded cases
     "eval/sets/eval-v1/slices/smoke/harvest.ids",  # the smoke harvest ids must leave with their excluded cases
     "eval/sets/eval-v1/slices/build-gates/harvest.ids",  # the build-gates harvest ids must leave with their excluded cases

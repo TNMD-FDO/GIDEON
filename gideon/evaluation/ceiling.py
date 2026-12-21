@@ -1,6 +1,6 @@
-"""Compute the exact binomial ceiling for the family's false-refusal gate.
+"""Compute the exact binomial ceiling for a family's false-refusal and replaced-control gates.
 
-At a rate given as (declined, controls), the ceiling is the smallest count
+At a rate given as (count, controls), the ceiling is the smallest count
 from zero through the trial count whose probability of being exceeded is at
 most the remainder of ONE_SIDED_LEVEL_PERCENT. Exact fractions keep the gate
 deterministic at the boundary. Zero trials or a zero rate give zero; a rate
@@ -25,7 +25,7 @@ def _masses(rate: tuple[int, int], trials: int) -> Iterator[Fraction]:
         or rate[1] <= 0
         or rate[0] > rate[1]
     ):
-        raise ValueError("rate must be (declined, controls) with 0 <= declined <= controls and controls > 0")
+        raise ValueError("rate must be (count, controls) with 0 <= count <= controls and controls > 0")
     if type(trials) is not int or trials < 0:
         raise ValueError("trials must be a non-negative integer")
     probability = Fraction(*rate)
@@ -43,7 +43,7 @@ def tail_above(rate: tuple[int, int], trials: int, count: int) -> Fraction:
 
 
 def upper_count(rate: tuple[int, int], trials: int) -> int:
-    """Return the false-refusal ceiling at the module's one-sided level."""
+    """Return the false-refusal or replaced-control ceiling at the module's one-sided level."""
 
     cumulative = Fraction(0)
     level = Fraction(ONE_SIDED_LEVEL_PERCENT, 100)

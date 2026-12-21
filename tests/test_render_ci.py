@@ -6,10 +6,12 @@ import unittest
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from posixpath import normpath
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+import test_render
 import yaml  # type: ignore[import-untyped]
 from regenerate_render_fixtures import fixture_lockfile_inputs
 from test_render import render_templates, trial_inputs
@@ -60,6 +62,7 @@ from gideon.host.render.ci import (
     CI_API_CORPUS_SECRET_NAME,
     CI_BASE_URL,
     CI_CAS_ROOT,
+    CI_CASELAW_CAS_ROOT,
     CI_CORPUS_SECRET_NAME,
     CI_COURTS_DIGEST_LABEL,
     CI_INSTRUCTION_DIGEST_LABEL,
@@ -427,7 +430,7 @@ class Compose(unittest.TestCase):
         assert isinstance(volumes, list)
         self.assertEqual(sibling["volumes"], [
             *(volume for volume in volumes if volume.startswith(f"{render_inputs.checkout}/")),
-            f"{CAS_ROOT}:{CAS_ROOT}:ro",
+            f"{CI_CASELAW_CAS_ROOT}:{CAS_ROOT}:ro",
             f"{CI_WORK_ROOT}:{worker.WORK_ROOT}",
             f"{CI_SPOOL_ROOT}:{parse.PARSE_SPOOL_ROOT}",
             f"{CI_CAS_ROOT}:{CI_CAS_ROOT}",
@@ -498,7 +501,7 @@ class Compose(unittest.TestCase):
         ):
             block = mapping(mapping(ci_compose_document(render_inputs)["services"])[WORKER_SERVICE_NAME])
         self.assertEqual(block["volumes"], [
-            *mounts, f"{CAS_ROOT}:{CAS_ROOT}:ro", f"{CI_WORK_ROOT}:{worker.WORK_ROOT}",
+            *mounts, f"{CI_CASELAW_CAS_ROOT}:{CAS_ROOT}:ro", f"{CI_WORK_ROOT}:{worker.WORK_ROOT}",
             f"{CI_SPOOL_ROOT}:{parse.PARSE_SPOOL_ROOT}",
             f"{CI_CAS_ROOT}:{CI_CAS_ROOT}",
             f"{weights.MODELS_ROOT}:{weights.MODELS_ROOT}:ro",
@@ -612,7 +615,7 @@ class Compose(unittest.TestCase):
                 f"{render_inputs.checkout}/gideon:{API_MOUNT_TARGET}:ro",
                 f"{CI_ROOT}/{API_INSTRUCTION_PATH}:{API_INSTRUCTION_MOUNT}:ro",
                 f"{CI_ROOT}/{API_COURTS_PATH}:{API_COURTS_MOUNT}:ro",
-                f"{CAS_ROOT}:{CAS_ROOT}:ro",
+                f"{CI_CASELAW_CAS_ROOT}:{CAS_ROOT}:ro",
                 f"{CI_CAS_ROOT}:{CI_CAS_ROOT}",
             ],
         )
@@ -622,7 +625,7 @@ class Compose(unittest.TestCase):
         )
         self.assertEqual(mapping(api["environment"])[API_COURTS_FILE_ENV], API_COURTS_MOUNT)
         allowed_read_only = {
-            str(CAS_ROOT),
+            CI_CASELAW_CAS_ROOT,
             str(weights.MODELS_ROOT),
             f"{render_inputs.checkout}/gideon",
             f"{render_inputs.checkout}/{RELAY_SOURCE}",
@@ -669,6 +672,25 @@ class Compose(unittest.TestCase):
                     )
                 }
             )
+
+    def test_no_service_mount_reaches_productions_store_on_any_host_kind(self) -> None:
+        reference = inputs()
+        trial = trial_inputs()
+        for base in (reference, test_render.inputs(test_render.SECOND), replace(reference, no_gpu=True)):
+            for profile in (reference.profile, trial.profile):
+                with self.subTest(site=base.site.hostname, no_gpu=base.no_gpu, profile=profile.name):
+                    render_inputs = replace(base, profile=profile, site=replace(base.site, hardware_profile=profile.name))
+                    services = mapping(ci_compose_document(render_inputs)["services"])
+                    for name, block in services.items():
+                        volumes = mapping(block).get("volumes", [])
+                        assert isinstance(volumes, list)
+                        for volume in volumes:
+                            assert isinstance(volume, str)
+                            source = Path(normpath(Path(CI_ROOT) / volume.split(":", 1)[0]))
+                            self.assertFalse(source.is_relative_to(CAS_ROOT) or CAS_ROOT.is_relative_to(source),
+                                             (name, volume))
+                        if name in (API_SERVICE_NAME, WORKER_SERVICE_NAME):
+                            self.assertIn(f"{CI_CASELAW_CAS_ROOT}:{CAS_ROOT}:ro", volumes)
 
     def test_service_names_cover_the_rendered_services_in_both_directions(self) -> None:
         gpu = inputs()
@@ -910,6 +932,7 @@ class Compose(unittest.TestCase):
             select_directory(original)
 
     def test_wipe_paths_are_all_inside_the_ci_root(self) -> None:
+        self.assertEqual(CI_CASELAW_CAS_ROOT, f"{CI_ROOT}/caselaw-cas")
         self.assertTrue(CI_SECRETS_DIR.startswith(f"{CI_ROOT}/"))
         self.assertTrue(all(path.startswith(f"{CI_ROOT}/") for path in CI_WIPE_PATHS))
         self.assertEqual(
@@ -920,6 +943,7 @@ class Compose(unittest.TestCase):
                 CI_WORK_ROOT.removeprefix(f"{CI_ROOT}/"),
                 CI_SPOOL_ROOT.removeprefix(f"{CI_ROOT}/"),
                 CI_CAS_ROOT.removeprefix(f"{CI_ROOT}/"),
+                CI_CASELAW_CAS_ROOT.removeprefix(f"{CI_ROOT}/"),
                 CI_QDRANT_DATA_ROOT.removeprefix(f"{CI_ROOT}/"),
                 CI_OPENSEARCH_DATA_ROOT.removeprefix(f"{CI_ROOT}/"),
                 CI_OPENSEARCH_RENDERED_DIR.removeprefix(f"{CI_ROOT}/"),

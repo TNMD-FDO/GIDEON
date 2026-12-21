@@ -23,7 +23,7 @@ class Config(unittest.TestCase):
         self.assertEqual(set(RETRIEVAL_CONFIG), {
             "leg_limit", "pool_cap", "reservations.exact_object", "reservations.controlling", "exact_object_cap",
             "rrf.k", "collapse", "dense.rescore", "dense.oversampling",
-            "boilerplate_weight", "query_plan", "rerank.stage1", "rerank.stage2", "stage2_depth",
+            "boilerplate_weight", "query_plan", "amendment_search", "rerank.stage1", "rerank.stage2", "stage2_depth",
             "rerank.semaphore", "rerank.timeout_s", "final_k",
             "hierarchy.mode", "hierarchy.weights", "final_reserved_controlling", "final_reserved_exact_object",
             "per_document_cap", "per_hit_chunks",
@@ -44,6 +44,23 @@ class Config(unittest.TestCase):
             effective_config({"rerank.stage2": "on"}, reranker=False),
             OverrideRefusal("rerank.stage2", "override_invalid"),
         )
+
+    def test_amendment_search_switch_is_independent_of_reranking(self) -> None:
+        self.assertEqual(RETRIEVAL_CONFIG["amendment_search"], "off")
+        invalid_values: tuple[object, ...] = (None, True, False, 1, 0, "ON", "", "fixture-invalid", [])
+        for reranker in (True, False):
+            release = effective_config(reranker=reranker)
+            assert not isinstance(release, OverrideRefusal)
+            for value in ("on", "off"):
+                with self.subTest(reranker=reranker, value=value):
+                    config = effective_config({"amendment_search": value}, reranker=reranker)
+                    assert not isinstance(config, OverrideRefusal)
+                    self.assertEqual(config, {**release, "amendment_search": value})
+                    self.assertEqual(config_hash(config) == config_hash(release), value == "off")
+            for invalid in invalid_values:
+                with self.subTest(reranker=reranker, value=invalid):
+                    self.assertEqual(effective_config({"amendment_search": invalid}, reranker=reranker),
+                                     OverrideRefusal("amendment_search", "override_invalid"))
 
     def test_query_plan_is_off_in_the_release_and_the_on_override_changes_the_hash(self) -> None:
         self.assertEqual(RETRIEVAL_CONFIG["query_plan"], "off")
@@ -119,7 +136,7 @@ class Config(unittest.TestCase):
         first, second = effective_config(reranker=True), effective_config({}, reranker=True)
         assert not isinstance(first, OverrideRefusal) and not isinstance(second, OverrideRefusal)
         digest = config_hash(first)
-        self.assertEqual(digest, "1ac3abe7dd946ca96fb15085e50dfd1b04f6c8ededf30577521be4318897dd57")
+        self.assertEqual(digest, "13bacd71675f1390a81c512342f319827119541501fa835d1073b42259d31d4c")
         self.assertEqual(digest, config_hash(second))
         self.assertEqual(digest, config_hash(dict(reversed(list(first.items())))))
         before_controlling = {key: value for key, value in first.items() if key != "reservations.controlling"}

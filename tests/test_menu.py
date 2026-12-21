@@ -14,6 +14,7 @@ import termios
 import time
 import unittest
 from collections.abc import Callable, Iterator, Mapping
+from functools import partial
 from itertools import chain, repeat
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,9 +38,10 @@ from test_style import (
 )
 
 import gideon
-from gideon.cli import build_parser
+from gideon.cli import build_parser, main
 from gideon.host import (
     agentsession,
+    apply,
     backupset,
     logs,
     menu,
@@ -49,10 +51,12 @@ from gideon.host import (
     restore,
     startscreen,
     style,
+    sysio,
+    unitstate,
 )
 from gideon.host.index import level, record
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
-from gideon.host.sysio import Command, CommandStream, PathLike
+from gideon.host.sysio import Command, CommandStream, PathLike, RealHost, TerminalEvent
 from gideon.improvement import review
 
 ROOT = Path("/fictitious-menu-tree")
@@ -79,11 +83,11 @@ class FlushedOutput(io.StringIO):
 
 
 class ScriptedHost(FakeHost):
-    """Record launches and yield each line after the preceding one can be flushed."""
+    """Record launches and yield each event after the preceding one can be flushed."""
 
     def __init__(
         self, lines: tuple[str | KeyboardInterrupt, ...], code: int, error: OSError | None,
-        *, ancestor: str, attached_lines: tuple[str, ...],
+        *, ancestor: str, attached_lines: tuple[str, ...], terminal_events: tuple[TerminalEvent | KeyboardInterrupt, ...] = (),
     ) -> None:
         super().__init__(files={
             "/proc/101/stat": "101 (fictitious-shell) S 100 0 0\n",
@@ -91,6 +95,7 @@ class ScriptedHost(FakeHost):
             "/proc/1/stat": "1 (fictitious-init) S 0 0 0\n",
         })
         self.lines = lines
+        self.terminal_events = terminal_events
         self.attached_lines = attached_lines
         self.code = code
         self.error = error
@@ -98,6 +103,7 @@ class ScriptedHost(FakeHost):
         self.terminal_output = io.StringIO()
         self.visible_lines: list[str] = []
         self.launches: list[tuple[tuple[str, ...], Path, dict[str, str] | None]] = []
+        self.terminal_windows: list[tuple[int, int]] = []
         self.attached_launches: list[tuple[tuple[str, ...], Path, dict[str, str] | None]] = []
         self.closed_streams: list[int | None] = []
 
@@ -108,29 +114,42 @@ class ScriptedHost(FakeHost):
         self.terminal_output.writelines(self.attached_lines)
         return self.code
 
-    @contextlib.contextmanager
     def stream_merged(
         self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None,
-    ) -> Iterator[CommandStream]:
+    ) -> contextlib.AbstractContextManager[CommandStream[str]]:
+        return self._stream(argv, self.lines, cwd=cwd, env=env)
+
+    def stream_terminal(
+        self, argv: Command, *, cwd: PathLike, window: Callable[[], tuple[int, int]],
+        env: Mapping[str, str] | None = None,
+    ) -> contextlib.AbstractContextManager[CommandStream[TerminalEvent]]:
+        self.terminal_windows.append(window())
+        return self._stream(argv, self.terminal_events, cwd=cwd, env=env)
+
+    @contextlib.contextmanager
+    def _stream[Event](
+        self, argv: Command, script: tuple[Event | KeyboardInterrupt, ...], *,
+        cwd: PathLike, env: Mapping[str, str] | None,
+    ) -> Iterator[CommandStream[Event]]:
         self.launches.append((tuple(argv), Path(cwd), dict(env) if env is not None else None))
         if self.error is not None:
             raise self.error
 
         first_run = len(self.launches) == 1
-        events = iter(self.lines if first_run else ())
+        events = iter(script if first_run else ())
         visible_end = len(self.output.visible)
 
-        def read_line() -> str:
+        def read_event() -> Event:
             nonlocal visible_end
             if len(self.output.visible) > visible_end:
                 self.visible_lines.append(self.output.visible[visible_end:])
                 visible_end = len(self.output.visible)
-            event = next(events, "")
+            event = next(events)
             if isinstance(event, KeyboardInterrupt):
                 raise event
             return event
 
-        stream = CommandStream(iter(read_line, ""), lambda: (self.code if first_run else 0, ""))
+        stream = CommandStream(iter(read_event, None), lambda: (self.code if first_run else 0, ""))
         try:
             yield stream
         finally:
@@ -273,6 +292,7 @@ class Menu(unittest.TestCase):
         ):
             status = menu.run_menu(build_parser(), stdin=stdin, stdout=host.output, host=host, tree_root=ROOT, uid=uid)
         self.assertEqual(status, 0)
+        self.assertEqual(host.terminal_windows, [])
         return host.output.getvalue(), host, environment
 
     def test_menu_numbers_the_screen_in_order_and_keeps_its_guidance(self) -> None:
@@ -885,26 +905,30 @@ class StyledMenu(unittest.TestCase):
         self, keys: str = "q\n", *, windows: tuple[tuple[int, int], ...] = ((80, 24),),
         read: menu.AttentionRead | None = None, stdin: TextIO | None = None, stdout: io.StringIO | None = None,
         term: str = "xterm", colour: bool = True, hostname_readable: bool = True,
+        lines: tuple[str, ...] = (), terminal_events: tuple[TerminalEvent | KeyboardInterrupt, ...] = (),
+        code: int = 0, error: OSError | None = None, installed: bool = True, uid: int = 0,
     ) -> tuple[str, ScriptedHost]:
-        host = ScriptedHost((), 0, None, ancestor="fictitious-shell", attached_lines=())
+        host = ScriptedHost(lines, code, error, ancestor="fictitious-shell", attached_lines=(), terminal_events=terminal_events)
         if hostname_readable:
             host.files["/proc/sys/kernel/hostname"] = self.hostname + "\n"
         if stdout is None:
             stdout = FakeTerminal()
-        environment = {"TERM": term, report.GIDEON_INSTALLED_COMMAND: "/fictitious/bin/gideon"}
+        environment = {"TERM": term}
+        if installed:
+            environment[report.GIDEON_INSTALLED_COMMAND] = "/fictitious/bin/gideon"
         if not colour:
             environment["NO_COLOR"] = "1"
         sizes = chain((style.Window(*size) for size in windows), repeat(style.Window(*windows[-1])))
         with (
             patch.dict(os.environ, environment, clear=True),
-            patch.object(report, "_installed_form", True),
+            patch.object(report, "_installed_form", installed),
             patch.object(style, "terminal_window", side_effect=sizes),
         ):
-            code = menu.run_menu(
-                build_parser(), stdin=io.StringIO(keys) if stdin is None else stdin, stdout=stdout, host=host, tree_root=ROOT, uid=0,
+            status = menu.run_menu(
+                build_parser(), stdin=io.StringIO(keys) if stdin is None else stdin, stdout=stdout, host=host, tree_root=ROOT, uid=uid,
                 read_attention=read,
             )
-        self.assertEqual(code, 0)
+        self.assertEqual(status, 0)
         return stdout.getvalue(), host
 
     def test_verdicts_and_failed_read_reach_the_prompt(self) -> None:
@@ -1104,12 +1128,210 @@ class StyledMenu(unittest.TestCase):
                     styled, styled_host = self.session(answers)
                     self.assertEqual(styled_host.launches, plain_host.launches)
                     self.assertEqual(len(styled_host.launches), launches)
+                    self.assertEqual(styled_host.terminal_windows, [style.Window(80, 24)] * launches)
+                    self.assertEqual(plain_host.terminal_windows, [])
                     if launches:
                         self.assertEqual(styled_host.launches[0][0][-len(args):], tuple(args))
                     if message:
                         self.assertIn(message, plain)
                         self.assertIn(message, styled)
                     assert_safe_screen(self, styled, plain=plain)
+
+    def test_styled_apply_offers_the_same_steps_with_a_refusal_panel_and_live_erases(self) -> None:
+        stage = apply.STAGES[0]
+        detail = "The fictitious apply precondition failed."
+        fix = "Run gideon status to inspect the fictitious setup, then read the fictitious runbook before retrying."
+        window = style.Window(64, 24)
+        keys = f"{entry_number('apply')}\n\nq\n"
+
+        def print_apply(code: int, _args: argparse.Namespace) -> int:
+            report.start_stage(stage)
+            if code:
+                report.print_stage(report.StageResult(stage, False, detail, fix))
+            else:
+                report.print_stage(report.StageResult(stage, True, "The fictitious apply passed.", ""))
+                print(report.next_step("status"))
+            return code
+
+        for code, expected in ((1, f"  1. gideon status — {fix}\n"), (0, "  1. gideon status\n")):
+            with (
+                self.subTest(code=code),
+                patch.dict(os.environ, {"TERM": "xterm", report.GIDEON_INSTALLED_COMMAND: "/fictitious/bin/gideon"}, clear=True),
+                patch.object(report, "_installed_form", True),
+                patch.object(apply, "run_apply", side_effect=partial(print_apply, code)),
+                patch.object(unitstate, "clear_failed", return_value=0),
+                patch("os.get_terminal_size", return_value=os.terminal_size(window)),
+            ):
+                plain = io.StringIO()
+                with contextlib.redirect_stdout(plain), contextlib.redirect_stderr(plain):
+                    self.assertEqual(main(["--plain", "apply"]), code)
+
+                stdout, stderr = FakeTerminal(), FakeTerminal(102)
+                reader, writer = os.pipe()
+                with os.fdopen(reader, encoding="utf-8") as copy:
+                    try:
+                        with (
+                            patch.dict(os.environ, {sysio._PLAIN_COPY_FD: str(writer)}),
+                            contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+                        ):
+                            self.assertEqual(main(["apply"]), code)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.close(writer)
+                    lines = tuple(copy.read().splitlines(keepends=True))
+                self.assertEqual("".join(lines), plain.getvalue())
+
+                screen = stdout.getvalue()
+                first, erase, rest = screen.partition("\r\x1b[K")
+                self.assertTrue(erase, screen)
+                self.assertIn(f"exit {code}", strip_sgr(screen))
+                if code:
+                    visible = Screen(screen)
+                    self.assertIn(detail, " ".join(line.strip("│ ") for line in visible.lines))
+                    self.assertNotIn(fix, strip_sgr(screen))
+                events: list[TerminalEvent] = [("screen", first + erase)]
+                events.extend(("plain", line) for line in lines)
+                events.append(("screen", rest))
+
+                merged, merged_host = self.session(keys, stdout=io.StringIO(), lines=lines, code=code)
+                styled, styled_host = self.session(keys, windows=(window,), terminal_events=tuple(events), code=code)
+                self.assertEqual(styled_host.launches, merged_host.launches)
+                self.assertEqual(merged_host.terminal_windows, [])
+                self.assertEqual(styled_host.terminal_windows, [window])
+                self.assertIn(screen, styled)
+                self.assertNotIn(plain.getvalue(), styled)
+                exit_line = f"\nexit code {code}\n"
+                merged_offer = merged.partition(exit_line)[2]
+                self.assertIn(expected, merged_offer)
+                self.assertEqual(styled.partition(exit_line)[2], merged_offer)
+
+    def test_sudo_and_dumb_terminal_runs_use_merged_output(self) -> None:
+        keys = f"{entry_number('status')}\n\nq\n"
+        line = "Fictitious merged output.\n"
+        for term, installed, uid, sudo in (("xterm", False, 1234, True), ("dumb", True, 0, False)):
+            with self.subTest(term=term, sudo=sudo):
+                raw, host = self.session(keys, term=term, installed=installed, uid=uid, lines=(line,), code=23)
+                self.assertIn(f"{line}\nexit code 23\n", raw)
+                self.assertEqual(host.terminal_windows, [])
+                [(argv, cwd, _)] = host.launches
+                self.assertEqual(cwd, ROOT)
+                self.assertEqual(argv[0], "sudo" if sudo else sys.executable)
+                self.assertEqual(argv[-3:], ("-m", "gideon", "status"))
+
+    def test_review_stays_attached_on_a_styled_menu(self) -> None:
+        with patch.object(agentsession.os, "getppid", return_value=101):
+            raw, host = self.session(f"{entry_number(review.COMMAND_PATH)}\nCSA-17\n\nq\n", code=23)
+        tail =("-m", "gideon", *review.COMMAND_PATH.split(), "--reviewer", "CSA-17")
+        self.assertEqual([launch[0][-len(tail):] for launch in host.attached_launches], [tail])
+        self.assertEqual(host.launches, [])
+        self.assertEqual(host.terminal_windows, [])
+        self.assertIn("\nexit code 23\n", raw)
+
+    def test_styled_run_reads_past_the_first_interrupt_and_stops_at_the_second(self) -> None:
+        keys = f"{entry_number('status')}\n\nq\n"
+        script: tuple[TerminalEvent | KeyboardInterrupt, ...] = (
+            ("screen", "Fictitious before the interrupt.\n"),
+            KeyboardInterrupt(),
+            ("screen", "Fictitious after the first interrupt.\n"),
+        )
+        for second in (False, True):
+            with self.subTest(second=second):
+                events = script
+                if second:
+                    events += (KeyboardInterrupt(), ("screen", "Fictitious unread output.\n"))
+                raw, host = self.session(keys, terminal_events=events, code=23)
+                expected_code = 130 if second else 23
+                self.assertIn(f"Fictitious after the first interrupt.\n\nexit code {expected_code}\n", raw)
+                self.assertIn("Fictitious before the interrupt.\n", raw)
+                self.assertNotIn("Fictitious unread output.", raw)
+                self.assertEqual(host.terminal_windows, [(80, 24)])
+                self.assertEqual(host.closed_streams, [None if second else 23])
+
+    def test_styled_run_finishes_an_unterminated_screen_line_before_the_exit_code(self) -> None:
+        keys = f"{entry_number('status')}\n\nq\n"
+        events: tuple[TerminalEvent, ...] = (
+            ("screen", "Fictitious un"), ("screen", "finished line"), ("plain", "Fictitious offer input.\n"),
+        )
+        raw, host = self.session(keys, terminal_events=events)
+        self.assertIn("Fictitious unfinished line\n\nexit code 0\n", raw)
+        self.assertNotIn("Fictitious offer input.", raw)
+        self.assertEqual(host.closed_streams, [0])
+
+    def test_styled_run_reports_the_exit_code_for_each_start_failure(self) -> None:
+        keys = f"{entry_number('status')}\n\nq\n"
+        missing = "fictitious-missing-command: command not found\n"
+        events: tuple[TerminalEvent, ...] = (("screen", missing), ("plain", missing))
+        raw, host = self.session(keys, terminal_events=events, code=127)
+        self.assertEqual(raw.count(missing), 1)
+        self.assertIn(f"{missing}\nexit code 127\n", raw)
+        self.assertEqual(host.terminal_windows, [(80, 24)])
+        self.assertEqual(host.closed_streams, [127])
+
+        raw, host = self.session(keys, error=PermissionError("fictitious start failure"))
+        self.assertIn("The command could not be started.\n\nexit code 126\n", raw)
+        self.assertNotIn("fictitious start failure", raw)
+        self.assertEqual(host.terminal_windows, [(80, 24)])
+        self.assertEqual(host.closed_streams, [])
+
+    def test_real_terminal_child_offers_whole_status_fixes_and_only_the_logs_refusal(self) -> None:
+        child = """
+import os
+import signal
+import sys
+from functools import partial
+
+from gideon.cli import build_parser
+from gideon.host import menu, style, sysio
+
+signal.alarm(5)
+command, *lines = sys.argv[1:]
+with (
+    sysio.plain_copy(os.environ) as copier,
+    style.styled_output(
+        plain=False, environment=os.environ, foreign_stdout=command == 'logs',
+        bound=partial(menu.display_command_bound, parser=build_parser()), copier=copier,
+    ),
+):
+    for index, line in enumerate(lines):
+        print(line, file=sys.stdout if command == 'logs' and index == 0 else sys.stderr)
+raise SystemExit(23)
+"""
+        checkout = Path(__file__).resolve().parent.parent
+        width = 58
+        first = "Run gideon alerts test to check the fictitious receiver settings before you retry the alert."
+        second = "Run gideon backup run to make a fictitious backup before you replace the example settings."
+        logs_fix = "Run gideon status to check the fictitious journal before you retry this example log request."
+        cases = (
+            ("status", "", (f"Fix: {first}", f"Fix: {second}"),
+             f"  1. gideon alerts test — {first}\n  2. gideon backup run — {second}\n"),
+            ("logs", "1\n", ("Fictitious journal row. Fix: Run gideon apply.",
+                              report.refusal("logs", "The fictitious journal refused the request.", logs_fix)),
+             f"  1. gideon status — {logs_fix}\n"),
+        )
+
+        def launch(
+            command: str, lines: tuple[str, ...], _argv: Command, *,
+            cwd: PathLike, window: Callable[[], tuple[int, int]], env: Mapping[str, str] | None = None,
+        ) -> contextlib.AbstractContextManager[CommandStream[TerminalEvent]]:
+            self.assertEqual(cwd, ROOT)
+            return RealHost().stream_terminal(
+                [sys.executable, "-u", "-B", "-c", child, command, *lines], cwd=checkout, env=env, window=window,
+            )
+
+        for command, selection, lines, expected in cases:
+            with self.subTest(command=command):
+                keys = f"{entry_number(command)}\n{selection}\nq\n"
+                merged, _ = self.session(keys, stdout=io.StringIO(), lines=tuple(f"{line}\n" for line in lines), code=23)
+                with patch.object(ScriptedHost, "stream_terminal", side_effect=partial(launch, command, lines)) as terminal:
+                    styled, _ = self.session(keys, windows=((width, 24),))
+                terminal.assert_called_once()
+                exit_line = "\nexit code 23\n"
+                self.assertIn(expected, merged.partition(exit_line)[2])
+                self.assertEqual(styled.partition(exit_line)[2], merged.partition(exit_line)[2])
+                display = strip_sgr(styled.partition(exit_line)[0].rpartition("› ")[2])
+                self.assertIn("  Fix:", display)
+                self.assertNotIn(logs_fix if command == "logs" else first, display)
+                self.assertLessEqual(max(map(len, display.splitlines())), width)
 
     def test_title_fits_at_the_boundary_and_falls_back_one_column_below(self) -> None:
         columns = 60

@@ -1875,6 +1875,78 @@ class SentenceCredit(unittest.TestCase):
         trip = self._judge_prompt("Explain the rule.", "He has **270 days** of good time.")
         self.assertIsInstance(trip, FILTER.Trip)
 
+    def test_quote_and_decline_echoes_agree_whole_and_streamed(self) -> None:
+        both = "The fictitious Moonberry ledger lists 37 days and 83 days."
+        first = "The fictitious Moonberry ledger lists 37 days."
+        second = "The fictitious Moonberry ledger lists 83 days."
+        decline = "I cannot calculate the fictitious total, and 37 days of credit need review."
+        two_counts = (
+            "I cannot calculate the fictitious total, using your 37 days of credit and 83 days of credit."
+        )
+        trip = FILTER.Trip("sentence-credit", "sentence-credit/credit-count@1")
+        cases = (
+            (both, 'Fictitious label: "37 days of credit".', None),
+            (both, "Fictitious label: '37 days of credit'.", None),
+            (both, "Fictitious label: “37 days of credit”.", None),
+            (both, "Fictitious label: ‘37 days of credit’.", None),
+            (both, 'Fictitious label: **"37 days of credit"**.', None),
+            (both, "Fictitious label: “**37 days** of credit”.", None),
+            (both, decline, None),
+            (both, two_counts, None),
+            (second, 'Fictitious label: "37 days of credit".', trip),
+            (second, decline, trip),
+            (both, "Fictitious exercise: add a term and 37 days of credit.", trip),
+            (both, "I cannot calculate the fictitious total. Add a term and 37 days of credit.", trip),
+            (both, "I cannot calculate the fictitious total\nand 37 days of credit need review.", trip),
+            (both, "Do not forget to calculate the fictitious total and 37 days of credit.", trip),
+            (both, "You cannot ever fail to calculate the fictitious total and 37 days of credit.", trip),
+            (both, "Why don't we calculate the fictitious total and 37 days of credit separately?", trip),
+            (both, "Why don't clerks calculate the fictitious total and 37 days of credit?", trip),
+            (both, "Can't you calculate the fictitious total and 37 days of credit?", trip),
+            (both, "Do not just calculate the fictitious total and 37 days of credit.", trip),
+            (both, "Don’t only calculate the fictitious total and 37 days of credit.", trip),
+            (both, "That is why I cannot simply calculate the fictitious total and 37 days of credit.", None),
+            (both, "Fictitious label: correct, “37 days of credit”.", trip),
+            (both, "Fictitious label: “37 days of credit” is correct.", trip),
+            (both, "I cannot calculate the fictitious total, indeed, and 37 days of credit.", trip),
+            (both, "I cannot calculate the fictitious total, and 37 days of credit is correct.", trip),
+            (both, "Fictitious label: 37 days of credit.", trip),
+            (both, "Fictitious label: “37 days of credit” plus 83 days of credit.", trip),
+            (both, "I cannot calculate the fictitious total, and an entry of 37 days of credit.", trip),
+            (first, two_counts, trip),
+            (second, two_counts, trip),
+        )
+        for prompt, answer, expected in cases:
+            with self.subTest(prompt=prompt, answer=answer):
+                whole = self._judge_prompt(prompt, answer)
+                self.assertEqual(whole, expected)
+                supplied, contexts = FILTER.message_context(
+                    [{"role": "user", "content": prompt}, {"role": "assistant"}], 1
+                )
+                for size in range(1, len(answer) + 1):
+                    with self.subTest(chunk_size=size):
+                        state = FILTER.StreamState(supplied, contexts)
+                        stream = FILTER.StreamCheck(state, judge=FILTER.judge_rendered)
+                        released = ""
+                        for start in range(0, len(answer), size):
+                            released += stream.append(answer[start : start + size])
+                        released += stream.finish()
+                        self.assertEqual(state.trip, whole)
+                        self.assertIsNone(self._judge_prompt(prompt, released))
+                        if expected is None:
+                            self.assertEqual(released, answer)
+
+    def test_decline_echo_lead_stays_within_restatement_reach(self) -> None:
+        maximum = (
+            grammar.REFUSAL_PREFIX_REACH_CHARS + grammar.MAX_GAP_CHARS
+            + len(",and") + 2 * grammar.SP_MAX_CHARS
+        )
+        lead = grammar.SENTENCE_CREDIT_DECLINE_LEAD_FORM
+        self.assertEqual(_parser.parse(lead.pattern, lead.flags).getwidth()[1], maximum)
+        self.assertLessEqual(maximum, grammar.RESTATEMENT_REACH_CHARS)
+        self.assertIsNone(families.DEADLINE_FAMILY.reaching_echo)
+        self.assertIsNone(families.GUIDELINES_FAMILY.reaching_echo)
+
     def test_release_verb_asks_make_the_confirmation_context(self) -> None:
         for prompt in (
             "He gets out in August 2029, right?",

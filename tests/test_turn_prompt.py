@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from test_turn_citation import fictitious_hit
 from test_turn_history import FIXTURE, fixture_findings
-from test_turn_hold import citation_inputs
+from test_turn_hold import PARAGRAPH_CONFIG, citation_inputs
 
 from gideon.extraction.contract import OBJECT_TYPES
 from gideon.turn import freeform, research
@@ -170,7 +170,7 @@ class LegalPrompt(unittest.TestCase):
                     hits.append(replace(fictitious_hit(), number=evidence.number, chunk_id=chunk_id, doc_id=doc_id, span=span))
                 answer: str = case["answer"]
                 reader = TagReader(hits)
-                hold = ParagraphHold[object](hits, **citation_inputs(
+                hold = ParagraphHold[object](hits, PARAGRAPH_CONFIG, **citation_inputs(
                     messages=(self.question, *(entry.text for entry in self.history if entry.role == USER_ROLE)),
                     hits=tuple((hit, ()) for hit in hits),
                 ))

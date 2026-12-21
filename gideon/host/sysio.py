@@ -8,15 +8,28 @@ and restore commands, and the write-once byte operations the
 content-addressed store is built on.
 """
 
+import codecs
 import contextlib
+import errno
 import fcntl
 import os
 import selectors
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+import termios
+from collections import deque
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -27,13 +40,20 @@ type Command = Sequence[str]
 type CompletedText = subprocess.CompletedProcess[str]
 type _StreamName = Literal["stdout", "stderr"]
 type StreamLine = tuple[_StreamName, str]
+type TerminalEvent = tuple[Literal["screen", "plain"], str]
 
+_PLAIN_COPY_FD = "GIDEON_PLAIN_COPY_FD"
+# The plain-copy descriptor a passthrough child inherits, held while plain_copy has it; module state
+# rather than a context variable, so a passthrough child started from a worker thread still gets it.
+_passthrough_copy: int | None = None
 _STREAM_STDERR_LIMIT = 4096
 _STREAM_TERMINATE_TIMEOUT = 1.0
 # exempt: match subprocess's grace period for a child that also received SIGINT.
 _STREAM_INTERRUPT_GRACE = 0.25
 # exempt: one read from a child's pipe.
 _STREAM_READ_SIZE = 64 * 1024
+# exempt: the live line's redraw interval, in seconds.
+_TERMINAL_WAIT = 0.1
 
 
 class Host(Protocol):
@@ -143,7 +163,7 @@ class StreamingBytesHost(BytesHost, Protocol):
 
 
 class CommandStream[Line](Iterator[Line]):
-    """A child's lines, with returncode and any separately captured stderr set at exhaustion."""
+    """A child's output, with returncode and any separately captured stderr set at exhaustion."""
 
     def __init__(
         self, lines: Iterator[Line], finish: Callable[[], tuple[int, str]]
@@ -177,6 +197,15 @@ class MergedStreamingHost(Host, Protocol):
     ) -> contextlib.AbstractContextManager[CommandStream[str]]: ...
 
 
+class TerminalStreamingHost(Host, Protocol):
+    """The host operations plus a child's terminal output and plain copy."""
+
+    def stream_terminal(
+        self, argv: Command, *, cwd: PathLike, window: Callable[[], tuple[int, int]],
+        env: Mapping[str, str] | None = None,
+    ) -> contextlib.AbstractContextManager[CommandStream[TerminalEvent]]: ...
+
+
 class SplitStreamingHost(Host, Protocol):
     """The host operations plus a context-managed read of separate child streams."""
 
@@ -208,12 +237,19 @@ class RealHost:
         timeout: float | None = None,
         passthrough: bool = False,
     ) -> CompletedText:
+        env = _without_plain_copy(env)
+        pass_fds: tuple[int, ...] = ()
         if passthrough:
             # The child writes to the same descriptors; anything this process has
             # buffered must land first or the rows interleave out of order.
             sys.stdout.flush()
             sys.stderr.flush()
-            env = {**(os.environ if env is None else env), GIDEON_PASSTHROUGH_CHILD: "1"}
+            child_env = {**(os.environ if env is None else env), GIDEON_PASSTHROUGH_CHILD: "1"}
+            descriptor = _passthrough_copy
+            if descriptor is not None:
+                child_env[_PLAIN_COPY_FD] = str(descriptor)
+                pass_fds = (descriptor,)
+            env = child_env
         try:
             # The one interactive command the menu starts goes through
             # run_attached; every other child keeps the terminal off stdin.
@@ -228,6 +264,7 @@ class RealHost:
                 capture_output=not passthrough,
                 cwd=cwd,
                 env=env,
+                pass_fds=pass_fds,
                 shell=False,
                 text=True,
                 timeout=timeout,
@@ -335,6 +372,54 @@ class RealHost:
                 yield CommandStream(process.stdout, lambda: (process.wait(), ""))
             finally:
                 _end_stream_process(process)
+
+    @contextlib.contextmanager
+    def stream_terminal(
+        self, argv: Command, *, cwd: PathLike, window: Callable[[], tuple[int, int]],
+        env: Mapping[str, str] | None = None,
+    ) -> Iterator[CommandStream[TerminalEvent]]:
+        """Read a child's screen chunks and plain lines until both streams end."""
+
+        args = list(argv)
+        opened = _open_terminal(window)
+        if opened is None:
+            # With no terminal to draw on, the run is plain and whole: each line is both outputs.
+            with self.stream_merged(args, cwd=cwd, env=_without_plain_copy(env)) as merged:
+                def finish() -> tuple[int, str]:
+                    assert merged.returncode is not None
+                    return merged.returncode, merged.stderr
+
+                yield CommandStream(_BothOutputs(merged), finish)
+            return
+
+        master, slave, size = opened
+        with contextlib.ExitStack() as resources:
+            resources.callback(os.close, master)
+            with contextlib.ExitStack() as child_ends:
+                child_ends.callback(os.close, slave)
+                plain_read, plain_write = os.pipe()
+                resources.callback(os.close, plain_read)
+                child_ends.callback(os.close, plain_write)
+                child_env = {**(os.environ if env is None else env), _PLAIN_COPY_FD: str(plain_write)}
+                try:
+                    process = subprocess.Popen(
+                        args, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
+                        cwd=cwd, env=child_env, pass_fds=(plain_write,),
+                    )
+                    resources.callback(_end_stream_process, process)
+                except FileNotFoundError as exc:
+                    if exc.filename != args[0]:
+                        raise
+                    process = None
+
+            if process is None:
+                returncode, message = _command_not_found(args)
+                yield CommandStream(iter(_terminal_events(f"{message}\n")), lambda: (returncode, ""))
+                return
+
+            selector = resources.enter_context(selectors.DefaultSelector())
+            reader = _TerminalReader(selector, master, plain_read, window, size)
+            yield CommandStream(reader, lambda: (process.wait(), ""))
 
     @contextlib.contextmanager
     def stream_split(self, argv: Command, *, cwd: PathLike) -> Iterator[CommandStream[StreamLine]]:
@@ -561,6 +646,82 @@ class RealHost:
             os.close(descriptor)
 
 
+@contextlib.contextmanager
+def plain_copy(environment: MutableMapping[str, str]) -> Iterator[Callable[[str], None] | None]:
+    """Take ownership of the inherited plain-copy pipe for this command."""
+
+    global _passthrough_copy
+    descriptor = _writable_pipe_descriptor(environment.pop(_PLAIN_COPY_FD, ""))
+    previous, _passthrough_copy = _passthrough_copy, descriptor
+    copying = True
+    try:
+        if descriptor is None:
+            yield None
+            return
+
+        def copy(text: str) -> None:
+            nonlocal copying
+            if copying:
+                remaining = memoryview(text.encode("utf-8", errors="replace"))
+                try:
+                    while remaining:
+                        remaining = remaining[os.write(descriptor, remaining):]
+                except OSError:
+                    copying = False
+
+        yield copy
+    finally:
+        copying = False
+        _passthrough_copy = previous
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+
+
+def _writable_pipe_descriptor(value: str) -> int | None:
+    try:
+        descriptor = int(value)
+        if descriptor > 2 and stat.S_ISFIFO(os.fstat(descriptor).st_mode):
+            access = fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE
+            if access in (os.O_WRONLY, os.O_RDWR):
+                return descriptor
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def _open_terminal(window: Callable[[], tuple[int, int]]) -> tuple[int, int, tuple[int, int]] | None:
+    """A pseudo-terminal at the window's size with output processing off, or None when none can be had."""
+
+    try:
+        master, slave = os.openpty()
+    except OSError:
+        return None
+    try:
+        columns, rows = window()
+        termios.tcsetwinsize(slave, (rows, columns))
+        attributes = termios.tcgetattr(slave)
+        # The person's terminal alone turns a newline into a carriage return and newline.
+        attributes[1] &= ~termios.OPOST
+        termios.tcsetattr(slave, termios.TCSANOW, attributes)
+    except BaseException as exc:
+        os.close(master)
+        os.close(slave)
+        if isinstance(exc, OSError | termios.error):
+            return None
+        raise
+    return master, slave, (columns, rows)
+
+
+def _without_plain_copy(environment: Mapping[str, str] | None) -> Mapping[str, str] | None:
+    values = os.environ if environment is None else environment
+    if _PLAIN_COPY_FD not in values:
+        return environment
+    child_env = dict(values)
+    child_env.pop(_PLAIN_COPY_FD)
+    return child_env
+
+
 def _command_not_found(argv: Command) -> tuple[int, str]:
     return 127, f"{argv[0]}: command not found"
 
@@ -577,6 +738,88 @@ def _end_stream_process(process: subprocess.Popen[str] | subprocess.Popen[bytes]
             if process.poll() is None:
                 process.kill()
                 process.wait()
+
+
+def _terminal_events(line: str) -> tuple[TerminalEvent, TerminalEvent]:
+    return ("screen", line), ("plain", line)
+
+
+class _BothOutputs(Iterator[TerminalEvent]):
+    """Each merged line as both outputs, still readable after an interrupt between lines."""
+
+    def __init__(self, lines: Iterator[str]) -> None:
+        self._lines = lines
+        self._pending: deque[TerminalEvent] = deque()
+
+    def __next__(self) -> TerminalEvent:
+        if not self._pending:
+            self._pending.extend(_terminal_events(next(self._lines)))
+        return self._pending.popleft()
+
+
+class _TerminalReader(Iterator[TerminalEvent]):
+    """Drain the PTY and pipe while keeping the reader usable after an interrupt."""
+
+    def __init__(
+        self, selector: selectors.BaseSelector, master: int, plain_read: int,
+        window: Callable[[], tuple[int, int]], size: tuple[int, int],
+    ) -> None:
+        self._selector = selector
+        self._master = master
+        self._window = window
+        self._size = size
+        self._screen_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._plain_buffer = bytearray()
+        self._pending: deque[TerminalEvent] = deque()
+        for descriptor in (master, plain_read):
+            os.set_blocking(descriptor, False)
+            selector.register(descriptor, selectors.EVENT_READ)
+
+    def __next__(self) -> TerminalEvent:
+        while not self._pending:
+            if not self._selector.get_map():
+                raise StopIteration
+            ready = self._selector.select(_TERMINAL_WAIT)
+            self._resize()
+            for key, _ in ready:
+                self._read(key.fd)
+        return self._pending.popleft()
+
+    def _resize(self) -> None:
+        with contextlib.suppress(OSError, termios.error):
+            columns, rows = self._window()
+            if (columns, rows) != self._size:
+                termios.tcsetwinsize(self._master, (rows, columns))
+                self._size = columns, rows
+
+    def _read(self, descriptor: int) -> None:
+        screen = descriptor == self._master
+        try:
+            chunk = os.read(descriptor, _STREAM_READ_SIZE)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if not screen or exc.errno != errno.EIO:
+                raise
+            chunk = b""
+
+        if not chunk:
+            self._selector.unregister(descriptor)
+        if screen:
+            text = self._screen_decoder.decode(chunk, final=not chunk)
+            if text:
+                self._pending.append(("screen", text))
+        elif chunk:
+            *lines, fragment = chunk.split(b"\n")
+            for line in lines:
+                self._plain_buffer.extend(line)
+                text = self._plain_buffer.decode("utf-8", errors="replace")
+                self._plain_buffer.clear()
+                self._pending.append(("plain", text + "\n"))
+            self._plain_buffer.extend(fragment)
+        elif self._plain_buffer:
+            self._pending.append(("plain", self._plain_buffer.decode("utf-8", errors="replace")))
+            self._plain_buffer.clear()
 
 
 def _split_lines(stdout: int, stderr: int) -> Generator[StreamLine, None, None]:

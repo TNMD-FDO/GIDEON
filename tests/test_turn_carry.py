@@ -267,6 +267,30 @@ class CarrySelection(unittest.TestCase):
         self.assertEqual(unrestricted.final_set.carried_count, 1)
         self.assertEqual(self.choose((outside.passage.chunk_id,), (outside,), courts=()).left_out["outside_scope"], 1)
 
+    def test_carried_tail_follows_an_amendment_tail_and_skips_its_seats(self) -> None:
+        amendment_entry = PoolEntry(chunk("amendment"), 3, 0.0, (), "fixture-amendment-cluster", False, "persuasive",
+                                    rank=3, stage2_score=0.9, appended=True)
+        amendment_hit = FinalHit(2, amendment_entry.chunk_id, 3, 3, 0.9, "persuasive", "amendment", None,
+                                 "fixture-amendment-doc", 7)
+        own = replace(self.own, hits=(self.own_hit, amendment_hit), appended_entries=(amendment_entry,))
+        same_cluster = candidate("amendment-copy", cluster=amendment_entry.dupe_cluster)
+        new = candidate("new")
+        read = (same_cluster, new)
+        result = carry.select(
+            carry.Thread("cited", (amendment_entry.chunk_id, *(item.passage.chunk_id for item in read))), own,
+            (*self.pool, amendment_entry), {item.passage.chunk_id: item for item in read}, frozenset(), courts=None,
+            tier_for=lambda court, precedential: authority_tier("caselaw", court, precedential, _JURISDICTION), budget=100,
+        )
+        self.assertEqual(result.left_out, dict.fromkeys(carry.LEFT_OUT_REASONS, 0) | {"in_set": 1, "duplicate": 1})
+        final = result.final_set
+        self.assertEqual([(hit.chunk_id, hit.seat) for hit in final.hits], [
+            (_OWN, "score"), (amendment_entry.chunk_id, "amendment"), (new.passage.chunk_id, "carried"),
+        ])
+        self.assertEqual([(entry.chunk_id, entry.pool_rank, entry.reserved) for entry in final.appended_entries], [
+            (amendment_entry.chunk_id, 3, "amendment"), (new.passage.chunk_id, 4, "carried"),
+        ])
+        self.assertEqual((final.hits[-1].pool_rank, final.carried_count), (4, 1))
+
     def test_budget_exact_one_over_and_own_over_budget(self) -> None:
         first, second, third = candidate("large", 9), candidate("middle", 4), candidate("tail", 2)
         read = (first, second, third)

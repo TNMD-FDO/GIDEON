@@ -107,6 +107,18 @@ def put(host: BytesHost, data: bytes, *, root: PathLike = ROOT) -> str | Problem
     return name
 
 
+def make_staging_directory(host: BytesHost, *, root: PathLike = ROOT) -> Path | Problem:
+    """Make the store's staging directory under a provisioned root."""
+
+    root_path = Path(root)
+    if problem := _root_problem(host, root_path):
+        return problem
+    staging = root_path / STAGING_DIRECTORY
+    if problem := _directory_problem(host, staging, "staging directory"):
+        return problem
+    return staging
+
+
 def put_stream(
     host: StreamingBytesHost, pieces: Iterable[bytes], limit: int, *, root: PathLike = ROOT,
 ) -> str | Problem:
@@ -115,11 +127,9 @@ def put_stream(
     if limit < 0:
         raise ValueError("the byte limit must be non-negative")
     root_path = Path(root)
-    if problem := _root_problem(host, root_path):
-        return problem
-    staging = root_path / STAGING_DIRECTORY
-    if problem := _directory_problem(host, staging, "staging directory"):
-        return problem
+    staging = make_staging_directory(host, root=root_path)
+    if isinstance(staging, Problem):
+        return staging
 
     digest = hashlib.sha256()
     size = 0

@@ -11,7 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
-from .limits import LimitExceeded, Limits
+from .limits import LimitExceeded, Limits, ReaderRefusal
 from .readers import load_reader
 
 INPUT_FILE: Final = "input"
@@ -19,10 +19,26 @@ OUTPUT_FILE: Final = "output"
 LIMITS_FILE: Final = "limits.json"
 # The child's exit statuses, kept apart from the wire codes and from the
 # statuses the interpreter (1, 2) and a shell (126 to 128 and above) use, so an
-# interpreter's own failure never reads as a bound. Any other status is
+# interpreter's own failure never reads as a bound or a refusal. Any other status is
 # the reader's failure.
 CHILD_STATUS: Final = MappingProxyType(
-    {"pages": 80, "nesting": 81, "written": 82, "reader": 83, "local": 84}
+    {
+        "pages": 80,
+        "nesting": 81,
+        "written": 82,
+        "reader": 83,
+        "local": 84,
+        "undecodable": 85,
+        "empty": 86,
+        "media": 87,
+        "case-file": 88,
+        "database": 89,
+        "disk-image": 90,
+        "program": 91,
+        "encrypted": 92,
+        "zeros": 93,
+        "unlisted": 94,
+    }
 )
 
 
@@ -67,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         reader = load_reader(args[0])
         reader(scratch / INPUT_FILE, scratch / OUTPUT_FILE, limits)
-    except LimitExceeded as exc:
+    except (LimitExceeded, ReaderRefusal) as exc:
         return CHILD_STATUS[exc.reason]
     except BaseException:  # noqa: BLE001 - even a reader's SystemExit must yield a failure.
         return CHILD_STATUS["reader"]

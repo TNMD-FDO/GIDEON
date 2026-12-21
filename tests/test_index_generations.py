@@ -11,10 +11,13 @@ from gideon.host.corpus.lockfile import load_lockfile, render_errors
 from gideon.host.corpus.sources import SOURCES
 from gideon.host.index import header, sample
 from gideon.host.index.generations import (
+    ALL_COLLECTIONS,
     COLLECTIONS,
+    UPLOAD_COLLECTIONS,
     GenerationInputs,
     generation_name,
     inputs_hash,
+    valid_generation_name,
 )
 from gideon.host.render import worker
 
@@ -23,6 +26,14 @@ SPACE_ID = "example-embedding-1024"
 
 
 class Collections(unittest.TestCase):
+    def test_upload_registry_and_join(self) -> None:
+        self.assertEqual(tuple(item.name for item in UPLOAD_COLLECTIONS), worker.UPLOAD_COLLECTION_NAMES)
+        self.assertEqual(ALL_COLLECTIONS, COLLECTIONS + UPLOAD_COLLECTIONS)
+        self.assertEqual(len({item.name for item in ALL_COLLECTIONS}), len(ALL_COLLECTIONS))
+        for collection in UPLOAD_COLLECTIONS:
+            self.assertEqual(collection.profile, "matter")
+            self.assertFalse(any(collection.feeds(source) for source in SOURCES))
+
     def test_registry_is_ordered_and_selects_sources_carrying_courts(self) -> None:
         self.assertEqual(tuple(item.name for item in COLLECTIONS), worker.COLLECTION_NAMES)
         collection = COLLECTIONS[0]
@@ -35,6 +46,23 @@ class Collections(unittest.TestCase):
 
 
 class Names(unittest.TestCase):
+    def test_joined_grammar_accepts_both_and_keeps_the_corpus_grammar(self) -> None:
+        corpus = generation_name(COLLECTIONS[0].name, FIXTURE.stem, SPACE_ID)
+        upload = UPLOAD_COLLECTIONS[0].name
+        for name in (corpus, sample.sample_name(corpus), f"{upload}__m1__{SPACE_ID}", f"{upload}__m23__{SPACE_ID}"):
+            with self.subTest(name=name):
+                self.assertTrue(valid_generation_name(name))
+        for middle in ("m0", "m01", "m-1", "m", "m1.2", FIXTURE.stem):
+            with self.subTest(middle=middle):
+                self.assertFalse(valid_generation_name(f"{upload}__{middle}__{SPACE_ID}"))
+        name = f"{upload}__m1__{SPACE_ID}"
+        self.assertIsNone(re.fullmatch(worker.GENERATION_PATTERN, name))
+        self.assertIsNone(re.fullmatch(worker.MATTERS_GENERATION_PATTERN, corpus))
+        self.assertFalse(valid_generation_name(sample.sample_name(name)))
+        self.assertFalse(valid_generation_name(f"{COLLECTIONS[0].name}__m1__{SPACE_ID}"))
+        with self.assertRaisesRegex(ValueError, "Fix:"):
+            generation_name(upload, "m1", SPACE_ID)
+
     def test_name_matches_the_shared_grammar_and_is_safe_for_the_store(self) -> None:
         for collection in COLLECTIONS:
             with self.subTest(collection=collection.name):
@@ -163,8 +191,9 @@ class Hashes(unittest.TestCase):
         )
 
     def test_unknown_collection_refuses_with_a_fix(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Fix:"):
-            inputs_hash(self.lockfile, "unknown", SPACE_ID, sources=(self.source,))
+        for collection in ("unknown", *(item.name for item in UPLOAD_COLLECTIONS)):
+            with self.subTest(collection=collection), self.assertRaisesRegex(ValueError, "Fix:"):
+                inputs_hash(self.lockfile, collection, SPACE_ID, sources=(self.source,))
 
     def test_generation_inputs_hold_the_job_scope_and_are_frozen(self) -> None:
         pin = self.lockfile.sources[self.source.name]

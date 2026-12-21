@@ -216,11 +216,15 @@ class ResearchQAHost(FakeHost):
         report: answer_gates.ReportCounts | None = EMPTY_REPORT,
         sections: Mapping[str, int] | None = None, displayed_hits: tuple[report_readings.DisplayedHit, ...] = (),
         draft_hit: report_readings.DisplayedHit | None = None,
+        appended_amendment: str | None = None,
     ) -> None:
         """Encode a turn with fused ranks reversed relative to its ranked pool."""
 
         generation = self.generation if generation is None else generation
-        fused = {chunk_id: rank for rank, chunk_id in enumerate(reversed(pool), start=1)}
+        fused_order = tuple(reversed(pool)) if appended_amendment is None else (
+            *(chunk_id for chunk_id in reversed(pool) if chunk_id != appended_amendment), appended_amendment,
+        )
+        fused = {chunk_id: rank for rank, chunk_id in enumerate(fused_order, start=1)}
         fixed_text = end == "abstained" or exemption is not None
         selected = final_set
         if selected is None:
@@ -241,17 +245,20 @@ class ResearchQAHost(FakeHost):
                 {
                     "chunk_id": chunk_id, "rank": rank, "pool_rank": fused[chunk_id],
                     "stage2_score": scores.get(chunk_id), "pinned": False,
-                    "leg_ranks": {"dense": fused[chunk_id]}, "controlling_rank": None,
+                    "leg_ranks": {} if chunk_id == appended_amendment else {"dense": fused[chunk_id]},
+                    "controlling_rank": None,
+                    **({"reserved": "amendment"} if chunk_id == appended_amendment else {}),
                 }
                 for rank, chunk_id in enumerate(pool, start=1)
             ],
             "final_set": [
-                {"number": number, "chunk_id": chunk_id, "pool_rank": fused[chunk_id]}
+                {"number": number, "chunk_id": chunk_id, "pool_rank": fused[chunk_id],
+                 **({"seat": "amendment"} if chunk_id == appended_amendment else {})}
                 for number, chunk_id in enumerate(selected, start=1)
             ],
             "provenance": {
                 "filters": {"user_stated_scope": scope},
-                "legs": {"dense": {"returned": len(pool)}},
+                "legs": {"dense": {"returned": len(pool) - int(appended_amendment is not None)}},
                 "rerank": {"depth": self.config["stage2_depth"]},
                 "route": route,
                 "support": support,
@@ -1011,6 +1018,21 @@ class Retrieval(unittest.TestCase):
             f"research-qa {covered.case_id}: complete, pool 2, evidence 2, attempts 1, seconds {ELAPSED:.2f}"
         ))
         self.assertEqual(len(host.progress), len(cases))
+        _assert_no_text(self, result, host)
+
+    def test_appended_amendment_passage_resolves_gold_in_pool_and_evidence(self) -> None:
+        host = ResearchQAHost({"amendment_search": "on", "pool_cap": 1})
+        gold = host.add_chunk(_coordinate(1))
+        own = host.add_chunk(_coordinate(2))
+        host.queue_turn((own, gold), (gold, own), appended_amendment=gold, support_level="thin")
+        result = self.run_slice(_set(_case(1)), host.context())
+        self.assertTrue(result.verdict, result.report)
+        row, = result.results
+        self.assertEqual((row.verdict, row.metrics["met_in_evidence"], row.metrics["least_rank"]), ("pass", 1, 2))
+        self.assertEqual(row.metrics["omission"], omission.row_mapping(
+            omission.Counts(counted_gold=1), depth=host.config["stage2_depth"],
+            scoped=False, scope_out_of_corpus=False, abstained=False,
+        ))
         _assert_no_text(self, result, host)
 
     def test_omission_reads_the_final_set_and_keeps_passage_events_for_recall(self) -> None:

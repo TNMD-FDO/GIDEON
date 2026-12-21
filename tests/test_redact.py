@@ -2,8 +2,10 @@
 
 import ast
 import io
+import ipaddress
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -43,11 +45,12 @@ class RedactContracts(unittest.TestCase):
             raise AssertionError(render_errors(result.errors))
         cls.site = result.config
 
-    def test_marked_registry_is_exactly_the_eighteen_office_value_paths(self) -> None:
+    def test_marked_registry_is_exactly_the_nineteen_office_value_paths(self) -> None:
         expected = {
             "hostname",
             "lan_cidrs",
             "https_only_cidrs",
+            "ssh_only_cidrs",
             "auth.ldap.host",
             "auth.ldap.search_base",
             "auth.ldap.bind_user",
@@ -179,6 +182,21 @@ class RedactContracts(unittest.TestCase):
         redacted = redact(transcript, self.site)
         self.assertEqual(redacted, expected)
         self.assertEqual(redact(redacted, self.site), expected)
+
+    def test_ssh_only_range_and_address_redact_with_https_precedence(self) -> None:
+        cidr, = self.site.ssh_only_cidrs
+        address = str(next(iter(ipaddress.IPv4Network(cidr).hosts())))
+        transcript = f"range {cidr}\naddress {address}:22\n"
+        shared = replace(self.site, https_only_cidrs=[*self.site.https_only_cidrs, cidr])
+        for site, key, index in (
+            (self.site, "ssh_only_cidrs", 0),
+            (shared, "https_only_cidrs", len(self.site.https_only_cidrs)),
+        ):
+            with self.subTest(key=key):
+                expected = f"range <{key}[{index}]>\naddress <address in {key}[{index}]>:22\n"
+                redacted = redact(transcript, site)
+                self.assertEqual(redacted, expected)
+                self.assertEqual(redact(redacted, site), expected)
 
     def test_non_ascii_value_secret_shapes_and_idempotence(self) -> None:
         site = self.site

@@ -90,7 +90,7 @@ class SiteSchema(unittest.TestCase):
     def test_https_only_cidrs_is_an_optional_array_allowing_empty(self) -> None:
         schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
         self.assertEqual(schema_at(schema, "https_only_cidrs"), {
-            "description": "CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs.",
+            "description": "CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs and ssh_only_cidrs.",
             "type": "array",
             "items": {"type": "string"},
             "default": [],
@@ -100,6 +100,16 @@ class SiteSchema(unittest.TestCase):
             schema_at(schema, "lan_cidrs")["description"],
             "CIDRs allowed to reach HTTPS and SSH.",
         )
+
+    def test_ssh_only_cidrs_is_an_optional_array_allowing_empty(self) -> None:
+        schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(schema_at(schema, "ssh_only_cidrs"), {
+            "description": "CIDRs that gain SSH access alone under the administrator login limits.",
+            "type": "array",
+            "items": {"type": "string"},
+            "default": [],
+        })
+        self.assertNotIn("ssh_only_cidrs", schema["required"])
 
     def test_additional_properties_is_false_at_every_object_level(self) -> None:
         schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))

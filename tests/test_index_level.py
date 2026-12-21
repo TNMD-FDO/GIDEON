@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from derivedstores_fake import (
     empty_store_secrets,
     level_store_result,
+    matters_generation,
     recovery_store_result,
 )
 from test_index_record import LABEL, NAME, RENDERED, SPACE, row_for
@@ -204,6 +205,105 @@ class Levelling(unittest.TestCase):
             # One read for aliases, one shared by all the count requests.
             self.assertEqual(host.reads.count(os.fspath(secrets.secret_path(secret_name))), 2)
 
+    def test_matters_present_in_both_stores_is_whole_regardless_of_counts(self) -> None:
+        for state in ("built", "live"):
+            for lexical, dense, recorded in ((0, 0, {}), (0, 7, {"indexed": 23, "present": 4, "dense_total": 42})):
+                with self.subTest(state=state, lexical=lexical, dense=dense):
+                    row = replace(matters_generation("fictitious-matter-space", state), counts=recorded)
+                    old = matters_generation("fictitious-old-space", "retired").gen_id
+                    host = FakeHost([row], aliases={"opensearch": {"matters": (old,)}})
+                    host.counts["opensearch"][row.gen_id] = lexical
+                    host.counts["qdrant"][row.gen_id] = dense
+                    result = self.checked(host)
+                    expected = level.LevelOutcome(
+                        row.gen_id, row.collection, state, "aliased" if state == "live" else "whole",
+                        lexical, None, dense, None,
+                        f"{old} -> {row.gen_id}" if state == "live" else None,
+                        f"none -> {row.gen_id}" if state == "live" else None, None,
+                    )
+                    self.assertEqual(result, level.LevelReport((expected,), (), ()))
+                    self.assertEqual(host.rows, [row])
+                    clause = (
+                        f"level {row.gen_id}: {state}, whole, present in both stores (opensearch {lexical}, qdrant {dense})"
+                    )
+                    if state == "live":
+                        clause += f", alias lexical {old} -> {row.gen_id}, dense none -> {row.gen_id}"
+                        self.assertEqual(host.aliases, {store: {"matters": (row.gen_id,)} for store in host.counts})
+                    else:
+                        self.assertEqual(host.aliases, {"opensearch": {"matters": (old,)}, "qdrant": {}})
+                    self.assertEqual(level.level_clauses(result), (clause,))
+                    self.assertEqual(level.next_commands(result), ())
+                    before = len(host.events)
+                    second = self.checked(host)
+                    if state == "live":
+                        expected = replace(expected, lexical_alias="unchanged", dense_alias="unchanged")
+                    self.assertEqual(second.outcomes, (expected,))
+                    self.assertEqual(host.events[before:], [
+                        "record read", "opensearch GET /_alias/matters", "qdrant GET /aliases",
+                        f"opensearch GET /{row.gen_id}/_count", f"qdrant POST /collections/{row.gen_id}/points/count",
+                    ])
+
+    def test_absent_matters_half_demotes_only_the_missing_halves_and_needs_no_corpus_commands(self) -> None:
+        for state in ("built", "live"):
+            for lexical, dense in ((None, 0), (7, None), (None, None)):
+                with self.subTest(state=state, lexical=lexical, dense=dense):
+                    row = matters_generation("fictitious-matter-space", state)
+                    host = FakeHost([row], aliases={store: {"matters": (row.gen_id,)}
+                                                   for store in ("opensearch", "qdrant")})
+                    host.counts["opensearch"][row.gen_id] = lexical
+                    host.counts["qdrant"][row.gen_id] = dense
+                    result = self.checked(host)
+                    expected = level.LevelOutcome(
+                        row.gen_id, row.collection, state, "demoted", lexical, None, dense, None,
+                        "stands", "stands", None,
+                    )
+                    self.assertEqual(result, level.LevelReport((expected,), (), ()))
+                    self.assertEqual(level.next_commands(result), ())
+                    self.assertEqual(host.rows, [replace(
+                        row, state="building", built_at=None, promoted_at=None,
+                        lexical_built_at=None if lexical is None else row.lexical_built_at,
+                        dense_built_at=None if dense is None else row.dense_built_at,
+                    )])
+                    self.assertEqual(host.events[-1], f"demote {row.gen_id}")
+                    self.assertEqual(host.aliases, {store: {"matters": (row.gen_id,)} for store in host.counts})
+                    self.assertEqual(level.level_clauses(result), (
+                        f"level {row.gen_id}: {state} -> building, missing store object "
+                        f"(opensearch {'absent' if lexical is None else lexical}, "
+                        f"qdrant {'absent' if dense is None else dense}), alias lexical stands, alias dense stands",
+                    ))
+                    self.assertEqual(level.level_audit(result), {row.gen_id: {
+                        "collection": row.collection, "state": state, "outcome": "demoted",
+                        "lexical_count": lexical, "lexical_expected": None,
+                        "dense_count": dense, "dense_expected": None,
+                        "lexical_alias": "stands", "dense_alias": "stands",
+                    }})
+                    before = len(host.events)
+                    second = self.checked(host)
+                    self.assertEqual(second.outcomes[0].outcome, "left")
+                    self.assertEqual(host.events[before:], ["record read"])
+                    self.assertEqual(level.next_commands(second), ())
+
+    def test_failed_matters_count_refuses_before_demoting_any_row(self) -> None:
+        corpus = generation("live")
+        matter = matters_generation("fictitious-matter-space", "live")
+        for store, event in (
+            ("opensearch", f"opensearch GET /{matter.gen_id}/_count"),
+            ("qdrant", f"qdrant POST /collections/{matter.gen_id}/points/count"),
+        ):
+            with self.subTest(store=store):
+                host = FakeHost([corpus, matter])
+                host.counts["qdrant"][corpus.gen_id] = None
+                host.failures[event] = (3, "", "fictitious private diagnostic")
+                result = level.level_all(host, RENDERED, recovered=(), command_path="restore")
+                assert isinstance(result, report.Problem)
+                self.assertEqual(result.fix, stack.logs_fix(RENDERED, store))
+                self.assertEqual(host.events[-1], event)
+                self.assertEqual(host.events.count(event), 1)
+                self.assertEqual(host.rows, [corpus, matter])
+                self.assertFalse(any(item.startswith("demote") or item in (
+                    "opensearch POST /_aliases", "qdrant POST /collections/aliases",
+                ) for item in host.events))
+
     def test_short_or_absent_halves_are_demoted_and_the_other_half_is_kept(self) -> None:
         for state in ("built", "live"):
             for lexical_short, dense_short, absent in (
@@ -291,6 +391,7 @@ class Levelling(unittest.TestCase):
     def test_all_reads_precede_all_demotions_and_then_both_alias_writes(self) -> None:
         live = generation("live")
         short = generation("built", label="corpus-2099-02-03")
+        assert short.corpus_lockfile is not None
         other_short = generation("built", label=short.corpus_lockfile, space="fictitious-other-space")
         rows = [live, short, other_short]
         host = FakeHost(rows)
@@ -397,7 +498,7 @@ class Levelling(unittest.TestCase):
         host.counts["qdrant"][row.gen_id] = None
         result = self.checked(host)
         expected = {row.gen_id: {
-            "state": row.state, "outcome": "demoted",
+            "collection": row.collection, "state": row.state, "outcome": "demoted",
             "lexical_count": host.counts["opensearch"][row.gen_id],
             "lexical_expected": row.counts["indexed"] + row.counts["present"],
             "dense_count": None, "dense_expected": row.counts["dense_total"],
@@ -411,6 +512,7 @@ class Levelling(unittest.TestCase):
     def test_next_commands_keep_deduplicated_builds_before_promotions(self) -> None:
         live = generation("live")
         built = generation("built", label="corpus-2099-02-03")
+        assert built.corpus_lockfile is not None
         duplicate = generation("built", label=built.corpus_lockfile, space="fictitious-other-space")
         host = FakeHost([built, live, duplicate])
         for row in host.rows:
@@ -432,6 +534,24 @@ class Levelling(unittest.TestCase):
             clause.replace("opensearch ", "opensearch -"),
             clause.replace("built, whole", "failed, whole"),
             f"level {NAME}: unexplained outcome", "level: no generation recorded; extra",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(any(pattern.fullmatch(invalid) for pattern in level.level_clause_patterns()))
+
+    def test_matters_clause_patterns_reject_invalid_presence_and_aliases(self) -> None:
+        row = matters_generation("fictitious-matter-space", "live")
+        host = FakeHost([row])
+        present = level.level_clauses(self.checked(host))[0]
+        host.counts["qdrant"][row.gen_id] = None
+        absent = level.level_clauses(self.checked(host))[0]
+        for invalid in (
+            present.replace("opensearch 0", "opensearch absent"),
+            present.replace("qdrant 0", "qdrant -1"),
+            present.split(", alias lexical", 1)[0],
+            present.replace("live, whole", "built, whole"),
+            absent.replace("qdrant absent", "qdrant 0"),
+            absent.replace("live -> building", "retired -> building"),
+            absent + "; unexpected",
         ):
             with self.subTest(invalid=invalid):
                 self.assertFalse(any(pattern.fullmatch(invalid) for pattern in level.level_clause_patterns()))

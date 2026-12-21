@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast, get_args
 from unittest.mock import Mock, patch
 
-from test_turn_hold import citation_inputs
+from test_turn_hold import PARAGRAPH_CONFIG, citation_inputs
 
 from gideon import __version__, guardrail
 from gideon.evaluation import evalset
@@ -413,7 +413,7 @@ class TurnLog(unittest.TestCase):
         ])
 
     def test_free_citation_uses_the_declared_rule_and_removed_sentence_misses(self) -> None:
-        base = hold.ParagraphHold[object]((), **citation_inputs()).report
+        base = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
         reasons = get_args(freeform.FreeCitationReason)
         entries = tuple(
             hold.HoldEntry(hold.Position(1, number), "free_citation", reason, (), (), "removed")
@@ -446,7 +446,7 @@ class TurnLog(unittest.TestCase):
 
     def test_details_reasons_and_versions_use_the_declared_shape(self) -> None:
         self.assertEqual(turnlog._CHECK_REASONS["details"], get_args(details.FigureType))
-        base = hold.ParagraphHold[object]((), **citation_inputs()).report
+        base = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
         for versions, expected in (((7101, 7102), (7101, 7102)), ((True, 0), (None, None))):
             with self.subTest(versions=versions):
                 self.turn.gate_report = replace(base, detail_rule=versions[0], equivalence_list=versions[1])
@@ -458,7 +458,7 @@ class TurnLog(unittest.TestCase):
         first = FinalHit(1, "fixture-pinned-chunk", 1, 1, None, "state_home", "score", None, "fixture-opinion", 3)
         second = replace(first, number=2, chunk_id="fixture-other-chunk")
         self.turn.evidence = (first, second)
-        report = hold.ParagraphHold[object]((), **citation_inputs()).report
+        report = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
         counts = {"pinned": 1, "ranged": 2, "no_reporter": 3, "no_anchor": 4, "unbound": 5, "uncovered": 6}
         self.turn.gate_report = replace(report, citations=replace(
             report.citations,
@@ -491,7 +491,7 @@ class TurnLog(unittest.TestCase):
     def test_row_caps_bare_marker_entries_and_keeps_the_counts(self) -> None:
         limit = citation.TAG_ENTRY_LIMIT
         entries = tuple(citation.BareMarkerEntry(ordinal, 0, None) for ordinal in range(1, limit + 2))
-        report = hold.ParagraphHold((), **citation_inputs()).report
+        report = hold.ParagraphHold((), PARAGRAPH_CONFIG, **citation_inputs()).report
         self.turn.repair = repair.RepairOutcome(
             thinking_arm="off", sent=1, outcome="complete",
             tag_counts=repair.RewriteTagCounts(0, 0, 0, 0, bare_markers=2),
@@ -518,7 +518,7 @@ class TurnLog(unittest.TestCase):
                 self.assertEqual(projected["repair"]["bare_markers"], 2)
 
     def test_separator_runs_null_invalid_counts_and_invalid_records(self) -> None:
-        report = hold.ParagraphHold[object]((), **citation_inputs()).report
+        report = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
         for counts, expected in (
             (citation.SeparatorRunCounts(2, 3), {"punctuation": 2, "word": 3}),
             (citation.SeparatorRunCounts(-1, 0), {"punctuation": None, "word": 0}),
@@ -535,7 +535,7 @@ class TurnLog(unittest.TestCase):
                 self.assertEqual(projected["citations"]["separator_runs"], expected)
 
     def test_gate_report_is_kept_only_for_turns_that_can_send_generator_text(self) -> None:
-        paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())
+        paragraph_hold = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs())
         paragraph_hold.feed(citation.TagReader(()).feed("A fictitious passage. [SRC:1]"))
         paragraph_hold.finish()
         result = paragraph_hold.resolve()
@@ -558,7 +558,7 @@ class TurnLog(unittest.TestCase):
             with self.subTest(check=check):
                 self.assertEqual(turnlog._CHECK_REASONS[check], get_args(kinds.DetailType))
 
-        paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())
+        paragraph_hold = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs())
         paragraph_hold.feed((citation.TextPiece(f"{SENTINEL} charged $719."),))
         (release,) = paragraph_hold.finish()
         self.turn.outcome = "complete"
@@ -578,7 +578,7 @@ class TurnLog(unittest.TestCase):
         self.assertNotIn(SENTINEL, repr(kept))
 
     def test_lean_rule_and_counts_project_only_the_allowed_values(self) -> None:
-        base = hold.ParagraphHold[object]((), **citation_inputs()).report
+        base = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
         unknown = cast(lean.LeanShape, SENTINEL)
         counts = hold.LeanCounts(
             read={"restatement": 7, "list_item": True, "ordinal": -1, unknown: 9},
@@ -594,7 +594,7 @@ class TurnLog(unittest.TestCase):
                 self.assertNotIn(SENTINEL, repr(report))
 
     def test_lean_removal_has_a_count_and_no_sentence_removed_miss(self) -> None:
-        paragraph_hold = hold.ParagraphHold[object]((), **citation_inputs())
+        paragraph_hold = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs())
         paragraph_hold.feed((citation.TextPiece(f"{SENTINEL} charged $719. In other words, the clerk recorded a charge."),))
         (release,) = paragraph_hold.finish()
         self.assertEqual(release.sentences[1].reason, notice.LEANED_ON_REMOVED)
@@ -612,7 +612,7 @@ class TurnLog(unittest.TestCase):
 
     def test_gate_report_keeps_only_admitted_analysis_repair_arms(self) -> None:
         """Keep E57's arm as a vocabulary word in the turn's row."""
-        report = hold.ParagraphHold[object]((), **citation_inputs()).report
+        report = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
         self.turn.outcome = "complete"
         self.turn.support_level = "ok"
         for value, expected in (("off", "off"), ("on", "on"), (SENTINEL, None), (True, None), (None, None)):
@@ -625,7 +625,7 @@ class TurnLog(unittest.TestCase):
                 self.assertNotIn(SENTINEL, repr(projected))
 
     def test_gate_report_keeps_only_admitted_release_units(self) -> None:
-        report = hold.ParagraphHold[object]((), **citation_inputs()).report
+        report = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
         self.turn.outcome = "complete"
         self.turn.support_level = "ok"
         for value, expected in (("paragraph", "paragraph"), ("sentence", "sentence"), (SENTINEL, None), (True, None), (None, None)):
@@ -647,7 +647,7 @@ class TurnLog(unittest.TestCase):
             for sentence in range(1, limit + 2)
         )
         self.turn.gate_report = replace(
-            hold.ParagraphHold((), **citation_inputs()).report, entries=entries, entries_truncated=False,
+            hold.ParagraphHold((), PARAGRAPH_CONFIG, **citation_inputs()).report, entries=entries, entries_truncated=False,
             checks={check: hold.CheckCounts(len(entries), 0, len(entries))},
         )
         turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
@@ -664,6 +664,7 @@ class TurnLog(unittest.TestCase):
         hit = FinalHit(1, "fixture-chunk", 2, 1, 1.0, "state_home", "controlling", None, "fixture-opinion", 3)
         cases = (
             ("controlling", 1, 3, "controlling", 1, 3),
+            ("amendment", 0.9, 3, "amendment", 0.9, 3),
             ("score", None, 1, "score", None, 1),
             ("fixture-seat", 1.1, -1, None, None, None),
             (True, True, True, None, None, None),
@@ -689,6 +690,18 @@ class TurnLog(unittest.TestCase):
         _, _, columns, values_written = self.dispatch.call_args.args
         row = dict(zip(columns, values_written, strict=True))
         self.assertEqual([entry["controlling_rank"] for entry in json.loads(row["pool"])], [None] * (len(values) - 1) + [2])
+
+    def test_amendment_pool_word_and_content_free_run_are_kept(self) -> None:
+        self.turn.pool = [{"reserved": value} for value in ("controlling", "amendment", None, SENTINEL)]
+        self.turn.timings_ms = {"amendment_search": 125.0}
+        self.turn.provenance = {"amendment_search": {"ran": True, "triggering_objects": [0], "appended": 1}}
+        turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        self.dispatch.assert_called_once()
+        _, _, columns, values = self.dispatch.call_args.args
+        row = dict(zip(columns, values, strict=True))
+        self.assertEqual([entry["reserved"] for entry in json.loads(row["pool"])], ["controlling", "amendment", None, None])
+        self.assertEqual(json.loads(row["provenance"]), self.turn.provenance)
+        self.assertEqual(json.loads(row["timings_ms"])["amendment_search"], 125.0)
 
     def test_support_level_is_held_to_the_vocabulary(self) -> None:
         for level in (*SUPPORT_LEVELS, None, SENTINEL):

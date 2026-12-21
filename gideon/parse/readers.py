@@ -10,7 +10,10 @@ from .limits import Limits
 
 Reader = Callable[[Path, Path, Limits], None]
 # Values name a module and callable separated by a colon. A request names a key.
-READERS: Final[Mapping[str, str]] = MappingProxyType({})
+READERS: Final[Mapping[str, str]] = MappingProxyType({
+    "text": "gideon.parse.text:read_path",
+    "filetype": "gideon.parse.filetype:read_path",
+})
 
 
 def load_reader(target: str) -> Reader:

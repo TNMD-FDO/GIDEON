@@ -2,19 +2,8 @@
 
 import unicodedata
 from pathlib import Path
-from typing import Final
 
-TEXT_FAILURE_REASONS: Final = frozenset({"undecodable", "empty"})
-
-
-class TextFailure(Exception):
-    """A text reader refusal carrying only its reason."""
-
-    def __init__(self, reason: str) -> None:
-        if reason not in TEXT_FAILURE_REASONS:
-            raise ValueError("unknown text failure reason")
-        self.reason = reason
-        super().__init__(reason)
+from .limits import Limits, ReaderRefusal
 
 
 def read_text(data: bytes) -> str:
@@ -23,18 +12,18 @@ def read_text(data: bytes) -> str:
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
-        raise TextFailure("undecodable") from None
+        raise ReaderRefusal("undecodable") from None
     if "\x00" in text:
-        raise TextFailure("undecodable")
+        raise ReaderRefusal("undecodable")
     text = unicodedata.normalize(
         "NFC", text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n"),
     )
     if not text.strip():
-        raise TextFailure("empty")
+        raise ReaderRefusal("empty")
     return text
 
 
-def read_path(input_path: Path, output_path: Path, limits: object) -> None:
+def read_path(input_path: Path, output_path: Path, limits: Limits) -> None:
     """Read and write canonical text in the parse reader's callable shape."""
 
     # Plain text has no page or nesting structure; the process bounds its I/O.

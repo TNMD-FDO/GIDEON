@@ -42,7 +42,16 @@ from gideon.cli import (
 )
 from gideon.evaluation import self_agreement
 from gideon.evaluation.baselines import BASELINES
-from gideon.host import backup, drill, drillretry, install, report, restore, upgrade
+from gideon.host import (
+    backup,
+    drill,
+    drillretry,
+    install,
+    report,
+    restore,
+    sysio,
+    upgrade,
+)
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.secrets import ROTATABLE_CLASSES, SECRET_REGISTRY, SUPPLIED_NAMES
 from gideon.host.startscreen import SITUATIONS, start_screen
@@ -1257,6 +1266,36 @@ class TerminalOutput(unittest.TestCase):
                 self.assertEqual(self.run_rows(argv, stdout, stderr, handler=handler), (True, False))
                 self.assertEqual(stdout.getvalue(), report.stage_line(self.stage) + "\n")
                 self.assertIn("√", strip_sgr(stderr.getvalue()))
+
+    def test_main_copies_the_plain_output_of_styled_foreign_and_plain_runs(self) -> None:
+        cases = (
+            (("apply",), "host_cli.run_apply", (True, True)),
+            (("logs", "fixture-service"), "host_cli.run_logs", (False, True)),
+            (("--plain", "apply"), "host_cli.run_apply", (False, False)),
+        )
+        for args, handler, drawn in cases:
+            with self.subTest(args=args):
+                command = args[1:] if args[0] == "--plain" else args
+                plain = io.StringIO()
+                self.run_rows(("--plain", *command), plain, plain, handler=handler)
+
+                stdout, stderr = FakeTerminal(), FakeTerminal(102)
+                reader, writer = os.pipe()
+                with os.fdopen(reader, encoding="utf-8") as copy:
+                    try:
+                        with patch.dict(os.environ, {sysio._PLAIN_COPY_FD: str(writer)}):
+                            self.assertEqual(self.run_rows(args, stdout, stderr, handler=handler), (False, False))
+                            self.assertNotIn(sysio._PLAIN_COPY_FD, os.environ)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.close(writer)
+                    self.assertEqual(copy.read(), plain.getvalue())
+                for stream, styled in zip((stdout, stderr), drawn, strict=True):
+                    text = stream.getvalue()
+                    if styled:
+                        self.assertIn("√", strip_sgr(text))
+                    else:
+                        self.assertEqual(text, report.stage_line(self.stage) + "\n")
 
     def test_terminal_refusal_uses_the_parser_bound_for_its_fix(self) -> None:
         stdout, stderr = FakeTerminal(), FakeTerminal(102)

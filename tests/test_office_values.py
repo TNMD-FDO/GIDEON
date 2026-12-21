@@ -59,6 +59,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "agendasuite.org",
     "agentskills.io",
     "aliyuncs.com",
+    "amazonaws.com",
     "amd.com",
     "anthropic.com",
     "apache.org",
@@ -107,6 +108,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "edrm.net",
     "everlaw.com",
     "everycrsreport.com",
+    "fbi.gov",
     "fd.org",
     "federalregister.gov",
     "fedramp.gov",
@@ -170,6 +172,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "modelscope.cn",
     "mojeek.com",
     "msab.com",
+    "naag.org",
     "nacdl.org",
     "nature.com",
     "nebius.com",
@@ -225,6 +228,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "ssa.gov",
     "stanford.edu",
     "startpage.com",
+    "state.gov",
     "swebench.com",
     "tbench.ai",
     "texas.gov",
@@ -235,6 +239,7 @@ _CURATED_ALLOWLIST: tuple[str, ...] = (
     "thomsonreuters.co.uk",
     "thomsonreuters.com",
     "thomsonreuters.com.au",
+    "ucsf.edu",
     "unicode.org",
     "vals.ai",
     "veritas.com",
@@ -280,7 +285,7 @@ _DN = re.compile(
 _HTTP_ACCESS_LOG = re.compile(r'"[A-Z]+ [^"]+ HTTP/[0-9]\.[0-9]"')
 _PLACEHOLDER = re.compile(
     r"<(?:[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*(?:\[[0-9]+\])?"
-    r"|address in (?:lan_cidrs|https_only_cidrs)\[[0-9]+\]|redacted)>"
+    r"|address in (?:lan_cidrs|https_only_cidrs|ssh_only_cidrs)\[[0-9]+\]|redacted)>"
 )
 _SSH_TARGET = re.compile(r"(?:^|\s)ssh(?:\s+-\S+(?:\s+\S+)?)*\s+$", re.IGNORECASE)
 # The token kinds that carry a Python source's text: plain strings, comments,
@@ -472,7 +477,7 @@ def _range_definition_allowed(
     return (
         path.suffix.lower() in {".md", ".markdown"}
         and markdown_prose
-        and re.search(r"\b(?:lan_cidrs|https_only_cidrs)\s*:", line, re.IGNORECASE) is None
+        and re.search(r"\b(?:lan_cidrs|https_only_cidrs|ssh_only_cidrs)\s*:", line, re.IGNORECASE) is None
     )
 
 
@@ -976,29 +981,30 @@ class OfficeValueTripwireTests(unittest.TestCase):
         self.assertIn("distinguished name", text)
         self.assertIn("example site twin differs", text)
 
-    def test_https_only_ranges_in_site_definitions_and_placeholders(self) -> None:
+    def test_optional_ranges_in_site_definitions_and_placeholders(self) -> None:
         private_range = _seed_range((10, 0, 0, 0), 8)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            note = root / "example.md"
-            note.write_text(
-                f"Private network range {private_range}\n"
-                f"https_only_cidrs: [{private_range}]\n"
-                "https_only_cidrs: [<https_only_cidrs[0]>]\n"
-                "address <address in https_only_cidrs[1]>\n",
-                encoding="utf-8",
-            )
-            site = root / "site.yaml"
-            site.write_text(
-                f"https_only_cidrs: [{private_range}]\n"
-                "https_only_cidrs: [<https_only_cidrs[0]>]\n",
-                encoding="utf-8",
-            )
-            self.assertCountEqual(findings(root), [
-                f"{note}:2: RFC 1918 address {private_range}. Fix: replace it with an RFC 5737 network or the site key's placeholder",
-                f"{site}:1: RFC 1918 address {private_range}. Fix: replace it with an RFC 5737 network or the site key's placeholder",
-            ])
-        self.assertIsNotNone(_PLACEHOLDER.fullmatch("<address in https_only_cidrs[1]>"))
+        for key in ("https_only_cidrs", "ssh_only_cidrs"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                note = root / "example.md"
+                note.write_text(
+                    f"Private network range {private_range}\n"
+                    f"{key}: [{private_range}]\n"
+                    f"{key}: [<{key}[0]>]\n"
+                    f"address <address in {key}[1]>\n",
+                    encoding="utf-8",
+                )
+                site = root / "site.yaml"
+                site.write_text(
+                    f"{key}: [{private_range}]\n"
+                    f"{key}: [<{key}[0]>]\n",
+                    encoding="utf-8",
+                )
+                self.assertCountEqual(findings(root), [
+                    f"{note}:2: RFC 1918 address {private_range}. Fix: replace it with an RFC 5737 network or the site key's placeholder",
+                    f"{site}:1: RFC 1918 address {private_range}. Fix: replace it with an RFC 5737 network or the site key's placeholder",
+                ])
+                self.assertIsNotNone(_PLACEHOLDER.fullmatch(f"<address in {key}[1]>"))
 
 
 if __name__ == "__main__":

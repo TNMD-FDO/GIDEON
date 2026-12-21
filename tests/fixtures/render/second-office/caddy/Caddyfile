@@ -1,15 +1,24 @@
 {
 	auto_https disable_certs
 	metrics
-	# No user text in a proxy warning: when an upstream's answer stops part
-	# way, the proxy's warning carries the request URI and its Referer, so its
-	# lines leave the default log for this one, which replaces in both the six
-	# parameters the ingress's access line replaces. The warning stays readable.
+	# HTTP/1.1 and HTTP/2 alone on the web front: the firewall and Compose
+	# admit TCP 443 alone, so an HTTP/3 advertisement would send every new
+	# client to a blocked UDP port first. The other listeners keep defaults.
+	servers :443 {
+		protocols h1 h2
+	}
+	# No user text in a proxy warning or an error line: when an upstream's
+	# answer stops part way, the proxy's warning carries the request URI and its
+	# Referer, and when an upstream is unreachable the server's error line for
+	# that request carries them too. Both loggers' lines leave the default log
+	# for this one, which replaces in both fields the six parameters the
+	# ingress's access line replaces. Each line keeps its level, message, and
+	# status, so a failure still reads in the log.
 	log default {
-		exclude http.handlers.reverse_proxy
+		exclude http.handlers.reverse_proxy http.log.error
 	}
 	log proxy {
-		include http.handlers.reverse_proxy
+		include http.handlers.reverse_proxy http.log.error
 		output stderr
 		format filter {
 			wrap json

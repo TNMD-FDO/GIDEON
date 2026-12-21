@@ -15,7 +15,7 @@ from tools.pinwatch import notes
 from tools.pinwatch.fetch import Fetcher, FetchError, UrllibFetcher
 from tools.pinwatch.oci import UnreadableTagError
 from tools.pinwatch.patch import PatchError, apply_bump
-from tools.pinwatch.pins import Bump, ModelPin, Pin, pin_registry
+from tools.pinwatch.pins import Bump, ModelPin, Pin, UnservedPin, pin_registry
 from tools.pinwatch.pr import (
     WITHDRAWN_PREFIX,
     BranchState,
@@ -86,7 +86,7 @@ def _body(pin: Pin, bump: Bump, bindings: Sequence[notes.NoteBinding]) -> str:
     )
 
 
-def _model_completed_row(pin: ModelPin, bump: Bump, state: BranchState) -> str:
+def _model_completed_row(pin: ModelPin | UnservedPin, bump: Bump, state: BranchState) -> str:
     """Describe a completed model branch and whether it carries this bump."""
 
     suffix = "" if state.carries else f"; upstream now {bump.changes[0].new}"
@@ -181,7 +181,7 @@ def _process_pin(
     except PrError as error:
         return _error_row(pin, error.problem, error.fix), True
     if state.state == "completed":
-        if isinstance(pin, ModelPin):
+        if isinstance(pin, (ModelPin, UnservedPin)):
             return _model_completed_row(pin, bump, state), False
         return f"{pin.id}: completed — {state.completion_digest}", False
     if state.state == "identical" and open_pr.title == title:

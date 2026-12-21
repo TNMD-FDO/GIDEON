@@ -30,7 +30,9 @@ from gideon.host.stores import (
 )
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import keptfeedback
-from gideon.worker import latercopies, sectionauthors
+from gideon.parse.allowlist import RECHECKED_REASONS, REFUSAL_REASONS
+from gideon.parse.limits import BOUND_REASONS
+from gideon.worker import latercopies, sectionauthors, upload
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/etc/gideon/rendered"
@@ -115,6 +117,13 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0058_opinions_case_index.sql": (ROOT / "migrations/0058_opinions_case_index.sql").read_text(),
     f"{ROOT}/migrations/0059_turn_reader_turn_log.sql": (ROOT / "migrations/0059_turn_reader_turn_log.sql").read_text(),
     f"{ROOT}/migrations/0060_upload_documents.sql": (ROOT / "migrations/0060_upload_documents.sql").read_text(),
+    f"{ROOT}/migrations/0061_upload_parse_reasons.sql": (
+        ROOT / "migrations/0061_upload_parse_reasons.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0062_matters_generation.sql": (ROOT / "migrations/0062_matters_generation.sql").read_text(),
+    f"{ROOT}/migrations/0063_upload_type_refusals.sql": (
+        ROOT / "migrations/0063_upload_type_refusals.sql"
+    ).read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -334,6 +343,9 @@ class Converge(unittest.TestCase):
                 "0058_opinions_case_index",
                 "0059_turn_reader_turn_log",
                 "0060_upload_documents",
+                "0061_upload_parse_reasons",
+                "0062_matters_generation",
+                "0063_upload_type_refusals",
             ),
         )
 
@@ -628,6 +640,9 @@ class Converge(unittest.TestCase):
                 "0058_opinions_case_index",
                 "0059_turn_reader_turn_log",
                 "0060_upload_documents",
+                "0061_upload_parse_reasons",
+                "0062_matters_generation",
+                "0063_upload_type_refusals",
             ),
         )
 
@@ -1834,3 +1849,129 @@ class Migration0060(unittest.TestCase):
         self.assertIn("SET status = 'failed', sha256 = p_sha256, ingested_at = v_now", failed)
         self.assertIn("failure_reason = CASE WHEN v_deadline_at <= v_now THEN 'deadline' ELSE p_reason END", failed)
         self.assertIn("RETURN true;", failed)
+
+
+def _widened_failure_reasons(text: str) -> list[str]:
+    sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+    widened = re.fullmatch(
+        r"ALTER TABLE documents DROP CONSTRAINT documents_failure_reason_check, "
+        r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN "
+        r"\((\s*'[^']+'(?:,\s*'[^']+')*\s*)\)\);",
+        sql,
+    )
+    assert widened is not None
+    return re.findall(r"'([^']+)'", widened[1])
+
+
+class Migration0061(unittest.TestCase):
+    """The document row admits the parse bounds without changing its transitions."""
+
+    def test_only_widens_the_failure_reason_constraint(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0061_upload_parse_reasons.sql"]
+        previous = MIGRATIONS[f"{ROOT}/migrations/0060_upload_documents.sql"]
+        old = re.search(r"failure_reason IN \(([^)]+)\)", previous)
+        assert old is not None
+        old_reasons = re.findall(r"'([^']+)'", old[1])
+        reasons = _widened_failure_reasons(text)
+        self.assertCountEqual(reasons, [*old_reasons, *BOUND_REASONS])
+
+
+
+class Migration0062(unittest.TestCase):
+    """Upload-fed identities widen the record's checks without changing its grants."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0062_matters_generation.sql"]
+        self.sql = " ".join(line.strip() for line in text.splitlines() if not line.startswith("--")).strip()
+        self.sql = " ".join(self.sql.split())
+
+    def test_name_grammar_and_nullable_inputs_are_coupled_to_collection(self) -> None:
+        names = ", ".join(f"'{name}'" for name in worker.COLLECTION_NAMES + worker.UPLOAD_COLLECTION_NAMES)
+        self.assertIn(f"CHECK (collection IN ({names}))", self.sql)
+        for collection, grammar in (
+            (worker.COLLECTION_NAMES[0], worker.GENERATION_PATTERN),
+            (worker.UPLOAD_COLLECTION_NAMES[0], worker.MATTERS_GENERATION_PATTERN),
+        ):
+            self.assertIn(f"(collection = '{collection}' AND gen_id ~ '^{grammar}$')", self.sql)
+        self.assertIn("octet_length(gen_id) < 255", self.sql)
+        self.assertIn("ALTER COLUMN corpus_lockfile DROP NOT NULL", self.sql)
+        self.assertIn("ALTER COLUMN pipeline DROP NOT NULL", self.sql)
+        self.assertIn(
+            "(collection = 'matters' AND corpus_lockfile IS NULL AND pipeline IS NULL "
+            "AND cardinality(lockfiles) = 0) OR "
+            "(collection = 'caselaw' AND corpus_lockfile IS NOT NULL AND pipeline IS NOT NULL "
+            "AND cardinality(lockfiles) > 0 AND lockfiles @> ARRAY[corpus_lockfile])",
+            self.sql,
+        )
+
+    def test_every_statement_converges_when_run_under_a_new_stem(self) -> None:
+        # The original check is unnamed. Its two-column catalog lookup cannot
+        # select the replacement or any of the lifecycle constraints.
+        discovery = (
+            "DO $migration$ DECLARE old_check text; BEGIN "
+            "SELECT conname INTO old_check FROM pg_constraint "
+            "WHERE conrelid = 'public.index_generations'::regclass AND contype = 'c' "
+            "AND cardinality(conkey) = 2 AND conkey @> ARRAY( "
+            "SELECT attnum FROM pg_attribute "
+            "WHERE attrelid = 'public.index_generations'::regclass "
+            "AND attname IN ('corpus_lockfile', 'lockfiles') ); "
+            "IF FOUND THEN EXECUTE format('ALTER TABLE public.index_generations "
+            "DROP CONSTRAINT IF EXISTS %I', old_check); END IF; END $migration$;"
+        )
+        self.assertEqual(self.sql.count(discovery), 1)
+        statements = [statement.strip() for statement in self.sql.replace(discovery, "").split(";") if statement.strip()]
+        dropped: set[str] = set()
+        prefix = "ALTER TABLE index_generations "
+        for statement in statements:
+            self.assertTrue(statement.startswith(prefix), statement)
+            operation = statement.removeprefix(prefix)
+            if match := re.fullmatch(r"DROP CONSTRAINT IF EXISTS (\w+)", operation):
+                dropped.add(match[1])
+            elif match := re.fullmatch(r"ADD CONSTRAINT (\w+) CHECK \(.+\)", operation):
+                self.assertIn(match[1], dropped)
+                dropped.remove(match[1])
+            else:
+                self.assertIn(operation, (
+                    "ALTER COLUMN corpus_lockfile DROP NOT NULL",
+                    "ALTER COLUMN pipeline DROP NOT NULL",
+                ))
+        self.assertEqual(dropped, set())
+
+
+class Migration0063(unittest.TestCase):
+    """The document row admits and reopens attempts for upload type refusals."""
+
+    def test_widens_the_failure_reason_constraint(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0061_upload_parse_reasons.sql"]
+        text = MIGRATIONS[f"{ROOT}/migrations/0063_upload_type_refusals.sql"]
+        old_reasons = _widened_failure_reasons(previous)
+        ddl = text.split("CREATE OR REPLACE FUNCTION", 1)[0]
+        reasons = _widened_failure_reasons(ddl)
+        self.assertCountEqual(reasons, [*old_reasons, *(REFUSAL_REASONS - set(old_reasons))])
+        self.assertLessEqual(upload.ROW_FAILURE_REASONS, set(reasons))
+
+    def test_upload_open_changes_only_the_reopen_condition(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0060_upload_documents.sql"]
+        text = MIGRATIONS[f"{ROOT}/migrations/0063_upload_type_refusals.sql"]
+        old = re.search(r"^CREATE FUNCTION upload_open\(.*?^\$function\$;", previous, re.MULTILINE | re.DOTALL)
+        new = re.search(r"^CREATE OR REPLACE FUNCTION upload_open\(.*?^\$function\$;", text, re.MULTILINE | re.DOTALL)
+        assert old is not None and new is not None
+        condition = r"v_document\.failure_reason NOT IN \(([^)]+)\)"
+        old_condition = re.search(condition, old[0])
+        new_condition = re.search(condition, new[0])
+        assert old_condition is not None and new_condition is not None
+        reopened = re.findall(r"'([^']+)'", new_condition[1])
+        self.assertCountEqual(reopened, ["deadline", "interrupted", *RECHECKED_REASONS])
+        self.assertNotIn("empty", reopened)
+        self.assertNotIn("zeros", reopened)
+        self.assertEqual(
+            new[0].replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", 1)
+            .replace(new_condition[0], old_condition[0], 1),
+            old[0],
+        )
+        grants = re.findall(
+            r"^(?:ALTER FUNCTION|REVOKE ALL ON FUNCTION|GRANT EXECUTE ON FUNCTION) upload_open\([^\n]+;$",
+            previous, re.MULTILINE,
+        )
+        self.assertEqual(len(grants), 3)
+        self.assertEqual(text[new.end():].strip().splitlines(), grants)

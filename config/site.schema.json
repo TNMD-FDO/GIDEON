@@ -198,7 +198,7 @@
     },
     "https_only_cidrs": {
       "default": [],
-      "description": "CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs.",
+      "description": "CIDRs that gain HTTPS access alone; SSH stays with lan_cidrs and ssh_only_cidrs.",
       "items": {
         "type": "string"
       },
@@ -314,6 +314,14 @@
         }
       },
       "type": "object"
+    },
+    "ssh_only_cidrs": {
+      "default": [],
+      "description": "CIDRs that gain SSH access alone under the administrator login limits.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "web": {
       "additionalProperties": false,

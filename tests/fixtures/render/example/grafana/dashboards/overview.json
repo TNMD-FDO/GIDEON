@@ -60,7 +60,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "On the box, run `gideon status` for what needs attention now. Before planned work, [silence the rule that would page](/grafana/alerting/silences).\n\nThe other boards on this host:\n\n- [GIDEON Backup](/grafana/d/gideon-backup)\n- [GIDEON GPU](/grafana/d/gideon-gpu)\n- [GIDEON Retrieval](/grafana/d/gideon-retrieval)\n- [GIDEON Generation](/grafana/d/gideon-generation)\n- [GIDEON Eval](/grafana/d/gideon-eval)\n- [GIDEON Corpus](/grafana/d/gideon-corpus)\n- [GIDEON Retention](/grafana/d/gideon-retention)\n\nThe start-here card: `/opt/gideon/docs/runbooks/start-here.md` on the box, or <a href=\"https://github.com/TNMD-FDO/GIDEON/blob/vfixture/docs/runbooks/start-here.md\" target=\"_blank\">in the public export at this release</a>."
+        "content": "On the box, run `gideon status` for what needs attention now. Before planned work, [silence the rule that would page](/grafana/alerting/silences).\n\nThe other boards on this host:\n\n- [GIDEON Backup](/grafana/d/gideon-backup)\n- [GIDEON GPU](/grafana/d/gideon-gpu)\n- [GIDEON Retrieval](/grafana/d/gideon-retrieval)\n- [GIDEON Generation](/grafana/d/gideon-generation)\n- [GIDEON Evaluation](/grafana/d/gideon-evaluation)\n- [GIDEON Corpus](/grafana/d/gideon-corpus)\n- [GIDEON Retention](/grafana/d/gideon-retention)\n\nThe start-here card: `/opt/gideon/docs/runbooks/start-here.md` on the box, or <a href=\"https://github.com/TNMD-FDO/GIDEON/blob/vfixture/docs/runbooks/start-here.md\" target=\"_blank\">in the public export at this release</a>."
       },
       "title": "Start here",
       "type": "text"

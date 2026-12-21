@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Final
 
 from gideon.host.render import Artifact, RenderInputs
-from gideon.host.render.worker import COLLECTION_NAMES
+from gideon.host.render.worker import COLLECTION_NAMES, UPLOAD_COLLECTION_NAMES
 from gideon.host.render.yamlout import dump
 
 OPENSEARCH_SERVICE_NAME: Final = "opensearch"
@@ -105,7 +105,7 @@ def opensearch_rest_url() -> str:
 def opensearch_turn_index_patterns() -> list[str]:
     """Return the generation index pattern for each registered collection."""
 
-    return [f"{name}__*" for name in COLLECTION_NAMES]
+    return [f"{name}__*" for name in COLLECTION_NAMES + UPLOAD_COLLECTION_NAMES]
 
 
 def opensearch_settings_document() -> Mapping[str, object]:

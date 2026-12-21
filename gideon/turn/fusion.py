@@ -46,11 +46,14 @@ class PoolEntry:
     controlling_rank: int | None = None
     stage2_score: float | None = None
     carried: bool = False
+    appended: bool = False  # Placed past the pool's tail by the amendment search.
 
     @property
-    def reserved(self) -> Literal["controlling", "carried"] | None:
+    def reserved(self) -> Literal["controlling", "carried", "amendment"] | None:
         if self.carried:
             return "carried"
+        if self.appended:
+            return "amendment"
         return "controlling" if self.controlling_rank is not None else None
 
     def to_wire(self) -> dict[str, builtins.object]:

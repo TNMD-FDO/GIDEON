@@ -5,6 +5,7 @@ import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
+from gideon.turn.amendment import AMENDMENT_SEATS
 from gideon.turn.config import OverrideRefusal, RetrievalConfig, effective_config
 from gideon.turn.finalset import choose, emptied_by_scope, support_exemption
 from gideon.turn.fusion import PoolEntry
@@ -61,6 +62,113 @@ class FinalSet(unittest.TestCase):
         self.assertEqual(extended.hits[-1].to_wire()["seat"], "carried")
         self.assertEqual((extended.carried_count, extended.appended_entries), (1, (appended,)))
         self.assertEqual((extended.counts, extended.support_level, extended.floor_dropped), (own.counts, own.support_level, own.floor_dropped))
+
+    def test_amendment_seats_score_their_own_read_candidates_and_keep_first_pool_ranks(self) -> None:
+        config = config_for({
+            "pool_cap": 6, "final_k": 1, "final_reserved_controlling": 0, "final_reserved_exact_object": 1,
+            "per_document_cap": 1, "abstention.floor": 0.5, "abstention.thin_below": 3,
+        }, stage_scored=True)
+        pin = entry("fixture-pin", 1, 0.1, pinned=True)
+        score = replace(entry("fixture-score", 6, 0.8), rank=2)
+        tail = replace(entry("fixture-tail", 2, None), rank=3)
+        other_tail = tuple(replace(entry(f"fixture-other-tail-{rank}", rank, None), rank=rank + 1) for rank in (3, 4, 5))
+        first = (pin, tail, *other_tail, score)
+        first_map = documents((pin, score))
+        repeated_chunk = replace(score, pool_rank=1, stage2_score=1.0)
+        repeated_cluster = replace(entry("fixture-copy", 2, 0.99), dupe_cluster=pin.dupe_cluster)
+        new = replace(entry("fixture-new", 5, 0.95), leg_ranks=(("dense", 1),), controlling_rank=1)
+        held = replace(tail, pool_rank=3, rank=3, stage2_score=0.9, authority_tier="scotus")
+        below = entry("fixture-low", 4, 0.4)
+        unread = entry("fixture-unread", 6, 1.0)
+        additions = (repeated_chunk, repeated_cluster, held, below, new, unread)
+        other_map = documents(additions[:-1], {item.chunk_id: first_map[score.chunk_id].doc_id for item in additions})
+        own = choose(first, first_map, config, {}, found_pins(first), stage_scored=True)
+        self.assertEqual([hit.chunk_id for hit in own.hits], [pin.chunk_id, score.chunk_id])
+        self.assertEqual(choose(first, first_map, config, {}, found_pins(first), stage_scored=True,
+                                amendment_entries=None, amendment_passages=other_map), own)
+        self.assertFalse({"amendment_candidates", "amendment_seated", "amendment_under_floor", "amendment_repeats", "own_hits"}
+                         & own.counts.keys())
+        result = choose(first, first_map, config, {}, found_pins(first), stage_scored=True,
+                        amendment_entries=additions, amendment_passages=other_map, amendment_seats=AMENDMENT_SEATS)
+        self.assertEqual([(hit.chunk_id, hit.seat) for hit in result.hits], [
+            (pin.chunk_id, "pin"), (new.chunk_id, "amendment"), (tail.chunk_id, "amendment"), (score.chunk_id, "score"),
+        ])
+        self.assertEqual([(hit.pool_rank, hit.rank, hit.stage2_score) for hit in result.hits[1:3]], [
+            (score.pool_rank + 1, score.pool_rank + 1, new.stage2_score), (tail.pool_rank, tail.rank, held.stage2_score),
+        ])
+        self.assertEqual(result.appended_entries, (replace(new, pool_rank=score.pool_rank + 1, rank=score.pool_rank + 1,
+                                                   leg_ranks=(), controlling_rank=None, appended=True),))
+        self.assertEqual([hit.doc_id for hit in result.hits[1:]], [first_map[score.chunk_id].doc_id] * 3)
+        self.assertEqual({key: result.counts[key] for key in (
+            "amendment_candidates", "amendment_seated", "amendment_under_floor", "amendment_repeats", "own_hits", "size",
+        )}, {"amendment_candidates": 5, "amendment_seated": 2, "amendment_under_floor": 1,
+             "amendment_repeats": 2, "own_hits": 2, "size": 4})
+        self.assertEqual(result.support_level, "thin")
+        cleared = emptied_by_scope(result)
+        self.assertEqual((cleared.hits, cleared.appended_entries, cleared.support_level), ((), (), "none"))
+        self.assertEqual(cleared.counts, {**result.counts, "size": 0, "pinned": 0, "object_seats": {0: 0},
+                                         "controlling_seated": 0, "by_tier": {}, "tokens": 0, "budget_dropped": 0,
+                                         "objects_unseated": [], "scope_dropped": 4, "amendment_seated": 0, "own_hits": 0})
+
+    def test_amendment_seats_follow_pool_order_with_stage_off(self) -> None:
+        config = config_for(stage_scored=False)
+        own = entry("fixture-own", 1, None)
+        additions = [entry(f"fixture-extra-{rank}", rank, None) for rank in range(1, AMENDMENT_SEATS + 2)]
+        result = choose((own,), documents((own,)), config, {}, {}, stage_scored=False,
+                        amendment_entries=tuple(reversed(additions)), amendment_passages=documents(additions),
+                        amendment_seats=AMENDMENT_SEATS)
+        expected = additions[:AMENDMENT_SEATS]
+        self.assertEqual([hit.chunk_id for hit in result.hits], [*(item.chunk_id for item in expected), own.chunk_id])
+        self.assertEqual([hit.pool_rank for hit in result.hits[:-1]], list(range(2, AMENDMENT_SEATS + 2)))
+        self.assertEqual([item.chunk_id for item in result.appended_entries], [item.chunk_id for item in expected])
+        self.assertTrue(all(hit.stage2_score is None for hit in result.hits))
+
+    def test_budget_drops_own_scores_then_amendments_then_protected_pins(self) -> None:
+        config = config_for({"final_k": 1, "final_reserved_controlling": 0, "final_reserved_exact_object": 1}, stage_scored=True)
+        pin = entry("fixture-pin", 1, 0.1, pinned=True)
+        score = entry("fixture-score", 2, 0.9)
+        additions = (entry("fixture-change", 1, 0.9), entry("fixture-second-change", 2, 0.8))
+        own = (pin, score)
+        own_map, other_map = documents(own), documents(additions)
+        cost = own_map[pin.chunk_id].token_count
+        for size, expected in ((4, (pin, *additions, score)), (3, (pin, *additions)),
+                               (2, (pin, additions[0])), (1, (pin,)), (0, ())):
+            with self.subTest(size=size):
+                config["context_budget_tokens"] = max(1, size * cost)
+                result = choose(own, own_map, config, {}, found_pins(own), stage_scored=True,
+                                amendment_entries=additions, amendment_passages=other_map, amendment_seats=AMENDMENT_SEATS)
+                self.assertEqual([hit.chunk_id for hit in result.hits], [item.chunk_id for item in expected])
+                # A set the budget empties seats no amendment, so only its own two hits are dropped.
+                self.assertEqual(result.counts["budget_dropped"], 4 - size if size else 2)
+                self.assertEqual([item.chunk_id for item in result.appended_entries],
+                                 [item.chunk_id for item in additions if item in expected])
+        config["context_budget_tokens"] = 2 * cost
+        result = choose((score,), own_map, config, {}, {}, stage_scored=True,
+                        amendment_entries=additions, amendment_passages=other_map, amendment_seats=AMENDMENT_SEATS)
+        self.assertEqual((result.hits, result.appended_entries, result.support_level), ((), (), "none"))
+        self.assertEqual((result.counts["own_hits"], result.counts["amendment_seated"], result.counts["tokens"]), (0, 0, 0))
+        self.assertEqual(result.counts["budget_dropped"], 3)
+
+    def test_a_passage_the_budget_dropped_returns_as_an_amendment_seat(self) -> None:
+        config = config_for({"final_k": 3, "final_reserved_controlling": 0}, stage_scored=True)
+        first, second, change = entry("fixture-a", 1, 0.9), entry("fixture-b", 2, 0.8), entry("fixture-c", 3, 0.7)
+        own = (first, second, change)
+        own_map = documents(own)
+        cost = own_map[first.chunk_id].token_count
+        config["context_budget_tokens"] = 2 * cost
+        fitted = choose(own, own_map, config, {}, {}, stage_scored=True)
+        self.assertEqual([hit.chunk_id for hit in fitted.hits], [first.chunk_id, second.chunk_id])
+        ranked_first = replace(change, pool_rank=1, stage2_score=0.99)
+        result = choose(own, own_map, config, {}, {}, stage_scored=True, amendment_entries=(ranked_first,),
+                        amendment_passages=documents((ranked_first,)), amendment_seats=AMENDMENT_SEATS)
+        self.assertEqual([(hit.chunk_id, hit.seat) for hit in result.hits],
+                         [(change.chunk_id, "amendment"), (first.chunk_id, "score")])
+        self.assertEqual((result.hits[0].pool_rank, result.appended_entries), (change.pool_rank, ()))
+        self.assertEqual((result.counts["amendment_repeats"], result.counts["budget_dropped"]), (0, 1))
+        config["context_budget_tokens"] = cost
+        emptied = choose(own, own_map, config, {}, {}, stage_scored=True, amendment_entries=(ranked_first,),
+                         amendment_passages=documents((ranked_first,)), amendment_seats=AMENDMENT_SEATS)
+        self.assertEqual((emptied.hits, emptied.counts["budget_dropped"]), ((), len(own)))
 
     def test_support_exemption_by_route_level_and_reason_for_an_empty_set(self) -> None:
         config = config_for({"abstention.floor": 0.5, "abstention.thin_below": 2}, stage_scored=True)

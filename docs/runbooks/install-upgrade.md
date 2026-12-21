@@ -15,7 +15,7 @@ This sequence takes a new server through an office's first installation, from cl
 - **Login.** Sign in with your own Linux account, one that can `sudo`, because that account will own `/opt/gideon`. Do not use root.
 - **Hardware.** The reference profile `2x96v-256d` needs 2 × NVIDIA RTX PRO 6000 Blackwell (any edition), each with 96 GB VRAM, plus 256 GB RAM and a 4000 GB data volume. Preflight refuses a shortfall. Alternatively, declare a no-GPU host with `--no-gpu` at step 2. A no-GPU host runs no language model, so its chats do not answer, and it serves for rehearsing install, backup, and restore; preflight judges none of these figures on it.
 - **One server.** GIDEON runs on this server as one Docker Compose project, and the chat page people open in a browser, Open WebUI, is one of its services. Open WebUI reaches GIDEON's other services by name over the project's internal network, where they publish no port, so it cannot run on another server. GIDEON uses one project on one server because an orchestrator such as Kubernetes would add a control plane and a networking model without adding anything GIDEON uses. The [frontend contract](../frontend-contract.md) lists what GIDEON takes from Open WebUI.
-- **Download.** Apply brings the running stack in line with the site file and verifies it. Allow about 54 GB of model files at the first apply, including on a no-GPU host.
+- **Download.** Apply brings the running stack in line with the site file and verifies it. Allow about 55 GB of model files at the first apply, including on a no-GPU host.
 - **Office services.** Have the directory, DNS, backup target, certificates, and mail relay ready as described in [office services setup](office-services-setup.md).
 
 Every step can be re-run. A refusal prints its fix and exits non-zero; make the fix, then run the same command again.
@@ -49,9 +49,11 @@ Every step can be re-run. A refusal prints its fix and exits non-zero; make the 
 
    The build box is TNMD-FDO's host declared to make the acceptance VM. On the build box, `gideon registry mirror` pulls the release's images into its loopback registry. The release registry at `v1.0.0` settles where a receiving office pulls its images from.
 
-   Two lists in the site file decide which networks may reach the server. Each range in `lan_cidrs` gains both HTTPS and SSH. Each range in the optional `https_only_cidrs` gains HTTPS alone, which suits a staff VPN pool or a mobile network whose devices need the web page and have no reason to reach SSH. The second list only adds access, so an address that also falls inside a `lan_cidrs` range keeps its SSH. Keep the range you administer the server from in `lan_cidrs`, because moving it out closes its SSH at the next provision.
+   Three lists in the site file decide which networks may reach the server. Each range in `lan_cidrs` gains both HTTPS and SSH. Each range in the optional `https_only_cidrs` gains HTTPS alone, which suits a staff VPN pool or a mobile network whose devices need the web page and have no reason to reach SSH. That list only adds access, so an address that also falls inside a `lan_cidrs` range keeps its SSH. Keep the range you administer the server from in `lan_cidrs`, because moving it out closes its SSH at the next provision.
 
-   Set `docker_address_pool` when an office host sits in a range Docker could assign to a container network. The next provision writes the pool and restarts Docker once, so announce a window for every container on the box. A network made before the restart keeps its subnet until it is removed. Pause anything that makes networks, such as a CI runner, from just before that provision until it finishes. Preflight's `docker-networks` row refuses while any Docker network's subnet covers a host the site file names or a range in `lan_cidrs` or `https_only_cidrs`, and names the network and its Compose project.
+   Each range in the optional `ssh_only_cidrs` gains SSH alone, and for administrators only: a login from it is by key, for an account that can `sudo`, and root is refused. A VPN pool goes there when an administrator works from a phone, as §13 describes, and it can stand in `https_only_cidrs` as well so that the same devices reach the web page. A mobile network does not belong there, because every device on it could then reach the SSH port. The site file is refused when one of these ranges overlaps a `lan_cidrs` range, which already has SSH without the limits, or when the list covers more than 256 addresses in all.
+
+   Set `docker_address_pool` when an office host sits in a range Docker could assign to a container network. The next provision writes the pool and restarts Docker once, so announce a window for every container on the box. A network made before the restart keeps its subnet until it is removed. Pause anything that makes networks, such as a CI runner, from just before that provision until it finishes. Preflight's `docker-networks` row refuses while any Docker network's subnet covers a host the site file names or a range in any of the three lists, and names the network and its Compose project.
 4. **Provision again**. The site-dependent steps, `egress-proxy`, `firewall`, `time-sync`, and `timezone`, are blocked until the site file exists, so this second run is required. Preflight refuses on any unconverged step.
 
    ```bash
@@ -71,7 +73,7 @@ Every step can be re-run. A refusal prints its fix and exits non-zero; make the 
    | Phase | Runs | What it proves |
    |---|---|---|
    | `preflight` | The command runs the preflight above. | The office services are reachable and correct before anything is built. |
-   | `apply` | `apply` runs fourteen stages. | The stack is up and verified. The first run prints each break-glass password **once**. Break-glass passwords provide local administrator sign-in when the office directory does not work. Apply fetches the profile's models into `/data/models` (about 54 GB, the time set by the office's bandwidth). Later runs verify them in about a minute. The engine lock is the box's exclusive claim on the engine. If an evaluation holds it, apply refuses naming its holder. Wait for it to finish, then re-run install. Its earlier steps are safe to repeat. |
+   | `apply` | `apply` runs fourteen stages. | The stack is up and verified. The first run prints each break-glass password **once**. Break-glass passwords provide local administrator sign-in when the office directory does not work. Apply fetches the profile's models and the unserved ones into `/data/models` (about 55 GB, the time set by the office's bandwidth). Later runs verify them in about a minute. The engine lock is the box's exclusive claim on the engine. If an evaluation holds it, apply refuses naming its holder. Wait for it to finish, then re-run install. Its earlier steps are safe to repeat. |
    | `reconcile` | `users reconcile --now` runs. | Directory membership determines the frontend's roles, and audit rows are written. |
    | `engine-verify` | `engine verify` runs. | The engine answers at length and in structured form, and the guardrail's refusal arrives inside a real chat turn. Eight Research cases then each send one question with frozen passages through Legal's answer path, and pass when the answer completes, every citation it renders is one the case lists, no raw source tag is left, and the recorded citation counts agree. These checks take eleven turns over about four to ten minutes as the eval identity, the account GIDEON's own test turns sign in as; a re-sent case adds a turn. The embedding server returns unit vectors at the lock's width and records a batch's throughput and one query's latency. The reranker scores a passage above a distractor, runs with the lock's flags, and records one pair's latency and a batch's throughput; a profile that pins no reranker skips these checks. A failure stops install at this stage. Follow the failing check's fix, which prints `gideon logs <service>` when it calls for a server's logs. A no-GPU host prints one skipped row (`v0.1.22`). If an evaluation holds the engine lock, verify refuses naming its holder. Wait for it to finish, then re-run install. Its earlier steps are safe to repeat. |
    | `backup` | `backup run` runs. | The first set exists, full on a fresh box and incremental on a re-run. |
@@ -83,7 +85,7 @@ Every step can be re-run. A refusal prints its fix and exits non-zero; make the 
 
    An `install` row with phase `intent` is written once apply has converged the stores. A failure in preflight or apply leaves no row because the writer does not exist yet. Their own rows are the record.
 
-   **The weights tree** (`v0.1.5`): apply's `models` stage, between `pull` and `recreate`, makes `/data/models` hold the profile's models in the Hugging Face hub-cache layout. Every file is verified against `models.lock`. Run `gideon models pull` for the same converge by hand. A re-run verifies and fetches nothing.
+   **The weights tree** (`v0.1.5`): apply's `models` stage, between `pull` and `recreate`, makes `/data/models` hold the profile's models and the lock's `unserved` ones in the Hugging Face hub-cache layout. Every file is verified against `models.lock`. Run `gideon models pull` for the same converge by hand. A re-run verifies and fetches nothing.
 
    The tree is derived state outside the backup set because it is derived from the model lock. After a rebuild, apply fetches it again. The pull keeps the pinned set and the newest previous complete set, so `upgrade --rollback` can re-apply the previous release without a download. Older sets are removed, and each removal is printed.
 
@@ -156,7 +158,7 @@ To leave the mode, remove the marker, then re-run provision. The next apply rend
 
 After a card change, remove the file as root with `sudo rm /etc/gideon/gpus.yaml`, then run `gideon render --diff` to re-record the cards. Inspect what moves before applying. The record is not carried in a backup set.
 
-**Build box.** The KVM, registry, runner, archive-tools, session-hook, and read-wrapper steps (`kvm`, `registry`, `gh-runner`, `archive-tools`, `session-hook`, and `dev-wrappers`) converge only on TNMD's box. Declare it once with `gideon host provision --build-box`, which writes `/etc/gideon/build-box`. Every other host skips those steps. A no-GPU host cannot be declared the build box, nor the build box a no-GPU host. The marker is not carried in a backup set.
+**Build box.** The KVM, registry, runner, archive-tools, session-hook, read-wrapper, and development-account steps (`kvm`, `registry`, `gh-runner`, `archive-tools`, `session-hook`, `dev-wrappers`, and `dev-account`) converge only on TNMD's box. Declare it once with `gideon host provision --build-box`, which writes `/etc/gideon/build-box`. Every other host skips those steps. A no-GPU host cannot be declared the build box, nor the build box a no-GPU host. The marker is not carried in a backup set.
 
 When a host already runs the three units as it crosses `v0.1.68`, run `gideon upgrade <tag>`. Its provision skips the three with a reason naming the declaration, leaving their units running. Its apply renders the host-unit rule and the runner's unit pattern away. Then run `gideon host provision --build-box`, which reports the three `ok`, followed by `gideon apply`, which renders the rule and the pattern back. Keep the transcript as §2 says. TNMD's box was declared on 2026-09-16, at `v0.1.71`'s release, before any upgrade. Its crossing was recorded with the marker removed to leave the mode, then the three commands.
 
@@ -317,7 +319,7 @@ Release `v0.3.50` added candidate recording to `models pull`. A rollback by `upg
 This section collects safe re-runs and fixes for common refusals after a command refuses or the site file changes. Every command from provision on can be run again, so the same command can follow a refusal once its fix is made.
 
 - Running `install` again on a live box produces a no-op apply, an incremental set, a drill, and the URL. It is safe at any time.
-- After editing `/etc/gideon/site.yaml`, run `gideon apply` to converge the running stack to the site file. An edit to `lan_cidrs` or `https_only_cidrs` is the exception, because those two lists set the server's firewall and `apply` does not touch it. Run `gideon host provision --only firewall` for them, and follow with `gideon apply` only when `gideon render --diff` names a changed file or a service to recreate. If the edit changed `alerts.*`, follow apply with `gideon alerts test` (`observability.md` §4). Place a renewed certificate in the certificate and key files, then pick it up with `gideon tls reload`. This is not a site-file edit (`office-services-setup.md` §4).
+- After editing `/etc/gideon/site.yaml`, run `gideon apply` to converge the running stack to the site file. An edit to `lan_cidrs`, `https_only_cidrs`, or `ssh_only_cidrs` is the exception, because those three lists set the server's firewall and `apply` does not touch it. Run `gideon host provision --only firewall` for them, and follow with `gideon apply` only when `gideon render --diff` names a changed file or a service to recreate. If the edit changed `alerts.*`, follow apply with `gideon alerts test` (`observability.md` §4). Place a renewed certificate in the certificate and key files, then pick it up with `gideon tls reload`. This is not a site-file edit (`office-services-setup.md` §4).
 - If `apply` fails on a model server that did not become healthy and its log (`gideon logs <service>`) says the card's free memory is less than the server's desired share, another process holds that card's memory. `apply` runs no preflight of its own, so run `gideon preflight` and read its `gpu-memory` row, which names the card, the processes holding it, and each server's budget.
 - Running `upgrade <tag>` again after a reboot reuses the set because the checkout is already at the tag. The run resumes at the new tree's provision.
 - If provision refuses because running containers lack GIDEON's ownership mark, announce a maintenance window to every project sharing the daemon (§9). The ownership mark identifies host state as GIDEON's. Then re-run `gideon host provision --acknowledge-disruption` or `gideon upgrade <tag> --acknowledge-disruption`. When the release running the upgrade has no such flag on `upgrade`, the checkout is already at the tag. From `/opt/gideon`, run `gideon host provision --acknowledge-disruption` by hand. Then re-run `gideon upgrade <tag>`, which resumes at the new tree's provision and reuses the set.
@@ -776,6 +778,20 @@ If the host's zone should match `office.timezone` in `/etc/gideon/site.yaml`, ch
 
 Keep a working SSH session open while reading the effective `passwordauthentication` and `kbdinteractiveauthentication` values with `sudo sshd -T`. Use `sudo grep -riE '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/` to find the file setting either value ahead of `/etc/ssh/sshd_config.d/00-gideon-key-only.conf`. Agree the change with the other operator, since a password login may be theirs, then remove or correct the conflicting line and run `sudo systemctl reload ssh`. Keep the session open until both effective values are confirmed as `no`.
 
+### SSH range limits
+
+The limits on a login from an `ssh_only_cidrs` range stand in `/etc/ssh/sshd_config.d/00-gideon-ssh-only.conf`, in one `Match Address` block that the `firewall` step writes. Provision opens port 22 to those ranges only while the block governs every login from them and sshd slows repeated failures, so another application's sshd setting can make the step refuse. SSH from the `lan_cidrs` ranges is not affected by the refusal. Agree the change with the other operator before making it, because the setting may be theirs, and keep a working SSH session open until it is done.
+
+Read what sshd would apply to an address with `sudo sshd -T -C addr=<address>,lport=22`, using an address inside the range. The block needs `permitrootlogin no`, `allowgroups sudo` and no other group, `passwordauthentication no`, `kbdinteractiveauthentication no`, `pubkeyauthentication yes`, and `authenticationmethods publickey`. Then find the cause by what the row names:
+
+- **A file holding a `Match`, `Include`, or `AllowGroups` line.** Find the lines with `sudo grep -rniE '^[[:space:]]*"?(Match|Include|AllowGroups)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/`. sshd takes most settings from the first `Match` block a login satisfies, so no file whose name sorts ahead of GIDEON's may hold a `Match` line; rename the other file so that it sorts later. The only `Include` line may be the one Ubuntu ships in `/etc/ssh/sshd_config`, ahead of any `Match` line there, because an included file cannot be placed in that order by its name. sshd adds up the groups of every block a login satisfies, so no other `Match` block may set `AllowGroups`; use `AllowUsers` or `DenyGroups` in that block, which can only narrow a login.
+- **`persourcepenalties`.** Read the line of that name in `sudo sshd -T`. It must not be `no`, and neither its `authfail` nor its `noauth` value may be 0, because these slow a device that keeps failing to log in. A key the server refuses is counted under `noauth`, as a connection that ended without logging in. OpenSSH has it on by default, so remove the `PerSourcePenalties` line that turns it off.
+- **`persourcenetblocksize`.** Its value before the colon must be 32, so that sshd counts each address on its own. A wider block would let one phone's failures turn away every device in the VPN pool.
+- **`persourcepenaltyexemptlist`.** Each entry must be a plain address or a CIDR range that overlaps no `ssh_only_cidrs` range. A wildcard or a negated entry is refused, since provision cannot tell which addresses it covers.
+- **A setting short in effect.** The row gives the setting, the value found, and the value needed. The `grep` above, with that setting's name in place of the three, finds the line that sets it.
+
+Run `sudo sshd -t` after the edit, which prints nothing when the configuration is valid, then `sudo systemctl reload ssh`.
+
 ### Firewall default policy
 
 Agree an announced window because this changes who can reach the box. Set the incoming default with `sudo ufw default deny incoming`, then read `sudo ufw status verbose` to confirm the active incoming policy is `deny`.
@@ -838,7 +854,7 @@ A plain run removes GIDEON's Compose projects: the stack, the drill, and the CI 
 
 `--purge` also removes `/etc/gideon` whole, including the site file, the secrets, the rendered tree, and the box's backup identity. It removes each directory `disk-layout` makes under `/data` and the stack's volumes, along with the four drop-ins that hold a GIDEON fact: the apt proxy file, the chrony sources file, the network wait-online drop-in, and the needrestart deferral file. Systemd reloads after its drop-in is removed, and chrony reloads its sources when its service is active. Apt and needrestart read their configuration at each run.
 
-Both keep `/data` itself with its volume, mount, and `/etc/fstab` block, along with `/opt/gideon`, the `gideon` account, and every package. Docker's `daemon.json`, containerd's configuration, and the image store stay too, as does the firewall's default policy with the tagged `ufw` rules that admit SSH under it. The journald, SSH key-only, and automatic-upgrades drop-ins also stay, since each holds a setting the box keeps.
+Both keep `/data` itself with its volume, mount, and `/etc/fstab` block, along with `/opt/gideon`, the `gideon` account, and every package. Docker's `daemon.json`, containerd's configuration, and the image store stay too, as does the firewall's default policy with the tagged `ufw` rules that admit SSH under it. The journald, SSH key-only, SSH range-limits, and automatic-upgrades drop-ins also stay, since each holds a setting the box keeps. The range limits bind the logins those `ufw` rules admit, so the two stay together.
 
 On the build box the registry and the CI runner are kept by their own installed state, including the registry's unit with `/data/registry`, and the runner's sudoers file with `/data/acceptance`. They stay under `--purge` too and on every later run.
 
@@ -922,3 +938,45 @@ gideon host provision
 gideon apply
 gideon preflight
 ```
+
+## 13. Administering the server from a phone over the VPN
+
+This procedure lets an administrator reach the server's command line from a phone, through the office VPN, when no office computer is at hand.
+
+The route is deliberately narrow, because a phone is easier to lose than a workstation and a command line on this server can reach client files. SSH answers only to an address inside the office's own networks or its VPN pool, so a phone has to join the VPN first. From the VPN pool a login needs a key, root is refused, and the account must be able to `sudo`. Any other account is refused even with a valid key.
+
+### Prepare the phone
+
+Use a key made on the phone for that phone alone, so that losing it means removing one line and no other device is affected. Choose an SSH app that keeps the key in the phone's secure hardware where the phone offers that, and that asks for a fingerprint, a face, or a passphrase each time the key is used. Do not copy a private key from a workstation to the phone, because a copied key cannot be revoked on one device and kept on the other.
+
+Export the **public** key from the app. From an office computer, signed in as yourself, add it to `~/.ssh/authorized_keys` as one line, ending it with a label that names the device and the date:
+
+```text
+ssh-ed25519 <public key> <your name>-phone-<date>
+```
+
+### Open the route
+
+Upgrade first to a release whose `config/site.example.yaml` lists `ssh_only_cidrs`, since an older release refuses the site file for a key it does not know. Add the VPN pool to `ssh_only_cidrs` in `/etc/gideon/site.yaml`, then run:
+
+```sh
+gideon host provision --only firewall
+```
+
+The step writes the limits, reloads sshd, reads the limits back, and opens port 22 to the pool last, so the port is not open to it before they hold. Existing SSH sessions stay connected. When the row refuses, port 22 stays closed to the pool and the row names what stands in the way; §10's *SSH range limits* gives the fix.
+
+Connect the phone to the VPN and log in with your own account. Then turn the VPN off and try again over the mobile network: that attempt must fail. If the login fails on the VPN while the row reads `ok`, the office's perimeter firewall may be refusing the VPN pool, which is a question for whoever runs it.
+
+### When a login is refused for a while
+
+sshd counts, by address, the connections that end without logging in, a key the server refuses among them. An address that runs up many of them in a short time, as an app retrying in a loop does, is turned away: the app then reports that the connection closed before any login. Other addresses are not affected, and the refusal ends by itself, so wait a minute or two before trying again. Each attempt made meanwhile with the wrong key or account lengthens the wait.
+
+### When a phone is lost
+
+From another device, sign in as yourself and remove that phone's line from `~/.ssh/authorized_keys`. The key stops working at the next connection. A session already open is not closed by the edit, so list the sessions with `loginctl` and end the phone's with `sudo loginctl terminate-session <id>`. Ask whoever runs the VPN to revoke the phone's access there as well.
+
+To close the route for every device, remove the pool from `ssh_only_cidrs` and run the provision command above again. It closes port 22 to the pool before it removes the limits.
+
+### When SSH does not answer at all
+
+Use the console of the server's management controller, the BMC, a separate interface on the server with its own network address and its own password. It shows the screen and keyboard whatever the state of the network or sshd, so it is the way back in after a mistake in the firewall or in sshd's configuration. Keep its address and password where an administrator can reach them without the server.

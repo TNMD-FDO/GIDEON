@@ -551,10 +551,14 @@ class RuleTable(unittest.TestCase):
         self.assertEqual(rule_table_findings(self.rows, self.renders), ())
 
     def test_conflicts_wall_incident_row_matches_reasons_window_and_repeat(self) -> None:
+        groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]
+        titles = {rule["uid"]: rule["title"] for group in groups for rule in group["rules"]}
+        incident_title = titles["gideon-conflicts-wall-incident"]
+        probe_title = titles["gideon-frontend-probe-failing"]
         text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
         rows, findings = markdown_table(text, SECTION_FOUR_HEADING)
         self.assertEqual(findings, ())
-        _, fires_when, _ = next(row.cells for row in rows if row.cells[0] == "`Conflicts-wall incident`")
+        _, fires_when, action = next(row.cells for row in rows if row.cells[0] == f"`{incident_title}`")
         self.assertTrue(fires_when.startswith("On a GPU host, "))
         for reason in get_args(caller.DenialReason.__value__):
             with self.subTest(reason=reason):
@@ -562,6 +566,12 @@ class RuleTable(unittest.TestCase):
         self.assertIn(f"within the last {INCIDENT_WINDOW_DAYS} days", fires_when)
         repeat_days = INCIDENT_REPEAT.removesuffix("d")
         self.assertIn(f"every {repeat_days} days while it lasts", fires_when)
+        denial_start = action.index("`kb_not_readable`")
+        denial_end = action.index("`session_not_verified`", denial_start)
+        denial_action = action[denial_start:denial_end]
+        self.assertIn(f"`{probe_title}`", denial_action)
+        self.assertIn("`failures`", denial_action)
+        self.assertIn("`none`", denial_action)
 
     def test_unconfirmed_audit_row_matches_window_kinds_and_outcomes(self) -> None:
         groups = yaml.safe_load(GrafanaRulesArtifact().emit(inputs()))["groups"]

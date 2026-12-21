@@ -31,12 +31,28 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "collection"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 104
+              },
+              {
+                "id": "displayName",
+                "value": "Collection"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "lockfile"
             },
             "properties": [
               {
                 "id": "custom.width",
-                "value": 150
+                "value": 140
               },
               {
                 "id": "displayName",
@@ -52,7 +68,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 240
+                "value": 200
               },
               {
                 "id": "displayName",
@@ -68,7 +84,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 70
+                "value": 65
               },
               {
                 "id": "displayName",
@@ -84,7 +100,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 70
+                "value": 65
               },
               {
                 "id": "displayName",
@@ -104,7 +120,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 136
+                "value": 130
               },
               {
                 "id": "displayName",
@@ -124,7 +140,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 136
+                "value": 130
               },
               {
                 "id": "displayName",
@@ -144,7 +160,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 136
+                "value": 130
               },
               {
                 "id": "displayName",
@@ -164,7 +180,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 136
+                "value": 130
               },
               {
                 "id": "displayName",
@@ -184,7 +200,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 136
+                "value": 130
               },
               {
                 "id": "displayName",
@@ -219,7 +235,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT split_part(gen_id, '__', 2) AS lockfile, split_part(gen_id, '__', 3) AS space, state, bytes, created_at, lexical_built_at, dense_built_at, built_at, promoted_at\nFROM index_generations\nORDER BY created_at DESC, gen_id",
+          "rawSql": "SELECT split_part(gen_id, '__', 1) AS collection, split_part(gen_id, '__', 2) AS lockfile, split_part(gen_id, '__', 3) AS space, state, bytes, created_at, lexical_built_at, dense_built_at, built_at, promoted_at\nFROM index_generations\nORDER BY created_at DESC, gen_id",
           "refId": "A"
         }
       ],
@@ -1183,12 +1199,28 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "collection"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 104
+              },
+              {
+                "id": "displayName",
+                "value": "Collection"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "lockfile"
             },
             "properties": [
               {
                 "id": "custom.width",
-                "value": 150
+                "value": 140
               },
               {
                 "id": "displayName",
@@ -1204,7 +1236,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 240
+                "value": 200
               },
               {
                 "id": "displayName",
@@ -1220,7 +1252,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 136
+                "value": 130
               },
               {
                 "id": "displayName",
@@ -1256,7 +1288,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 155
+                "value": 125
               },
               {
                 "id": "displayName",
@@ -1383,7 +1415,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "WITH newest AS (\n    SELECT DISTINCT ON (r.gen_id) r.gen_id, r.written_at, r.failed_stage, r.failure_reason, r.wall_clock\n    FROM build_reports r\n    JOIN index_generations g USING (gen_id)\n    WHERE g.state <> 'retired'\n    ORDER BY r.gen_id, r.written_at DESC\n)\nSELECT split_part(gen_id, '__', 2) AS lockfile, split_part(gen_id, '__', 3) AS space, written_at AS report_at, failed_stage, failure_reason,\n       (wall_clock->>'run_seconds')::bigint AS run_seconds,\n       (wall_clock->>'lexical_seconds')::bigint AS lexical_seconds,\n       (wall_clock->>'dense_seconds')::bigint AS dense_seconds,\n       (wall_clock->>'lifecycle_seconds')::bigint AS lifecycle_seconds,\n       (wall_clock->>'whole_build')::boolean AS whole_build\nFROM newest\nORDER BY split_part(gen_id, '__', 2) DESC, gen_id",
+          "rawSql": "WITH newest AS (\n    SELECT DISTINCT ON (r.gen_id) r.gen_id, r.written_at, r.failed_stage, r.failure_reason, r.wall_clock\n    FROM build_reports r\n    JOIN index_generations g USING (gen_id)\n    WHERE g.state <> 'retired'\n    ORDER BY r.gen_id, r.written_at DESC\n)\nSELECT split_part(gen_id, '__', 1) AS collection, split_part(gen_id, '__', 2) AS lockfile, split_part(gen_id, '__', 3) AS space, written_at AS report_at, failed_stage, failure_reason,\n       (wall_clock->>'run_seconds')::bigint AS run_seconds,\n       (wall_clock->>'lexical_seconds')::bigint AS lexical_seconds,\n       (wall_clock->>'dense_seconds')::bigint AS dense_seconds,\n       (wall_clock->>'lifecycle_seconds')::bigint AS lifecycle_seconds,\n       (wall_clock->>'whole_build')::boolean AS whole_build\nFROM newest\nWHERE wall_clock->>'run_seconds' IS NOT NULL\nORDER BY split_part(gen_id, '__', 2) DESC, gen_id",
           "refId": "A"
         }
       ],
@@ -1392,7 +1424,7 @@
     },
     {
       "id": 8,
-      "description": "This shows recorded dense indexing progress for each generation that is not retired. Written is Copied plus Embedded, and Tokens/s is Tokens divided by the seconds of the Embedding column; missing keys and a rate without positive seconds remain blank. A growing waiting queue with counts that stop advancing can mean a stalled build. Follow docs/runbooks/observability.md §3.",
+      "description": "This shows recorded dense indexing progress for each non-retired generation with recorded dense progress. Written is Copied plus Embedded, and Tokens/s is Tokens divided by the seconds of the Embedding column; missing keys and a rate without positive seconds remain blank. A growing waiting queue with counts that stop advancing can mean a stalled build. Follow docs/runbooks/observability.md §3.",
       "datasource": {
         "type": "postgres",
         "uid": "gideon-rows"
@@ -1403,12 +1435,28 @@
           {
             "matcher": {
               "id": "byName",
+              "options": "collection"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 104
+              },
+              {
+                "id": "displayName",
+                "value": "Collection"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
               "options": "lockfile"
             },
             "properties": [
               {
                 "id": "custom.width",
-                "value": 150
+                "value": 140
               },
               {
                 "id": "displayName",
@@ -1424,7 +1472,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 240
+                "value": 200
               },
               {
                 "id": "displayName",
@@ -1440,7 +1488,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 72
+                "value": 62
               },
               {
                 "id": "displayName",
@@ -1500,7 +1548,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 72
+                "value": 67
               },
               {
                 "id": "displayName",
@@ -1540,7 +1588,7 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 90
+                "value": 80
               },
               {
                 "id": "displayName",
@@ -1655,7 +1703,7 @@
           },
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT split_part(gen_id, '__', 2) AS lockfile, split_part(gen_id, '__', 3) AS space,\n       (counts->>'dense_scope')::bigint AS scope,\n       (counts->>'dense_copied')::bigint + (counts->>'dense_embedded')::bigint AS written,\n       (counts->>'dense_present')::bigint AS present,\n       (counts->>'dense_copied')::bigint AS copied,\n       (counts->>'dense_embedded')::bigint AS embedded,\n       (counts->>'dense_tokens')::bigint AS tokens,\n       (counts->>'dense_requests')::bigint AS requests,\n       (counts->>'dense_seconds')::bigint AS seconds,\n       (counts->>'dense_indexed')::bigint AS indexed,\n       (counts->>'dense_tokens')::numeric / NULLIF((counts->>'dense_seconds')::numeric, 0) AS tokens_per_second\nFROM index_generations\nWHERE state <> 'retired'\nORDER BY created_at DESC, gen_id",
+          "rawSql": "SELECT split_part(gen_id, '__', 1) AS collection, split_part(gen_id, '__', 2) AS lockfile, split_part(gen_id, '__', 3) AS space,\n       (counts->>'dense_scope')::bigint AS scope,\n       (counts->>'dense_copied')::bigint + (counts->>'dense_embedded')::bigint AS written,\n       (counts->>'dense_present')::bigint AS present,\n       (counts->>'dense_copied')::bigint AS copied,\n       (counts->>'dense_embedded')::bigint AS embedded,\n       (counts->>'dense_tokens')::bigint AS tokens,\n       (counts->>'dense_requests')::bigint AS requests,\n       (counts->>'dense_seconds')::bigint AS seconds,\n       (counts->>'dense_indexed')::bigint AS indexed,\n       (counts->>'dense_tokens')::numeric / NULLIF((counts->>'dense_seconds')::numeric, 0) AS tokens_per_second\nFROM index_generations\nWHERE state <> 'retired' AND counts->>'dense_scope' IS NOT NULL\nORDER BY created_at DESC, gen_id",
           "refId": "A"
         }
       ],
@@ -1941,8 +1989,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "label_replace(max_over_time(collection_points{job=\"qdrant\"}[$__interval]), \"lockfile\", \"$2\", \"id\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
-          "legendFormat": "{{lockfile}} points",
+          "expr": "label_replace(max_over_time(collection_points{job=\"qdrant\"}[$__interval]), \"generation\", \"$1$2\", \"id\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
+          "legendFormat": "{{generation}} points",
           "refId": "A"
         },
         {
@@ -1950,8 +1998,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "label_replace(max_over_time(collection_vectors{job=\"qdrant\"}[$__interval]), \"lockfile\", \"$2\", \"collection\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
-          "legendFormat": "{{lockfile}} vectors",
+          "expr": "label_replace(max_over_time(collection_vectors{job=\"qdrant\"}[$__interval]), \"generation\", \"$1$2\", \"collection\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
+          "legendFormat": "{{generation}} vectors",
           "refId": "B"
         }
       ],
@@ -2006,8 +2054,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "label_replace(max_over_time(collection_update_queue_length{job=\"qdrant\"}[$__interval]), \"lockfile\", \"$2\", \"id\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
-          "legendFormat": "{{lockfile}} queue",
+          "expr": "label_replace(max_over_time(collection_update_queue_length{job=\"qdrant\"}[$__interval]), \"generation\", \"$1$2\", \"id\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
+          "legendFormat": "{{generation}} queue",
           "refId": "C"
         },
         {
@@ -2015,8 +2063,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "label_replace(max_over_time(collection_running_optimizations{job=\"qdrant\"}[$__interval]), \"lockfile\", \"$2\", \"id\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
-          "legendFormat": "{{lockfile}} optimizing",
+          "expr": "label_replace(max_over_time(collection_running_optimizations{job=\"qdrant\"}[$__interval]), \"generation\", \"$1$2\", \"id\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
+          "legendFormat": "{{generation}} optimizing",
           "refId": "D"
         }
       ],
@@ -2025,7 +2073,7 @@
     },
     {
       "id": 16,
-      "description": "This shows the lexical store's indexing rate per index over the panel's rate window, excluding dot-prefixed system indexes and counting primary shards. Each index is named by its generation's lockfile; a low rate while build work waits can mean indexing is stalled. Follow docs/runbooks/observability.md §3.",
+      "description": "This shows the lexical store's indexing rate per index over the panel's rate window, excluding dot-prefixed system indexes and counting primary shards. Each index is named by its collection and lockfile or layout; a low rate while build work waits can mean indexing is stalled. Follow docs/runbooks/observability.md §3.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -2058,8 +2106,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "label_replace(sum by (index) (rate(opensearch_index_indexing_index_count{job=\"opensearch-metrics\", context=\"primaries\", index!~\"[.].*\"}[$__rate_interval])), \"lockfile\", \"$2\", \"index\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
-          "legendFormat": "{{lockfile}}",
+          "expr": "label_replace(sum by (index) (rate(opensearch_index_indexing_index_count{job=\"opensearch-metrics\", context=\"primaries\", index!~\"[.].*\"}[$__rate_interval])), \"generation\", \"$1$2\", \"index\", \"^([^_]+__)?([^_]+)(__.*)?$\")",
+          "legendFormat": "{{generation}}",
           "refId": "A"
         }
       ],

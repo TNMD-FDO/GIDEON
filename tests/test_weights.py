@@ -1,8 +1,10 @@
 """Weights layout, process identity, and pull-record contracts."""
 
+import hashlib
 import os
 import stat
 import subprocess
+import tempfile
 import unittest
 from collections.abc import Callable, Mapping
 from contextlib import redirect_stderr, redirect_stdout
@@ -24,7 +26,9 @@ from gideon.host.egress import EgressAllowlist, load_egress_allowlist
 from gideon.host.models import (
     CandidatePin,
     HardwareProfile,
+    ModelPin,
     PinnedFile,
+    UnservedPin,
     load_models_lock,
     load_models_lock_text,
 )
@@ -32,7 +36,7 @@ from gideon.host.render.grafana import PUBLIC_REPOSITORY_URL
 from gideon.host.report import Problem
 from gideon.host.site import SiteConfig
 from gideon.host.steps import Wgetrc, temporary_wgetrc, wget_argv_for_site
-from gideon.host.sysio import Command, PathLike
+from gideon.host.sysio import Command, PathLike, RealHost
 from gideon.host.weights import (
     BLOB_MODE,
     DIRECTORY_MODE,
@@ -678,6 +682,22 @@ FICTITIOUS_CANDIDATE = cast(
     CandidatePin, FICTITIOUS_CANDIDATE_RESULT.lock.candidate("alternate")
 )
 assert FICTITIOUS_CANDIDATE is not None
+FICTITIOUS_UNSERVED_TEXT = f"""unserved:
+  fictitious-parser:
+    repo: fictitious-org/parser
+    revision: "{'c' * 40}"
+    follows: example-v1000
+    files:
+      config.json:
+        sha256: sha256:{'6' * 64}
+        size: 17
+      nested/deeper/model.bin:
+        sha256: sha256:{'7' * 64}
+        size: 23
+"""
+FICTITIOUS_UNSERVED_RESULT = load_models_lock_text(FICTITIOUS_LOCK_TEXT + FICTITIOUS_UNSERVED_TEXT)
+assert FICTITIOUS_UNSERVED_RESULT.lock is not None
+FICTITIOUS_UNSERVED = FICTITIOUS_UNSERVED_RESULT.lock.unserved[0]
 
 
 def recorded_candidate(
@@ -1106,12 +1126,298 @@ def _add_process_files(host: FakeHost, *, boot: str = "boot-pull", start: int = 
 def _successful_wget(command: list[str], host: FakeHost) -> subprocess.CompletedProcess[str]:
     partial = command[command.index("-qO") + 1]
     pinned = next(
-        file for file in (*FICTITIOUS_PIN.files, *FICTITIOUS_CANDIDATE.files)
+        file for file in (*FICTITIOUS_PIN.files, *FICTITIOUS_CANDIDATE.files, *FICTITIOUS_UNSERVED.files)
         if partial.endswith(f"{bare_digest(file.sha256)}.partial")
     )
     host.sizes[partial] = pinned.size
     host.digests[partial] = bare_digest(pinned.sha256)
     return subprocess.CompletedProcess(command, 0, "", "HTTP/1.1 200 OK\n")
+
+
+def _cache_directories(pin: ModelPin | UnservedPin, root: Path = MODELS_ROOT) -> set[Path]:
+    repository = repository_dir(pin.repo, root)
+    snapshot = repository / "snapshots" / pin.revision
+    directories = {root / HUB_DIR_NAME, repository, repository / "blobs", repository / "refs", snapshot.parent, snapshot}
+    for file in pin.files:
+        directories.update(
+            parent for parent in (snapshot / file.path).parents if snapshot in parent.parents
+        )
+    return directories
+
+
+class UnservedPull(unittest.TestCase):
+    """The model set and its retained snapshots include unserved pins."""
+
+    def setUp(self) -> None:
+        self.lock_path = "/fixture/models.lock"
+        self.base_lock = FICTITIOUS_LOCK_TEXT + FICTITIOUS_CANDIDATE_TEXT
+        self.host = FakeHost({
+            "/fixture/site.yaml": FICTITIOUS_SITE_TEXT,
+            self.lock_path: self.base_lock + FICTITIOUS_UNSERVED_TEXT,
+            "/fixture/egress.yaml": FICTITIOUS_EGRESS_TEXT,
+        }, wget=_successful_wget)
+        _add_process_files(self.host)
+        pin = FICTITIOUS_UNSERVED
+        self.expected_models = (
+            *snapshot_refs(FICTITIOUS_MODEL.models),
+            SnapshotRef(pin.name, pin.repo, pin.revision),
+        )
+
+    def pull(self, candidate: str | None = None) -> tuple[int, str, str]:
+        output, error = StringIO(), StringIO()
+        with redirect_stdout(output), redirect_stderr(error):
+            code = run_models_pull(
+                SimpleNamespace(candidate=candidate), host=self.host,
+                site_path="/fixture/site.yaml", models_path=self.lock_path,
+                egress_path="/fixture/egress.yaml", root="/fixture",
+            )
+        return code, output.getvalue(), error.getvalue()
+
+    def record(self) -> PullRecord:
+        record = load_pull_record(self.host)
+        self.assertIsInstance(record, PullRecord)
+        assert isinstance(record, PullRecord)
+        return record
+
+    def downloads(self) -> list[tuple[str, ...]]:
+        return [command for command in self.host.runs if "wget" in command]
+
+    def test_pull_places_and_verifies_unserved_files_and_candidate_keeps_them(self) -> None:
+        pin = FICTITIOUS_UNSERVED
+        code, out, err = self.pull()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"{pin.name}: ok — fetched", out)
+        self.assertLess(out.index(f"{FICTITIOUS_PIN.role}: ok"), out.index(f"{pin.name}: ok"))
+        record = self.record()
+        assert record.current is not None
+        self.assertEqual(record.current.models, self.expected_models)
+        self.assertIsNone(record.in_progress)
+        self.assertEqual(self.host.files[str(refs_main_path(pin.repo))], pin.revision)
+        for file in pin.files:
+            with self.subTest(file=file.path):
+                blob = blob_path(pin.repo, file.sha256)
+                link = snapshot_path(pin.repo, pin.revision, file.path)
+                self.assertEqual(self.host.stat(blob).st_size, file.size)
+                self.assertEqual(self.host.digests[str(blob)], bare_digest(file.sha256))
+                self.assertEqual(self.host.links[str(link)], blob_link_target(file.path, file.sha256))
+                # The mode is set before the rename, so an interruption leaves no closed blob.
+                self.assertIn((f"{blob}.partial", BLOB_MODE), self.host.chmod_calls)
+                self.assertTrue(any(command[-1] == resolve_url(pin, file.path) for command in self.downloads()))
+
+        before = self.downloads()
+        code, out, err = self.pull()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"{pin.name}: ok — present", out)
+        self.assertEqual(self.downloads(), before)
+
+        candidate = FICTITIOUS_CANDIDATE
+        code, out, err = self.pull(candidate.name)
+        self.assertEqual((code, err), (0, ""), out)
+        rows = (f"{FICTITIOUS_PIN.role}: ok", f"{pin.name}: ok — present", f"{candidate.name}: ok — fetched")
+        positions = [out.index(row) for row in rows]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(
+            [command[-1] for command in self.downloads()[len(before):]],
+            [resolve_url(candidate, file.path) for file in candidate.files],
+        )
+        saved = self.record()
+        assert saved.current is not None
+        self.assertEqual(saved.current.models, self.expected_models)
+        self.assertEqual([entry.name for entry in saved.candidates], [candidate.name])
+        for file in pin.files:
+            self.assertTrue(self.host.exists(snapshot_path(pin.repo, pin.revision, file.path)))
+
+    def test_moved_unserved_digest_refuses_and_stops_before_candidate(self) -> None:
+        pin = FICTITIOUS_UNSERVED
+        file = pin.files[0]
+        moved_digest = "f" * 64
+
+        def moved(command: list[str], host: FakeHost) -> subprocess.CompletedProcess[str]:
+            result = _successful_wget(command, host)
+            if command[-1] == resolve_url(pin, file.path):
+                host.digests[command[command.index("-qO") + 1]] = moved_digest
+            return result
+
+        self.host.wget = moved
+        candidate = FICTITIOUS_CANDIDATE
+        code, out, err = self.pull(candidate.name)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn(f"{pin.name}: refuse — fetched {file.path} has digest {moved_digest}", out)
+        self.assertIn(f"lock requires {bare_digest(file.sha256)}", out)
+        self.assertIn("Fix: The pinned upstream is gone or changed", out)
+        self.assertIn("archive is republished and models.lock repinned", out)
+        self.assertNotIn(f"{candidate.name}: ok", out)
+        self.assertEqual(self.downloads()[-1][-1], resolve_url(pin, file.path))
+        self.assertFalse(self.host.exists(blob_path(pin.repo, file.sha256)))
+        self.assertFalse(self.host.exists(snapshot_path(pin.repo, pin.revision, file.path)))
+        record = self.record()
+        self.assertIsNone(record.current)
+        assert record.in_progress is not None
+        self.assertEqual(record.in_progress.models, self.expected_models)
+        self.assertIsNone(record.candidates[0].completed)
+
+    def test_dropped_unserved_snapshot_is_kept_until_the_set_next_changes(self) -> None:
+        pin = FICTITIOUS_UNSERVED
+        snapshot = repository_dir(pin.repo) / "snapshots" / pin.revision
+        code, out, err = self.pull()
+        self.assertEqual((code, err), (0, ""), out)
+        original = self.record().current
+        assert original is not None
+        self.host.files[self.lock_path] = self.base_lock
+        before = self.downloads()
+        for _ in range(2):
+            code, out, err = self.pull()
+            self.assertEqual((code, err), (0, ""), out)
+            saved = self.record()
+            assert saved.current is not None
+            self.assertEqual(saved.current.models, snapshot_refs(FICTITIOUS_MODEL.models))
+            self.assertEqual(saved.previous, original)
+            self.assertTrue(self.host.exists(snapshot))
+            self.assertEqual(self.downloads(), before)
+        self.assertIn(f"kept snapshot {pin.revision} of {pin.repo}", out)
+
+        third_revision = "d" * 40
+        self.host.files[self.lock_path] = self.base_lock.replace(FICTITIOUS_PIN.revision, third_revision)
+        code, out, err = self.pull()
+        self.assertEqual((code, err), (0, ""), out)
+        saved = self.record()
+        assert saved.current is not None and saved.previous is not None
+        self.assertEqual(saved.current.models, (SnapshotRef(FICTITIOUS_PIN.role, FICTITIOUS_PIN.repo, third_revision),))
+        self.assertEqual(saved.previous.models, snapshot_refs(FICTITIOUS_MODEL.models))
+        self.assertIn(f"removed {snapshot}", out)
+        self.assertFalse(self.host.exists(snapshot))
+        for file in pin.files:
+            self.assertFalse(self.host.exists(blob_path(pin.repo, file.sha256)))
+        self.assertEqual(saved.retiring, ())
+
+    def test_record_written_before_unserved_loads_and_pulls(self) -> None:
+        pin = FICTITIOUS_PIN
+        self.host.files[str(PULL_RECORD_PATH)] = f"""in_progress: null
+current:
+  profile: {FICTITIOUS_MODEL.name}
+  models:
+    - role: {pin.role}
+      repo: {pin.repo}
+      revision: "{pin.revision}"
+  started: '2026-09-04T09:00:00+00:00'
+  completed: '2026-09-04T09:01:00+00:00'
+  process:
+    pid: 1234
+    boot_id: fictitious-boot
+    start_time: 77
+previous: null
+retiring: []
+"""
+        old = self.record().current
+        assert old is not None
+        self.assertEqual(old.models, snapshot_refs(FICTITIOUS_MODEL.models))
+        code, out, err = self.pull()
+        self.assertEqual((code, err), (0, ""), out)
+        record = self.record()
+        assert record.current is not None
+        self.assertEqual(record.current.models, self.expected_models)
+        self.assertEqual(record.previous, old)
+        self.assertIsNone(record.in_progress)
+
+    def test_directory_modes_are_set_on_new_and_found_paths(self) -> None:
+        found = repository_dir(FICTITIOUS_UNSERVED.repo) / "blobs"
+        self.host.mkdir(found, parents=True, exist_ok=True)
+        expected = _cache_directories(FICTITIOUS_PIN) | _cache_directories(FICTITIOUS_UNSERVED)
+        for _ in range(2):
+            self.host.chmod_calls.clear()
+            code, out, err = self.pull()
+            self.assertEqual((code, err), (0, ""), out)
+            modes = dict(self.host.chmod_calls)
+            for directory in expected:
+                with self.subTest(directory=directory):
+                    self.assertEqual(modes.get(str(directory)), DIRECTORY_MODE)
+            self.assertNotIn(str(MODELS_ROOT), modes)
+
+    def test_a_link_in_a_cache_directorys_place_is_refused_untouched(self) -> None:
+        pin = FICTITIOUS_UNSERVED
+        for linked in (Path(HUB_DIR_NAME), repository_dir(pin.repo, Path()) / "snapshots"):
+            with self.subTest(linked=linked), tempfile.TemporaryDirectory() as directory:
+                outside = Path(directory) / "outside"
+                outside.mkdir(mode=0o700)
+                link = Path(directory) / "models" / linked
+                link.parent.mkdir(parents=True)
+                link.symlink_to(outside)
+                with redirect_stdout(StringIO()):
+                    outcome = converge_model(
+                        RealHost(), FICTITIOUS_SITE, pin, _no_proxy_wgetrc(), root=Path(directory) / "models",
+                    )
+                self.assertEqual(outcome.kind, "failed")
+                self.assertEqual(outcome.problem, f"{link} is a symbolic link, not a directory")
+                self.assertIn(f"remove it, then re-run {report.command('models pull')}", outcome.fix)
+                self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o700)
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_link_in_a_blob_files_place_is_refused_untouched(self) -> None:
+        data = b"fictitious parser file bytes"
+        file = replace(FICTITIOUS_UNSERVED.files[0], sha256=f"sha256:{hashlib.sha256(data).hexdigest()}", size=len(data))
+        pin = replace(FICTITIOUS_UNSERVED, files=(file,))
+        for suffix in ("", ".partial"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "models"
+                outside = Path(directory) / "outside"
+                outside.write_bytes(data)
+                outside.chmod(0o600)
+                blob = blob_path(pin.repo, file.sha256, root)
+                blob.parent.mkdir(parents=True)
+                link = blob.with_name(f"{blob.name}{suffix}")
+                link.symlink_to(outside)
+                host = RealHost()
+                real_run = host.run
+
+                def run(
+                    command: Command, *, input: str | None = None, real_run: Callable[..., subprocess.CompletedProcess[str]] = real_run,
+                ) -> subprocess.CompletedProcess[str]:
+                    if command[0] == "df":
+                        return subprocess.CompletedProcess(command, 0, "Avail\n1000000\n", "")
+                    self.assertIn(command[0], ("sha256sum", "readlink"))
+                    return real_run(command, input=input)
+
+                with mock.patch.object(host, "run", side_effect=run), redirect_stdout(StringIO()):
+                    outcome = converge_model(host, FICTITIOUS_SITE, pin, _no_proxy_wgetrc(), root=root)
+                self.assertEqual(outcome.kind, "failed")
+                self.assertEqual(outcome.problem, f"{link} is a symbolic link, not a file")
+                self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o600)
+                self.assertEqual(outside.read_bytes(), data)
+
+    def test_real_snapshot_is_readable_under_restrictive_umask(self) -> None:
+        data = b"fictitious parser file bytes"
+        file = replace(FICTITIOUS_UNSERVED.files[-1], sha256=f"sha256:{hashlib.sha256(data).hexdigest()}", size=len(data))
+        pin = replace(FICTITIOUS_UNSERVED, files=(file,))
+        host = RealHost()
+        real_run = host.run
+
+        def run(command: Command, *, input: str | None = None) -> subprocess.CompletedProcess[str]:
+            if command[0] == "df":
+                return subprocess.CompletedProcess(command, 0, "Avail\n1000000\n", "")
+            self.assertIn(command[0], ("sha256sum", "readlink", "ln"))
+            return real_run(command, input=input)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "models"
+            previous_umask = os.umask(0o077)
+            try:
+                root.mkdir(mode=0o700)
+                blob = blob_path(pin.repo, file.sha256, root)
+                blob.parent.mkdir(parents=True)
+                # What a pull interrupted before its blob's mode was set leaves.
+                blob.write_bytes(data)
+                blob.chmod(0o600)
+                with mock.patch.object(host, "run", side_effect=run), redirect_stdout(StringIO()):
+                    outcome = converge_model(host, FICTITIOUS_SITE, pin, _no_proxy_wgetrc(), root=root)
+            finally:
+                os.umask(previous_umask)
+            self.assertEqual(outcome.kind, "present", outcome.problem)
+            self.assertEqual(snapshot_path(pin.repo, pin.revision, file.path, root).read_bytes(), data)
+            self.assertEqual(stat.S_IMODE(blob.stat().st_mode), BLOB_MODE)
+            for path in _cache_directories(pin, root):
+                with self.subTest(path=path):
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), DIRECTORY_MODE)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
 
 
 class PruneContracts(unittest.TestCase):
@@ -1226,7 +1532,7 @@ class CandidateReconciliation(unittest.TestCase):
                 FICTITIOUS_SITE,
                 FICTITIOUS_MODEL,
                 _loaded_egress((ROOT / "config/egress.yaml").read_text()),
-                candidates=(FICTITIOUS_CANDIDATE,),
+                unserved=(), candidates=(FICTITIOUS_CANDIDATE,),
                 candidate=FICTITIOUS_CANDIDATE,
             )
 
@@ -1243,7 +1549,7 @@ class CandidateReconciliation(unittest.TestCase):
         with redirect_stdout(StringIO()):
             pulled = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
+                unserved=(), candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
             )
         self.assertTrue(pulled.ok)
         original = load_pull_record(host)
@@ -1255,7 +1561,7 @@ class CandidateReconciliation(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             kept = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                candidates=(renamed_pin,),
+                unserved=(), candidates=(renamed_pin,),
             )
         self.assertTrue(kept.ok)
         self.assertEqual(sum(command[0] == "wget" for command in host.runs), before_wget)
@@ -1271,7 +1577,7 @@ class CandidateReconciliation(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             removed = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                candidates=(),
+                unserved=(), candidates=(),
             )
         self.assertTrue(removed.ok)
         self.assertIn(f"removed {snapshot.parents[1]}", output.getvalue())
@@ -1288,7 +1594,7 @@ class CandidateReconciliation(unittest.TestCase):
         with redirect_stdout(StringIO()):
             pulled = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
+                unserved=(), candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
             )
         self.assertTrue(pulled.ok)
         promoted_pin = replace(
@@ -1303,7 +1609,7 @@ class CandidateReconciliation(unittest.TestCase):
         with redirect_stdout(StringIO()):
             promoted = pull_profile(
                 host, FICTITIOUS_SITE, promoted_profile, allowlist,
-                candidates=(),
+                unserved=(), candidates=(),
             )
         self.assertTrue(promoted.ok)
         self.assertEqual(sum(command[0] == "wget" for command in host.runs), before_wget)
@@ -1428,7 +1734,7 @@ class PullProfileContracts(unittest.TestCase):
                 with redirect_stdout(StringIO()) as output:
                     outcome = pull_profile(
                         host, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                        candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
+                        unserved=(), candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
                     )
                 self.assertFalse(outcome.ok)
                 self.assertTrue(outcome.fix.endswith(retry), outcome.fix)
@@ -1445,7 +1751,7 @@ class PullProfileContracts(unittest.TestCase):
                 _add_process_files(invalid_proxy)
                 outcome = pull_profile(
                     invalid_proxy, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                    candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
+                    unserved=(), candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
                 )
                 self.assertFalse(outcome.ok)
                 self.assertTrue(outcome.fix.endswith(f"then {retry}"), outcome.fix)
@@ -1472,7 +1778,7 @@ class PullProfileContracts(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             outcome = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
+                unserved=(), candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
                 now=lambda: next(times),
             )
         self.assertTrue(outcome.ok)
@@ -1498,7 +1804,7 @@ class PullProfileContracts(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             repeated = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
+                unserved=(), candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
             )
         self.assertTrue(repeated.ok)
         self.assertEqual(sum(command[0] == "wget" for command in host.runs), before_wget)
@@ -1507,7 +1813,7 @@ class PullProfileContracts(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             bare = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL, allowlist,
-                candidates=(FICTITIOUS_CANDIDATE,),
+                unserved=(), candidates=(FICTITIOUS_CANDIDATE,),
             )
         self.assertTrue(bare.ok)
         self.assertEqual(sum(command[0] == "wget" for command in host.runs), before_wget)
@@ -1544,7 +1850,7 @@ class PullProfileContracts(unittest.TestCase):
                 FICTITIOUS_SITE,
                 FICTITIOUS_MODEL,
                 _loaded_egress((ROOT / "config/egress.yaml").read_text()),
-                candidates=(FICTITIOUS_CANDIDATE,),
+                unserved=(), candidates=(FICTITIOUS_CANDIDATE,),
                 candidate=FICTITIOUS_CANDIDATE,
             )
         self.assertTrue(outcome.ok)
@@ -1559,7 +1865,7 @@ class PullProfileContracts(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             outcome = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL, covered,
-                candidates=(),
+                unserved=(), candidates=(),
                 now=lambda: "2026-09-04T12:00:00+00:00",
             )
         self.assertIsInstance(outcome, PullOutcome)
@@ -1579,7 +1885,7 @@ class PullProfileContracts(unittest.TestCase):
         before_wget = sum(command[0] == "wget" for command in host.runs)
         second_outcome = pull_profile(
             host, FICTITIOUS_SITE, FICTITIOUS_MODEL, covered,
-            candidates=(),
+            unserved=(), candidates=(),
             now=lambda: "2026-09-04T12:01:00+00:00",
         )
         self.assertTrue(second_outcome.ok)
@@ -1593,7 +1899,7 @@ class PullProfileContracts(unittest.TestCase):
             outcome = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL,
                 _loaded_egress(FICTITIOUS_EGRESS_TEXT),
-                candidates=(),
+                unserved=(), candidates=(),
                 now=lambda: "2026-09-04T12:00:00+00:00",
             )
         self.assertTrue(outcome.ok)
@@ -1606,7 +1912,7 @@ class PullProfileContracts(unittest.TestCase):
         outcome = pull_profile(
             failing, FICTITIOUS_SITE, FICTITIOUS_MODEL,
             _loaded_egress(FICTITIOUS_EGRESS_TEXT),
-            candidates=(),
+            unserved=(), candidates=(),
             now=lambda: "2026-09-04T12:00:00+00:00",
         )
         self.assertFalse(outcome.ok)
@@ -1622,7 +1928,7 @@ class PullProfileContracts(unittest.TestCase):
         outcome = pull_profile(
             failed, FICTITIOUS_SITE, FICTITIOUS_MODEL,
             _loaded_egress(FICTITIOUS_EGRESS_TEXT),
-            candidates=(),
+            unserved=(), candidates=(),
             now=lambda: "2026-09-04T12:00:00+00:00",
         )
         self.assertFalse(outcome.ok)
@@ -1645,7 +1951,7 @@ class PullProfileContracts(unittest.TestCase):
         host.runs.clear()
         outcome = pull_profile(
             host, FICTITIOUS_SITE, FICTITIOUS_MODEL,
-            _loaded_egress(FICTITIOUS_EGRESS_TEXT), candidates=(), now=lambda: "now",
+            _loaded_egress(FICTITIOUS_EGRESS_TEXT), unserved=(), candidates=(), now=lambda: "now",
         )
         self.assertFalse(outcome.ok)
         self.assertIn("wait for it", outcome.problem)
@@ -1705,7 +2011,7 @@ class PullProfileContracts(unittest.TestCase):
             outcome = pull_profile(
                 host, FICTITIOUS_SITE, FICTITIOUS_MODEL,
                 _loaded_egress((ROOT / "config/egress.yaml").read_text()),
-                candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
+                unserved=(), candidates=(FICTITIOUS_CANDIDATE,), candidate=FICTITIOUS_CANDIDATE,
             )
         self.assertFalse(outcome.ok)
         retry = f"re-run sudo python3 -m gideon models pull {FICTITIOUS_CANDIDATE.name}."

@@ -60,6 +60,7 @@ from gideon.evaluation import (
     decision,
     judge,
     kept_answers,
+    planted_slice,
     reference,
     research_qa_slice,
     sampling,
@@ -674,8 +675,14 @@ class Invariance(unittest.TestCase):
                 expected_ids = select_cases(first_loaded, slice_name).counted
                 self.assertEqual(first_result.gated_cases, second_result.gated_cases)
                 expected_count: int | None
-                if slice_name in {"extraction", "judgments", "count-gates", RETRIEVAL, SYNTHESIS, *REPORTED_SLICES}:
+                if slice_name in {
+                    "extraction", "judgments", "count-gates", "discovery-50", RETRIEVAL, SYNTHESIS, *REPORTED_SLICES,
+                }:
                     expected_count = None
+                elif slice_name == planted_slice.SLICE_NAME:
+                    expected_count = None
+                    self.assertFalse(first_result.verdict)
+                    self.assertTrue(all(row.metrics["reading"] == "unread" for row in first_result.results))
                 elif slice_name == "guardrails":
                     expected_count = sum(
                         first_loaded.cases_by_id[case_id]["category"] != TIER_2_CATEGORY
@@ -722,6 +729,9 @@ class Invariance(unittest.TestCase):
                 else:
                     expected_count = len(expected_ids)
                 self.assertEqual(first_result.gated_cases, expected_count)
+                if slice_name == "discovery-50":
+                    self.assertFalse(first_result.verdict)
+                    self.assertTrue(all(row.verdict == "fail" for row in first_result.results))
                 self.assertEqual(
                     {result.case_id for result in first_result.results},
                     set(expected_ids),

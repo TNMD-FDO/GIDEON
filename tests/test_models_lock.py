@@ -19,6 +19,7 @@ from gideon.host.models import (
     ENV_NAME,
     FILE_PATH,
     FLAG_NAME,
+    FOLLOWS,
     GIGABYTE,
     HF_REPO,
     PROFILE_NAME,
@@ -39,6 +40,7 @@ from gideon.host.models import (
     PinnedFile,
     ProfileRequirements,
     ServeBaseline,
+    UnservedPin,
     load_models_lock,
     load_models_lock_text,
     parse_models_lock,
@@ -171,6 +173,19 @@ CANDIDATE = f"""candidates:
         sha256: {FAKE_DIGEST}
         size: 1
       nested/tokenizer.json:
+        sha256: {FAKE_DIGEST}
+        size: 0
+"""
+UNSERVED = f"""unserved:
+  example-parser:
+    repo: example/parser
+    revision: "{FAKE_REVISION}"
+    follows: example-main
+    files:
+      config.json:
+        sha256: {FAKE_DIGEST}
+        size: 1
+      nested/model.bin:
         sha256: {FAKE_DIGEST}
         size: 0
 """
@@ -697,6 +712,44 @@ class CommittedLock(unittest.TestCase):
                 self.assertIsInstance(end, str)
                 self.assertTrue(end.endswith(REASONING_END_MARK))
 
+    def test_committed_unserved_models_are_held_by_grammar(self) -> None:
+        result = load_models_lock(LOCK)
+        self.assertTrue(result.ok, render_errors(result.errors))
+        assert result.lock is not None
+        self.assertTrue(result.lock.unserved)
+        for pin in result.lock.unserved:
+            with self.subTest(name=pin.name):
+                self.assertIsNotNone(ROLE_NAME.fullmatch(pin.name))
+                self.assertIsNotNone(HF_REPO.fullmatch(pin.repo))
+                self.assertIsNotNone(FOLLOWS.fullmatch(pin.follows))
+                self.assertTrue(pin.files)
+                for file in pin.files:
+                    self.assertIsNotNone(FILE_PATH.fullmatch(file.path))
+                    self.assertIsNotNone(DIGEST.fullmatch(file.sha256))
+                    self.assertGreaterEqual(file.size, 0)
+
+    def test_every_committed_revision_is_a_full_commit(self) -> None:
+        result = load_models_lock(LOCK)
+        self.assertTrue(result.ok, render_errors(result.errors))
+        assert result.lock is not None
+        revisions = [
+            *(
+                (f"{profile.name}.{model.role}", model.revision)
+                for profile in result.lock.profiles
+                for model in profile.models
+            ),
+            *(
+                (f"{profile.name}.embedding_space", profile.embedding_space.revision)
+                for profile in result.lock.profiles
+                if profile.embedding_space is not None
+            ),
+            *((f"candidates.{pin.name}", pin.revision) for pin in result.lock.candidates),
+            *((f"unserved.{pin.name}", pin.revision) for pin in result.lock.unserved),
+        ]
+        for name, revision in revisions:
+            with self.subTest(pin=name):
+                self.assertIsNotNone(REVISION.fullmatch(revision))
+
     def test_committed_embedding_space_matches_its_model_flags(self) -> None:
         result = load_models_lock(LOCK)
         self.assertTrue(result.ok, render_errors(result.errors))
@@ -916,6 +969,96 @@ class Refusals(unittest.TestCase):
         self.assertIn("nearest valid key is", unknown.problem)
         self.assertNotIn("nearest valid key is 'gpu'", unknown.problem)
         self.assertIn("docs/runbooks/release-files.md §4", unknown.fix)
+
+    def test_unserved_loads_in_lock_order_and_is_optional(self) -> None:
+        second = UNSERVED.removeprefix("unserved:\n").replace(
+            "example-parser:", "another-parser:"
+        ).replace("example/parser", "example/another-parser").replace(
+            "example-main", "v1000.2_3-rc"
+        )
+        result = load_text(VALID + CANDIDATE + UNSERVED + second)
+        self.assertTrue(result.ok, render_errors(result.errors))
+        assert result.lock is not None
+        files = (
+            PinnedFile("config.json", FAKE_DIGEST, 1),
+            PinnedFile("nested/model.bin", FAKE_DIGEST, 0),
+        )
+        self.assertEqual(result.lock.unserved, (
+            UnservedPin("example-parser", "example/parser", FAKE_REVISION, "example-main", files),
+            UnservedPin("another-parser", "example/another-parser", FAKE_REVISION, "v1000.2_3-rc", files),
+        ))
+        for section in ("", "unserved: {}\n"):
+            with self.subTest(section=section):
+                empty = load_text(VALID + section)
+                self.assertTrue(empty.ok, render_errors(empty.errors))
+                assert empty.lock is not None
+                self.assertEqual(empty.lock.unserved, ())
+
+    def test_unserved_shape_and_pin_refusals(self) -> None:
+        path = "unserved.example-parser"
+        no_files = UNSERVED[:UNSERVED.index("    files:\n")]
+        cases = [
+            ("unserved: []\n", "expected a mapping", "unserved"),
+            ("unserved:\n  example-parser: []\n", "expected a mapping", path),
+            (UNSERVED.replace("example-parser:", "bad.name:"), "unserved model name", "unserved.bad.name"),
+            (UNSERVED.replace("    follows: example-main\n", ""), "missing required key", f"{path}.follows"),
+            (UNSERVED.replace("    repo: example/parser\n", ""), "missing required key", f"{path}.repo"),
+            (UNSERVED.replace("repo: example/parser", "repo: invalid"), "owner/name repository", f"{path}.repo"),
+            (UNSERVED.replace("repo: example/parser", 'repo: ""'), "non-empty string", f"{path}.repo"),
+            (UNSERVED.replace(f'    revision: "{FAKE_REVISION}"\n', ""), "missing required key", f"{path}.revision"),
+            (UNSERVED.replace(FAKE_REVISION, "invalid"), "40-character lowercase", f"{path}.revision"),
+            (UNSERVED.replace(FAKE_REVISION, ""), "non-empty string", f"{path}.revision"),
+            (no_files, "missing required key", f"{path}.files"),
+            (no_files + "    files: []\n", "expected a mapping", f"{path}.files"),
+            (no_files + "    files: {}\n", "non-empty mapping", f"{path}.files"),
+            (UNSERVED.replace("      config.json:", "      z.json:"), "sorted path order", f"{path}.files"),
+            (UNSERVED.replace("      config.json:", "      .config.json:"), "relative POSIX file path", f"{path}.files..config.json"),
+            (no_files + "    files:\n      config.json: []\n", "expected a mapping", f"{path}.files.config.json"),
+            (UNSERVED.replace(FAKE_DIGEST, "sha256:abc", 1), "sha256:<64", f"{path}.files.config.json.sha256"),
+            (UNSERVED.replace("        size: 1", "        size: -1"), "non-negative integer", f"{path}.files.config.json.size"),
+            (UNSERVED.replace("        size: 1", "        size: true"), "non-negative integer", f"{path}.files.config.json.size"),
+            (UNSERVED.replace(f"        sha256: {FAKE_DIGEST}\n", "", 1), "missing required key", f"{path}.files.config.json.sha256"),
+            (UNSERVED.replace("        size: 1\n", ""), "missing required key", f"{path}.files.config.json.size"),
+            (UNSERVED.replace("        size: 1\n", "        size: 1\n        future: true\n"), "Unknown key", f"{path}.files.config.json.future"),
+        ]
+        for value in ('"branch/name"', '".branch"', '""'):
+            cases.append((
+                UNSERVED.replace("follows: example-main", f"follows: {value}"),
+                "non-empty string" if value == '""' else "branch or tag name",
+                f"{path}.follows",
+            ))
+        for section, fragment, key_path in cases:
+            with self.subTest(key_path=key_path, fragment=fragment):
+                text = VALID + section
+                self.assert_refused(text, fragment, key_path=key_path)
+                result = load_text(text)
+                self.assertEqual(len(result.errors), 1, render_errors(result.errors))
+                self.assertIn("docs/runbooks/release-files.md §4", result.errors[0].fix)
+
+    def test_unserved_refuses_serving_keys_and_clashing_names(self) -> None:
+        path = "unserved.example-parser"
+        for key, value in (("gpu", "0"), ("serve", "{}"), ("role", "generator")):
+            with self.subTest(key=key):
+                result = load_text(VALID + UNSERVED.replace(
+                    "    files:\n", f"    {key}: {value}\n    files:\n"
+                ))
+                self.assertFalse(result.ok)
+                self.assertEqual(len(result.errors), 1, render_errors(result.errors))
+                error = result.errors[0]
+                self.assertEqual(error.key_path, f"{path}.{key}")
+                self.assertIn("Unknown key", error.problem)
+                self.assertIn("nearest valid key is", error.problem)
+                self.assertNotIn(f"nearest valid key is '{key}'", error.problem)
+                self.assertIn("docs/runbooks/release-files.md §4", error.fix)
+
+        for name, fragment in (("generator", "is a model role of profile"), ("alternate-embed", "is a candidate")):
+            with self.subTest(name=name):
+                text = VALID + CANDIDATE + UNSERVED.replace("example-parser:", f"{name}:")
+                self.assert_refused(text, fragment, key_path=f"unserved.{name}")
+                result = load_text(text)
+                self.assertEqual(len(result.errors), 1, render_errors(result.errors))
+                self.assertIn("Rename the unserved model", result.errors[0].fix)
+                self.assertIn("docs/runbooks/release-files.md §4", result.errors[0].fix)
 
     def test_embedding_space_is_optional(self) -> None:
         result = load_text(VALID)

@@ -3,6 +3,7 @@
 import asyncio
 import unittest
 from dataclasses import replace
+from itertools import product
 from typing import cast
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -13,6 +14,8 @@ from gideon.turn.caller import (
     Denial,
     DenialReason,
     Floor,
+    KnowledgeFailures,
+    _knowledge_denial_reason,
     admit_caller,
 )
 from gideon.turn.generation import TURN_COLLECTION
@@ -124,20 +127,52 @@ class CallerRule(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(first, repr(error.to_body()))
         self.assertNotIn("kb_not_readable", repr(error.to_body()))
 
-    async def test_unavailable_knowledge_reply_takes_priority_over_a_denial(self) -> None:
+    async def test_knowledge_denial_takes_priority_over_an_unavailable_reply(self) -> None:
         forbidden, offline = "fixture-forbidden", "fixture-offline"
-        named = (forbidden, offline)
         unavailable_replies: tuple[frontend.ReplyWord, ...] = (503, "none")
-        for unavailable in unavailable_replies:
-            with self.subTest(unavailable=unavailable):
-                self.knowledge.side_effect = [(False, 401), (False, unavailable)]
+        for denied_reply, unavailable_reply, named in product(
+            (401, 403), unavailable_replies, ((forbidden, offline), (offline, forbidden)),
+        ):
+            with self.subTest(denied_reply=denied_reply, unavailable_reply=unavailable_reply, named=named):
+                replies = {forbidden: denied_reply, offline: unavailable_reply}
+                failures = tuple((kb_id, replies[kb_id]) for kb_id in named)
+                self.knowledge.side_effect = [(False, reply) for _, reply in failures]
                 with self.assertRaises(CallerRefusal) as raised:
                     await admit_caller("user", TOKEN, named, self.client)
                 error = raised.exception
-                self.assertEqual((error.state, error.word), (State.FRONTEND_UNAVAILABLE, "admission"))
-                self.assertEqual(
-                    error.denial, Denial("frontend_unavailable", USER_ID, None, named, ((forbidden, 401), (offline, unavailable))),
-                )
+                self.assertEqual((error.state, error.status, error.word), (State.KB_ACCESS_DENIED, 403, "kb_ids"))
+                self.assertEqual(error.denial, Denial("kb_not_readable", USER_ID, None, named, failures))
+
+    async def test_only_unavailable_knowledge_replies_refuse_as_an_outage(self) -> None:
+        offline, unanswered = "fixture-offline", "fixture-unanswered"
+        named = (offline, unanswered)
+        self.knowledge.side_effect = [(False, 503), (False, "none")]
+        with self.assertRaises(CallerRefusal) as raised:
+            await admit_caller("user", TOKEN, named, self.client)
+        error = raised.exception
+        self.assertEqual((error.state, error.status, error.word), (State.FRONTEND_UNAVAILABLE, 503, "admission"))
+        failures: KnowledgeFailures = ((offline, 503), (unanswered, "none"))
+        self.assertEqual(error.denial, Denial("frontend_unavailable", USER_ID, None, named, failures))
+
+    async def test_knowledge_deadline_keeps_a_denial_beside_an_unanswered_read(self) -> None:
+        forbidden, unanswered = "fixture-forbidden", "fixture-unanswered"
+        named = (forbidden, unanswered)
+        for denied_reply in (401, 403):
+            with self.subTest(denied_reply=denied_reply):
+                async def reply(
+                    _client: object, _token: str, kb_id: str, denied: int = denied_reply,
+                ) -> tuple[bool, frontend.ReplyWord]:
+                    if kb_id == unanswered:
+                        await asyncio.Future()
+                    return False, denied
+
+                self.knowledge.side_effect = reply
+                with self.assertRaises(CallerRefusal) as raised:
+                    await admit_caller("user", TOKEN, named, self.client, timeout=0.05)
+                error = raised.exception
+                self.assertEqual((error.state, error.status, error.word), (State.KB_ACCESS_DENIED, 403, "kb_ids"))
+                failures: KnowledgeFailures = ((forbidden, denied_reply), (unanswered, "none"))
+                self.assertEqual(error.denial, Denial("kb_not_readable", USER_ID, None, named, failures))
 
     async def test_knowledge_deadline_keeps_each_answered_failure_and_marks_unanswered_ids(self) -> None:
         granted, slow, offline = "fixture-granted", "fixture-slow", "fixture-offline"
@@ -185,6 +220,9 @@ class CallerRule(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((error.state, error.word), (State.FRONTEND_UNAVAILABLE, "admission"))
                     self.assertEqual(error.denial, Denial("frontend_unavailable", None, "none", named, ()) if named else None)
                     self.knowledge.assert_not_called()
+
+    def test_knowledge_deadline_with_no_failed_reads_refuses_as_an_outage(self) -> None:
+        self.assertEqual(_knowledge_denial_reason(()), "frontend_unavailable")
 
     async def test_admission_values_keep_grants_and_leave_the_token_out_of_reprs(self) -> None:
         named = (*KB_IDS, "fixture-second-kb")

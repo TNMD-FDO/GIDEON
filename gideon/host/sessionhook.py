@@ -25,9 +25,9 @@ The open secrets support by-file proofs against services that store no user text
 * gideon_eval_password signs in as the evaluation identity.
 * gideon_eval_api_key authenticates a proof as the evaluation identity.
 
-The hook judges the calls of root and of the dev seat, the account owning the
-install home; another project's account on a shared box passes at once. It
-judges visible text and paths. It starts no child and reads no file
+The hook judges the calls of root, the account owning the install home, and
+the development sessions' account; another project's account on a shared box
+passes at once. It judges visible text and paths. It starts no child and reads no file
 contents, including scripts named in a command. A person with root can change
 the fence. A person's own ! command or @ mention is subject to the person's-read
 rule. Codex has its own sandbox. Managed policy precedence, workflow agents,
@@ -37,6 +37,7 @@ and harness updates need verification in the running harness.
 import json
 import os
 import posixpath
+import pwd
 import re
 import shlex
 import socket
@@ -166,8 +167,10 @@ HOOK_IDENTIFIER: Final = "gideon-session-hook"
 HOOK_PROGRAM: Final = f"/usr/local/sbin/{HOOK_IDENTIFIER}"
 HOOK_SETTINGS: Final = f"{MANAGED_SETTINGS_DIR}/managed-settings.d/50-{HOOK_IDENTIFIER}.json"
 SYSLOG_SOCKET: Final = "/dev/log"
-# The dev seat is the account owning the install home; the box's other accounts are not fenced.
+# Root, the install home's owner, and the sessions' account are fenced.
+# Another project's account on the shared box passes.
 INSTALL_HOME: Final = "/opt/gideon"
+SESSIONS_ACCOUNT: Final = "gideon-dev"
 
 _SEARCH_TOOLS = frozenset({"Grep", "Glob"})
 _READ_TOOLS = _SEARCH_TOOLS | {"Read"}
@@ -1271,15 +1274,30 @@ def _install_home_owner() -> int:
     return os.stat(INSTALL_HOME).st_uid
 
 
-def fenced_caller(uid: int, *, owner: Callable[[], int] = _install_home_owner) -> bool:
-    """Root and the dev seat are fenced; another project's account sharing the box is not."""
+def _caller_name(uid: int) -> str:
+    return pwd.getpwuid(uid).pw_name
+
+
+def fenced_caller(
+    uid: int, *, owner: Callable[[], int] = _install_home_owner,
+    caller_name: Callable[[int], str] = _caller_name,
+) -> bool:
+    """Fence root, the install home's owner, and the sessions' account; pass other accounts."""
 
     if uid == 0:
         return True
     try:
-        return uid == owner()
+        if uid == owner():
+            return True
     except OSError:
         # An install home that cannot be read never clears a caller.
+        return True
+    # The caller's own record is read, never the account's: the account database
+    # raises KeyError alike for an absent name and a failed lookup, so only a
+    # record read for this uid can clear it.
+    try:
+        return caller_name(uid) == SESSIONS_ACCOUNT
+    except (KeyError, OSError):
         return True
 
 

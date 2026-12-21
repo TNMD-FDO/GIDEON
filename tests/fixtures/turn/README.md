@@ -1,6 +1,7 @@
 # Research turn fixtures
 
-- `answer-looks.json` supplies fictitious cited and uncited turns with their passage, text, and answer events and expected streamed, stored, and history text for each Legal Pipe look.
+- `answer-drawings.json` supplies fictitious turns split across text events, with each expected drawing and stored answer in both Legal Pipe looks.
+- `answer-looks.json` supplies fictitious cited and uncited turns with their passage, text, and answer events and expected whole-answer drawings at each text event, stored answers, and history text for each Legal Pipe look.
 - `answer-pastes.json` records the expected HTML and plain text for each stored answer in `answer-looks.json` and supplies fictitious paste pieces with their stored input and expected output.
 - `canonical-documents.json` supplies two fictitious canonical documents, keyed by document ID, whose chunk slices the endpoint's temporary content-addressed store serves as the hits' canonical spans.
 - `citation-pieces.json` records the expected form, bare citation, un-pinciteable line or null, and badge keys in order for each example in `rendered-citation.json`.

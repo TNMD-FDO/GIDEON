@@ -169,6 +169,12 @@ append. A run that
 compares no row in one mode fails as unproven, answered by appending a case of
 the missing mode.
 
+The `planted-instructions` suite has two lists, `planted.ids` and `quoted.ids`,
+following their case files in `../planted-instructions/` in file order. Every
+case uses invented evidence, so both lists stay in the export with their
+cases. Each list changes only by append, with a superseding case appended
+after its predecessor.
+
 The push gate runs the `smoke` slice. Its guardrail lists name the frontend
 sample's six cases, each run at the service door and through the frontend.
 Its two extraction lists mirror `extraction`'s and change with them.
@@ -200,6 +206,12 @@ The `count-gates` slice has one list, `count-gates/rules.ids`, selecting the
 rules in `../build-gates/count-gates.jsonl`. Every active rule is counted
 without a sign-off. The list stays in the export with its cases and changes
 only by append, with a superseding rule appended after its predecessor.
+
+The `discovery-50` slice has one list, `discovery-50/sample.ids`, selecting the
+document cases in `../build-gates/discovery-50.jsonl`. Every active case is
+counted without a sign-off. The list stays in the export with its cases and
+changes only by append, with a superseding case appended after its predecessor.
+The slice reports unproven until a reader lands and belongs to no composite.
 
 The `build-gates` slice is the suite promote runs, with one list per part
 mirroring the part's list byte for byte and changing with it by append:

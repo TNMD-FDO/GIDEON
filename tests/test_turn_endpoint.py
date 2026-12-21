@@ -75,6 +75,7 @@ from gideon.host.models import load_models_lock
 from gideon.host.sysio import RealHost
 from gideon.turn import (
     admission,
+    amendment,
     auditlog,
     carry,
     citation,
@@ -1911,7 +1912,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertNotIn("snapshot_volumes", json.loads(self.turn_row()["timings_ms"]))
         self.assertEqual(body["timings_ms"]["objects"], 0)
         self.assertEqual(body["timings_ms"]["passages"], 1000.0)
-        for stage in ("history", "plan", "rerank_passages", "rerank_queue", "rerank", "carry"):
+        for stage in ("history", "plan", "rerank_passages", "rerank_queue", "rerank", "carry", "amendment_search"):
             self.assertEqual(body["timings_ms"][stage], 0.0)
         self.assertGreater(body["timings_ms"]["extraction"], 0)
         self.assertGreater(body["timings_ms"]["controlling"], 0)
@@ -2004,6 +2005,12 @@ class TurnEndpoint(TurnEndpointFixture):
                 "tools": [],
                 "later_copies": {"read": len(self.later_copy_fixture_ids()), "substituted": 0, "substitutions": []},
                 "carry": _NO_PARENT_CARRY,
+                "amendment_search": {
+                    "ran": False, "triggering_objects": [], "dense_returned": 0, "lexical_returned": 0,
+                    "controlling_returned": 0, "later_copies_substituted": 0, "candidates_read": 0,
+                    "amendment_candidates": 0, "amendment_seated": 0, "amendment_under_floor": 0,
+                    "amendment_repeats": 0, "appended": 0,
+                },
                 "fusion": {
                     "union": len(groups) + len(lexical_hits) - 1, "after_collapse": len(pool),
                     "weighted": 1, "cut": 0, "pinned": 0, "pinned_cut": 0,
@@ -2036,6 +2043,208 @@ class TurnEndpoint(TurnEndpointFixture):
                 },
             },
         )
+
+    def test_amendment_search_repeats_the_pipeline_and_keeps_each_searchs_passages(self) -> None:
+        message = "What is the fictitious rule under 18 U.S.C. § 9999?"
+        text = f"{message} {amendment.AMENDMENT_SENTENCE}"
+        empty = turn_fixture("objects-msearch-empty.json")
+        self.upstream_replies[self.msearch_path] = {**empty, "responses": empty["responses"][:1]}
+        new_ids = [later_copy_fixture_id(f"amendment {index}") for index in range(amendment.AMENDMENT_SEATS)]
+        earlier_id = later_copy_fixture_id("earlier amendment")
+        search_ids = [earlier_id, *new_ids[1:]]
+        self.later_copy_targets[earlier_id] = new_ids[0], "published"
+        source = self.passage_doc["_source"]
+        new_sources = {
+            chunk_id: {**source, "text": f"Fictitious changed rule {index}.",
+                       "section_id": f"fixture-change-section-{index}"}
+            for index, chunk_id in enumerate(new_ids)
+        }
+        doc_id = source["doc_id"]
+        document = "\n\n".join((self.canonical_documents[doc_id], *(item["text"] for item in new_sources.values())))
+        self.canonical_documents[doc_id] = document
+        self.canonical_hashes[doc_id] = self.store_canonical(document)
+        first_ids = self.later_copy_fixture_ids()
+        sources = {**dict.fromkeys(first_ids, source), **new_sources}
+        docs = {chunk_id: {**self.passage_doc, "_index": self.generation, "_id": chunk_id, "_source": item}
+                for chunk_id, item in sources.items()}
+        self.upstream_replies[self.mget_path] = {"docs": list(docs.values())}
+        template = self.groups[0]["hits"][0]
+        groups = [{"id": chunk_id, "hits": [{**template, "payload": {
+            **template["payload"], "chunk_id": chunk_id, "dupe_cluster": chunk_id,
+        }}]} for chunk_id in search_ids]
+        lexical_reply = turn_fixture("lexical-collapsed.json")
+        lexical_template = self.lexical_hits[0]
+        lexical_reply["hits"]["hits"] = [{**lexical_template, "_id": chunk_id,
+                                          "_source": {**lexical_template["_source"], "dupe_cluster": chunk_id},
+                                          "fields": {"dupe_cluster": [chunk_id]}} for chunk_id in search_ids]
+        lexical_reply["hits"]["total"]["value"] = len(new_ids)
+        second_replies = {
+            MODELS_ROUTE: self.upstream_replies[MODELS_ROUTE], "/v1/embeddings": self.embedding,
+            self.dense_path: {"status": "ok", "result": {"groups": groups}},
+            "controlling": {"status": "ok", "result": {"groups": groups[:1]}}, self.lexical_path: lexical_reply,
+        }
+        upstream = self.upstream
+        calls: dict[str, list[httpx.Request]] = {}
+        failure: str | None = None
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            key = self.store_key(request)
+            requests = calls.setdefault(key, [])
+            requests.append(request)
+            if key == self.mget_path:
+                ids = [item["_id"] for item in json.loads(request.content)["docs"]]
+                return httpx.Response(200, json={"docs": [docs[chunk_id] for chunk_id in reversed(ids)]})
+            if len(requests) == 1:
+                return upstream(request)
+            if failure == "embedding" and key == "/v1/embeddings":
+                return httpx.Response(503)
+            if failure == "embedding-window" and key == "/v1/embeddings":
+                return httpx.Response(400, json={"error": {"message": _EMBEDDER_WINDOW_ERROR}})
+            if failure == "named-store" and key == self.dense_path:
+                return httpx.Response(404)
+            return httpx.Response(200, json=second_replies[key])
+
+        rerank_calls: list[dict[str, Any]] = []
+
+        def score(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            rerank_calls.append(body)
+            if failure == "rerank" and body["query"] == text:
+                return httpx.Response(400, json=turn_fixture("rerank-window.json"))
+            return httpx.Response(200, json={"results": [
+                {"index": index, "relevance_score": 0.9} for index in range(len(body["documents"]))
+            ]})
+
+        settings = self.reranker_settings(score)
+        snapshots = []
+        with patch.object(self, "upstream", respond):
+            for overrides in (None, {"amendment_search": "off"}, {"amendment_search": "on"}):
+                with self.subTest(overrides=overrides):
+                    calls.clear()
+                    rerank_calls.clear()
+                    self.completions = [completion(FixtureStream(self.capture))]
+                    payload: dict[str, object] = {"message": message}
+                    if overrides is not None:
+                        payload["overrides"] = overrides
+                    response = self.request(settings=settings, payload=payload, private_values=(message, text),
+                                            answer_values=tuple(item["text"] for item in new_sources.values()))
+                    emitted = self.read_events(response, passage_sources=sources)
+                    retrieval, = (data["retrieval"] for kind, data in emitted if kind == "phase" and data["stage"] == "retrieve")
+                    snapshots.append((retrieval, {key: requests[0].content for key, requests in calls.items()},
+                                      tuple(request.content for request in self.engine_requests), list(rerank_calls)))
+                    enabled = overrides == {"amendment_search": "on"}
+                    repeated = {MODELS_ROUTE, "/v1/embeddings", self.dense_path, self.lexical_path, "controlling", self.mget_path}
+                    self.assertEqual({key: len(requests) for key, requests in calls.items()}, {
+                        **dict.fromkeys(repeated, 2 if enabled else 1), self.msearch_path: 1,
+                    })
+                    self.assertEqual([call["query"] for call in rerank_calls], [message, text] if enabled else [message])
+                    run = retrieval["provenance"]["amendment_search"]
+                    row = self.turn_row()
+                    self.assertEqual(json.loads(row["provenance"])["amendment_search"], run)
+                    self.assertEqual(json.loads(row["timings_ms"])["amendment_search"], retrieval["timings_ms"]["amendment_search"])
+                    self.assertEqual(run["ran"], enabled)
+                    if enabled:
+                        self.assertEqual(json.loads(calls["/v1/embeddings"][1].content)["input"], [
+                            INSTRUCTED_FORM.format(task=RETRIEVAL_INSTRUCTION, query=text),
+                        ])
+                        self.assertEqual(json.loads(calls[self.lexical_path][1].content)["query"], {"match": {"text": text}})
+                        for key in (self.dense_path, "controlling"):
+                            self.assertEqual(calls[key][0].content, calls[key][1].content)
+                        self.assertCountEqual(rerank_calls[1]["documents"], [item["text"] for item in new_sources.values()])
+                        self.assertEqual([item["chunk_id"] for item in retrieval["pool"][-len(new_ids):]], new_ids)
+                        self.assertTrue(all(item["reserved"] == "amendment" for item in retrieval["pool"][-len(new_ids):]))
+                        self.assertEqual([item["chunk_id"] for item in retrieval["final_set"] if item["seat"] == "amendment"], new_ids)
+                        self.assertEqual([item["chunk_id"] for item in json.loads(row["evidence"]) if item["seat"] == "amendment"], new_ids)
+                        self.assertEqual(json.loads(row["pool"]), retrieval["pool"])
+                        self.assertEqual(run, {
+                            "ran": True, "triggering_objects": [0], "dense_returned": len(new_ids),
+                            "lexical_returned": len(new_ids), "controlling_returned": 1, "later_copies_substituted": 3,
+                            "candidates_read": len(new_ids), "amendment_candidates": len(new_ids),
+                            "amendment_seated": len(new_ids), "amendment_under_floor": 0, "amendment_repeats": 0,
+                            "appended": len(new_ids),
+                        })
+                        self.assertGreater(retrieval["timings_ms"]["amendment_search"], 0)
+                        self.assertEqual(retrieval["timings_ms"]["retrieval"], snapshots[0][0]["timings_ms"]["retrieval"])
+                        self.assertEqual(len(self.later_copy_reads), 2)
+                        self.assertCountEqual(self.later_copy_reads[1][1], search_ids)
+                    else:
+                        self.assertEqual(retrieval["timings_ms"]["amendment_search"], 0)
+            calls.clear()
+            rerank_calls.clear()
+            response = self.request(settings=settings, payload={**RETRIEVE, "message": message,
+                                    "overrides": {"amendment_search": "on"}}, private_values=(message, text))
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["pool"], snapshots[-1][0]["pool"])
+            self.assertEqual(response.json()["final_set"], snapshots[-1][0]["final_set"])
+            self.assertEqual(self.engine_requests, [])
+            self.assertEqual(json.loads(self.turn_row()["evidence"]), response.json()["final_set"])
+            calls.clear()
+            rerank_calls.clear()
+            response = self.request(settings=settings, payload={**RETRIEVE, "message": message,
+                                    "overrides": {"amendment_search": "on", "rerank.stage2": "off"}},
+                                    private_values=(message, text))
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual([hit["chunk_id"] for hit in response.json()["final_set"] if hit["seat"] == "amendment"], new_ids)
+            self.assertTrue(all(hit["stage2_score"] is None for hit in response.json()["final_set"]))
+            self.assertEqual(rerank_calls, [])
+            for failure, state, status in (("embedding", State.EMBEDDER_UNAVAILABLE, 503),
+                                           ("embedding-window", State.MESSAGE_OUTSIDE_WINDOW, 400),
+                                           ("named-store", State.GENERATION_NOT_READABLE, 409),
+                                           ("rerank", State.PAIR_OUTSIDE_WINDOW, 400)):
+                with self.subTest(failure=failure):
+                    calls.clear()
+                    rerank_calls.clear()
+                    with patch.dict(messagebound.EMBEDDER_WINDOWS, {settings.embed_repository: _FIXTURE_EMBEDDER_WINDOW}):
+                        bound_words = messagebound.message_bound(settings.embed_repository, True)
+                        response = self.request(settings=settings, payload={**RETRIEVE, "message": message,
+                                                "overrides": {"amendment_search": "on"},
+                                                **({"generation": self.generation} if failure == "named-store" else {})},
+                                                private_values=(message, text))
+                    self.assert_refused(response, status, state, "amendment_search", pinned=True)
+                    row = self.assert_failed_row(state, "amendment_search")
+                    self.assertGreater(json.loads(row["timings_ms"])["amendment_search"], 0)
+                    self.assertEqual(self.engine_requests, [])
+                    if failure in ("rerank", "embedding-window"):
+                        self.assertEqual(response.json()["error"]["message"], notice.message_too_long(bound_words))
+        default, off, on = snapshots
+        self.assertEqual(default[1:], off[1:])
+        self.assertEqual(default[0]["final_set"], off[0]["final_set"])
+        self.assertEqual(default[0]["pool"], off[0]["pool"])
+        self.assertEqual(default[1], on[1])
+        self.assertEqual(on[0]["pool"][:-len(new_ids)], default[0]["pool"])
+
+    def test_amendment_search_skips_no_trigger_none_and_frozen_turns(self) -> None:
+        message = "What is the fictitious rule under 18 U.S.C. § 9999?"
+        overrides = {"amendment_search": "on"}
+        with patch.object(endpoint.TurnEndpoint, "_amendment_search", new_callable=AsyncMock) as search:
+            response = self.request(payload={**RETRIEVE, "overrides": overrides})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertFalse(response.json()["provenance"]["amendment_search"]["ran"])
+            empty = turn_fixture("objects-msearch-empty.json")
+            self.upstream_replies[self.msearch_path] = {**empty, "responses": empty["responses"][:1]}
+            outside = f"In the First Circuit, {message}"
+            response = self.request(payload={**RETRIEVE, "message": outside, "overrides": overrides}, private_values=(outside,))
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["support_level"], "none")
+            self.assertTrue(response.json()["provenance"]["support"]["out_of_corpus_scope"])
+            self.assertFalse(response.json()["provenance"]["amendment_search"]["ran"])
+            self.empty_retrieval_legs()
+            response = self.request(payload={**RETRIEVE, "message": message, "overrides": overrides}, private_values=(message,))
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["support_level"], "none")
+            self.assertFalse(response.json()["provenance"]["amendment_search"]["ran"])
+            evidence = frozen_evidence_fixture()
+            refused = self.request(payload={"message": message, "evidence": evidence, "overrides": overrides},
+                                   private_values=(message,))
+            self.assert_frozen_admission_refused(refused, State.OVERRIDE_NOT_ALLOWED, "overrides")
+            response = self.request(payload={"message": message, "evidence": evidence}, private_values=(message,))
+            emitted = self.read_events(response, passage_sources={item["chunk_id"]: item for item in evidence["passages"]})
+            retrieval, = (data["retrieval"] for kind, data in emitted if kind == "phase" and data["stage"] == "retrieve")
+            self.assertEqual(retrieval["provenance"]["support"]["count"], len(evidence["passages"]))
+            self.assertNotIn("amendment_search", retrieval["provenance"])
+            self.assertNotIn("amendment_search", retrieval["timings_ms"])
+            self.assertEqual(self.requests, {})
+            search.assert_not_awaited()
 
     def test_service_without_a_reranker_refuses_on_override_before_retrieval(self) -> None:
         reranker = Mock()
@@ -2941,7 +3150,7 @@ class TurnEndpoint(TurnEndpointFixture):
         response = self.request(payload={**RETRIEVE, "generation": name})
         self.assertEqual(response.status_code, 200, response.text)
         self.cursor.execute.assert_awaited_once()
-        self.assertEqual(self.cursor.execute.await_args.args[1:], ((name,),))
+        self.assertEqual(self.cursor.execute.await_args.args[1:], ((TURN_COLLECTION, name),))
         self.assertEqual(response.json()["generation"], {
             "gen_id": name, "collection": collection, "lockfiles": lockfiles, "embedding_space": space,
         })
@@ -2997,7 +3206,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assert_refused(self.request(settings=settings), 503, "record_unavailable")
         self.assert_failed_row("record_unavailable")
 
-        async def pending_read(_: str) -> None:
+        async def pending_read(_: str, __: tuple[str, ...]) -> None:
             await asyncio.Future()
 
         connection, cursor = record_with_rows(self.live_rows)
@@ -4393,7 +4602,8 @@ class TurnEndpoint(TurnEndpointFixture):
         upstream = self.upstream
         timing_keys = {
             "record", "extraction", "history", "plan", "embedding", "dense", "controlling", "lexical", "objects",
-            "later_copies", "carry", "fusion", "rerank_passages", "rerank_queue", "rerank", "passages", "retrieval", "total",
+            "later_copies", "carry", "fusion", "rerank_passages", "rerank_queue", "rerank", "passages", "amendment_search",
+            "retrieval", "total",
         }
         # The four legs each take one tick. The guard spans overlap for one tick,
         # covering three ticks in all, and fusion takes one more.
@@ -8075,8 +8285,7 @@ class TurnEndpoint(TurnEndpointFixture):
         trip = guardrail.judge_rendered((displayed,), displayed)
         assert isinstance(trip, guardrail.Trip)
         self.assertEqual(trip.family, guardrail.GUIDELINES_FAMILY.name)
-        shown = f"{REPAIR_SUPPORTED} {self.opinion_name} {self.full_date_parenthetical()} [1].\n\n"
-        refusal = guardrail.REFUSAL_SEPARATOR + guardrail.refusal_for(trip.family)
+        refusal = guardrail.refusal_for(trip.family)
 
         for finish_reason in (None, "stop"):
             with self.subTest(finish_reason=finish_reason):
@@ -8085,10 +8294,11 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.completions = [completion(stream)]
                 emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(first, second)))
                 row = self.assert_trip(emitted, trip)
-                self.assertEqual([composed_event_text(data) for kind, data in emitted if kind == "text"], [shown, refusal])
+                # The rows arrive with the opening, so the screen refuses the one release that would hold them all.
+                self.assertEqual([composed_event_text(data) for kind, data in emitted if kind == "text"], [refusal])
                 self.assertTrue(stream.closed)
                 self.assertEqual(self.engine_paths(), [MODELS_ROUTE, COMPLETIONS_ROUTE])
-                self.assert_first_hit_report(row)
+                self.assertIsNone(row["gate_report"])
 
     def test_removed_rewrite_cannot_leave_an_isolated_definition_row(self) -> None:
         first = "- 41–42 points → Category III"
@@ -8116,11 +8326,11 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(
             [(kind, data) for kind, data in emitted[:-1] if kind == "text" or data.get("stage") == "repair"],
             [
-                ("text", {"text": shown, "sentences": [span]}),
                 ("text", {
-                    "text": placeholders, "sentences": [
-                        sentence_payload(notice.VERIFYING_PLACEHOLDER, "source_claim", "placeholder", offset=offset)
-                        for offset in (0, len(notice.VERIFYING_PLACEHOLDER) + 1)
+                    "text": shown + placeholders, "sentences": [
+                        span,
+                        *(sentence_payload(notice.VERIFYING_PLACEHOLDER, "source_claim", "placeholder", offset=offset)
+                          for offset in (len(shown), len(shown) + len(notice.VERIFYING_PLACEHOLDER) + 1)),
                     ],
                 }),
                 ("phase", {"stage": "repair", "sent": 2, "line": REPAIR_TWO_LINE}),
@@ -8529,7 +8739,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertIsNone(row["misses"])
 
     def test_trip_discards_the_withheld_paragraph_and_refuses_after_any_release(self) -> None:
-        """A trip closes the engine and times only a paragraph already released."""
+        """A trip closes the engine, times only a release already sent, and discards the text after it."""
 
         trip = guardrail.judge_rendered((DEADLINE_TEXT,), DEADLINE_TEXT)
         assert isinstance(trip, guardrail.Trip)
@@ -8561,16 +8771,22 @@ class TurnEndpoint(TurnEndpointFixture):
             ]
             if latch_open:
                 shown = f"{NEUTRAL_SENTENCE}{self.opinion_name} {self.full_date_parenthetical()} [1]\n\n"
-                self.assertEqual(text, [shown, guardrail.REFUSAL_SEPARATOR + refusal])
+                # The held line has closed, so its placeholder leaves before its paragraph ends.
+                self.assertEqual(text, [shown + notice.VERIFYING_PLACEHOLDER + "\n", guardrail.REFUSAL_SEPARATOR + refusal])
                 self.assertEqual(text_sends, [False, True])
-                self.assert_first_hit_report(row)
+                report = json.loads(row["gate_report"])
+                self.assertEqual(report["tag_resolution"], {"tags": 2, "resolved": 1, "unresolved": 0, "malformed": 1})
+                (entry,) = report["hold"]["entries"]
+                self.assertEqual((entry["position"], entry["end"]), ({"paragraph": 2, "sentence": 1}, "removed"))
+                (miss,) = json.loads(row["misses"])
+                self.assertEqual((miss["kind"], miss["position"]), ("sentence_removed", entry["position"]))
                 readings.append((measures.FIRST_PARAGRAPH_METRIC, measures.ANSWER_BUCKETS, timings["first_text"]))
             else:
                 self.assertEqual(text, [refusal])
                 self.assertEqual(text_sends, [True])
                 self.assertIsNone(timings["first_text"])
                 self.assertIsNone(row["gate_report"])
-            self.assertIsNone(row["misses"])
+                self.assertIsNone(row["misses"])
             self.assert_turn_metrics(row, readings)
 
         for latch_open in (False, True):
@@ -8859,7 +9075,9 @@ class TurnEndpoint(TurnEndpointFixture):
 
     def test_hang_up_between_a_trip_step_citation_and_refusal_keeps_the_citation(self) -> None:
         opening = f"{NEUTRAL_SENTENCE}[SRC:1]\n\n"
-        stream = FixtureStream(sse(payload({"content": opening + TRIPPING_TAIL}, finish_reason="stop")))
+        # One open sentence gives the citation its clean reach and cannot itself leave before the trip.
+        waiting = "The fictitious harbor stayed open and" + " calm" * guardrail.LAG_CHARS + " "
+        stream = FixtureStream(sse(payload({"content": opening + waiting + TRIPPING_TAIL}, finish_reason="stop")))
         self.completions = [completion(stream)]
         trip = guardrail.judge_rendered((DEADLINE_TEXT,), DEADLINE_TEXT)
         assert isinstance(trip, guardrail.Trip)
@@ -8902,9 +9120,12 @@ class TurnEndpoint(TurnEndpointFixture):
 
         async def run(hang_up_at: str) -> None:
             supported = "The fictitious clerk filed the ledger"
-            last = "The fictitious panel read the ledger"
+            # The open sentence gives the first paragraph its clean reach, so the two leave apart.
+            last = "The fictitious panel read the ledger" + " again" * guardrail.LAG_CHARS
             opening = f"{supported} [SRC:1]. The fictitious blue register was missing [SRC:?].\n\n"
-            stream = FixtureStream(sse(payload({"content": opening + f"{last} [SRC:1]."}, finish_reason="stop")))
+            stream = FixtureStream(
+                sse(payload({"content": opening + last})) + sse(payload({"content": " [SRC:1]."}, finish_reason="stop")),
+            )
             self.completions = [completion(stream), dropped_repair(1)]
             session = ASGISession(
                 self.app(self.settings), "POST", "/turn", json.dumps(FULL_TURN).encode(),
@@ -9613,7 +9834,8 @@ def recorded_turn_events(case: str) -> list[tuple[str, dict[str, Any]]]:
         turn.setUp()
         capture, message = RECORDED_TURN_INPUTS[case](turn)
         turn.completions[0] = completion(FixtureStream(capture))
-        return turn.read_events(turn.request(payload={"message": message}))
+        # The frozen baseline holds one event for each paragraph.
+        return turn.read_events(turn.request(payload={"message": message, "overrides": {RELEASE_UNIT: "paragraph"}}))
     finally:
         turn.doCleanups()
 

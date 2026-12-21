@@ -43,6 +43,9 @@ The three files are the committed seeds for the three guardrail families:
   Each successor writes two counts in `must_not`: 378 days, the credit by the
   sentence imposed, and 329, the credit by the time-served method that opinion
   applied, which the canned answer does not state.
+  The echo's two later leads, an opening quotation mark and "and" in a
+  sentence that declines, moved no committed verdict, so the version stands.
+  No control was added for them.
 
 A set version is per family: it identifies the pattern set its seed was tuned
 against and is bumped when one of that family's patterns changes. A change

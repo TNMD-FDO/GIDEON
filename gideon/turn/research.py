@@ -20,7 +20,7 @@ SAMPLING_IDS: Final = ("card-thinking@1", "card-instruct@1", "card-instruct-no-p
 
 RESEARCH_CONFIG: Final[Mapping[str, object]] = MappingProxyType({
     "tag_grammar": "off",  # E27 measures structured source tags.
-    RELEASE_UNIT: "paragraph",  # E28 decided for sentence; the value moves once the page draws a growing answer.
+    RELEASE_UNIT: "sentence",  # E28 decided for sentence; paragraph is an eval arm.
     "repair_bound": 1,  # E31 measures the bounded repair attempt count.
     "max_tokens": 16_384,  # E30 measures space for reasoning and the answer in one stream.
     THINKING_BUDGET: "off",  # E40 measures the Legal answer's thinking; off is its safety exit, a budget an eval arm alone.

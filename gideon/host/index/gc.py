@@ -1,7 +1,6 @@
 """Drop retired generations from both derived stores, holding only promoted ones."""
 
 import argparse
-import re
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -17,7 +16,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_SERVICE_NAME,
 )
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME, QDRANT_SERVICE_NAME
-from gideon.host.render.worker import GENERATION_PATTERN
+from gideon.host.render.worker import UPLOAD_COLLECTION_NAMES
 from gideon.host.report import Problem, StageResult
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
@@ -76,7 +75,7 @@ def _candidates(
             if row.promoted_at is not None and retired_at > cutoff:
                 held.append((row, -((cutoff - retired_at) // timedelta(days=1))))
                 continue
-            if re.fullmatch(GENERATION_PATTERN, row.gen_id) is None or len(row.gen_id.encode()) >= 255:
+            if not generations.valid_generation_name(row.gen_id):
                 return Problem("generation record name is invalid", record.database_fix(rendered_dir, command_path))
             drop.append(row)
     return Candidates(
@@ -204,6 +203,8 @@ def run_index_gc(
         if isinstance(candidates, Problem):
             return _refuse(active_stage, candidates, command_path)
         for row in candidates.drop:
+            if row.corpus_lockfile is None:
+                continue
             for prefix, subject in lexical.JOB_SUBJECTS.items():
                 job = lexical.live_job(
                     io, rendered_dir, f"{prefix}{row.gen_id}", prefix=prefix, command_path=command_path,
@@ -232,18 +233,24 @@ def run_index_gc(
         else:
             details: list[str] = []
             names = {row.gen_id for row in candidates.drop}
-            for collection in generations.COLLECTIONS:
+            for collection in generations.ALL_COLLECTIONS:
                 targets = aliases.read_aliases(io, rendered_dir, collection.name, command_path=command_path)
                 if isinstance(targets, Problem):
                     return _refuse(active_stage, targets, command_path)
                 serving = names.intersection((*targets.lexical, *targets.dense))
                 if serving:
-                    live = next((row for row in candidates.live if row.collection == collection.name), None)
-                    fix_command = f"index promote {live.gen_id}" if live is not None else "index report"
-                    action = "converge the aliases" if live is not None else "inspect the record"
+                    if collection.name in UPLOAD_COLLECTION_NAMES:
+                        fix_command = (
+                            "sudo python3 -m tools.cistack up" if stack_name == CI_STACK else report.command("apply")
+                        )
+                        action = "converge the aliases"
+                    else:
+                        live = next((row for row in candidates.live if row.collection == collection.name), None)
+                        fix_command = report.command(f"index promote {live.gen_id}" if live is not None else "index report")
+                        action = "converge the aliases" if live is not None else "inspect the record"
                     return _refuse(active_stage, Problem(
                         f"retired generation still served by {collection.name}'s alias: {', '.join(sorted(serving))}",
-                        f"Run {report.command(fix_command)} to {action}, "
+                        f"Run {fix_command} to {action}, "
                         f"then run {report.command(command_path)} again.",
                     ), command_path)
                 details.append(

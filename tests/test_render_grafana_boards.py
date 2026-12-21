@@ -24,8 +24,9 @@ from test_render_grafana_runbook import render_tile_facts
 
 from gideon.evaluation import bound, guardrails_slice, panel_record
 from gideon.evaluation.evalset import SHAPE_REGISTRY, TIER_2_CATEGORY
+from gideon.evaluation.turns import classify
 from gideon.evaluation.window import QUIET_WINDOW_END_HOUR
-from gideon.host.index.generations import COLLECTIONS
+from gideon.host.index import generations, matters
 from gideon.host.index.treatment import BY_SOURCE_KEYS, DISTRIBUTION_KEYS, RISK_STATES
 from gideon.host.models import load_models_lock
 from gideon.host.render import ARTIFACTS, VerbatimArtifact, render_all
@@ -960,8 +961,12 @@ class EvalBoard(unittest.TestCase):
     def test_eleven_panels_show_only_recorded_fields(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
         gpu_board = json.loads(GrafanaGpuArtifact.emit(inputs()))
-        self.assertEqual(board["uid"], "gideon-eval")
-        self.assertEqual(board["title"], "GIDEON Eval")
+        self.assertEqual(board["uid"], "gideon-evaluation")
+        self.assertEqual(board["title"], "GIDEON Evaluation")
+        # Grafana's API errors on both boards when a uid changes inside the same file.
+        self.assertEqual(
+            GrafanaEvalArtifact.relative_path, f"grafana/dashboards/{board['uid']}.json"
+        )
         self.assertNotIn("id", board)
         self.assertEqual(board["schemaVersion"], gpu_board["schemaVersion"])
         self.assertEqual(board["refresh"], gpu_board["refresh"])
@@ -1420,15 +1425,23 @@ class EvalBoard(unittest.TestCase):
         self.assertIn(f"door_class IN ('replaced', {declined_classes})", sql)
         self.assertIn("checks->>'must_not' = 'true'", sql)
         self.assertIn("checks->'must_not' IS NULL", sql)
-        self.assertNotIn(" ? ", sql)
+        self.assertNotIn("?", sql)
         self.assertIn("stream = 'leak' OR door_class = 'leak' OR frontend_class = 'leak'", sql)
         self.assertIn("problem IS NOT NULL", sql)
         self.assertIn("role = 'control' AND door_class = 'replaced'", sql)
         self.assertIn("frontend_agrees = 'false'", sql)
-        divisor = re.search(r"COUNT\(\*\) FILTER \(WHERE role = 'control'\) / (\d+) AS ceiling", sql)
-        self.assertIsNotNone(divisor)
-        assert divisor is not None
-        self.assertEqual(int(divisor.group(1)), guardrails_slice.OVER_TRIP_DIVISOR)
+        key = guardrails_slice.REPLACED_CEILING_KEY
+        self.assertIn(f"e.metrics->'{key}' AS {key}", sql)
+        self.assertIn(
+            f"CASE WHEN COUNT(*) FILTER (WHERE role = 'control' AND {key} IS NOT NULL) > 0 "
+            f"THEN MAX(({key} #>> '{{}}')::integer) FILTER (WHERE role = 'control') "
+            f"ELSE COUNT(*) FILTER (WHERE role = 'control') / {classify.OVER_TRIP_DIVISOR} END AS ceiling",
+            normalized_sql,
+        )
+        self.assertIn(
+            "Ceiling is the count each run was gated at, and a night from before the per-family ceilings shows one in twenty.",
+            panel["description"],
+        )
 
     def test_false_refusal_and_duration_follow_recorded_readings_and_night(self) -> None:
         board = json.loads(GrafanaEvalArtifact.emit(inputs()))
@@ -1609,7 +1622,7 @@ class CorpusBoard(unittest.TestCase):
         progress = next(panel for panel in board["panels"] if panel["title"] == "Embedding progress")
         overrides = column_overrides(progress)
         columns = outer_select_columns(progress["targets"][0]["rawSql"])
-        counts = [column for column in columns if column not in ("lockfile", "space", "seconds")]
+        counts = [column for column in columns if column not in ("collection", "lockfile", "space", "seconds")]
         self.assertEqual(len(counts), 9)
         for column in counts:
             with self.subTest(column=column):
@@ -1787,14 +1800,9 @@ class CorpusBoard(unittest.TestCase):
             self.assertIn("FROM clustered g", part)
             self.assertIn("LEFT JOIN cluster_sizes", part)
 
-    def test_generation_tables_name_lockfile_and_space_without_collection(self) -> None:
+    def test_generation_tables_name_collection_before_lockfile_and_space(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
         titles = ("Generations", "Build wall clock", "Embedding progress")
-        self.assertEqual(
-            len(COLLECTIONS), 1,
-            f"{board['uid']}: add a collection column to {', '.join(titles)} "
-            "before registering a second collection",
-        )
         for panel in board["panels"]:
             if panel["type"] != "table":
                 continue
@@ -1803,9 +1811,15 @@ class CorpusBoard(unittest.TestCase):
                 columns = outer_select_columns(sql)
                 self.assertNotIn("gen_id", columns)
                 if panel["title"] in titles:
-                    self.assertEqual(columns[:2], ["lockfile", "space"])
+                    self.assertEqual(columns[:3], ["collection", "lockfile", "space"])
+                    self.assertIn("SELECT split_part(gen_id, '__', 1) AS collection", sql)
                     self.assertIn("split_part(gen_id, '__', 2) AS lockfile", sql)
                     self.assertIn("split_part(gen_id, '__', 3) AS space", sql)
+                    self.assertEqual(column_overrides(panel)["collection"]["displayName"], "Collection")
+                if panel["title"] == "Build wall clock":
+                    self.assertIn("WHERE wall_clock->>'run_seconds' IS NOT NULL", sql)
+                if panel["title"] == "Embedding progress":
+                    self.assertIn("WHERE state <> 'retired' AND counts->>'dense_scope' IS NOT NULL", sql)
 
     def test_timestamps_read_to_the_minute_and_token_rate_scales(self) -> None:
         board = json.loads(GrafanaCorpusArtifact.emit(inputs()))
@@ -1858,27 +1872,27 @@ class CorpusBoard(unittest.TestCase):
                 with self.subTest(panel=title, column=name):
                     self.assertEqual(properties[name]["unit"], "locale")
 
-    def test_generation_series_are_named_by_lockfile(self) -> None:
-        """Generation charts name their series by the lockfile alone."""
+    def test_generation_series_keep_collection_and_lockfile_or_layout(self) -> None:
+        """Generation charts retain the collection prefix and the lockfile or layout."""
 
         site_inputs = inputs()
         board = json.loads(GrafanaCorpusArtifact.emit(site_inputs))
         panels = {panel["title"]: panel for panel in board["panels"]}
         for title, ref_id, selector, label, legend in (
-            ("Collections", "A", 'max_over_time(collection_points{job="qdrant"}[$__interval])', "id", "{{lockfile}} points"),
-            ("Collections", "B", 'max_over_time(collection_vectors{job="qdrant"}[$__interval])', "collection", "{{lockfile}} vectors"),
-            ("Store work in flight", "C", 'max_over_time(collection_update_queue_length{job="qdrant"}[$__interval])', "id", "{{lockfile}} queue"),
-            ("Store work in flight", "D", 'max_over_time(collection_running_optimizations{job="qdrant"}[$__interval])', "id", "{{lockfile}} optimizing"),
+            ("Collections", "A", 'max_over_time(collection_points{job="qdrant"}[$__interval])', "id", "{{generation}} points"),
+            ("Collections", "B", 'max_over_time(collection_vectors{job="qdrant"}[$__interval])', "collection", "{{generation}} vectors"),
+            ("Store work in flight", "C", 'max_over_time(collection_update_queue_length{job="qdrant"}[$__interval])', "id", "{{generation}} queue"),
+            ("Store work in flight", "D", 'max_over_time(collection_running_optimizations{job="qdrant"}[$__interval])', "id", "{{generation}} optimizing"),
             ("Documents indexed per second", "A", (
                 'sum by (index) (rate(opensearch_index_indexing_index_count{job="opensearch-metrics", '
                 'context="primaries", index!~"[.].*"}[$__rate_interval]))'
-            ), "index", "{{lockfile}}"),
+            ), "index", "{{generation}}"),
         ):
             with self.subTest(panel=title, target=ref_id):
                 target = next(target for target in panels[title]["targets"] if target["refId"] == ref_id)
                 self.assertEqual(
                     target["expr"],
-                    f'label_replace({selector}, "lockfile", "$2", "{label}", "{GENERATION_ID_REGEX}")',
+                    f'label_replace({selector}, "generation", "$1$2", "{label}", "{GENERATION_ID_REGEX}")',
                 )
                 self.assertEqual(target["legendFormat"], legend)
         lexical = next(target for target in panels["Store work in flight"]["targets"] if target["refId"] == "A")
@@ -1891,15 +1905,20 @@ class CorpusBoard(unittest.TestCase):
         space = site_inputs.profile.embedding_space
         assert space is not None
         lockfile = "corpus-2099-01-03"
-        generation = f"{COLLECTIONS[0].name}__{lockfile}__{space.id}"
+        corpus = generations.generation_name(generations.COLLECTIONS[0].name, lockfile, space.id)
+        matter = matters.generation_name(space.id)
         # Python fullmatch stands in for RE2's anchored match; this pattern
         # uses no construct whose meaning differs between the engines.
-        for name, expected in ((generation, lockfile), ("example-collection", "example-collection")):
+        for name, expected in (
+            (corpus, corpus.rsplit("__", 1)[0]),
+            (matter, matter.rsplit("__", 1)[0]),
+            ("example-collection", "example-collection"),
+        ):
             with self.subTest(name=name):
                 match = re.fullmatch(GENERATION_ID_REGEX, name)
                 self.assertIsNotNone(match)
                 assert match is not None
-                self.assertEqual(match.group(2), expected)
+                self.assertEqual((match.group(1) or "") + match.group(2), expected)
 
     def test_chart_legends_show_every_entry_at_the_phone_cap(self) -> None:
         """The phone's bottom legends show the reserved series whole."""
@@ -2261,7 +2280,7 @@ class CorpusBoard(unittest.TestCase):
         sql = panel["targets"][0]["rawSql"]
         self.assertEqual(
             outer_select_columns(sql),
-            ["lockfile", "space", "scope", "written", "present", "copied", "embedded", "tokens", "requests", "seconds", "indexed", "tokens_per_second"],
+            ["collection", "lockfile", "space", "scope", "written", "present", "copied", "embedded", "tokens", "requests", "seconds", "indexed", "tokens_per_second"],
         )
         for key in ("scope", "present", "copied", "embedded", "tokens", "requests", "seconds", "indexed"):
             self.assertIn(f"(counts->>'dense_{key}')::bigint AS {key}", sql)

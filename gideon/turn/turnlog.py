@@ -272,7 +272,7 @@ def _pool_entry(entry: Mapping[str, object]) -> dict[str, object]:
         "authority_tier": _authority_tier(entry.get("authority_tier")),
         "pinned": pinned if isinstance(pinned, bool) else None,
         "object": _nonnegative_int(entry.get("object")),
-        "reserved": _word(entry.get("reserved"), ("controlling", "carried")),
+        "reserved": _word(entry.get("reserved"), ("controlling", "carried", "amendment")),
         "controlling_rank": _positive_int(entry.get("controlling_rank")),
     }
 
@@ -286,7 +286,9 @@ def _evidence_entry(hit: _EvidenceHit) -> dict[str, object]:
         "rank": _nonnegative_int(hit.rank),
         "stage2_score": _stage2_score(hit.stage2_score),
         "authority_tier": _authority_tier(hit.authority_tier),
-        "seat": seat if isinstance(seat, str) and seat in ("pin", "controlling", "score", "frozen", "carried") else None,
+        "seat": seat if isinstance(seat, str) and seat in (
+            "pin", "controlling", "score", "frozen", "carried", "amendment",
+        ) else None,
         "object": _nonnegative_int(hit.object),
         "doc_id": guardrail.bounded_id(hit.doc_id),
         "tokens": _positive_int(hit.tokens),

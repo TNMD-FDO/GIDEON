@@ -13,6 +13,7 @@ from test_render import EXAMPLE, SECOND, inputs
 from test_secrets import PAIR_CERT_TEXT, PAIR_KEY_TEXT
 
 from gideon.host.images import parse_registry, reference
+from gideon.host.index.generations import ALL_COLLECTIONS
 from gideon.host.models import GIGABYTE
 from gideon.host.render import render_all
 from gideon.host.render.command import (
@@ -56,7 +57,6 @@ from gideon.host.render.opensearch import (
 from gideon.host.render.prometheus import PrometheusConfigArtifact
 from gideon.host.render.services.opensearch import OpensearchService, opensearch_service
 from gideon.host.render.services.prometheus import PrometheusService
-from gideon.host.render.worker import COLLECTION_NAMES
 
 HOSTS = (inputs(EXAMPLE), inputs(SECOND), inputs(EXAMPLE, no_gpu=True))
 SECURITY_FILES = (
@@ -441,7 +441,7 @@ class Files(unittest.TestCase):
                             "indices:data/read/scroll/clear",
                         ],
                         "index_permissions": [{
-                            "index_patterns": [f"{name}__*" for name in COLLECTION_NAMES],
+                            "index_patterns": [f"{collection.name}__*" for collection in ALL_COLLECTIONS],
                             "allowed_actions": [
                                 "indices:data/read/search*",
                                 "indices:data/read/get*",

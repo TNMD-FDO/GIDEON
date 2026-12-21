@@ -15,6 +15,7 @@ from tools.pinwatch.notes import NoteBinding
 from tools.pinwatch.paths import (
     APP_SETUP_RUNBOOK_PATH,
     CI_RUNNER_RUNBOOK_PATH,
+    RELEASE_FILES_RUNBOOK_PATH,
     RESEARCH_NOTES_PATH,
 )
 from tools.pinwatch.pins import Bump
@@ -304,7 +305,17 @@ def body_for(
                 "",
             )
         )
-    if bump.pin_id.startswith("models."):
+    if bump.pin_id.startswith("models.unserved."):
+        lines.extend((
+            "What merging does: nothing moves on a box until its next `apply`. "
+            "The models stage fetches and verifies the new files into the weights "
+            "tree on every host and restarts nothing.",
+            "",
+            "Before the merge, this bump is proven on the box by a `models pull` "
+            "from this branch and by the service that reads the model, "
+            f"per the weekly review in `{RELEASE_FILES_RUNBOOK_PATH}`.",
+        ))
+    elif bump.pin_id.startswith("models."):
         lines.append(
             "What merging does: nothing moves on a box until its next `apply`, and "
             "only on a box whose site file selects this pin's profile. The models "

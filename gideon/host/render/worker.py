@@ -113,6 +113,12 @@ GENERATION_PATTERN: Final[str] = (
     rf"{models.EMBEDDING_SPACE_ID.pattern.removeprefix('^').removesuffix('$')}"
     rf"(?:__{SAMPLE_SUFFIX})?"
 )
+UPLOAD_COLLECTION_NAMES: Final = ("matters",)
+MATTERS_GENERATION_PATTERN: Final[str] = (
+    rf"({'|'.join(UPLOAD_COLLECTION_NAMES)})__m[1-9][0-9]*__"
+    rf"{models.EMBEDDING_SPACE_ID.pattern.removeprefix('^').removesuffix('$')}"
+)
+ALL_GENERATION_PATTERN: Final[str] = rf"(?:{GENERATION_PATTERN}|{MATTERS_GENERATION_PATTERN})"
 LEXICAL_MAPPING_VERSION: Final[int] = 1
 CASELAW_FAILURE_REASONS: Final = frozenset({
     "invalid", "missing-stage", "stage-mismatch", "malformed", "store",

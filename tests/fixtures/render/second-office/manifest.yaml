@@ -3,7 +3,7 @@ release: "fixture"
 inputs:
   site_sha256: "ffa82b3c041885718f3eada311581804d8cb8fe28b88c26202952414955ba3d0"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
-  models_lock_sha256: "af67a6e88020a446d37be09e44dbb908f26920934f95bf991d5726b17de8198d"
+  models_lock_sha256: "11ef57b5fb7508db42e16c623fa9c4879692f0ec63efaad0b0ecc5f4991aed13"
   egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
@@ -71,7 +71,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/overview.json":
-    sha256: "a184e03b22cfbb69af2c28c59fc87d1284e2853c74f77601aee77b0980affbe6"
+    sha256: "3fa27ef76684c8255f106621b069fc8e550213a319dce9d2fedd411e4be6590f"
     mode: "0644"
     owners:
       - "grafana"
@@ -95,13 +95,13 @@ files:
     mode: "0644"
     owners:
       - "grafana"
-  "grafana/dashboards/evaluation.json":
-    sha256: "943c1541f262aa48f1e4d7a05317076165bc778d24962df9cc9e06c5baa8475c"
+  "grafana/dashboards/gideon-evaluation.json":
+    sha256: "33f76eec1cf3e22fd50f28b6f4729de49a62efac3795b7a79e1d74c7202a3a73"
     mode: "0644"
     owners:
       - "grafana"
   "grafana/dashboards/corpus.json":
-    sha256: "a247f65a5d3fca7a28d56c4afc4d6b2dc8ce0b1c3c8828fe1c2a71a3b6f61e3d"
+    sha256: "18433bed9f14284370adee7414ce366553877f9549b2bf15a3de201b78b13180"
     mode: "0644"
     owners:
       - "grafana"
@@ -121,7 +121,7 @@ files:
     owners:
       - "postgres"
   "caddy/Caddyfile":
-    sha256: "d363c84ab598ed2eeceacd9da6967deb1bf93ac3bd3b8e4b63673cb5b6bbc3de"
+    sha256: "37d26ee12282032e59967feb62b850c49e225e6860ae8d71b0349e13b75e687d"
     mode: "0644"
     owners:
       - "caddy"
@@ -131,7 +131,7 @@ files:
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "7fbc725887f3b4f7e9498f7cb7a6c33d19113883453a827974c068ee26aa1b86"
+    sha256: "cf1d1840b014b642c81d55516752c35c46c9e31009507e57070335f7598d3126"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -182,7 +182,7 @@ files:
     owners:
       - "opensearch"
   "opensearch/security/roles.yml":
-    sha256: "6de3a528a3ab2d520deb01e99050da38b650e7d0248adb99d749e8a57c42ddd9"
+    sha256: "b0445954e66f3de314b2845de9efa818c736a8dc5484213bfb677744638b7b15"
     mode: "0644"
     owners:
       - "opensearch"

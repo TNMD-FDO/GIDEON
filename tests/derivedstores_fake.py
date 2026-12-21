@@ -5,16 +5,22 @@ import os
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict
+from typing import Any
 
-from gideon.host import secrets, stack
+from gideon.host import secrets, stack, worker
+from gideon.host.index import matters, record
 from gideon.host.render.opensearch import (
     OPENSEARCH_PASSWORD_SECRET_NAME,
     OPENSEARCH_REPOSITORY,
     OPENSEARCH_REST_PORT,
     OPENSEARCH_SERVICE_NAME,
+    OPENSEARCH_TURN_SECRET_NAME,
     OPENSEARCH_TURN_USER,
+    OPENSEARCH_USER,
 )
 from gideon.host.render.qdrant import (
+    QDRANT_READ_ONLY_SECRET_NAME,
     QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
     QDRANT_SNAPSHOTS_ROOT,
@@ -70,6 +76,23 @@ def empty_store_secrets() -> Mapping[str, str]:
         os.fspath(secrets.secret_path(QDRANT_SECRET_NAME)): "fictitious-qdrant-key\n",
         os.fspath(secrets.secret_path(OPENSEARCH_PASSWORD_SECRET_NAME)): "fictitious-opensearch-password\n",
     }
+
+
+def turn_reader_secrets() -> Mapping[str, str]:
+    """Fictitious turn reader credentials for the selected stack."""
+
+    return {
+        os.fspath(secrets.secret_path(OPENSEARCH_TURN_SECRET_NAME)): "fictitious-turn-password\n",
+        os.fspath(secrets.secret_path(QDRANT_READ_ONLY_SECRET_NAME)): "fictitious-read-only-key\n",
+    }
+
+
+def turn_search_reply(count: int) -> dict[str, object]:
+    """A completed zero-size lexical search with an exact total."""
+
+    return {"timed_out": False, "_shards": {"failed": 0}, "hits": {
+        "total": {"value": count, "relation": "eq"}, "hits": [],
+    }}
 
 
 def empty_store_result(
@@ -235,3 +258,174 @@ def level_store_result(
             reply = f"HTTP/1.0 {status} Reply\r\ncontent-length: {len(body.encode())}\r\n\r\n{body}"
         return subprocess.CompletedProcess(list(argv), 0, reply, "")
     return None
+
+
+class LayoutStores:
+    """Keep the stores' generation bodies, payload indexes, and aliases in memory."""
+
+    def __init__(self) -> None:
+        self.indices: dict[str, dict[str, Any]] = {}
+        self.collections: dict[str, dict[str, Any]] = {}
+        self.aliases: dict[str, dict[str, tuple[str, ...]]] = {}
+        self.events: list[str] = []
+        self.writes: list[tuple[str, str, str, object]] = []
+        self.unconfirmed_fields: set[str] = set()
+        self.reader_refused: set[str] = set()
+
+    def result(
+        self, command: Sequence[str], request: str | None, rendered_dir: str, *,
+        files: Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str] | None:
+        if request is None:
+            return None
+        argv = tuple(command)
+        for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
+            prefix = tuple(stack.exec_argv(rendered_dir, store))
+            if argv[:len(prefix)] != prefix:
+                continue
+            if store == OPENSEARCH_SERVICE_NAME:
+                options = dict(line.split(" = ", 1) for line in request.splitlines())
+                method = json.loads(options["request"])
+                path = json.loads(options["url"]).removeprefix(f"http://127.0.0.1:{OPENSEARCH_REST_PORT}")
+                body = json.loads(json.loads(options["data"])) if "data" in options else None
+                search = method == "POST" and path.endswith("/_search")
+                secret = OPENSEARCH_TURN_SECRET_NAME if search else OPENSEARCH_PASSWORD_SECRET_NAME
+                user = OPENSEARCH_TURN_USER if search else OPENSEARCH_USER
+                password = files[os.fspath(secrets.secret_path(secret))].strip()
+                assert json.loads(options["user"]) == f"{user}:{password}"
+                assert password not in str(argv)
+            else:
+                headers, _, payload = request.partition("\r\n\r\n")
+                method, path, _ = headers.split("\r\n", 1)[0].split(" ")
+                body = json.loads(payload) if payload else None
+                secret = QDRANT_READ_ONLY_SECRET_NAME if path.endswith("/points/count") else QDRANT_SECRET_NAME
+                key = files[os.fspath(secrets.secret_path(secret))].strip()
+                assert f"api-key: {key}" in headers.split("\r\n")
+                assert key not in str(argv)
+            self.events.append(f"{store} {method} {path}")
+            if body is not None and not path.endswith(("/_search", "/points/count")):
+                self.writes.append((store, method, path, body))
+
+            alias_reply = level_store_result(
+                argv, request, rendered_dir, counts={QDRANT_SERVICE_NAME: dict.fromkeys(self.collections, 0)},
+                aliases=self.aliases,
+            )
+            if alias_reply is not None:
+                return alias_reply
+            status = 200
+            data: object
+            if store == OPENSEARCH_SERVICE_NAME:
+                if method == "POST" and path.endswith("/_search"):
+                    assert body == {"size": 0, "track_total_hits": True}
+                    name = path.removeprefix("/").removesuffix("/_search")
+                    if name in self.reader_refused:
+                        status, data = 403, {"error": "fictitious permission refusal"}
+                    elif name not in self.indices:
+                        status, data = 404, {"error": "fictitious absent index"}
+                    else:
+                        data = turn_search_reply(0)
+                elif method == "GET" and path.endswith("/_mapping"):
+                    name = path.removeprefix("/").removesuffix("/_mapping")
+                    if name in self.indices:
+                        data = {name: {"mappings": self.indices[name]["mappings"]}}
+                    else:
+                        status, data = 404, {"error": "fictitious absent index"}
+                elif method == "PUT":
+                    name = path.removeprefix("/")
+                    assert name not in self.indices and isinstance(body, dict)
+                    self.indices[name] = body
+                    data = {"acknowledged": True}
+                else:
+                    raise AssertionError(f"unexpected lexical request {method} {path}")
+                reply = json.dumps(data) + f"\ngideon-status:{status}\n"
+            else:
+                collection = re.fullmatch(r"/collections/([^/]+)", path)
+                index = re.fullmatch(r"/collections/([^/]+)/index\?wait=true", path)
+                if method == "GET" and collection:
+                    name = collection[1]
+                    if name in self.collections:
+                        data = {"result": self.collections[name], "status": "ok"}
+                    else:
+                        status, data = 404, {"status": {"error": "fictitious absent collection"}}
+                elif method == "PUT" and collection:
+                    name = collection[1]
+                    assert name not in self.collections and isinstance(body, dict)
+                    self.collections[name] = {
+                        "config": {
+                            "params": {"vectors": body["vectors"], "on_disk_payload": True},
+                            "hnsw_config": {**body["hnsw_config"], "full_scan_threshold": 123},
+                            "quantization_config": body["quantization_config"],
+                        },
+                        "payload_schema": {},
+                    }
+                    data = {"result": True, "status": "ok"}
+                elif method == "PUT" and index:
+                    assert isinstance(body, dict)
+                    field, schema = body["field_name"], body["field_schema"]
+                    indexes = self.collections[index[1]]["payload_schema"]
+                    assert field not in indexes
+                    if field not in self.unconfirmed_fields:
+                        indexes[field] = {
+                            "data_type": schema if isinstance(schema, str) else schema["type"],
+                            "params": None if isinstance(schema, str) else schema,
+                            "points": 0,
+                        }
+                    data = {"result": {"status": "completed"}, "status": "ok"}
+                else:
+                    raise AssertionError(f"unexpected vector request {method} {path}")
+                payload = json.dumps(data)
+                reply = f"HTTP/1.0 {status} Reply\r\ncontent-length: {len(payload.encode())}\r\n\r\n{payload}"
+            return subprocess.CompletedProcess(list(argv), 0, reply, "")
+        return None
+
+
+def matters_generation(space: str, state: str = "building") -> record.GenerationRow:
+    """An empty record row in the requested lifecycle state."""
+
+    stamp = "2099-01-01T00:00:00+00:00"
+    complete = state in ("built", "live")
+    return record.GenerationRow(
+        gen_id=matters.generation_name(space), collection="matters", corpus_lockfile=None,
+        lockfiles=(), pipeline=None, embedding_space=space, inputs_hash=matters.inputs_hash(space),
+        state=state, failure_reason="store" if state == "failed" else None, counts={}, bytes=0,
+        lexical_built_at=stamp if complete else None, dense_built_at=stamp if complete else None,
+        built_at=stamp if complete else None, promoted_at=stamp if state == "live" else None,
+        retired_at=stamp if state == "retired" else None, created_at=stamp,
+    )
+
+
+def matters_record_result(
+    command: Sequence[str], request: str | None, rendered_dir: str, *,
+    rows: dict[str, record.GenerationRow], events: list[str],
+) -> subprocess.CompletedProcess[str] | None:
+    """Answer generation record statements without intercepting other worker SQL."""
+
+    if request is None or list(command) != worker.psql_argv(rendered_dir):
+        return None
+    stdout, stderr = "", ""
+    if "LOCK TABLE public.index_generations" in request:
+        events.append("record make live")
+        name = request.split("\n", 1)[0].removeprefix("\\set v_name '").removesuffix("'")
+        row = rows[name]
+        if row.state == "building" and not any(
+            other.collection == row.collection and other.state == "live" for other in rows.values()
+        ):
+            row = rows[name] = matters_generation(row.embedding_space, "live")
+        stdout = json.dumps(asdict(row))
+    elif "INSERT INTO public.index_generations" in request:
+        events.append("record insert")
+        payload = json.loads(request.split("\n", 1)[0].removeprefix("\\set v_payload '").removesuffix("'"))
+        name = payload["name"]
+        assert payload["inputs_hash"] == matters.inputs_hash(payload["embedding_space"])
+        assert name == matters.generation_name(payload["embedding_space"])
+        outcome = "found" if name in rows else "created"
+        row = rows.setdefault(name, matters_generation(payload["embedding_space"]))
+        stderr = "NOTICE: INDEX_GENERATION:" + json.dumps({
+            "name": name, "state": row.state, "outcome": outcome,
+        })
+    elif "SELECT row_to_json(generation) FROM public.index_generations" in request:
+        events.append("record read")
+        stdout = "".join(json.dumps(asdict(row)) + "\n" for row in rows.values())
+    else:
+        return None
+    return subprocess.CompletedProcess(list(command), 0, stdout, stderr)

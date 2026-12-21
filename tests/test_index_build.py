@@ -8,9 +8,8 @@ write, and recovery; report gates, whole-build cases, failures, and re-run appen
 the smoke row's place, refusal, and absence from a sample build. Sample runs cover the
 stage order, each statement's directory, the counts read against production's, the
 resolution of cited opinions, given ids recorded before any job and a refill's union,
-read and write refusals before deferring jobs,
-the guard refusal, the reserve skip and judgment, reported and unreported refusals,
-and interrupts.
+read and write refusals before deferring jobs, the guard refusal, the reserve skip and
+judgment, the text copy's counts and refusals, reported and unreported refusals, and interrupts.
 """
 
 import argparse
@@ -63,6 +62,7 @@ from gideon.host.index import (
     lexical,
     reserve,
     sample,
+    sampletexts,
     smoke,
     treatment,
 )
@@ -109,6 +109,10 @@ class Build(unittest.TestCase):
         }
         (self.fixture.checkout / "models.lock").write_text(yaml.safe_dump(document, sort_keys=False))
         self.time = 0.0
+        # The copy's filesystem and record contracts are exercised in test_index_sampletexts.
+        self.copy_texts = self.enterContext(patch.object(
+            sampletexts, "copy_texts", autospec=True, return_value=sampletexts.TextCounts(0, 0, 0, 0, 0),
+        ))
 
     def run_build(
         self, label: str | None = None, *, sample: SampleInputs | None = None,
@@ -339,6 +343,16 @@ class Build(unittest.TestCase):
             }} for court in base.courts
         }
         production_rows = copy.deepcopy(self.host.record_rows)
+        counts = sampletexts.TextCounts(6, 4, 3, 1, 5)
+
+        def copied(*args: object, **kwargs: object) -> sampletexts.TextCounts:
+            self.assertIn(list(reserve.DATA_DF_ARGV), self.host.calls)
+            self.assertEqual((self.host.deferred, self.host.jobs, self.host.reports), ([], {}, []))
+            self.assertIsNotNone(self.host.engine_holder)
+            self.time += counts.seconds
+            return counts
+
+        self.copy_texts.side_effect = copied
         code, out, err = self.run_build(label, sample=selection)
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(self.host.reseed_lock_reads, [])
@@ -355,9 +369,20 @@ class Build(unittest.TestCase):
         self.assertEqual([args["sample"] for args in self.host.deferred], [sample.arguments(selection)] * 3)
         self.assertEqual([args["name"] for args in self.host.deferred], [name] * 3)
         self.assertEqual(list(self.host.task_by_job.values()), [DUPES_TASK, LEXICAL_TASK, DENSE_TASK])
-        stages = ("preconditions", "lockfile", "generation", "guard", "reserve", "cluster", "build", "counts",
+        stages = ("preconditions", "lockfile", "generation", "guard", "reserve", "texts", "cluster", "build", "counts",
                   "dense", "gold", "built", "treatment", "report")
         self.assertEqual(sorted(stages, key=lambda stage: out.index(f"{stage}: ok")), list(stages))
+        self.assertIn(
+            f"texts: ok — documents {counts.documents}, texts {counts.texts}, copied {counts.copied}, "
+            f"present {counts.present}, seconds {counts.seconds}", out.splitlines(),
+        )
+        self.assertEqual(self.copy_texts.call_count, 1)
+        host, corpus_dir, rendered_dir, copied_inputs, command_path = self.copy_texts.call_args.args
+        self.assertIs(host, self.host)
+        self.assertEqual((corpus_dir, rendered_dir), (RENDERED, CI_ROOT))
+        self.assertEqual((copied_inputs.name, copied_inputs.snapshot, copied_inputs.courts, copied_inputs.sample),
+                         (name, base.snapshot, base.courts, selection))
+        self.assertEqual(command_path, f"index build caselaw --sample --lockfile {label}")
         self.assertEqual([line for line in out.splitlines()
                           if line.split(":")[0] == "smoke"], [])
         self.assertEqual(self.host.treatment_payloads[0]["gen_id"], name)
@@ -526,6 +551,7 @@ class Build(unittest.TestCase):
         }
         self.assertEqual(list(self.host.task_by_job.values()), [DUPES_TASK, LEXICAL_TASK, DENSE_TASK])
         self.assertEqual([args["sample"] for args in self.host.deferred], [queue_sample] * 3)
+        self.assertEqual(sample.arguments(self.copy_texts.call_args.args[3].sample), queue_sample)
         given = {gold_only, shared, cited_present, cited_absent}
         self.assertEqual(self.host.given_gold, {name: given})
         for clause in ("INSERT INTO public.generation_gold", "row_to_json(manifest)"):
@@ -657,6 +683,7 @@ class Build(unittest.TestCase):
         self.assertIn("counted none = 0", out)
         self.assertEqual((self.host.deferred, self.host.jobs, self.host.reports), ([], {}, []))
         self.assertNotIn("reserve:", out)
+        self.copy_texts.assert_not_called()
         self.assertNotIn("report:", out)
         directory, sql = next((directory, sql) for directory, sql in self.host.statement_directories
                               if guards.CHUNK_PROJECTION_SQL in sql)
@@ -679,6 +706,7 @@ class Build(unittest.TestCase):
                 self.host.statement_directories.clear()
                 self.host.deferred.clear()
                 self.host.reports.clear()
+                self.copy_texts.reset_mock()
                 code, out, err = self.run_build(label, sample=self.sample_inputs())
                 verdict = reserve.judge(self.host.free_bytes, live_bytes)
                 self.assertEqual((code, err), (0 if verdict.build_cleared else 1, ""), out)
@@ -691,15 +719,55 @@ class Build(unittest.TestCase):
                 else:
                     self.assertIn(reserve.describe(verdict), out)
                 if verdict.build_cleared:
+                    self.copy_texts.assert_called_once()
                     self.assertEqual(len(self.host.deferred), 3)
                     self.assertEqual(len(self.host.reports), 1)
                     self.assertFalse(self.host.reports[0]["wall_clock"]["whole_build"])
                 else:
                     self.assertIn("reserve: refuse", out)
+                    self.copy_texts.assert_not_called()
                     self.assertEqual((self.host.deferred, self.host.reports), ([], []))
                     self.assertNotIn("report:", out)
                     self.assert_sample_fix(out, label)
                 self.assertIsNone(self.host.engine_holder)
+
+    def test_sample_texts_refusals_stop_before_jobs_and_write_no_report(self) -> None:
+        label = self.fixture.labels[0]
+        name = sample.sample_name(self.inputs(label).name)
+        command_path = f"index build caselaw --sample --lockfile {label}"
+        retry = report.command(command_path)
+        store = report.Problem("Fictitious case-law object could not be read", "Restore the object's bytes, then retry.")
+        problems = (
+            report.Problem("document scope read failed (exit 3)", database_fix(RENDERED, command_path)),
+            report.Problem("generation manifest row is invalid", database_fix(CI_ROOT, command_path)),
+            report.Problem("sibling case-law store root is unavailable (FileNotFoundError)",
+                           f"Run sudo python3 -m tools.cistack up, then run {retry} again."),
+            store,
+            report.Problem("sample manifest has 2 absent texts",
+                           "Run sudo python3 -m tools.cistack down --wipe, then sudo python3 -m tools.cistack up, "
+                           f"then {retry}, then {report.command(f'index promote {name}')}."),
+        )
+        for problem in problems:
+            with self.subTest(problem=problem.problem):
+                self.copy_texts.reset_mock()
+                self.copy_texts.return_value = problem
+                before = self.host.engine_releases
+                code, out, err = self.run_build(label, sample=self.sample_inputs())
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual([line.split(":", 1)[0] for line in out.splitlines()],
+                                 ["preconditions", "lockfile", "generation", "guard", "reserve", "texts"])
+                self.assertIn(f"texts: refuse — {problem.problem}", out)
+                if problem is store:
+                    self.assertIn("Fix: Restore the object's bytes.", out)
+                else:
+                    self.assertIn(f"Fix: {problem.fix}", out)
+                self.assert_sample_fix(out, label)
+                self.copy_texts.assert_called_once()
+                self.assertEqual((self.host.deferred, self.host.jobs, self.host.reports), ([], {}, []))
+                self.assertEqual((self.host.treatment_reads, self.host.treatment_payloads), ([], []))
+                self.assertEqual(self.host.generations[name].state, "building")
+                self.assertIsNone(self.host.engine_holder)
+                self.assertEqual(self.host.engine_releases, before + 1)
 
     def test_sample_treatment_is_bounded_by_the_whole_manifest_on_the_sibling(self) -> None:
         label = self.fixture.labels[0]
@@ -964,7 +1032,7 @@ class Build(unittest.TestCase):
 
     def test_sample_interrupts_release_the_engine_at_each_stage(self) -> None:
         label = self.fixture.labels[0]
-        for phase in ("preconditions", "lockfile", "generation-read", "generation", "gold-write", "guard", "reserve",
+        for phase in ("preconditions", "lockfile", "generation-read", "generation", "gold-write", "guard", "reserve", "texts",
                       "cluster", "build", "counts", "dense", "gold", "treatment-manifest", "treatment-read", "treatment", "report"):
             with self.subTest(phase=phase):
                 self.host.generations.clear()
@@ -972,6 +1040,7 @@ class Build(unittest.TestCase):
                 self.host.live_id = self.host.dense_live_id = self.host.cluster_live_id = None
                 self.host.active_task = LEXICAL_TASK
                 self.host.interrupt_phase = phase
+                self.copy_texts.side_effect = KeyboardInterrupt if phase == "texts" else None
                 before = self.host.engine_releases
                 reports = copy.deepcopy(self.host.reports)
                 code, out, err = self.run_build(label, sample=self.sample_inputs())
@@ -979,6 +1048,10 @@ class Build(unittest.TestCase):
                 self.assertIn("interrupted", out + err)
                 self.assertIsNone(self.host.engine_holder)
                 self.assertEqual(self.host.engine_releases, before + 1)
+                if phase == "texts":
+                    self.assertIn("texts: refuse — interrupted; the row stands", out)
+                    self.assertEqual((self.host.deferred, self.host.jobs), ([], {}))
+                    self.assertEqual(self.host.reports, reports)
                 if phase == "cluster":
                     self.assertIn("interrupted; the clustering continues in the worker", out)
                     self.assertIsNotNone(self.host.cluster_live_id)
@@ -1093,6 +1166,7 @@ class Build(unittest.TestCase):
             self.assertEqual(self.host._bound(sql, "v_courts"), "{" + ",".join(inputs.courts) + "}")
             self.assertEqual(self.host._bound(sql, "v_pipeline"), inputs.pipeline)
         self.assertEqual(len(self.host.generations), 2)
+        self.copy_texts.assert_not_called()
         self.assertEqual(len(self.host.treatment_payloads), len(self.fixture.labels))
         self.assertEqual(self.host.lock_releases, 2)
 
@@ -1118,6 +1192,7 @@ class Build(unittest.TestCase):
         """The guard reads exact counts, orders names, and skips a collection gone at count."""
 
         retired = self.seed_resident("retired")
+        assert retired.corpus_lockfile is not None
         built_name = generations.generation_name("caselaw", retired.corpus_lockfile, retired.embedding_space + "-other")
         built = self.seed_resident("built", name=built_name)
         self.host.qdrant_points = {retired.gen_id: 7, built.gen_id: 11, "fictitious-unrecorded": 5, "gone": None}

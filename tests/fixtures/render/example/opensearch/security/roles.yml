@@ -25,6 +25,7 @@ turn:
   index_permissions:
     - index_patterns:
         - "caselaw__*"
+        - "matters__*"
       allowed_actions:
         - "indices:data/read/search*"
         - "indices:data/read/get*"

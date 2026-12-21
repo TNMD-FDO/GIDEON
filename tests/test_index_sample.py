@@ -11,11 +11,45 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from test_worker_lexical import inputs_for
+
 from gideon.host.index import sample
 from gideon.host.render.worker import GENERATION_PATTERN
+from gideon.worker import lexical
 
 
 class Selection(unittest.TestCase):
+    def test_predicate_and_worker_keep_gold_cited_and_fill_from_the_same_stream(self) -> None:
+        inputs = lexical.parse_inputs(inputs_for())
+        rate = sample.SAMPLE_FILL_MAX // 2
+        documents = tuple(
+            lexical.Document(f"{number:064x}", "a" * 64, "fictitious-source", number)
+            for number in range(1, 129)
+        )
+        fill = next(document for document in documents if sample.in_fill(inputs.label, document.doc_id, rate))
+        gold, cited, excluded = [
+            document for document in documents if not sample.in_fill(inputs.label, document.doc_id, rate)
+        ][:3]
+        gold_id = sample.source_id(gold.source, gold.opinion_id)
+        cited_id = sample.source_id(cited.source, cited.opinion_id)
+        selection = sample.SampleInputs(
+            (sample.GoldDocument(gold_id, "b" * 64),), rate, "fictitious-set",
+            cited_source_ids=(cited_id,),
+        )
+        stream = (gold, excluded, fill, cited)
+        selected = tuple(document for document in stream if sample.in_sample(
+            inputs.label, {gold_id, cited_id}, rate,
+            document.source, document.opinion_id, document.doc_id,
+        ))
+        queued = lexical.parse_inputs({**inputs_for(), "sample": sample.arguments(selection)})
+
+        self.assertEqual(selected, (gold, fill, cited))
+        self.assertEqual(tuple(lexical.selected_documents(queued, iter(stream))), selected)
+        self.assertEqual(tuple(lexical.selected_documents(inputs, iter(stream))), stream)
+        self.assertFalse(sample.in_sample(
+            inputs.label, {gold_id, cited_id}, rate, "fictitious-other", gold.opinion_id, gold.doc_id,
+        ))
+
     def test_selection_is_repeatable_label_seeded_and_near_its_rate(self) -> None:
         documents = tuple(f"{number:064x}" for number in range(20_000))
         label = "corpus-2099-01-03"

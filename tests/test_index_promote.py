@@ -16,7 +16,7 @@ from typing import Any
 from unittest.mock import patch
 from uuid import UUID
 
-from derivedstores_fake import empty_store_secrets
+from derivedstores_fake import empty_store_secrets, matters_generation
 from forms_harness import assert_logs_fix, command_form
 from test_corpus_install import NOW, ROOT, SITE_PATH
 from test_derivedstores import os_reply, q_reply
@@ -352,6 +352,21 @@ class Promote(unittest.TestCase):
         assert profile is not None
         return profile.chunk_guards.serving_ceiling_chunks
 
+    def test_matters_refuses_at_preconditions_before_locks_or_reads(self) -> None:
+        matter = matters_generation("fictitious-matter-space", "live")
+        self.host.rows[matter.gen_id] = matter
+        before = copy.deepcopy((self.host.rows, self.host.targets))
+        code, out, err = self.run_promote(matter.gen_id)
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(out.splitlines(), [
+            f"preconditions: refuse — {matter.gen_id}: matters generations are managed by apply "
+            f"Fix: Run {report.command('apply')} to create and level the matters generation.",
+        ])
+        self.assertEqual(self.host.lock_paths, [])
+        self.assertEqual(self.host.reads, [])
+        self.assertEqual(self.host.calls, [])
+        self.assert_untouched(before)
+
     def test_memory_row_counts_every_collection_between_aliases_and_gates(self) -> None:
         """Promotion uses exact store counts and finishes every other job read first."""
 
@@ -409,6 +424,23 @@ class Promote(unittest.TestCase):
                 self.assertNotIn("gates:", out)
                 self.assertNotIn("flip:", out)
                 self.assert_untouched(before)
+
+    def test_memory_refusal_names_only_the_candidates_collection_as_retiring(self) -> None:
+        """A live generation of another collection stays live through the flip."""
+
+        self.host = FakeHost()
+        del self.host.rows[self.host.old]
+        upload = f"matters__m1__{SPACE}"
+        self.host.rows[upload] = replace(
+            built_row(upload), collection="matters", corpus_lockfile=None, lockfiles=(), pipeline=None,
+            state="live", promoted_at=NOW.isoformat(),
+        )
+        self.host.points = {self.host.name: self.memory_ceiling() - 10, upload: 11}
+        out = self.refuse("memory", "resident chunks exceed the serving ceiling")
+        line = next(line for line in out.splitlines() if line.startswith("memory:"))
+        fix = line.split(" Fix: ", 1)[1]
+        self.assertNotIn("The live generation", fix)
+        self.assertIn(upload, fix)
 
     def test_other_generations_queued_or_running_jobs_refuse_memory_before_listing(self) -> None:
         """Promotion checks every subject regardless of recorded state or store presence."""

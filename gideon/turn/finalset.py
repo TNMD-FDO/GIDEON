@@ -8,7 +8,7 @@ from __future__ import annotations
 import builtins
 from collections import Counter, deque
 from collections.abc import Iterator, Mapping, Sequence, Set
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, get_args
 
 from gideon.turn.tier import AUTHORITY_TIERS, CONTROLLING_TIERS
@@ -42,7 +42,7 @@ class FinalHit:
     rank: int
     stage2_score: float | None
     authority_tier: str
-    seat: Literal["pin", "controlling", "score", "frozen", "carried"]
+    seat: Literal["pin", "controlling", "score", "frozen", "amendment", "carried"]
     object: int | None
     doc_id: str
     tokens: int
@@ -53,7 +53,7 @@ class FinalHit:
 
 @dataclass(frozen=True, slots=True)
 class FinalSet:
-    """Ordered final hits, selection counts, support level, and ids dropped by the floor."""
+    """Ordered final hits, selection counts, support level, ids dropped by the floor, and the pool's appended tail."""
 
     hits: tuple[FinalHit, ...]
     counts: dict[str, object]
@@ -98,6 +98,9 @@ def emptied_by_scope(final_set: FinalSet) -> FinalSet:
         "objects_unseated": [],
         "scope_dropped": len(final_set.hits),
     }
+    for key in ("amendment_seated", "own_hits"):
+        if key in counts:
+            counts[key] = 0
     return FinalSet((), counts, "none", final_set.floor_dropped)
 
 
@@ -105,6 +108,38 @@ def _raw_score(entry: PoolEntry) -> float:
     score = entry.stage2_score
     assert score is not None
     return score
+
+
+def _seat_amendments(
+    entries: Sequence[PoolEntry], passages: Mapping[str, _PassageMetadata], selected: Sequence[PoolEntry],
+    seats: int, floor: float, *, stage_scored: bool,
+) -> tuple[list[PoolEntry], dict[str, object]]:
+    """Seat the amendment search's best candidates that repeat no selected chunk or dupe cluster."""
+
+    candidates = [entry for entry in entries if entry.chunk_id in passages]
+    if stage_scored:
+        candidates.sort(key=lambda entry: (-_raw_score(entry), entry.pool_rank, entry.chunk_id))
+    else:
+        candidates.sort(key=lambda entry: (entry.pool_rank, entry.chunk_id))
+    taken_ids = {entry.chunk_id for entry in selected}
+    taken_clusters = {entry.dupe_cluster for entry in selected}
+    seated: list[PoolEntry] = []
+    under_floor = repeats = 0
+    # A set with no evidence of its own takes no amendment seat.
+    for entry in candidates if selected else ():
+        if len(seated) == seats:
+            break
+        if stage_scored and _raw_score(entry) < floor:
+            under_floor += 1
+        elif entry.chunk_id in taken_ids or entry.dupe_cluster in taken_clusters:
+            repeats += 1
+        else:
+            seated.append(entry)
+            taken_ids.add(entry.chunk_id)
+            taken_clusters.add(entry.dupe_cluster)
+    return seated, {
+        "amendment_candidates": len(candidates), "amendment_under_floor": under_floor, "amendment_repeats": repeats,
+    }
 
 
 def _deal_pins(
@@ -147,11 +182,18 @@ def choose(
     entries: Sequence[PoolEntry], passages: Mapping[str, _PassageMetadata], config: RetrievalConfig,
     held_chunk_ids: Mapping[int, Set[str]], found_chunk_ids: Mapping[int, Set[str]], *,
     stage_scored: bool, route: PlanIntent | None = None,
+    amendment_entries: Sequence[PoolEntry] | None = None,
+    amendment_passages: Mapping[str, _PassageMetadata] | None = None, amendment_seats: int = 0,
 ) -> FinalSet:
     """Select from read passages, with held and found chunk ids grouped by object.
 
     After budget eviction in the mode's order, surviving protected pins that hold
     a pin seat lead once each in message order. The other hits keep their relative order.
+
+    The amendment search's ranked entries, read against their own passages, take up to
+    ``amendment_seats`` seats after that selection. They follow the protected pins, leave
+    the budget after the other hits and before the protected pins, and leave with the last
+    of the set's own hits. A seat the first pool lacks is appended past the pool's tail.
     """
 
     candidates = sorted(
@@ -260,33 +302,97 @@ def choose(
     selected = pin_seats | chosen
     ordered = sorted((entry for entry in candidates if entry.chunk_id in selected), key=final_priority)
     budget = config["context_budget_tokens"]
-    tokens = sum(passages[entry.chunk_id].token_count for entry in ordered)
-    dropped: set[str] = set()
-    if tokens > budget:
-        # The stable partition keeps each group's bottom-to-top order.
-        bottom_up = list(reversed(ordered))
-        bottom_up.sort(key=lambda entry: entry.chunk_id in protected_order)
+    token_counts = {entry.chunk_id: passages[entry.chunk_id].token_count for entry in ordered}
+    tokens = sum(token_counts.values())
+
+    def evict(bottom_up: Sequence[PoolEntry]) -> set[str]:
+        nonlocal tokens
+        evicted: set[str] = set()
         for entry in bottom_up:
-            dropped.add(entry.chunk_id)
-            tokens -= passages[entry.chunk_id].token_count
             if tokens <= budget:
                 break
+            evicted.add(entry.chunk_id)
+            tokens -= token_counts[entry.chunk_id]
+        return evicted
+
+    def own_bottom_up(own: Sequence[PoolEntry]) -> list[PoolEntry]:
+        # The stable partition keeps each group's bottom-to-top order, the protected pins last.
+        bottom_up = list(reversed(own))
+        bottom_up.sort(key=lambda entry: entry.chunk_id in protected_order)
+        return bottom_up
+
+    # The set is fitted to the budget before any amendment seat is read, so a passage
+    # the budget dropped from it can return as an amendment seat.
+    dropped = evict(own_bottom_up(ordered))
+    first_set = [entry for entry in ordered if entry.chunk_id not in dropped]
+    amendments: list[PoolEntry] = []
+    amendment_counts: dict[str, object] = {}
+    amendment_passages = amendment_passages or {}
+    amendment_dropped: set[str] = set()
+    if amendment_entries is not None:
+        amendments, amendment_counts = _seat_amendments(
+            amendment_entries, amendment_passages, first_set, amendment_seats, floor, stage_scored=stage_scored,
+        )
+        for entry in amendments:
+            token_counts[entry.chunk_id] = amendment_passages[entry.chunk_id].token_count
+            tokens += token_counts[entry.chunk_id]
+        bottom_up = own_bottom_up(first_set)
+        unprotected = sum(entry.chunk_id not in protected_order for entry in bottom_up)
+        refit = evict([*bottom_up[:unprotected], *reversed(amendments), *bottom_up[unprotected:]])
+        # An amendment seat repeats no chunk of the fitted set, so each id evicted here belongs to one group.
+        amendment_dropped = refit & {entry.chunk_id for entry in amendments}
+        dropped |= refit - amendment_dropped
 
     surviving_ids = selected - dropped
     surviving_pins = pin_seats - dropped
     survivors = [entry for entry in ordered if entry.chunk_id in surviving_ids]
     survivors.sort(key=lambda entry: protected_order.get(entry.chunk_id, len(protected_order)))
-    hits: list[FinalHit] = []
-    for number, entry in enumerate(survivors, start=1):
-        passage = passages[entry.chunk_id]
-        hits.append(FinalHit(
-            number=number, chunk_id=entry.chunk_id, pool_rank=entry.pool_rank, rank=entry.rank,
+    seated_amendments = [entry for entry in amendments if entry.chunk_id not in amendment_dropped]
+    if not survivors:
+        for entry in seated_amendments:
+            amendment_dropped.add(entry.chunk_id)
+            tokens -= token_counts[entry.chunk_id]
+        seated_amendments = []
+    # A passage the first fit dropped and an amendment seat returned is in the set, so it is no budget drop.
+    budget_dropped = len((dropped | amendment_dropped) - {entry.chunk_id for entry in seated_amendments})
+    leading = sum(entry.chunk_id in protected_order for entry in survivors)
+
+    pool = {entry.chunk_id: entry for entry in entries}
+    tail = max((entry.pool_rank for entry in entries), default=0)
+    appended: list[PoolEntry] = []
+    for entry in seated_amendments:
+        if entry.chunk_id not in pool:
+            tail += 1
+            appended.append(replace(
+                entry, pool_rank=tail, rank=tail, leg_ranks=(), pinned=False, object=None, controlling_rank=None,
+                appended=True,
+            ))
+    placed = {entry.chunk_id: entry for entry in appended}
+
+    def hit(number: int, entry: PoolEntry, passage: _PassageMetadata, seat: Literal[
+        "pin", "controlling", "score", "amendment",
+    ], ranks: PoolEntry) -> FinalHit:
+        return FinalHit(
+            number=number, chunk_id=entry.chunk_id, pool_rank=ranks.pool_rank, rank=ranks.rank,
             stage2_score=entry.stage2_score if stage_scored else None, authority_tier=entry.authority_tier,
-            seat="pin" if entry.chunk_id in pin_seats else "controlling" if entry.chunk_id in seated else "score",
-            object=entry.object,
-            doc_id=passage.doc_id, tokens=passage.token_count,
-        ))
+            seat=seat, object=entry.object, doc_id=passage.doc_id, tokens=passage.token_count,
+        )
+
+    hits: list[FinalHit] = []
+    for entry in survivors[:leading]:
+        hits.append(hit(len(hits) + 1, entry, passages[entry.chunk_id], "pin", entry))
+    for entry in seated_amendments:
+        ranks = pool.get(entry.chunk_id) or placed[entry.chunk_id]
+        hits.append(hit(len(hits) + 1, entry, amendment_passages[entry.chunk_id], "amendment", ranks))
+    for entry in survivors[leading:]:
+        seat: Literal["pin", "controlling", "score"] = (
+            "pin" if entry.chunk_id in pin_seats else "controlling" if entry.chunk_id in seated else "score"
+        )
+        hits.append(hit(len(hits) + 1, entry, passages[entry.chunk_id], seat, entry))
     size = len(hits)
+    own_hits = len(survivors)
+    if amendment_entries is not None:
+        amendment_counts |= {"amendment_seated": len(seated_amendments), "own_hits": own_hits}
     return FinalSet(tuple(hits), {
         "candidates": candidate_count,
         "size": size,
@@ -299,7 +405,7 @@ def choose(
         "document_capped": len(capped - chosen),  # A replacement can recover an earlier cap refusal.
         "document_cap_exemption": document_cap_exemption,
         "exempt_documents": len(exempt_documents),
-        "budget_dropped": len(dropped),
+        "budget_dropped": budget_dropped,
         "scope_dropped": 0,
         "objects_unseated": [
             index for index in protected
@@ -308,4 +414,6 @@ def choose(
         "floor": floor,
         "floor_dropped": len(under_floor),
         "best_under_floor": _raw_score(under_floor[0]) if under_floor else None,
-    }, support_level(size, config["abstention.thin_below"]), tuple(entry.chunk_id for entry in under_floor))
+        **amendment_counts,
+    }, support_level(own_hits, config["abstention.thin_below"]), tuple(entry.chunk_id for entry in under_floor),
+        appended_entries=tuple(appended))

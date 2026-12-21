@@ -457,26 +457,22 @@ def _terminal_width(stream: TextIO) -> int:
 
 
 class _Screen:
-    """The terminal the two writers share: its lock, its live run, and its unfinished lines."""
+    """The terminal the two writers share: its lock, its live run, its unfinished lines, and its plain copy."""
 
-    def __init__(self) -> None:
+    def __init__(self, copier: Callable[[str], None] | None) -> None:
         self.lock = RLock()
+        self.copier = copier
         self.run: LiveRun | None = None
         self.fragments: list[LineWriter] = []
 
 
-class LineWriter(io.TextIOBase):
-    """Wrap a terminal stream for the duration of a command."""
+class _CopyingWriter(io.TextIOBase):
+    """Wrap a stream and copy the text written to it."""
 
-    def __init__(
-        self, stream: TextIO, *, colour: bool, bound: CommandBound, screen: _Screen,
-    ) -> None:
+    def __init__(self, stream: TextIO, *, screen: _Screen) -> None:
         super().__init__()
         self._stream = stream
-        self._colour = colour
-        self._bound = bound
         self._screen = screen
-        self._pending = ""
         self._left = False
 
     # TextIOBase exposes read-only descriptors for these two attributes at runtime.
@@ -500,6 +496,63 @@ class LineWriter(io.TextIOBase):
 
     def writable(self) -> bool:
         return self._stream.writable()
+
+    def write(self, text: str, /) -> int:
+        with self._screen.lock:
+            if self.closed:
+                raise ValueError("I/O operation on closed file.")
+            if self._screen.copier is not None:
+                self._screen.copier(text)
+            return self._write_text(text)
+
+    def _write_text(self, text: str) -> int:
+        return self._stream.write(text)
+
+    def _write_fragment(self) -> None:
+        """Write any buffered text before flushing or closing."""
+
+    def _stop_live_line(self) -> None:
+        """Stop the live line if this writer owns it."""
+
+    def flush(self) -> None:
+        with self._screen.lock:
+            if self.closed:
+                raise ValueError("I/O operation on closed file.")
+            self._write_fragment()
+            self._stream.flush()
+
+    def close(self) -> None:
+        with self._screen.lock:
+            if not self.closed:
+                try:
+                    self._stop_live_line()
+                    self._write_fragment()
+                finally:
+                    self._stream.close()
+
+    def leave(self) -> None:
+        """Drain the wrapper and release the stream to its caller."""
+
+        with self._screen.lock:
+            try:
+                self._stop_live_line()
+                if not self.closed:
+                    self.flush()
+            finally:
+                # TextIOBase finalization sees a closed wrapper and leaves the stream open.
+                self._left = True
+
+
+class LineWriter(_CopyingWriter):
+    """Wrap a terminal stream for the duration of a command."""
+
+    def __init__(
+        self, stream: TextIO, *, colour: bool, bound: CommandBound, screen: _Screen,
+    ) -> None:
+        super().__init__(stream, screen=screen)
+        self._colour = colour
+        self._bound = bound
+        self._pending = ""
 
     def _write_line(self, line: str, run: LiveRun | None) -> bool:
         """Draw and write one line, returning whether it reached the stream."""
@@ -540,22 +593,19 @@ class LineWriter(io.TextIOBase):
             self._screen.fragments.remove(self)
         return True
 
-    def write(self, text: str, /) -> int:
-        with self._screen.lock:
-            if self.closed:
-                raise ValueError("I/O operation on closed file.")
-            *lines, tail = text.split("\n")
-            run = self._screen.run
-            wrote = False
-            for line in lines:
-                line, self._pending = self._pending + line, ""
-                if self._write_line(line, run):
-                    wrote = True
-            if wrote and run is not None:
-                self._stream.flush()
-                run.tick()
-            self._pending += tail
-            return len(text)
+    def _write_text(self, text: str) -> int:
+        *lines, tail = text.split("\n")
+        run = self._screen.run
+        wrote = False
+        for line in lines:
+            line, self._pending = self._pending + line, ""
+            if self._write_line(line, run):
+                wrote = True
+        if wrote and run is not None:
+            self._stream.flush()
+            run.tick()
+        self._pending += tail
+        return len(text)
 
     def _write_fragment(self) -> None:
         if self._pending:
@@ -565,34 +615,6 @@ class LineWriter(io.TextIOBase):
             if self not in self._screen.fragments:
                 self._screen.fragments.append(self)
             self._stream.write(fragment)
-
-    def flush(self) -> None:
-        with self._screen.lock:
-            if self.closed:
-                raise ValueError("I/O operation on closed file.")
-            self._write_fragment()
-            self._stream.flush()
-
-    def close(self) -> None:
-        with self._screen.lock:
-            if not self.closed:
-                try:
-                    self._stop_live_line()
-                    self._write_fragment()
-                finally:
-                    self._stream.close()
-
-    def leave(self) -> None:
-        """Drain the wrapper and release the terminal stream to its caller."""
-
-        with self._screen.lock:
-            try:
-                self._stop_live_line()
-                if not self.closed:
-                    self.flush()
-            finally:
-                # TextIOBase finalization sees a closed wrapper and leaves the terminal open.
-                self._left = True
 
     def _stop_live_line(self) -> None:
         run = self._screen.run
@@ -618,6 +640,8 @@ def draw_block(plain: tuple[str, ...], draw: Callable[[int, bool, CommandBound],
         return
     screen = writer._screen
     with screen.lock:
+        if screen.copier is not None:
+            screen.copier(text)
         if screen.run is not None:
             screen.run._end_stage()
         if not any(report._LINE_CONTROL.search(line) for line in plain):
@@ -1168,22 +1192,27 @@ def spinner_wait[T](
 @contextmanager
 def styled_output(
     *, plain: bool, environment: Mapping[str, str], foreign_stdout: bool, bound: CommandBound,
+    copier: Callable[[str], None] | None = None,
 ) -> Iterator[None]:
-    """Style each eligible stream while a command runs."""
+    """Style each eligible stream and copy output while a command runs."""
 
     stdout, stderr = sys.stdout, sys.stderr
     try:
         with ExitStack() as writers:
-            if not plain:
-                colour = use_colour(environment)
-                screen = _Screen()
+            if not plain or copier is not None:
+                colour = not plain and use_colour(environment)
+                screen = _Screen(copier)
                 for name, stream in (("stdout", stdout), ("stderr", stderr)):
-                    if name == "stdout" and foreign_stdout:
+                    if stream is None:
                         continue
-                    if stream is not None and can_style(stream, environment):
-                        writer = LineWriter(stream, colour=colour, bound=bound, screen=screen)
-                        writers.callback(writer.leave)
-                        setattr(sys, name, writer)
+                    if not plain and (name != "stdout" or not foreign_stdout) and can_style(stream, environment):
+                        writer: _CopyingWriter = LineWriter(stream, colour=colour, bound=bound, screen=screen)
+                    elif copier is not None:
+                        writer = _CopyingWriter(stream, screen=screen)
+                    else:
+                        continue
+                    writers.callback(writer.leave)
+                    setattr(sys, name, writer)
             yield
     finally:
         sys.stdout, sys.stderr = stdout, stderr

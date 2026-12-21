@@ -160,8 +160,8 @@ class TurnResearch(unittest.TestCase):
             {**RESEARCH_CONFIG, THINKING_BUDGET: "off", REPAIR_THINKING: 1, ANALYSIS_REPAIR: "on"},
         )
 
-    def test_release_unit_ships_paragraph_and_admits_both_units(self) -> None:
-        self.assertEqual(RESEARCH_CONFIG[RELEASE_UNIT], "paragraph")
+    def test_release_unit_ships_sentence_and_admits_both_units(self) -> None:
+        self.assertEqual(RESEARCH_CONFIG[RELEASE_UNIT], "sentence")
         self.assertEqual(RELEASE_UNITS, ("paragraph", "sentence"))
         for unit in RELEASE_UNITS:
             with self.subTest(unit=unit):

@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from gideon.host import backuplock, report
 from gideon.host.index import lexical, record, sample
 from gideon.host.render.ci import CI_ROOT, CI_STACK, PRODUCTION_STACK
-from gideon.host.render.worker import GENERATION_PATTERN
+from gideon.host.render.worker import GENERATION_PATTERN, MATTERS_GENERATION_PATTERN
 from gideon.host.report import Problem, StageResult
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 
@@ -80,6 +80,12 @@ def run_index_retire(
             problem = Problem("root privileges are required.", report.root_fix(command_path))
             print(report.refusal(COMMAND_PATH, problem.problem, problem.fix), file=sys.stderr)
             return 2
+        if re.fullmatch(MATTERS_GENERATION_PATTERN, name) is not None and len(name.encode()) < 255:
+            report.print_stage(StageResult(
+                active_stage, False, f"{name}: matters generations are managed by apply",
+                f"Run {report.command('apply')} to create and level the matters generation.",
+            ))
+            return 1
         match = re.fullmatch(GENERATION_PATTERN, name)
         if match is None or len(name.encode()) >= 255:
             return _refuse(active_stage, Problem(

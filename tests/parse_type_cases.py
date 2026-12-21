@@ -1,0 +1,44 @@
+"""Invented upload payloads, misleading names and their expected verdicts."""
+
+import io
+import zipfile
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from gideon.parse.allowlist import ACCEPTED_TYPES, Verdict
+
+
+@dataclass(frozen=True)
+class TypeCase:
+    name: str
+    data: bytes
+    format_key: str
+    verdict: Verdict
+
+
+def zip_bytes(members: Mapping[str, str]) -> bytes:
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name, content in members.items():
+            archive.writestr(zipfile.ZipInfo(name), content)
+    return stream.getvalue()
+
+
+TYPE_CASES = (
+    TypeCase("fictitious-note.mp4", b"An invented note.\n", "text", ACCEPTED_TYPES["text"]),
+    TypeCase("fictitious-audio.txt", b"RIFF\x10\x00\x00\x00WAVEfmt \x00", "wav", "media"),
+    TypeCase("fictitious-record.csv", b"SQLite format 3\x00fictitious", "sqlite", "database"),
+    TypeCase("fictitious-disk.pdf", b"EVF\x09\x0d\x0a\xff\x00fictitious", "ewf", "disk-image"),
+    TypeCase("fictitious-hive.log", b"regf\x00fictitious", "registry-hive", "program"),
+    TypeCase("fictitious-secret.docx", b"-----BEGIN PGP MESSAGE-----\nfictitious", "pgp", "encrypted"),
+    TypeCase("fictitious-empty.wav", b"", "empty", "empty"),
+    TypeCase("fictitious-zeros.png", bytes(64), "zeros", "zeros"),
+    TypeCase("fictitious-page.txt", b"%PDF-1.0\nfictitious", "pdf", "unlisted"),
+    TypeCase("fictitious-archive.json", b"PK\x03\x04fictitious", "zip", "unlisted"),
+    TypeCase(
+        "fictitious-phone-report.txt",
+        zip_bytes({"report.xml": "<fictitious/>", "files/note.txt": "Fictitious note."}),
+        "phone-report", "case-file",
+    ),
+    TypeCase("fictitious-unknown.txt", b"\xff\x00fictitious", "unrecognised", "unlisted"),
+)

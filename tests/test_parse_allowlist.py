@@ -1,0 +1,98 @@
+"""Contracts for the versioned upload allowlist."""
+
+import ast
+import hashlib
+import json
+import sys
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+from unittest.mock import patch
+
+from gideon.parse import allowlist
+from gideon.parse.child import CHILD_STATUS
+from gideon.parse.limits import READER_REFUSAL_REASONS, REASON_CODES
+from gideon.parse.readers import READERS
+
+# A change to the list's content takes a new version and a new digest.
+VERSION_DIGESTS = {
+    1: "4301f845402d45b4e7c567b17fb3df3ab0905156376d24a413999e98b2ab8b1b",
+}
+
+
+class Allowlist(unittest.TestCase):
+    def test_version_matches_content_digest(self) -> None:
+        content = {
+            "accepted": [asdict(entry) for entry in allowlist.ACCEPTED_TYPES.values()],
+            "reasons": sorted(allowlist.REFUSAL_REASONS),
+            "rechecked": sorted(allowlist.RECHECKED_REASONS),
+            "formats": {
+                key: asdict(verdict) if isinstance(verdict, allowlist.AcceptedType) else verdict
+                for key, verdict in allowlist.FORMAT_VERDICTS.items()
+            },
+        }
+        digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode("utf-8")).hexdigest()
+        self.assertEqual(digest, VERSION_DIGESTS.get(allowlist.ALLOWLIST_VERSION))
+
+    def test_entries_and_verdicts(self) -> None:
+        entries = allowlist.ACCEPTED_TYPES
+        self.assertTrue(entries)
+        for key, entry in entries.items():
+            with self.subTest(key=key):
+                self.assertEqual(entry.key, key)
+                self.assertIn(entry.reader_key, READERS)
+                self.assertTrue(entry.words)
+        for key, verdict in allowlist.FORMAT_VERDICTS.items():
+            with self.subTest(format_key=key):
+                self.assertRegex(key, r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+                self.assertEqual(allowlist.verdict_for(key), verdict)
+                if isinstance(verdict, allowlist.AcceptedType):
+                    self.assertIs(verdict, entries[verdict.key])
+                else:
+                    self.assertIn(verdict, allowlist.REFUSAL_REASONS)
+        self.assertEqual(
+            set(allowlist.FORMAT_VERDICTS.values()),
+            {*entries.values(), *allowlist.REFUSAL_REASONS},
+        )
+        self.assertEqual(allowlist.verdict_for("fictitious-moon-format"), "unlisted")
+
+    def test_refusal_words_match_limits_and_child(self) -> None:
+        reasons = allowlist.REFUSAL_REASONS
+        self.assertEqual(reasons, READER_REFUSAL_REASONS - {"undecodable"})
+        self.assertEqual(
+            reasons,
+            {reason for reason, code in REASON_CODES.items() if code >= REASON_CODES["empty"]},
+        )
+        for reason in reasons:
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    CHILD_STATUS[reason] - CHILD_STATUS["empty"],
+                    REASON_CODES[reason] - REASON_CODES["empty"],
+                )
+        self.assertEqual(allowlist.RECHECKED_REASONS, reasons - {"empty", "zeros"})
+
+    def test_accepted_sentence(self) -> None:
+        words = [entry.words for entry in allowlist.ACCEPTED_TYPES.values()]
+        self.assertEqual(allowlist.accepted_sentence(), f"GIDEON reads {words[0]}.")
+        fictitious = {
+            key: allowlist.AcceptedType(key, key, wording)
+            for key, wording in (
+                ("moon", "moon maps"), ("star", "star charts"), ("comet", "comet diaries")
+            )
+        }
+        with patch.object(allowlist, "ACCEPTED_TYPES", {key: fictitious[key] for key in ("moon", "star")}):
+            self.assertEqual(allowlist.accepted_sentence(), "GIDEON reads moon maps and star charts.")
+        with patch.object(allowlist, "ACCEPTED_TYPES", fictitious):
+            self.assertEqual(allowlist.accepted_sentence(), "GIDEON reads moon maps, star charts, and comet diaries.")
+
+    def test_imports_only_standard_library(self) -> None:
+        source = Path(allowlist.__file__).read_text(encoding="utf-8")
+        imports: set[str] = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name.split(".", 1)[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                assert node.module is not None
+                imports.add(node.module.split(".", 1)[0])
+        self.assertEqual(imports - sys.stdlib_module_names, set())

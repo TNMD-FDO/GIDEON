@@ -627,6 +627,23 @@ class StreamedStore(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assert_staging_empty()
 
+    def test_public_staging_maker_creates_and_repairs_the_directory(self) -> None:
+        self.assertEqual(cas.make_staging_directory(self.host, root=self.root), self.staging)
+        self.assertTrue(self.staging.is_dir())
+        self.assertEqual(stat.S_IMODE(self.staging.stat().st_mode), cas.DIRECTORY_MODE)
+        self.staging.chmod(0o700)
+        self.assertEqual(cas.make_staging_directory(self.host, root=self.root), self.staging)
+        self.assertEqual(stat.S_IMODE(self.staging.stat().st_mode), cas.DIRECTORY_MODE)
+
+    def test_public_staging_maker_refuses_a_missing_store_root(self) -> None:
+        root = self.root / "missing"
+        result = cas.make_staging_directory(self.host, root=root)
+        self.assertIsInstance(result, Problem)
+        assert isinstance(result, Problem)
+        self.assertIn(str(root), result.problem)
+        self.assertEqual(result.fix, cas.provision_fix())
+        self.assertFalse(root.exists())
+
     def test_stages_in_pieces_flushes_and_publishes_with_the_store_modes(self) -> None:
         split = len(self.data) // 2
         staged_paths: list[Path] = []

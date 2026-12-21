@@ -72,7 +72,7 @@ The server sends applicable keys in the order shown. A passage can carry at most
 
 | Field | Type | Meaning |
 |---|---|---|
-| `text` | String | The clean text of one or more checked sentences, or of a refusal after them. The release's `paragraph` unit sends whole paragraphs. Under the `sentence` unit, which an evaluation turn can select, an event can end inside a paragraph. Sentences that are citations alone can make this an empty string. |
+| `text` | String | The clean text of one or more checked sentences, or of a refusal after them. The release's `sentence` unit sends sentences as they are checked, so an event can end inside a paragraph. An evaluation turn can select the `paragraph` unit, which sends whole paragraphs. Sentences that are citations alone can make this an empty string. |
 | `sentences` | Array of sentence spans | The spans for this release, in order. Their offsets refer to this event's `text`. |
 
 The terminal `answer` carries the same refusal as a closing part.
@@ -302,7 +302,7 @@ The rule reads the words between the outer marks and ignores surrounding whitesp
 
 ## Placeholders and the final answer
 
-Each `text` event's text follows the one before it, so a frontend appends them in order. The next event continues a paragraph the last one left open, and the whitespace in the events' own text is the only separator between them. A `text` event can show a placeholder while the server checks a held sentence. The terminal `answer` carries the complete result with repairs and removal notices applied. Replace the provisional text with the reply composition of the terminal answer so the page reflects those changes.
+Each `text` event's text follows the one before it, so a frontend appends them in order. The next event continues a paragraph the last one left open, and the whitespace in the events' own text is the only separator between them. A frontend that lays the answer out in blocks, such as one box for neighbouring sentences on the same source, should compose all the text received so far at each event, with each event's offsets moved by the length of the text before it, and by the same composition it applies to the answer. A block that two events share is then drawn once and grows, where composing each event alone would split it. A `text` event can show a placeholder while the server checks a held sentence. The terminal `answer` carries the complete result with repairs and removal notices applied. Replace the provisional text with the reply composition of the terminal answer so the page reflects those changes.
 
 ## Additional fields
 

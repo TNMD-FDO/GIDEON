@@ -102,6 +102,14 @@ class OmissionCounts(unittest.TestCase):
         ))
         self.assertEqual(omission.shares(counts), (1 / 4, 3 / 4))
 
+    def test_gold_held_only_by_an_appended_amendment_hit_is_found_in_both_sets(self) -> None:
+        own = coordinate(0, 10)
+        change = coordinate(20, 30)
+        self.assertEqual(self._count((change,), ((own, False),), (own,), depth=1),
+                         Counts(counted_gold=1, absent_from_pool=1, absent_from_final_set=1))
+        self.assertEqual(self._count((change,), ((own, False), (change, False)), (change, own), depth=1),
+                         Counts(counted_gold=1))
+
     def test_document_level_gold_can_be_met_outside_the_final_set(self) -> None:
         chunk = coordinate(12, 16)
         final = coordinate(12, 16, source="fictional/final-opinion")

@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from test_upgrade import git
 
-from gideon.host import logs, releasetag, report, sysio
+from gideon.host import logs, releasetag, report, siblingtree, sysio
 from gideon.host.steps import devwrappers as wrappers
 
 
@@ -59,7 +59,9 @@ class WrapperTests(unittest.TestCase):
         self.scheduled = tuple(name for name, files in units.items() if any(file.endswith(".timer") for file in files))
         self.service = next(name for name in services if name not in self.scheduled)
         self.unit_file = units[self.scheduled[0]][0]
-        self.valid = {"tables-read": (), "window-show": (), "logs": (self.scheduled[0],), "locks": ()}
+        self.valid = {"tables-read": (), "window-show": (), "logs": (self.scheduled[0],), "locks": (),
+                      "ci-up": ("--worktree", "/example/.claude/worktrees/example"),
+                      "ci-smoke": ("--worktree", "/example/.claude/worktrees/example"), "ci-down": ()}
         self.lock_paths = tuple(str(self.root / f"example-{index}.lock") for index in range(len(wrappers.LOCK_PATHS)))
 
     def tool(self, name: str, body: str) -> Path:
@@ -73,6 +75,9 @@ class WrapperTests(unittest.TestCase):
             marker.unlink(missing_ok=True)
         if spec.grammar == "locks":
             self.wrapper.write_text(wrappers.locks_text(spec, paths=self.lock_paths))
+            argv = lock_argv(self.wrapper, uid, *arguments)
+        elif spec.grammar in {"ci-up", "ci-smoke", "ci-down"}:
+            self.wrapper.write_text(wrappers.wrapper_text(spec))
             argv = lock_argv(self.wrapper, uid, *arguments)
         else:
             self.tool("id", f"printf '%s\\n' {shlex.quote(uid)}\nexit {id_exit}\n")
@@ -208,6 +213,30 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(len(result.stderr.splitlines()), 1)
         self.assertIn(f"{spec.name}: cannot read {self.lock_paths[1]}. Fix: ", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+
+    def test_each_sibling_wrapper_is_bound_to_the_standalone_program(self) -> None:
+        for grammar in ("ci-up", "ci-smoke", "ci-down"):
+            with self.subTest(grammar=grammar):
+                spec = self.specs[grammar]
+                verb = spec.grammar.removeprefix("ci-")
+                self.assertEqual(spec.command, ())
+                text = wrappers.wrapper_text(spec)
+                self.assertEqual(text, "#!/usr/bin/python3 -I\n" + wrappers._HEADER
+                                 + Path(siblingtree.__file__).read_text().rstrip()
+                                 + f"\nraise SystemExit(main({verb!r}, sys.argv[1:]))\n")
+                self.assert_refused(spec, self.invoke(spec, *self.valid[grammar]), "caller has no resolvable non-root sudo account")
+                if grammar in {"ci-up", "ci-smoke"}:
+                    self.assert_refused(spec, self.invoke(spec, "--tag", "v9875.1.0"), "caller has no resolvable non-root sudo account")
+                    self.assert_refused(spec, self.invoke(spec, "--tag", "v9875.01.0"), "arguments")
+                self.assert_refused(spec, self.invoke(spec, "--checkout", "/example"), "arguments")
+                result = subprocess.run([sys.executable, "-I", str(self.wrapper), "--unknown"],
+                                        cwd=self.caller, text=True, capture_output=True, check=False)
+                self.assert_refused(spec, result, "arguments")
+        spec = self.specs["ci-down"]
+        self.assert_refused(spec, self.invoke(spec, "--wipe"), "caller has no resolvable non-root sudo account")
+        unbound = subprocess.run([sys.executable, "-I", siblingtree.__file__, *self.valid["ci-up"]],
+                                 cwd=self.caller, capture_output=True, text=True, check=False)
+        self.assertEqual((unbound.returncode, unbound.stdout), (2, ""), unbound.stderr)
 
     def test_wrapper_text_is_independent_of_invoking_command_form(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())

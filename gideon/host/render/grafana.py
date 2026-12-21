@@ -742,9 +742,13 @@ GrafanaGenerationArtifact = VerbatimArtifact(
     applies=lambda inputs: not inputs.no_gpu,
 )
 
+# Grafana keys a provisioned board by its file's path. A uid changed inside the
+# same file leaves the old board stored beside the new one, and the dashboard API
+# answers an error for both. So the rendered file is named for the uid, and the
+# two change together.
 GrafanaEvalArtifact = VerbatimArtifact(
     name="grafana-eval",
-    relative_path="grafana/dashboards/evaluation.json",
+    relative_path="grafana/dashboards/gideon-evaluation.json",
     template_path=EVAL_TEMPLATE,
     owners=("grafana",),
     applies=lambda inputs: not inputs.no_gpu,

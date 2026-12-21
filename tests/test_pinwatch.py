@@ -59,6 +59,7 @@ from tools.pinwatch.pins import (
     ModelPin,
     PypiProjectPin,
     RegistryImagePin,
+    UnservedPin,
     VersionFloorPin,
     pin_registry,
 )
@@ -239,6 +240,25 @@ def _fictitious_models_lock_text(
 
 
 FICTITIOUS_MODELS_LOCK_TEXT = _fictitious_models_lock_text()
+FICTITIOUS_UNSERVED_TEXT = f"""unserved:
+  fictitious-parser:
+    repo: example/fictitious-parser
+    revision: "{'d' * 40}"
+    follows: v1000.1
+    files:
+      config.json:
+        sha256: sha256:{'3' * 64}
+        size: 3
+  another-parser:
+    repo: example/another-parser
+    revision: "{'c' * 40}"
+    follows: example-main
+    files:
+      config.json:
+        sha256: sha256:{'4' * 64}
+        size: 5
+"""
+FICTITIOUS_UNSERVED_LOCK_TEXT = FICTITIOUS_MODELS_LOCK_TEXT + FICTITIOUS_UNSERVED_TEXT
 # The proposal whose completion the branch tests judge: its new value is the
 # one BUILT_IMAGE_LOCK_TEXT already carries, so that text doubles as `patched`.
 PGBACKREST_BUMP = Bump(
@@ -374,8 +394,9 @@ def _fictitious_model_fetcher(
     head: str = FICTITIOUS_MODEL_HEAD,
     tree: list[dict[str, object]] | None = None,
     file_body: bytes = b"file",
+    repo: str = FICTITIOUS_MODEL_REPO,
 ) -> DictFetcher:
-    tree_url = f"https://huggingface.co/api/models/{FICTITIOUS_MODEL_REPO}/tree/{head}?recursive=true"
+    tree_url = f"https://huggingface.co/api/models/{repo}/tree/{head}?recursive=true"
     files = tree if tree is not None else [
         {
             "type": "file",
@@ -387,15 +408,42 @@ def _fictitious_model_fetcher(
     ]
     return DictFetcher(
         {
-            f"https://huggingface.co/api/models/{FICTITIOUS_MODEL_REPO}": response(
+            f"https://huggingface.co/api/models/{repo}": response(
                 {"sha": head}
             ),
             tree_url: response(files),
-            f"https://huggingface.co/{FICTITIOUS_MODEL_REPO}/resolve/{head}/nested/file.txt": response(
+            f"https://huggingface.co/{repo}/resolve/{head}/nested/file.txt": response(
                 file_body
             ),
         }
     )
+
+
+def _fictitious_unserved_pin() -> UnservedPin:
+    loaded = load_models_lock_text(FICTITIOUS_UNSERVED_LOCK_TEXT)
+    assert loaded.lock is not None, loaded.errors
+    model = loaded.lock.unserved[0]
+    return UnservedPin(f"models.unserved.{model.name}", "models.lock", model)
+
+
+def _ref_reply(name: str) -> Response:
+    fixture = ROOT / "tests/fixtures/pinwatch/hub" / f"ref-{name}.json"
+    return Response(200, {}, fixture.read_bytes())
+
+
+def _ref_url(pin: UnservedPin) -> str:
+    return f"https://huggingface.co/api/models/{pin.model.repo}/revision/{pin.model.follows}"
+
+
+def _fictitious_unserved_fetcher(pin: UnservedPin, *, reply: str = "moved") -> DictFetcher:
+    ref = _ref_reply(reply)
+    revision = json.loads(ref.body)["sha"]
+    fetcher = _fictitious_model_fetcher(head=revision, repo=pin.model.repo)
+    fetcher.responses[_ref_url(pin)] = ref
+    fetcher.responses[f"https://huggingface.co/api/models/{pin.model.repo}"] = response(
+        {"sha": FICTITIOUS_MODEL_HEAD}
+    )
+    return fetcher
 
 
 class FetchContracts(unittest.TestCase):
@@ -753,6 +801,63 @@ class SourceContracts(unittest.TestCase):
 
 
 class ModelPinContracts(unittest.TestCase):
+    def test_unserved_ref_current_and_moved_bump_loads_again(self) -> None:
+        pin = _fictitious_unserved_pin()
+        current = _fictitious_unserved_fetcher(pin, reply="current")
+        self.assertIsNone(pin.resolve(current))
+        self.assertEqual([call[0] for call in current.calls], [_ref_url(pin)])
+
+        fetcher = _fictitious_unserved_fetcher(pin)
+        head = json.loads(_ref_reply("moved").body)["sha"]
+        bump = pin.resolve(fetcher)
+        assert bump is not None
+        prefix = f"unserved.{pin.model.name}"
+        self.assertEqual(bump.changes, (Change(f"{prefix}.revision", pin.model.revision, head),))
+        self.assertEqual(bump.upstream_url, f"https://huggingface.co/{pin.model.repo}/tree/{head}")
+        self.assertFalse(bump.proposal)
+        self.assertEqual(bump.blocks, (Block(
+            f"{prefix}.files",
+            {file.path: {"sha256": file.sha256, "size": file.size} for file in pin.model.files},
+            {
+                "config.json": {"sha256": FICTITIOUS_MODEL_DIGEST, "size": 3},
+                "nested/file.txt": {"sha256": "sha256:" + hashlib.sha256(b"file").hexdigest(), "size": 4},
+            },
+        ),))
+        self.assertEqual([call[0] for call in fetcher.calls], [
+            _ref_url(pin),
+            f"https://huggingface.co/api/models/{pin.model.repo}/tree/{head}?recursive=true",
+            f"https://huggingface.co/{pin.model.repo}/resolve/{head}/nested/file.txt",
+        ])
+        patched = apply_bump(FICTITIOUS_UNSERVED_LOCK_TEXT, bump)
+        before = load_models_lock_text(FICTITIOUS_UNSERVED_LOCK_TEXT)
+        loaded = load_models_lock_text(patched)
+        self.assertTrue(loaded.ok, loaded.errors)
+        assert before.lock is not None and loaded.lock is not None
+        self.assertEqual(loaded.lock.profiles, before.lock.profiles)
+        self.assertEqual(loaded.lock.unserved[1:], before.lock.unserved[1:])
+        moved = loaded.lock.unserved[0]
+        self.assertEqual((moved.name, moved.repo, moved.revision, moved.follows), (
+            pin.model.name, pin.model.repo, head, pin.model.follows,
+        ))
+        self.assertEqual({file.path: {"sha256": file.sha256, "size": file.size} for file in moved.files}, bump.blocks[0].new)
+
+    def test_model_head_quotes_the_ref_and_refuses_invalid_replies(self) -> None:
+        pin = _fictitious_unserved_pin()
+        quoted_url = f"https://huggingface.co/api/models/{pin.model.repo}/revision/example%2Fbranch%20name"
+        reply = _ref_reply("current")
+        self.assertEqual(
+            hub.model_head(DictFetcher({quoted_url: reply}), pin.model.repo, "example/branch name"),
+            json.loads(reply.body)["sha"],
+        )
+        for name, reason in (("non-object", "model response is not an object"), ("invalid-sha", "model response has no valid 40-hex sha")):
+            with self.subTest(reply=name):
+                fetcher = DictFetcher({_ref_url(pin): _ref_reply(name)})
+                with self.assertRaises(FetchError) as caught:
+                    pin.resolve(fetcher)
+                self.assertEqual(caught.exception.url, _ref_url(pin))
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertEqual([call[0] for call in fetcher.calls], [_ref_url(pin)])
+
     def test_current_uses_one_head_request_and_bump_records_files(self) -> None:
         pin = _fictitious_model_pin()
         current_fetcher = _fictitious_model_fetcher(head=pin.model.revision)
@@ -1367,6 +1472,7 @@ class PinContracts(unittest.TestCase):
                 "models.rerank-2",
                 "models.1x32v-120d.generator",
                 "models.1x32v-120d.embed",
+                *(f"models.unserved.{model.name}" for model in models_lock.unserved),
             ],
         )
         current = {pin.id: pin.current() for pin in pins}
@@ -1436,7 +1542,7 @@ class PinContracts(unittest.TestCase):
         image_result = load_image_lock_text(IMAGE_LOCK_TEXT)
         host_result = load_host_lock(ROOT / "host.lock")
         models_result = load_models_lock_text(
-            _fictitious_models_lock_text(two_profiles=True, embedding_space=True)
+            _fictitious_models_lock_text(two_profiles=True, embedding_space=True) + FICTITIOUS_UNSERVED_TEXT
         )
         self.assertTrue(image_result.ok)
         self.assertTrue(host_result.ok)
@@ -1453,7 +1559,7 @@ class PinContracts(unittest.TestCase):
         model_ids = [pin_id for pin_id in ids if pin_id.startswith("models.")]
         self.assertEqual(
             model_ids,
-            ["models.generator", "models.2x2v-2d.generator"],
+            ["models.generator", "models.2x2v-2d.generator", "models.unserved.fictitious-parser", "models.unserved.another-parser"],
         )
         first_model = ids.index(model_ids[0])
         self.assertGreater(first_model, ids.index("host.acceptance_vm_image"))
@@ -1462,6 +1568,13 @@ class PinContracts(unittest.TestCase):
         self.assertIsNotNone(models_result.lock.profiles[0].embedding_space)
         self.assertIs(model_pins[0].space, models_result.lock.profiles[0].embedding_space)
         self.assertIsNone(model_pins[1].space)
+        unserved_pins = [pin for pin in registry if isinstance(pin, UnservedPin)]
+        self.assertEqual(tuple(pin.model for pin in unserved_pins), models_result.lock.unserved)
+        for pin in unserved_pins:
+            with self.subTest(pin=pin.id):
+                prefix = f"unserved.{pin.model.name}"
+                self.assertEqual(pin.key_paths, (f"{prefix}.repo", f"{prefix}.revision", f"{prefix}.files"))
+                self.assertEqual(pin.current(), f"{pin.model.repo}@{pin.model.revision}")
 
     def test_every_pin_bump_path_is_owned_by_that_pin(self) -> None:
         image = self._image_pin()
@@ -1498,6 +1611,7 @@ class PinContracts(unittest.TestCase):
             "https://cloud-images.ubuntu.com/fictitious/20990101/fictitious-server-cloudimg-amd64.img",
             "a" * 64,
         )
+        unserved = _fictitious_unserved_pin()
         cases = (
             (image, image.resolve(self._registry_responses(image.image.source, ["1.0", "1.1"], "sha256:" + "b" * 64))),
             (built, built.resolve(self._registry_responses(built.image.base, ["1.0", "1.1"], "sha256:" + "d" * 64))),
@@ -1538,6 +1652,7 @@ class PinContracts(unittest.TestCase):
                 ),
             }))),
             (_fictitious_model_pin(), _fictitious_model_pin().resolve(_fictitious_model_fetcher())),
+            (unserved, unserved.resolve(_fictitious_unserved_fetcher(unserved))),
         )
         for pin, bump in cases:
             with self.subTest(pin=pin.id):
@@ -1969,6 +2084,22 @@ def _cli_output(
 
 
 class PullRequestContracts(unittest.TestCase):
+    def test_unserved_bump_body_names_the_pull_and_service_proof(self) -> None:
+        pin = _fictitious_unserved_pin()
+        bump = pin.resolve(_fictitious_unserved_fetcher(pin))
+        assert bump is not None
+        body = body_for(bump, ())
+        self.assertIn(f"`unserved.{pin.model.name}.revision`", body)
+        self.assertIn(f"`unserved.{pin.model.name}.files`", body)
+        self.assertIn("until its next `apply`", body)
+        self.assertIn("fetches and verifies the new files into the weights tree on every host and restarts nothing", body)
+        self.assertIn("proven on the box by a `models pull` from this branch and by the service that reads the model", body)
+        self.assertIn("weekly review in `docs/runbooks/release-files.md`", body)
+        self.assertNotIn("engine verify", body)
+        self.assertNotIn("model-upgrade.md", body)
+        self.assertNotIn("Memory rows", body)
+        self.assertNotIn("embedding_space", body)
+
     def test_frontend_bump_body_names_the_two_mode_proof(self) -> None:
         sentence = (
             "Before the merge, this bump is proven on the box with the turn "
@@ -2427,6 +2558,48 @@ class PullRequestContracts(unittest.TestCase):
 
 
 class CliContracts(unittest.TestCase):
+    def test_unserved_completed_row_names_the_head_and_stale_upstream(self) -> None:
+        pin = _fictitious_unserved_pin()
+        bump = pin.resolve(_fictitious_unserved_fetcher(pin))
+        assert bump is not None
+        patched = apply_bump(FICTITIOUS_UNSERVED_LOCK_TEXT, bump)
+        for branch_text, suffix in (
+            (patched, ""),
+            (FICTITIOUS_UNSERVED_LOCK_TEXT, f"; upstream now {bump.changes[0].new}"),
+        ):
+            with self.subTest(current=not suffix):
+                host = PinWatchHost(
+                    models_text=FICTITIOUS_UNSERVED_LOCK_TEXT,
+                    prs=[self._pr(title_for(bump), "OPEN", pin_id=pin.id)],
+                    branch_exists=True,
+                    branch_text=branch_text,
+                    branch_head="human-unserved-head",
+                    rev_list_count=2,
+                )
+                state = branch_state(host, Path("/repo"), f"pin-watch/{pin.id}", pin.lock, patched, bump=bump)
+                self.assertEqual(state.state, "completed")
+                self.assertEqual(state.carries, not suffix)
+                self.assertIsNone(state.completion_digest)
+                files_before = host.files.copy()
+                result, stdout, stderr = _cli_output(host, _fictitious_unserved_fetcher(pin), ["--only", pin.id])
+                self.assertEqual((result, stderr), (0, ""), stdout)
+                self.assertIn(f"{pin.id}: completed — human-unserved-head{suffix}", stdout.splitlines())
+                self._assert_branch_left_alone(host, files_before)
+
+    def test_unserved_refusal_names_the_revision_address_in_the_fix(self) -> None:
+        pin = _fictitious_unserved_pin()
+        host = PinWatchHost(models_text=FICTITIOUS_UNSERVED_LOCK_TEXT)
+        files_before = host.files.copy()
+        result, stdout, stderr = _cli_output(
+            host, DictFetcher({_ref_url(pin): _ref_reply("invalid-sha")}), ["--only", pin.id]
+        )
+        self.assertEqual((result, stderr), (1, ""), stdout)
+        self.assertIn(
+            f"{pin.id}: failed — model response has no valid 40-hex sha. Fix: Check {_ref_url(pin)}, then re-run the pin watch.",
+            stdout.splitlines(),
+        )
+        self._assert_branch_left_alone(host, files_before)
+
     def _notes_host(self, note_text: str) -> PinWatchHost:
         host = PinWatchHost()
         host.files.update(

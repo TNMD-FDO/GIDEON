@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import anyio
@@ -21,6 +22,7 @@ from starlette.types import Message, Receive, Scope, Send
 import gideon.host.cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
+from gideon.parse.allowlist import accepted_sentence
 from gideon.turn.generation import Connect
 
 from .relay import run_with_disconnect
@@ -37,6 +39,29 @@ POLL_SECONDS: Final = 1.0
 TOO_LARGE_TEXT: Final = f"This file is larger than GIDEON accepts ({SIZE_LIMIT_BYTES // 1_000_000} MB)."
 UNDECODABLE_TEXT: Final = "GIDEON could not read this file as text."
 EMPTY_TEXT: Final = "This file holds no text."
+BOUND_TEXT: Final = "This file is too large or too complex for GIDEON to read."
+UNPARSEABLE_TEXT: Final = "GIDEON could not read this file."
+TYPE_REFUSAL_TEXTS: Final = MappingProxyType({
+    "media": f"This is an audio or video file, which GIDEON does not read. {accepted_sentence()}",
+    "case-file": (
+        "This is a phone extraction report, which GIDEON does not read in this release. "
+        f"{accepted_sentence()}"
+    ),
+    "database": f"This is a database file, which GIDEON does not read. {accepted_sentence()}",
+    "disk-image": f"This is a disk image, which GIDEON does not read. {accepted_sentence()}",
+    "program": f"This is a program or a system file, which GIDEON does not read. {accepted_sentence()}",
+    "unlisted": f"GIDEON does not read this type of file in this release. {accepted_sentence()}",
+    "encrypted": f"This file is encrypted, so GIDEON cannot read it. {accepted_sentence()}",
+    "zeros": (
+        "This file holds only zero bytes, so there is nothing in it to read. "
+        "It may be an incomplete copy of the original."
+    ),
+})
+# The parse limits module is outside the API's declared sources, so the hook carries
+# the same bound vocabulary here, held equal by test.
+BOUND_REASONS: Final = frozenset({
+    "memory", "cpu", "wall", "written", "scratch", "processes", "pages", "nesting",
+})
 DEADLINE_TEXT: Final = (
     f"GIDEON did not finish reading this file in {DEADLINE_SECONDS // 60} minutes. Upload it again to retry."
 )
@@ -125,6 +150,12 @@ def _failed_response(reason: str | None) -> PlainTextResponse:
         return PlainTextResponse(UNDECODABLE_TEXT, status_code=422)
     if reason == "empty":
         return PlainTextResponse(EMPTY_TEXT, status_code=422)
+    if reason is not None and reason in TYPE_REFUSAL_TEXTS:
+        return PlainTextResponse(TYPE_REFUSAL_TEXTS[reason], status_code=422)
+    if reason in BOUND_REASONS:
+        return PlainTextResponse(BOUND_TEXT, status_code=422)
+    if reason == "unparseable":
+        return PlainTextResponse(UNPARSEABLE_TEXT, status_code=422)
     if reason == "deadline":
         return PlainTextResponse(DEADLINE_TEXT, status_code=504)
     return PlainTextResponse(INTERRUPTED_TEXT, status_code=500)

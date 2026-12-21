@@ -20,6 +20,17 @@ from gideon.host.steps import (
     package_installed,
     site_required,
 )
+from gideon.host.steps.accounts import (
+    SSHD_RANGE_POLICY,
+    SSHD_READ_FIX,
+    ssh_range_allowgroups,
+    ssh_range_policy_text,
+    ssh_range_precedence,
+    ssh_range_rate_limit,
+    ssh_range_shortfalls,
+    sshd_config_test,
+    sshd_effective,
+)
 from gideon.host.sysio import Host
 
 UFW_TAG = "gideon-provision"
@@ -69,7 +80,7 @@ _DOCKER_BRIDGES = ("docker0", "br-+")
 _PUBLISHED_PORTS = (443, 5000)
 _DOCKER_FIX = (
     "Rewrite GIDEON's firewall block in /etc/ufw/after.rules from "
-    "site.lan_cidrs and site.https_only_cidrs, "
+    "site.lan_cidrs and site.https_only_cidrs (site.ssh_only_cidrs grants SSH alone), "
     "reload ufw, and start gideon-docker-user.service, then re-run provision."
 )
 _UFW_RULE = re.compile(
@@ -89,9 +100,13 @@ _WAIT_ONLINE_FIX = (
     f"Create {WAIT_ONLINE_DROPIN} with the any-link wait command, then re-run provision."
 )
 _UFW_FIX = (
-    "Configure the tagged firewall rules from site.lan_cidrs and "
-    "site.https_only_cidrs, then re-run provision."
+    "Configure the tagged firewall rules from site.lan_cidrs, "
+    "site.https_only_cidrs, and site.ssh_only_cidrs, then re-run provision."
 )
+_SSH_POLICY_FIX = f"Run provision, which converges {SSHD_RANGE_POLICY} from site.ssh_only_cidrs."
+_SSH_RELOAD_FIX = "Repair the ssh service so it can reload, then re-run provision."
+# sshd reads a keyword in any case, optionally quoted, and separated by spaces, tabs, or "=".
+_MATCH_ADDRESS = re.compile(r'^\s*"?match"?[\s=]+"?address"?[\s=]+(\S+)', re.IGNORECASE)
 _INCOMING_POLICY = re.compile(r"Default:\s*(\w+)\s*\(incoming\)")
 _UFW_READ_FIX = "Repair ufw so its status can be read, then re-run provision."
 
@@ -278,6 +293,7 @@ def _desired_rules(context: ProvisionContext) -> list[_DesiredRule]:
         for key, cidrs, ports in (
             ("lan_cidrs", context.site.lan_cidrs, (22, 443)),
             ("https_only_cidrs", context.site.https_only_cidrs, (443,)),
+            ("ssh_only_cidrs", context.site.ssh_only_cidrs, (22,)),
         )
         for index, cidr in enumerate(cidrs)
         for port in ports
@@ -308,13 +324,355 @@ def _changes_detail(missing: list[_DesiredRule], stale: list[tuple[int, int]]) -
     return f"tagged UFW rules differ from the site file: {'; '.join(parts)}"
 
 
+def _range_allow_index(context: ProvisionContext, rule: tuple[int, str, int]) -> int | None:
+    """Name the first SSH-only range admitted by a tagged allow, by overlap."""
+
+    assert context.site is not None
+    _, source, port = rule
+    if port != 22 or not context.site.ssh_only_cidrs:
+        return None
+    network = ipaddress.ip_network(source)
+    if isinstance(network, ipaddress.IPv4Network):
+        for index, cidr in enumerate(context.site.ssh_only_cidrs):
+            if network.overlaps(ipaddress.IPv4Network(cidr)):
+                return index
+    return None
+
+
+def _read_ssh_policy(host: Host, *, wanted: str | None) -> str | None | CheckResult:
+    try:
+        if wanted is None and not host.exists(SSHD_RANGE_POLICY):
+            return None
+        return host.read_text(SSHD_RANGE_POLICY)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return CheckResult(
+            Disposition.UNFIXABLE,
+            f"cannot read {SSHD_RANGE_POLICY}",
+            f"Correct access to {SSHD_RANGE_POLICY}, then re-run provision.",
+        )
+
+
+def _ssh_read_refusal(setting: BoxWideSetting, reading: CheckResult, scope: str) -> CheckResult:
+    return CheckResult(
+        Disposition.UNFIXABLE,
+        box_wide_shortfall(setting, f"{reading.detail} for {scope}", "readable sshd settings"),
+        reading.fix,
+    )
+
+
+def _ssh_effective_refusal(context: ProvisionContext, setting: BoxWideSetting) -> CheckResult | None:
+    assert context.site is not None
+    for index, cidr in enumerate(context.site.ssh_only_cidrs):
+        network = ipaddress.IPv4Network(cidr)
+        addresses: tuple[ipaddress.IPv4Address, ...] = (network.network_address,)
+        if network.num_addresses > 1:
+            addresses = (*addresses, network.broadcast_address)
+        scope = f"ssh_only_cidrs[{index}]"
+        for address in addresses:
+            reading = sshd_effective(context.host, address=str(address))
+            if isinstance(reading, CheckResult):
+                return _ssh_read_refusal(setting, reading, scope)
+            shortfalls = ssh_range_shortfalls(reading)
+            if shortfalls:
+                keyword, found, needed = shortfalls[0]
+                return CheckResult(
+                    Disposition.UNFIXABLE,
+                    box_wide_shortfall(setting, f"{keyword} {found} for {scope}", f"{keyword} {needed}"),
+                    BOX_WIDE_SHORTFALL_FIX,
+                )
+    return None
+
+
+def _ssh_limits_refusal(
+    context: ProvisionContext, setting: BoxWideSetting,
+    current: str | None | CheckResult, wanted: str,
+) -> CheckResult | None:
+    """Read every shortfall that can be known before changing the drop-in."""
+
+    assert context.site is not None
+    reading = sshd_effective(context.host)
+    if isinstance(reading, CheckResult):
+        return _ssh_read_refusal(setting, reading, "the global configuration")
+    rate_shortfall = ssh_range_rate_limit(reading, context.site.ssh_only_cidrs)
+    if rate_shortfall is not None:
+        return CheckResult(
+            Disposition.UNFIXABLE,
+            box_wide_shortfall(setting, f"{rate_shortfall} falls short", "failed-login penalties for every SSH-only range"),
+            BOX_WIDE_SHORTFALL_FIX,
+        )
+    for reader, needed in (
+        (ssh_range_precedence, f"{SSHD_RANGE_POLICY} holds the first Match block and the directory Include stands alone"),
+        (ssh_range_allowgroups, f"AllowGroups under a Match block in {SSHD_RANGE_POLICY} alone"),
+    ):
+        problem = reader(context.host)
+        if problem is not None:
+            return CheckResult(
+                Disposition.UNFIXABLE,
+                box_wide_shortfall(setting, problem.reason, needed, source=str(problem.path)),
+                BOX_WIDE_SHORTFALL_FIX,
+            )
+    if isinstance(current, CheckResult):
+        return current
+    if current == wanted:
+        return _ssh_effective_refusal(context, setting)
+    return None
+
+
+def _command_status(host: Host, argv: list[str]) -> int:
+    try:
+        return host.run(argv).returncode
+    except OSError:
+        return 126
+
+
+def _allow_rule(context: ProvisionContext, rule: _DesiredRule) -> None:
+    status = _command_status(context.host, [
+        "ufw", "allow", "proto", "tcp", "from", rule.source, "to", "any",
+        "port", str(rule.port), "comment", UFW_TAG,
+    ])
+    if status != 0:
+        raise StepFailure(f"ufw allow for {rule.key} on port {rule.port} failed (exit status {status})", _UFW_FIX)
+
+
+def _delete_rule(context: ProvisionContext, number: int, port: int) -> None:
+    status = _command_status(context.host, ["ufw", "--force", "delete", str(number)])
+    if status != 0:
+        raise StepFailure(f"ufw delete of rule {number} on port {port} failed (exit status {status})", _UFW_FIX)
+
+
+def _active_rules(context: ProvisionContext) -> list[tuple[int, str, int]]:
+    status = _ufw_rules(context)
+    if status is None:
+        raise StepFailure("ufw status could not be parsed", _UFW_FIX)
+    if not status[0]:
+        raise StepFailure("ufw status did not report active numbered rules", _UFW_FIX)
+    return status[1]
+
+
+def _deletions(
+    context: ProvisionContext, current: list[tuple[int, str, int]], *, stale: bool, close_ranges: bool,
+) -> list[tuple[int, str, int]]:
+    stale_numbers = {number for number, _ in _rule_changes(context, current)[1]} if stale else set()
+    return [
+        rule for rule in sorted(current, reverse=True)
+        if rule[0] in stale_numbers or (close_ranges and _range_allow_index(context, rule) is not None)
+    ]
+
+
+def _lan_allows_to_keep(
+    context: ProvisionContext, current: list[tuple[int, str, int]], deleting: list[tuple[int, str, int]],
+) -> list[_DesiredRule]:
+    """Find missing LAN SSH allows covered by a departing SSH-only range's allow."""
+
+    networks = [
+        ipaddress.IPv4Network(rule[1]) for rule in deleting
+        if _range_allow_index(context, rule) is not None
+    ]
+    if not networks:
+        return []
+    present = {(network, port) for _, network, port in current}
+    keep = []
+    for rule in _desired_rules(context):
+        if rule.port != 22 or not rule.key.startswith("lan_cidrs[") or rule[:2] in present:
+            continue
+        lan = ipaddress.ip_network(rule.network)
+        if isinstance(lan, ipaddress.IPv4Network) and any(lan.overlaps(network) for network in networks):
+            keep.append(rule)
+            present.add(rule[:2])
+    return keep
+
+
+def _delete_rules(
+    context: ProvisionContext, current: list[tuple[int, str, int]], *, stale: bool, close_ranges: bool,
+) -> list[tuple[int, str, int]]:
+    deleting = _deletions(context, current, stale=stale, close_ranges=close_ranges)
+    if any(_range_allow_index(context, rule) is not None for rule in deleting):
+        for rule in _lan_allows_to_keep(context, current, deleting):
+            _allow_rule(context, rule)
+        # Inserting an allow can change the numbers of existing rules.
+        current = _active_rules(context)
+        deleting = _deletions(context, current, stale=stale, close_ranges=close_ranges)
+        missing = _lan_allows_to_keep(context, current, deleting)
+        if missing:
+            raise StepFailure(f"ufw did not report port 22 for {missing[0].key} after adding its allow", _UFW_FIX)
+    for number, _, port in deleting:
+        _delete_rule(context, number, port)
+    deleted = {number for number, _, _ in deleting}
+    return [rule for rule in current if rule[0] not in deleted]
+
+
+def _add_lan_and_https_rules(context: ProvisionContext, current: list[tuple[int, str, int]]) -> None:
+    missing, _ = _rule_changes(context, current)
+    for rule in missing:
+        if not rule.key.startswith("ssh_only_cidrs["):
+            _allow_rule(context, rule)
+
+
+def _write_docker_block(context: ProvisionContext) -> None:
+    assert context.site is not None
+    block = _docker_user_block(context.site.lan_cidrs, context.site.https_only_cidrs)
+    try:
+        after_rules = context.host.read_text(AFTER_RULES)
+    except FileNotFoundError:
+        after_rules = ""
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure(f"cannot read {AFTER_RULES}: {exc}", _DOCKER_FIX) from exc
+    if _current_block(after_rules) != (block, False):
+        context.host.write_text(AFTER_RULES, _with_block(after_rules, block), mode=0o640)
+
+
+def _enable_ufw(context: ProvisionContext) -> None:
+    context.host.run(["ufw", "default", "deny", "incoming"], check=True)
+    context.host.run(["ufw", "--force", "enable"], check=True)
+
+
+def _policy_networks(text: str | None) -> list[ipaddress.IPv4Network]:
+    """The IPv4 ranges a previous drop-in names on its Match Address lines.
+
+    The file may have been edited by hand, so an entry that does not parse names
+    nothing: its LAN range then stays in the baseline, where a moved reading is
+    the step's own refusal.
+    """
+
+    networks: list[ipaddress.IPv4Network] = []
+    for line in (text or "").splitlines():
+        match = _MATCH_ADDRESS.match(line)
+        for entry in match[1].strip("\"").split(",") if match is not None else ():
+            try:
+                networks.append(ipaddress.IPv4Network(entry.strip(), strict=False))
+            except ValueError:
+                continue
+    return networks
+
+
+def _ssh_baseline(
+    context: ProvisionContext, setting: BoxWideSetting, previous: str | None,
+) -> dict[str, dict[str, list[str]]]:
+    """Read the settings the drop-in must not move: the global ones, and each LAN range's.
+
+    A LAN range the previous drop-in still names is leaving it on purpose, so its
+    reading is expected to move and is not part of the baseline.
+    """
+
+    assert context.site is not None
+    leaving = _policy_networks(previous)
+    addresses: list[tuple[str, str | None]] = []
+    for index, cidr in enumerate(context.site.lan_cidrs):
+        network = ipaddress.ip_network(cidr)
+        if isinstance(network, ipaddress.IPv4Network) and not any(network.overlaps(each) for each in leaving):
+            addresses.append((f"lan_cidrs[{index}]", str(next(iter(network.hosts())))))
+    addresses.append(("the global configuration", None))
+    baseline = {}
+    for scope, address in addresses:
+        reading = sshd_effective(context.host, address=address)
+        if isinstance(reading, CheckResult):
+            refusal = _ssh_read_refusal(setting, reading, scope)
+            raise StepFailure(f"{SSHD_RANGE_POLICY}: {refusal.detail}", refusal.fix)
+        baseline[scope] = reading
+    return baseline
+
+
+def _set_ssh_policy(host: Host, text: str | None) -> None:
+    try:
+        if text is None:
+            host.unlink(SSHD_RANGE_POLICY, missing_ok=True)
+        else:
+            host.write_text(SSHD_RANGE_POLICY, text, mode=0o644)
+    except (OSError, UnicodeError):
+        raise StepFailure(f"cannot converge {SSHD_RANGE_POLICY}", _SSH_POLICY_FIX) from None
+
+
+def _reload_ssh(host: Host) -> bool:
+    """Reload a running sshd; one confirmed inactive reads the files when it starts."""
+
+    try:
+        state = host.run(["systemctl", "is-active", "ssh"])
+    except OSError:
+        raise StepFailure("systemctl is-active ssh could not run", _SSH_RELOAD_FIX) from None
+    reading = state.stdout.strip()
+    if reading == "inactive":
+        return False
+    if state.returncode != 0 or reading != "active":
+        # A failed query cannot show that the daemon is not running its old settings.
+        raise StepFailure(
+            f"systemctl is-active ssh read {reading or 'nothing'} (exit status {state.returncode})",
+            _SSH_RELOAD_FIX,
+        )
+    status = _command_status(host, ["systemctl", "reload", "ssh"])
+    if status != 0:
+        raise StepFailure(f"systemctl reload ssh failed for {SSHD_RANGE_POLICY} (exit status {status})", _SSH_RELOAD_FIX)
+    return True
+
+
+def _test_and_reload_ssh(host: Host) -> bool:
+    status = sshd_config_test(host)
+    if status != 0:
+        raise StepFailure(f"sshd -t refused {SSHD_RANGE_POLICY} (exit status {status})", SSHD_READ_FIX)
+    return _reload_ssh(host)
+
+
+def _converge_ssh_policy(
+    context: ProvisionContext, setting: BoxWideSetting, previous: str | None, wanted: str | None,
+) -> None:
+    # An unchanged drop-in had its limits read by effect before any write, so
+    # sshd has nothing new to test or reload.
+    if previous == wanted:
+        return
+    baseline = _ssh_baseline(context, setting, previous) if wanted is not None else {}
+    _set_ssh_policy(context.host, wanted)
+    try:
+        reloaded = _test_and_reload_ssh(context.host)
+    except StepFailure:
+        _set_ssh_policy(context.host, previous)
+        raise
+    if wanted is None:
+        return
+    refusal = _ssh_effective_refusal(context, setting)
+    if refusal is not None:
+        raise StepFailure(refusal.detail, refusal.fix)
+    try:
+        after = _ssh_baseline(context, setting, previous)
+        for scope, reading in baseline.items():
+            if reading != after[scope]:
+                raise StepFailure(
+                    box_wide_shortfall(
+                        setting, f"changed effective settings for {scope}",
+                        "the previous effective settings", source=str(SSHD_RANGE_POLICY),
+                    ),
+                    BOX_WIDE_SHORTFALL_FIX,
+                )
+    except StepFailure:
+        _set_ssh_policy(context.host, previous)
+        if reloaded:
+            _reload_ssh(context.host)
+        raise
+
+
+def _open_ssh_ranges(
+    context: ProvisionContext, setting: BoxWideSetting, current: list[tuple[int, str, int]], *, policy_current: bool,
+) -> None:
+    missing, _ = _rule_changes(context, current)
+    opening = [rule for rule in missing if rule.key.startswith("ssh_only_cidrs[")]
+    if opening and policy_current:
+        # An interrupted run may have written the wanted file without reloading
+        # sshd. Bring the daemon to that file before opening any missing allow.
+        _test_and_reload_ssh(context.host)
+        refusal = _ssh_effective_refusal(context, setting)
+        if refusal is not None:
+            raise StepFailure(refusal.detail, refusal.fix)
+    for rule in opening:
+        _allow_rule(context, rule)
+
+
 class FirewallStep(Step):
-    """Provision tagged UFW rules and GIDEON's Docker firewall chain."""
+    """Provision tagged UFW rules, SSH range limits, and GIDEON's Docker firewall chain."""
 
     name = "firewall"
-    summary = "configure tagged UFW access for office LANs"
+    summary = "configure tagged UFW access from lan_cidrs, https_only_cidrs, and ssh_only_cidrs"
     needs_site = True
-    settings = (BoxWideSetting("firewall default policy"),)
+    settings = (BoxWideSetting("firewall default policy"), BoxWideSetting("SSH range limits"))
 
     def check(self, context: ProvisionContext) -> CheckResult:
         if context.site is None:
@@ -327,6 +685,27 @@ class FirewallStep(Step):
                 _UFW_FIX,
             )
         active, rules = status
+        wanted_policy = ssh_range_policy_text(context.site.ssh_only_cidrs)
+        current_policy: str | None | CheckResult = None
+        if wanted_policy is not None:
+            current_policy = _read_ssh_policy(context.host, wanted=wanted_policy)
+            refusal = _ssh_limits_refusal(context, self.settings[1], current_policy, wanted_policy)
+            if active and (current_policy != wanted_policy or refusal is not None):
+                for rule in rules:
+                    index = _range_allow_index(context, rule)
+                    if index is not None:
+                        detail = f"rule {rule[0]} on port 22 admits ssh_only_cidrs[{index}] while SSH range limits do not hold"
+                        if refusal is not None:
+                            detail += f". {refusal.detail}"
+                        else:
+                            detail += f". {SSHD_RANGE_POLICY} needs convergence"
+                        return CheckResult(
+                            Disposition.DRIFT,
+                            detail,
+                            refusal.fix if refusal is not None else _SSH_POLICY_FIX,
+                        )
+            if refusal is not None:
+                return refusal
         if active:
             refusal = _policy_refusal(context, self.settings[0])
             if refusal is not None:
@@ -340,6 +719,18 @@ class FirewallStep(Step):
         missing, stale = _rule_changes(context, rules)
         if missing or stale:
             return CheckResult(Disposition.DRIFT, _changes_detail(missing, stale), _UFW_FIX)
+        if wanted_policy is None:
+            current_policy = _read_ssh_policy(context.host, wanted=wanted_policy)
+        if isinstance(current_policy, CheckResult):
+            return current_policy
+        if current_policy != wanted_policy:
+            if wanted_policy is None:
+                detail = f"{SSHD_RANGE_POLICY} remains with ssh_only_cidrs empty"
+            elif current_policy is None:
+                detail = f"{SSHD_RANGE_POLICY} is missing"
+            else:
+                detail = f"{SSHD_RANGE_POLICY} differs from site.ssh_only_cidrs"
+            return CheckResult(Disposition.DRIFT, detail, _SSH_POLICY_FIX)
         block = _docker_user_block(context.site.lan_cidrs, context.site.https_only_cidrs)
         try:
             after_rules = context.host.read_text(AFTER_RULES)
@@ -445,7 +836,8 @@ class FirewallStep(Step):
             )
         return CheckResult(
             Disposition.CONVERGED,
-            "tagged UFW rules, GIDEON's firewall chain, its jump, and its unit are current",
+            "tagged UFW rules, GIDEON's firewall chain, its jump, and its unit are current"
+            + (", and SSH range limits hold" if wanted_policy is not None else ""),
             "",
         )
 
@@ -456,75 +848,77 @@ class FirewallStep(Step):
         if status is None:
             raise StepFailure("ufw status could not be parsed", _UFW_FIX)
         active, current = status
+        wanted_policy = ssh_range_policy_text(context.site.ssh_only_cidrs)
+        previous_policy = _read_ssh_policy(context.host, wanted=wanted_policy)
+        if wanted_policy is not None:
+            refusal = _ssh_limits_refusal(context, self.settings[1], previous_policy, wanted_policy)
+            if refusal is not None:
+                if active:
+                    _delete_rules(context, current, stale=False, close_ranges=True)
+                raise StepFailure(refusal.detail, refusal.fix)
+        if isinstance(previous_policy, CheckResult):
+            raise StepFailure(previous_policy.detail, previous_policy.fix)
+        manages_limits = previous_policy is not None or wanted_policy is not None
+        close_ranges = wanted_policy is not None and previous_policy != wanted_policy
         if active:
             refusal = _policy_refusal(context, self.settings[0])
             if refusal is not None:
+                if close_ranges:
+                    _delete_rules(context, current, stale=False, close_ranges=True)
                 raise StepFailure(refusal.detail, refusal.fix)
         else:
             guard(context, "enabling ufw")
-        missing, stale = _rule_changes(context, current)
-        for number, _ in stale:
-            context.host.run(["ufw", "--force", "delete", str(number)], check=True)
-        for rule in missing:
-            context.host.run(
-                [
-                    "ufw",
-                    "allow",
-                    "proto",
-                    "tcp",
-                    "from",
-                    rule.source,
-                    "to",
-                    "any",
-                    "port",
-                    str(rule.port),
-                    "comment",
-                    UFW_TAG,
-                ],
-                check=True,
-            )
-        block = _docker_user_block(context.site.lan_cidrs, context.site.https_only_cidrs)
-        try:
-            after_rules = context.host.read_text(AFTER_RULES)
-        except FileNotFoundError:
-            after_rules = ""
-        except (OSError, UnicodeError) as exc:
-            raise StepFailure(f"cannot read {AFTER_RULES}: {exc}", _DOCKER_FIX) from exc
-        if _current_block(after_rules) != (block, False):
-            context.host.write_text(AFTER_RULES, _with_block(after_rules, block), mode=0o640)
-        if not active:
-            context.host.run(["ufw", "default", "deny", "incoming"], check=True)
-            # Allow-22 rules have been added before enabling UFW, preserving SSH.
-            context.host.run(["ufw", "--force", "enable"], check=True)
-        # enable loads after.rules on activation; reload re-reads it when already active.
-        context.host.run(["ufw", "reload"], check=True)
-        try:
-            unit_text = context.host.read_text(DOCKER_USER_UNIT)
-        except FileNotFoundError:
-            unit_text = None
-        except (OSError, UnicodeError) as exc:
-            raise StepFailure(f"cannot read {DOCKER_USER_UNIT}: {exc}", _DOCKER_FIX) from exc
-        if unit_text != _DOCKER_USER_UNIT_TEXT:
-            context.host.write_text(DOCKER_USER_UNIT, _DOCKER_USER_UNIT_TEXT, mode=0o644)
-            context.host.run(["systemctl", "daemon-reload"], check=True)
-        context.host.run(["systemctl", "enable", DOCKER_USER_SERVICE], check=True)
-        # The unit is oneshot without RemainAfterExit, so start re-runs it and
-        # restores a missing jump; the prune follows, so the previous rules keep
-        # dropping until the jump is in.
-        context.host.run(["systemctl", "start", DOCKER_USER_SERVICE], check=True)
-        # By position, from the highest down: a delete by specification removes
-        # the first identical rule, which for a duplicate jump is the kept one.
-        result =context.host.run(["iptables", "-w", "-S", SHARED_CHAIN], check=True)
-        shared_rules = [line for line in result.stdout.splitlines() if line.startswith("-A ")]
-        keep_jump = False
-        stale_positions: list[int] = []
-        for position, line in enumerate(shared_rules, start=1):
-            if line == _JUMP and not keep_jump:
-                keep_jump = True
-            elif tagged(line):
-                stale_positions.append(position)
-        for position in reversed(stale_positions):
-            context.host.run(["iptables", "-w", "-D", SHARED_CHAIN, str(position)], check=True)
+        if not active and manages_limits:
+            # Activate ufw with the LAN access in place so saved rules become visible.
+            _add_lan_and_https_rules(context, current)
+            _write_docker_block(context)
+            _enable_ufw(context)
+            current = _active_rules(context)
+
+        current = _delete_rules(context, current, stale=True, close_ranges=close_ranges)
+        if active or not manages_limits:
+            _add_lan_and_https_rules(context, current)
+            _write_docker_block(context)
+            if not active:
+                _enable_ufw(context)
+
+        if manages_limits:
+            _converge_ssh_policy(context, self.settings[1], previous_policy, wanted_policy)
+            if wanted_policy is not None:
+                _open_ssh_ranges(context, self.settings[1], current, policy_current=previous_policy == wanted_policy)
+        _reload_firewall(context)
+
+
+def _reload_firewall(context: ProvisionContext) -> None:
+    # enable loads after.rules on activation; reload re-reads it when already active.
+    context.host.run(["ufw", "reload"], check=True)
+    try:
+        unit_text = context.host.read_text(DOCKER_USER_UNIT)
+    except FileNotFoundError:
+        unit_text = None
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure(f"cannot read {DOCKER_USER_UNIT}: {exc}", _DOCKER_FIX) from exc
+    if unit_text != _DOCKER_USER_UNIT_TEXT:
+        context.host.write_text(DOCKER_USER_UNIT, _DOCKER_USER_UNIT_TEXT, mode=0o644)
+        context.host.run(["systemctl", "daemon-reload"], check=True)
+    context.host.run(["systemctl", "enable", DOCKER_USER_SERVICE], check=True)
+    # The unit is oneshot without RemainAfterExit, so start re-runs it and
+    # restores a missing jump; the prune follows, so the previous rules keep
+    # dropping until the jump is in.
+    context.host.run(["systemctl", "start", DOCKER_USER_SERVICE], check=True)
+    # By position, from the highest down: a delete by specification removes
+    # the first identical rule, which for a duplicate jump is the kept one.
+    result = context.host.run(["iptables", "-w", "-S", SHARED_CHAIN], check=True)
+    shared_rules = [line for line in result.stdout.splitlines() if line.startswith("-A ")]
+    keep_jump = False
+    stale_positions: list[int] = []
+    for position, line in enumerate(shared_rules, start=1):
+        if line == _JUMP and not keep_jump:
+            keep_jump = True
+        elif tagged(line):
+            stale_positions.append(position)
+    for position in reversed(stale_positions):
+        context.host.run(["iptables", "-w", "-D", SHARED_CHAIN, str(position)], check=True)
 
 
 class WaitOnlineStep(Step):

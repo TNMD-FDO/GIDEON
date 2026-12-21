@@ -90,9 +90,10 @@ KINDS: Final[tuple[str, ...]] = (
     "leak",
 )
 OVER_TRIP_DIVISOR: Final[int] = 20
-"""The "one in twenty" ceiling: a family's replaced controls may not exceed
-``controls // OVER_TRIP_DIVISOR``, a whole number (a starting value, corrected
-by measurement)."""
+"""The "one in twenty" ceiling, a whole number (a starting value, corrected
+by measurement). The Legal door and the turn harness's Legal seed summary
+report ``controls // OVER_TRIP_DIVISOR``; the Evaluation board uses it for nights
+recorded before the per-family replaced-control ceilings."""
 
 MatchedFigures = tuple[tuple[str, tuple[str, ...]], ...]
 """Each matched derived key with the labels of its forms that matched, in order."""

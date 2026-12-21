@@ -1,4 +1,4 @@
-"""Snapshot, recovery, inventory, count, and sign-in clients for the derived stores."""
+"""Snapshot, recovery, inventory, layout, count, and reader clients for the derived stores."""
 
 import json
 import re
@@ -24,6 +24,7 @@ from gideon.host.render.opensearch import (
     OPENSEARCH_USER,
 )
 from gideon.host.render.qdrant import (
+    QDRANT_READ_ONLY_SECRET_NAME,
     QDRANT_REST_PORT,
     QDRANT_SECRET_NAME,
     QDRANT_SERVICE_NAME,
@@ -106,6 +107,35 @@ class OpenSearchIndex:
 
     name: str
     primary_bytes: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class QdrantCollection:
+    """A collection's configuration and payload index schema."""
+
+    config: Mapping[str, object]
+    payload_schema: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class ReadersCheck:
+    """The generations each selected turn reader read and those absent."""
+
+    lexical_read: int | None
+    dense_read: int | None
+    absent: tuple[tuple[str, str], ...]
+
+    @property
+    def clause(self) -> str:
+        """Report the selected readers' counts and absent generations."""
+
+        readings = ", ".join(
+            f"{count} generation(s) in {store}"
+            for store, count in ((OPENSEARCH_SERVICE_NAME, self.lexical_read), (QDRANT_SERVICE_NAME, self.dense_read))
+            if count is not None
+        )
+        absent = ", ".join(f"{name} in {store}" for name, store in self.absent)
+        return f"turn readers read {readings}" + (f", absent: {absent}" if absent else "")
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +241,10 @@ def _qdrant_error(data: object) -> str:
     return ""
 
 
+def _qdrant_result(data: object) -> object:
+    return data.get("result") if isinstance(data, Mapping) and data.get("status") == "ok" else None
+
+
 def _opensearch_error(data: object) -> tuple[str, bool]:
     if not isinstance(data, Mapping):
         return "", False
@@ -304,6 +338,8 @@ def _run_request(
     request: str,
     credential: str,
     bound: int,
+    *,
+    diagnostics: bool = True,
 ) -> str | report.Problem:
     call = f"{store} {method} {path}"
     try:
@@ -312,12 +348,12 @@ def _run_request(
         )
     except subprocess.TimeoutExpired:
         return report.Timeout(f"{call} timed out", stack.logs_fix(rendered_dir, store))
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return _problem(rendered_dir, store, f"{call} could not run")
     except UnicodeError:
         return _problem(rendered_dir, store, f"{call} returned unreadable text")
     if result.returncode != 0:
-        lines = [line for line in result.stderr.splitlines() if line.strip()]
+        lines = [line for line in result.stderr.splitlines() if line.strip()] if diagnostics else []
         diagnostic = _diagnostic(lines[-1], credential) if lines else ""
         detail = f"{call} failed (exit {result.returncode})"
         if diagnostic:
@@ -336,6 +372,7 @@ def qdrant_request(
     body: object | None = None,
     bound: int = STORE_LIST_WAIT_SECONDS,
     accepted_statuses: frozenset[int] = frozenset({200}),
+    diagnostics: bool = True,
 ) -> _Reply | report.Problem:
     payload = "" if body is None else json.dumps(body, separators=(",", ":"))
     headers = [
@@ -357,7 +394,8 @@ def qdrant_request(
         str(QDRANT_REST_PORT),
     )
     raw = _run_request(
-        io, rendered_dir, QDRANT_SERVICE_NAME, method, path, argv, request, key, bound
+        io, rendered_dir, QDRANT_SERVICE_NAME, method, path, argv, request, key, bound,
+        diagnostics=diagnostics,
     )
     if isinstance(raw, report.Problem):
         return raw
@@ -365,7 +403,7 @@ def qdrant_request(
     if isinstance(reply, report.Problem):
         return reply
     if reply.status not in accepted_statuses:
-        message = _diagnostic(_qdrant_error(reply.data), key)
+        message = _diagnostic(_qdrant_error(reply.data), key) if diagnostics else ""
         return _problem(
             rendered_dir,
             QDRANT_SERVICE_NAME,
@@ -391,6 +429,7 @@ def opensearch_request(
     bound: int = STORE_LIST_WAIT_SECONDS,
     accepted_statuses: frozenset[int] = frozenset({200}),
     decode_error_body: bool = True,
+    diagnostics: bool = True,
 ) -> _Reply | report.Problem:
     lines = [
         f"user = {_curl_quoted(f'{user}:{password}')}",
@@ -416,6 +455,7 @@ def opensearch_request(
         request,
         password,
         bound,
+        diagnostics=diagnostics,
     )
     if isinstance(raw, report.Problem):
         return raw
@@ -423,7 +463,7 @@ def opensearch_request(
     if isinstance(reply, report.Problem):
         return reply
     if reply.status not in accepted_statuses:
-        message, verification = _opensearch_error(reply.data)
+        message, verification = _opensearch_error(reply.data) if diagnostics else ("", False)
         message = _diagnostic(message, password)
         detail = f"opensearch {method} {path} returned HTTP {reply.status}" + (
             f": {message}" if message else ""
@@ -437,30 +477,95 @@ def opensearch_request(
     return reply
 
 
-def verify_opensearch_turn_reader(
+def verify_turn_readers(
     io: Host,
     rendered_dir: PathLike,
+    names: Sequence[str],
     *,
-    unauthorized_fix: str | None = None,
-) -> report.Problem | None:
-    """Check that the lexical store accepts the turn reader's credential."""
+    stores: Collection[str] = (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME),
+    lexical_fix: str | None = None,
+) -> ReadersCheck | report.Problem:
+    """Check the selected readers' access to every live generation."""
 
-    password = store_secret(io, OPENSEARCH_TURN_SECRET_NAME)
-    if isinstance(password, report.Problem):
-        return password
+    if lexical_fix is None:
+        lexical_fix = f"Run {report.command('index reseed')}, then run {report.command('apply')} again."
+    lexical_read: int | None = None
+    dense_read: int | None = None
+    absent: list[tuple[str, str]] = []
+    if OPENSEARCH_SERVICE_NAME in stores:
+        lexical_read = 0
+        password = store_secret(io, OPENSEARCH_TURN_SECRET_NAME)
+        if isinstance(password, report.Problem):
+            return password
+        reply = opensearch_request(
+            io, rendered_dir, password, "GET", "/_plugins/_security/authinfo",
+            user=OPENSEARCH_TURN_USER, accepted_statuses=frozenset({200, 401, 403}),
+            decode_error_body=False, diagnostics=False,
+        )
+        if isinstance(reply, report.Problem):
+            return reply
+        if reply.status != 200:
+            return report.Problem("the lexical store's turn reader cannot sign in", lexical_fix)
+        for name in names:
+            present = _read_lexical_generation(io, rendered_dir, password, name, lexical_fix)
+            if isinstance(present, report.Problem):
+                return present
+            if present:
+                lexical_read += 1
+            else:
+                absent.append((name, OPENSEARCH_SERVICE_NAME))
+    if QDRANT_SERVICE_NAME in stores:
+        dense_read = 0
+        if names:
+            key = store_secret(io, QDRANT_READ_ONLY_SECRET_NAME)
+            if isinstance(key, report.Problem):
+                return key
+            for name in names:
+                count = qdrant_point_count(io, rendered_dir, key, name, diagnostics=False)
+                if isinstance(count, report.Problem):
+                    return count
+                if count is None:
+                    absent.append((name, QDRANT_SERVICE_NAME))
+                else:
+                    dense_read += 1
+    return ReadersCheck(lexical_read, dense_read, tuple(absent))
+
+
+def _read_lexical_generation(
+    io: Host, rendered_dir: PathLike, password: str, name: str, lexical_fix: str,
+) -> bool | report.Problem:
+    checked = _plain_name(name, rendered_dir, OPENSEARCH_SERVICE_NAME)
+    if isinstance(checked, report.Problem):
+        return checked
     reply = opensearch_request(
-        io, rendered_dir, password, "GET", "/_plugins/_security/authinfo",
-        user=OPENSEARCH_TURN_USER,
-        accepted_statuses=frozenset({200, 401}),
-        decode_error_body=False,
+        io, rendered_dir, password, "POST", f"/{checked}/_search",
+        user=OPENSEARCH_TURN_USER, body={"size": 0, "track_total_hits": True},
+        accepted_statuses=frozenset({200, 401, 403, 404}),
+        decode_error_body=False, diagnostics=False,
     )
     if isinstance(reply, report.Problem):
         return reply
-    if reply.status == 401:
-        if unauthorized_fix is None:
-            unauthorized_fix = f"Run {report.command('index reseed')}, then run {report.command('apply')} again."
-        return report.Problem("the lexical store's turn reader cannot sign in", unauthorized_fix)
-    return None
+    if reply.status == 404:
+        return False
+    if reply.status != 200:
+        return report.Problem(
+            f"the lexical store's turn reader cannot read {name} (HTTP {reply.status})", lexical_fix,
+        )
+    data = reply.data
+    shards = data.get("_shards") if isinstance(data, Mapping) else None
+    failed = shards.get("failed") if isinstance(shards, Mapping) else None
+    hits = data.get("hits") if isinstance(data, Mapping) else None
+    total = hits.get("total") if isinstance(hits, Mapping) else None
+    count = total.get("value") if isinstance(total, Mapping) else None
+    if (
+        not isinstance(data, Mapping) or data.get("timed_out") is not False
+        or type(failed) is not int or failed != 0
+        or not isinstance(hits, Mapping) or hits.get("hits") != []
+        or not isinstance(total, Mapping) or total.get("relation") != "eq"
+        or type(count) is not int or count < 0
+    ):
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, f"opensearch returned an invalid turn reader search for {name}")
+    return True
 
 
 def opensearch_document_count(
@@ -486,6 +591,50 @@ def opensearch_document_count(
             "opensearch returned an invalid document count",
         )
     return count
+
+
+def opensearch_layout_number(
+    io: Host, rendered_dir: PathLike, password: str, name: str,
+) -> int | None | report.Problem:
+    """Read the layout in an index's mapping metadata, or None for an absent index."""
+
+    checked = _plain_name(name, rendered_dir, OPENSEARCH_SERVICE_NAME)
+    if isinstance(checked, report.Problem):
+        return checked
+    reply = opensearch_request(
+        io, rendered_dir, password, "GET", f"/{checked}/_mapping",
+        accepted_statuses=frozenset({200, 404}), decode_error_body=False, diagnostics=False,
+    )
+    if isinstance(reply, report.Problem):
+        return reply
+    if reply.status == 404:
+        return None
+    entry = reply.data.get(checked) if isinstance(reply.data, Mapping) else None
+    mapping = entry.get("mappings") if isinstance(entry, Mapping) else None
+    meta = mapping.get("_meta") if isinstance(mapping, Mapping) else None
+    number = meta.get("layout_number") if isinstance(meta, Mapping) else None
+    if type(number) is not int or number <= 0:
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, "opensearch returned an invalid layout number")
+    return number
+
+
+def create_opensearch_index(
+    io: Host, rendered_dir: PathLike, password: str, name: str, body: Mapping[str, object],
+) -> report.Problem | None:
+    """Create an index from its release body and require acknowledgement."""
+
+    checked = _plain_name(name, rendered_dir, OPENSEARCH_SERVICE_NAME)
+    if isinstance(checked, report.Problem):
+        return checked
+    reply = opensearch_request(
+        io, rendered_dir, password, "PUT", f"/{checked}", body=body,
+        accepted_statuses=frozenset({200, 201}), diagnostics=False,
+    )
+    if isinstance(reply, report.Problem):
+        return reply
+    if not isinstance(reply.data, Mapping) or reply.data.get("acknowledged") is not True:
+        return _problem(rendered_dir, OPENSEARCH_SERVICE_NAME, "opensearch did not acknowledge index creation")
+    return None
 
 
 def _closed_opensearch_primary_bytes(
@@ -613,6 +762,7 @@ def qdrant_collection_names(
 
 def qdrant_point_count(
     io: Host, rendered_dir: PathLike, key: str, name: str,
+    *, diagnostics: bool = True,
 ) -> int | None | report.Problem:
     """Read a collection's exact point count, or None when it is absent."""
 
@@ -621,7 +771,7 @@ def qdrant_point_count(
         return checked
     reply = qdrant_request(
         io, rendered_dir, key, "POST", f"/collections/{checked}/points/count",
-        body={"exact": True}, accepted_statuses=frozenset({200, 404}),
+        body={"exact": True}, accepted_statuses=frozenset({200, 404}), diagnostics=diagnostics,
     )
     if isinstance(reply, report.Problem):
         return reply
@@ -635,6 +785,68 @@ def qdrant_point_count(
             "qdrant returned an invalid point count",
         )
     return count
+
+
+def qdrant_collection_info(
+    io: Host, rendered_dir: PathLike, key: str, name: str,
+) -> QdrantCollection | None | report.Problem:
+    """Read the configuration and payload schema in one collection request."""
+
+    checked = _plain_name(name, rendered_dir, QDRANT_SERVICE_NAME)
+    if isinstance(checked, report.Problem):
+        return checked
+    reply = qdrant_request(
+        io, rendered_dir, key, "GET", f"/collections/{checked}",
+        accepted_statuses=frozenset({200, 404}), diagnostics=False,
+    )
+    if isinstance(reply, report.Problem):
+        return reply
+    if reply.status == 404:
+        return None
+    result = _qdrant_result(reply.data)
+    config = result.get("config") if isinstance(result, Mapping) else None
+    schema = result.get("payload_schema") if isinstance(result, Mapping) else None
+    if not isinstance(config, Mapping) or not isinstance(schema, Mapping):
+        return _problem(rendered_dir, QDRANT_SERVICE_NAME, "qdrant returned invalid collection info")
+    return QdrantCollection(config, schema)
+
+
+def create_qdrant_collection(
+    io: Host, rendered_dir: PathLike, key: str, name: str, body: Mapping[str, object],
+) -> report.Problem | None:
+    """Create a collection from its release configuration."""
+
+    checked = _plain_name(name, rendered_dir, QDRANT_SERVICE_NAME)
+    if isinstance(checked, report.Problem):
+        return checked
+    reply = qdrant_request(
+        io, rendered_dir, key, "PUT", f"/collections/{checked}", body=body, diagnostics=False,
+    )
+    if isinstance(reply, report.Problem):
+        return reply
+    if _qdrant_result(reply.data) is not True:
+        return _problem(rendered_dir, QDRANT_SERVICE_NAME, "qdrant did not confirm collection creation")
+    return None
+
+
+def create_qdrant_payload_index(
+    io: Host, rendered_dir: PathLike, key: str, name: str, field: str, schema: str | Mapping[str, object],
+) -> report.Problem | None:
+    """Create a payload index and wait for the operation to complete."""
+
+    checked = _plain_name(name, rendered_dir, QDRANT_SERVICE_NAME)
+    if isinstance(checked, report.Problem):
+        return checked
+    reply = qdrant_request(
+        io, rendered_dir, key, "PUT", f"/collections/{checked}/index?wait=true",
+        body={"field_name": field, "field_schema": schema}, diagnostics=False,
+    )
+    if isinstance(reply, report.Problem):
+        return reply
+    result = _qdrant_result(reply.data)
+    if not isinstance(result, Mapping) or result.get("status") != "completed":
+        return _problem(rendered_dir, QDRANT_SERVICE_NAME, "qdrant did not complete payload index creation")
+    return None
 
 
 def _qdrant_collections(

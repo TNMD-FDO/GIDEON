@@ -36,6 +36,14 @@ class Fusion(unittest.TestCase):
         self.assertEqual(carried.reserved, "carried")
         self.assertEqual(carried.to_wire(), entry.to_wire() | {"reserved": "carried"})
 
+    def test_appended_amendment_entry_uses_its_reserved_word(self) -> None:
+        result = fuse(CROSS_LEG_CLUSTER, tier_for=tier_for, rrf_k=5, boilerplate_weight=1, collapse=False, pool_cap=4)
+        original = result.entries[0]
+        appended = replace(original, appended=True, leg_ranks=())
+        self.assertEqual(original.reserved, None)
+        self.assertEqual(appended.reserved, "amendment")
+        self.assertEqual(appended.to_wire(), {**original.to_wire(), "reserved": "amendment", "leg_ranks": {}})
+
     def test_release_pool_keeps_all_pins_at_the_object_cap_and_all_controlling_seats(self) -> None:
         config = effective_config(reranker=True)
         assert not isinstance(config, OverrideRefusal)

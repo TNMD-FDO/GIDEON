@@ -125,7 +125,7 @@ def read_resident(
     if isinstance(rows, Problem):
         return rows
     for row in rows:
-        if row.gen_id == candidate:
+        if row.gen_id == candidate or row.corpus_lockfile is None:
             continue
         for prefix, subject in lexical.JOB_SUBJECTS.items():
             job = lexical.live_job(

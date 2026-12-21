@@ -1,16 +1,17 @@
 """Send retrieval and full turns or probe Research through the eval identity's API door.
 
-``send`` reads the retrieval reply and ``send_full`` reads the named event stream.
+``send`` reads the retrieval reply; ``send_full`` and ``send_frozen`` read the named event stream.
 """
 
 import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from http import HTTPStatus
 from sys import float_info
 from types import MappingProxyType
-from typing import Final, Literal, TypeGuard, cast, get_args
+from typing import Final, Literal, TypeGuard, cast, get_args, overload
 
 from gideon.evaluation.turns import door
 from gideon.host import report, stack
@@ -20,7 +21,7 @@ from gideon.host.render.worker import COURT_PATTERN, GENERATION_PATTERN
 from gideon.host.report import Problem, Timeout
 from gideon.host.staging import DIGEST_PATTERN, LABEL_PATTERN
 from gideon.host.sysio import Host, PathLike
-from gideon.turn import events, notice, plan
+from gideon.turn import events, frozen, notice, plan, research
 from gideon.turn.finalset import (
     SUPPORT_EXEMPTIONS,
     SUPPORT_LEVELS,
@@ -73,6 +74,16 @@ class Reply:
 
 
 @dataclass(frozen=True, slots=True)
+class FrozenRetrieval:
+    """The checked retrieval facts for a turn over supplied evidence."""
+
+    lockfiles: tuple[str, ...]
+    support_level: SupportLevel
+    final_set_chunk_ids: tuple[str, ...]
+    latency_ms: float
+
+
+@dataclass(frozen=True, slots=True)
 class Passage:
     """A numbered passage sent in a Research turn."""
 
@@ -118,10 +129,10 @@ class ClosingPart:
 
 
 @dataclass(frozen=True, slots=True)
-class FullReply:
+class _TurnReply:
     """A streamed turn's checked facts, answer, and model and displayed texts."""
 
-    retrieval: Reply
+    retrieval: Reply | FrozenRetrieval
     evidence: tuple[str, ...]
     passages: tuple[Passage, ...] = field(repr=False)
     answer: str = field(repr=False)
@@ -141,6 +152,20 @@ class FullReply:
     refusal: str | None = field(default=None, repr=False)
     sentences: tuple[SentenceSpan, ...] = ()
     parts: tuple[ClosingPart, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FullReply(_TurnReply):
+    """A full turn over retrieved evidence."""
+
+    retrieval: Reply
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenReply(_TurnReply):
+    """A full turn over supplied evidence."""
+
+    retrieval: FrozenRetrieval
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,7 +357,7 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
     ):
         return Failure("turn-reply-invalid")
     provenance = data.get("provenance")
-    if not isinstance(provenance, dict):
+    if not isinstance(provenance, dict) or provenance.get("evidence") == "frozen":
         return Failure("turn-reply-invalid")
     rerank, support = provenance.get("rerank"), provenance.get("support")
     if not isinstance(rerank, dict) or not isinstance(support, dict):
@@ -387,6 +412,37 @@ def _parse_reply(body: str | dict[str, object]) -> Reply | Failure:
     )
 
 
+def _parse_frozen_retrieval(
+    data: dict[str, object], evidence: frozen.FrozenEvidence, passages: list[tuple[int, Passage]],
+) -> FrozenRetrieval | Failure:
+    """Check the frozen detail and streamed passages against the evidence sent."""
+
+    provenance, timings = data.get("provenance"), data.get("timings_ms")
+    if (
+        data.keys() != {"final_set", "support_level", "timings_ms", "provenance"}
+        or not isinstance(provenance, dict)
+        or provenance.keys() != {"evidence", "corpus_lockfiles", "plan_mode", "history", "filters", "support"}
+        or provenance.get("evidence") != "frozen" or provenance.get("plan_mode") != "off"
+        or provenance.get("corpus_lockfiles") != list(evidence.lockfiles)
+        or not isinstance(timings, dict)
+    ):
+        return Failure("turn-reply-invalid")
+    total, support_level = timings.get("total"), data.get("support_level")
+    if (
+        (type(total) is not int and type(total) is not float) or not 0 <= total <= float_info.max
+        or support_level not in SUPPORT_LEVELS or support_level == "none"
+    ):
+        return Failure("turn-reply-invalid")
+    expected = tuple(passage.chunk_id for passage in evidence.passages)
+    if (
+        _final_set_chunk_ids(data.get("final_set"), expected) != expected
+        or tuple(passage.chunk_id for _, passage in passages) != expected
+        or any(rank != passage.number for rank, passage in passages)
+    ):
+        return Failure("turn-reply-invalid")
+    return FrozenRetrieval(evidence.lockfiles, cast(SupportLevel, support_level), expected, float(total))
+
+
 def _read_sentence_span(span: Mapping[str, object]) -> SentenceSpan:
     # Inline composition has already checked offsets and any supplied citations.
     kind, shown, citations = span.get("kind"), span.get("shown"), span.get("citations")
@@ -403,17 +459,28 @@ def _read_sentence_span(span: Mapping[str, object]) -> SentenceSpan:
     )
 
 
+def _cites_outside(spans: Sequence[SentenceSpan], supplied: int) -> bool:
+    """Say whether a frozen turn's span names a passage it was not supplied."""
+
+    return any(
+        not 1 <= number <= supplied
+        for span in spans
+        for number in (*(span.passages or ()), *(citation.passage for citation in span.citations or ()))
+    )
+
+
 def _parse_answer(
-    data: dict[str, object], retrieval: Reply, passages: tuple[Passage, ...], attempts: int,
+    data: dict[str, object], retrieval: Reply | FrozenRetrieval, passages: tuple[Passage, ...], attempts: int,
     text_events: int, elapsed: float | None, *, repair_seen: bool,
     streamed: str, streamed_displayed: str,
-) -> FullReply | Failure:
+) -> FullReply | FrozenReply | Failure:
     released, end = data.get("text"), data.get("end")
     raw_timings = data.get("timings_ms")
     if not isinstance(released, str) or end not in _END_WORDS or not isinstance(raw_timings, dict):
         return Failure("turn-reply-invalid")
+    exemption = retrieval.exemption if isinstance(retrieval, Reply) else None
     if retrieval.support_level == "none":
-        expected_end = "abstained" if retrieval.exemption is None else "complete"
+        expected_end = "abstained" if exemption is None else "complete"
         if end != expected_end or passages or attempts:
             return Failure("turn-reply-invalid")
     elif end == "abstained" or not attempts:
@@ -448,27 +515,39 @@ def _parse_answer(
     refusals = [part.text for part in parts if part.kind == "refusal"]
     if len(refusals) > 1 or bool(refusals) != (end == "tripped"):
         return Failure("turn-reply-invalid")
-    if retrieval.exemption == "existence":
+    if exemption == "existence":
         scope_line = notice.EXISTENCE_SCOPE in released
     else:
         scope_line = any(
             part.kind == "reach" and notice.EXISTENCE_SCOPE in part.text
             for part in parts
         )
-    return FullReply(
-        retrieval, tuple(passage.chunk_id for passage in passages), passages, composed, cast(events.EndWord, end),
+    spans = tuple(_read_sentence_span(span) for span in cast(list[dict[str, object]], sentences))
+    if isinstance(retrieval, FrozenRetrieval) and _cites_outside(spans, len(passages)):
+        return Failure("turn-reply-invalid")
+    build = partial(FullReply, retrieval) if isinstance(retrieval, Reply) else partial(FrozenReply, retrieval)
+    return build(
+        tuple(passage.chunk_id for passage in passages), passages, composed, cast(events.EndWord, end),
         family, attempts, text_events, MappingProxyType(raw_timings), float(total), elapsed,
         scope_line=scope_line, repair_seen=repair_seen,
         released=released, displayed=displayed, streamed=streamed, streamed_displayed=streamed_displayed,
-        refusal=refusals[0] if refusals else None,
-        sentences=tuple(_read_sentence_span(span) for span in cast(list[dict[str, object]], sentences)),
-        parts=parts,
+        refusal=refusals[0] if refusals else None, sentences=spans, parts=parts,
     )
 
 
-def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
+@overload
+def _parse_full_reply(reply: door.DoorReply, *, evidence: None = None) -> FullReply | Failure: ...
+
+
+@overload
+def _parse_full_reply(reply: door.DoorReply, *, evidence: frozen.FrozenEvidence) -> FrozenReply | Failure: ...
+
+
+def _parse_full_reply(
+    reply: door.DoorReply, *, evidence: frozen.FrozenEvidence | None = None,
+) -> FullReply | FrozenReply | Failure:
     passages: list[tuple[int, Passage]] = []
-    retrieval: Reply | None = None
+    retrieval: Reply | FrozenRetrieval | None = None
     attempts = 0
     streamed: list[str] = []
     streamed_displayed: list[str] = []
@@ -510,11 +589,11 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                 body = data.get("retrieval")
                 if not isinstance(body, dict):
                     return Failure("turn-reply-invalid")
-                parsed = _parse_reply(body)
+                parsed = _parse_reply(body) if evidence is None else _parse_frozen_retrieval(body, evidence, passages)
                 if isinstance(parsed, Failure):
                     return parsed
                 retrieval = parsed
-                if any(
+                if isinstance(retrieval, Reply) and any(
                     rank > len(retrieval.fused_chunk_ids) or retrieval.fused_chunk_ids[rank - 1] != passage.chunk_id
                     for rank, passage in passages
                 ):
@@ -536,6 +615,11 @@ def _parse_full_reply(reply: door.DoorReply) -> FullReply | Failure:
                 try:
                     displayed = events.compose_inline(text, data.get("sentences", []))
                 except ValueError:
+                    return Failure("turn-reply-invalid")
+                if evidence is not None and _cites_outside(
+                    tuple(_read_sentence_span(span) for span in cast(list[dict[str, object]], data.get("sentences", []))),
+                    len(evidence.passages),
+                ):
                     return Failure("turn-reply-invalid")
                 streamed.append(text)
                 streamed_displayed.append(displayed)
@@ -602,6 +686,39 @@ def send_full(
     if not reply.is_stream:
         return Failure("turn-reply-invalid")
     return _parse_full_reply(reply)
+
+
+def send_frozen(
+    io: Host, rendered_dir: PathLike, message: str, evidence: Mapping[str, object],
+    overrides: Mapping[str, object] | None = None, *, message_id: str | None = None, chat_id: str | None = None,
+) -> FrozenReply | Failure:
+    """Run a full Research turn on eval-supplied evidence."""
+
+    body: dict[str, object] = {"message": message, "evidence": dict(evidence)}
+    if message_id is not None:
+        body["message_id"] = message_id
+    if overrides:
+        if overrides.keys() - {
+            research.THINKING_BUDGET, research.REPAIR_THINKING, research.ANALYSIS_REPAIR,
+            research.SAMPLING, research.RELEASE_UNIT,
+        }:
+            return Failure("turn-failed", State.OVERRIDE_NOT_ALLOWED)
+        body["overrides"] = dict(overrides)
+    reply = door.request(
+        io, rendered_dir, url=f"http://{API_SERVICE_NAME}:{ENGINE_PORT}{TURN_PATH}",
+        body=body, max_time=FULL_TURN_TIMEOUT_SECONDS, keep_failure_detail=True,
+        named_events=True, chat_id=chat_id,
+    )
+    refused = _refusal(reply)
+    if refused is not None:
+        return refused
+    if not reply.is_stream:
+        return Failure("turn-reply-invalid")
+    try:
+        supplied = frozen.read(body["evidence"])
+    except frozen.FrozenEvidenceError:
+        return Failure("turn-reply-invalid")
+    return _parse_full_reply(reply, evidence=supplied)
 
 
 def probe(io: Host, rendered_dir: PathLike, *, sibling: bool = False) -> Problem | None:

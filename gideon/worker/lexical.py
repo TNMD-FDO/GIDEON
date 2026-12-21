@@ -22,8 +22,7 @@ import gideon.host.cas
 from gideon.host.index.sample import (
     GoldDocument,
     SampleInputs,
-    in_fill,
-    source_id,
+    in_sample,
     validate,
 )
 from gideon.host.report import Problem
@@ -700,8 +699,10 @@ def selected_documents[DocumentT: SelectedDocument](inputs: Inputs, stream: Iter
         for document in stream:
             if (
                 selection is None
-                or source_id(document.source, document.opinion_id) in gold
-                or in_fill(inputs.label, document.doc_id, selection.fill_per_million)
+                or in_sample(
+                    inputs.label, gold, selection.fill_per_million,
+                    document.source, document.opinion_id, document.doc_id,
+                )
             ):
                 yield document
     except BaseException:

@@ -10,6 +10,7 @@ import base64
 import contextlib
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
@@ -48,6 +50,7 @@ from gideon.host.render.qdrant import QDRANT_DATA_ROOT, QDRANT_SNAPSHOTS_ROOT
 from gideon.host.report import Problem
 from gideon.host.site import SiteConfig, load_site, load_site_text
 from gideon.host.steps import (
+    BOX_WIDE_SHORTFALL_FIX,
     SITE_MISSING_FIX,
     STEPS,
     CheckResult,
@@ -60,7 +63,20 @@ from gideon.host.steps import (
     package_version,
 )
 from gideon.host.steps import devwrappers as wrappers
-from gideon.host.steps.accounts import CsaAccountsStep, ServiceUserStep
+from gideon.host.steps.accounts import (
+    SSHD_RANGE_POLICY,
+    SSHD_READ_FIX,
+    CsaAccountsStep,
+    ServiceUserStep,
+    SshdConfigProblem,
+    ssh_range_allowgroups,
+    ssh_range_policy_text,
+    ssh_range_precedence,
+    ssh_range_rate_limit,
+    ssh_range_shortfalls,
+    sshd_config_test,
+    sshd_effective,
+)
 from gideon.host.steps.command import (
     COMMAND_ANNOUNCEMENT,
     COMMAND_FIX,
@@ -120,6 +136,7 @@ from gideon.host.steps.network import (
     _JUMP,
     _WAIT_ONLINE_FIX,
     _WAIT_ONLINE_TEXT,
+    AFTER_RULES,
     DOCKER_USER_UNIT,
     WAIT_ONLINE_DROPIN,
     FirewallStep,
@@ -550,14 +567,14 @@ class RegistryContract(unittest.TestCase):
             [step.name for step in STEPS[:5]],
             ["platform", "wait-online", "egress-proxy", "host-tools", "gideon-command"],
         )
-        self.assertEqual(len(STEPS), 25)
+        self.assertEqual(len(STEPS), 26)
         self.assertEqual(
             {step.name for step in STEPS if step.gpu_host_only},
             {"nvidia-driver", "nvidia-toolkit"},
         )
         self.assertEqual(
             {step.name for step in STEPS if step.build_box_only},
-            {"kvm", "registry", "gh-runner", "archive-tools", "session-hook", "dev-wrappers"},
+            {"kvm", "registry", "gh-runner", "archive-tools", "session-hook", "dev-wrappers", "dev-account"},
         )
         self.assertTrue(
             {
@@ -568,6 +585,8 @@ class RegistryContract(unittest.TestCase):
         self.assertEqual(ordered_names[ordered_names.index("time-sync") + 1], "timezone")
         self.assertEqual(ordered_names[ordered_names.index("archive-tools") + 1], "session-hook")
         self.assertEqual(ordered_names[ordered_names.index("session-hook") + 1], "dev-wrappers")
+        self.assertEqual(ordered_names[ordered_names.index("dev-wrappers") + 1], "dev-account")
+        self.assertEqual(ordered_names[-1], "dev-account")
 
 
 class PlatformStepTests(unittest.TestCase):
@@ -810,7 +829,308 @@ class AccountStepTests(unittest.TestCase):
         host.commands[self.SSHD] = subprocess.CompletedProcess(
             list(self.SSHD), 1, "", "fictitious sshd error\n"
         )
-        self.assert_csa_refusal(host, "sshd -T", "fictitious sshd error")
+        self.assert_csa_refusal(host, "sshd -T", "exit status 1")
+        reading = CsaAccountsStep().check(context(host))
+        self.assertNotIn("fictitious sshd error", reading.detail + reading.fix)
+        self.assertIn("sshd -t names the error", reading.fix)
+
+
+class SshRangeLimitsTests(unittest.TestCase):
+    CONFIG = "/etc/ssh/sshd_config"
+    INCLUDE = "Include /etc/ssh/sshd_config.d/*.conf\n"
+    RANGES = ["198.51.100.0/25", "203.0.113.0/25"]
+    EFFECTIVE = {
+        "permitrootlogin": ["no"],
+        "allowgroups": ["sudo"],
+        "passwordauthentication": ["no"],
+        "kbdinteractiveauthentication": ["no"],
+        "authenticationmethods": ["publickey"],
+        "pubkeyauthentication": ["yes"],
+    }
+
+    def test_range_policy_text(self) -> None:
+        self.assertEqual(SSHD_RANGE_POLICY, Path("/etc/ssh/sshd_config.d/00-gideon-ssh-only.conf"))
+        self.assertIsNone(ssh_range_policy_text([]))
+        self.assertEqual(
+            ssh_range_policy_text(self.RANGES),
+            "Match Address 198.51.100.0/25,203.0.113.0/25\n"
+            "    PermitRootLogin no\n"
+            "    AllowGroups sudo\n"
+            "    PasswordAuthentication no\n"
+            "    KbdInteractiveAuthentication no\n"
+            "    AuthenticationMethods publickey\n",
+        )
+
+    def test_effective_settings_keep_all_values_in_printed_order(self) -> None:
+        raw = (
+            "PermitRootLogin no\nallowgroups sudo\n"
+            "authenticationmethods publickey,password publickey\n"
+            "allowgroups example-group\n\nallowgroups sudo\n"
+            "persourcepenalties crash:123 authfail:17\n"
+        )
+        expected = {
+            "permitrootlogin": ["no"],
+            "allowgroups": ["sudo", "example-group", "sudo"],
+            "authenticationmethods": ["publickey,password publickey"],
+            "persourcepenalties": ["crash:123 authfail:17"],
+        }
+        for address, argv in (
+            (None, ("sshd", "-T")),
+            ("198.51.100.7", ("sshd", "-T", "-C", "addr=198.51.100.7,lport=22")),
+        ):
+            with self.subTest(address=address):
+                host = FakeHost(commands={argv: completed(argv, raw)})
+                self.assertEqual(sshd_effective(host, address=address), expected)
+                self.assertEqual(host.calls, [("run", (argv, False))])
+
+    def test_effective_read_failure_reports_status_and_fix_only(self) -> None:
+        diagnostic = "bad exempt list: 198.51.100.7"
+        for address, argv in (
+            (None, ("sshd", "-T")),
+            ("198.51.100.7", ("sshd", "-T", "-C", "addr=198.51.100.7,lport=22")),
+        ):
+            with self.subTest(address=address):
+                host = FakeHost(commands={argv: subprocess.CompletedProcess(argv, 255, "", diagnostic)})
+                result = sshd_effective(host, address=address)
+                self.assertIsInstance(result, CheckResult)
+                assert isinstance(result, CheckResult)
+                self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                self.assertIn("exit status 255", result.detail)
+                self.assertNotIn(diagnostic, result.detail)
+                self.assertNotIn("198.51.100.7", result.detail)
+                self.assertIn("sshd -t names the error", result.fix)
+                self.assertEqual(host.calls, [("run", (argv, False))])
+                with patch.object(host, "run", side_effect=OSError(diagnostic)) as run:
+                    result = sshd_effective(host, address=address)
+                    self.assertIsInstance(result, CheckResult)
+                    assert isinstance(result, CheckResult)
+                    self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                    self.assertIn("exit status 126", result.detail)
+                    self.assertNotIn(diagnostic, result.detail)
+                    self.assertIn("sshd -t names the error", result.fix)
+                    run.assert_called_once_with(argv)
+
+    def test_range_limits_truth_table(self) -> None:
+        self.assertEqual(ssh_range_shortfalls(self.EFFECTIVE), [])
+        for keyword, values in (
+            ("permitrootlogin", ["prohibit-password"]),
+            ("allowgroups", ["example-group"]),
+            ("allowgroups", ["sudo", "example-group"]),
+            ("allowgroups", ["sudo", "sudo"]),
+            ("allowgroups", ["sudo example-group"]),
+            ("passwordauthentication", ["yes"]),
+            ("kbdinteractiveauthentication", ["yes"]),
+            ("authenticationmethods", ["any"]),
+            ("authenticationmethods", ["publickey,password"]),
+            ("pubkeyauthentication", ["no"]),
+        ):
+            with self.subTest(keyword=keyword, values=values):
+                settings = {**self.EFFECTIVE, keyword: values}
+                self.assertEqual(
+                    ssh_range_shortfalls(settings),
+                    [(keyword, " ".join(values), self.EFFECTIVE[keyword][0])],
+                )
+        for keyword, values in self.EFFECTIVE.items():
+            with self.subTest(absent=keyword):
+                settings = dict(self.EFFECTIVE)
+                del settings[keyword]
+                self.assertEqual(ssh_range_shortfalls(settings), [(keyword, "not set", values[0])])
+        self.assertEqual(
+            ssh_range_shortfalls({}),
+            [(keyword, "not set", values[0]) for keyword, values in self.EFFECTIVE.items()],
+        )
+
+    def config_host(self, *, main: str | None = None, drop_ins: Mapping[str, str] | None = None) -> FakeHost:
+        return FakeHost(files={
+            self.CONFIG: self.INCLUDE if main is None else main,
+            **{str(SSHD_RANGE_POLICY.parent / name): value for name, value in (drop_ins or {}).items()},
+        })
+
+    def test_precedence_truth_table(self) -> None:
+        for main in (
+            self.INCLUDE,
+            "  # Match User root\n# Include /etc/ssh/other.conf\n" + self.INCLUDE,
+            '\t"iNcLuDe" = "/etc/ssh/sshd_config.d/*.conf"   # drop-ins\n',
+            "include\t/etc/ssh/sshd_config.d/*.conf\nMatch User root\n",
+            "Include=/etc/ssh/sshd_config.d/*.conf\n",
+        ):
+            with self.subTest(main=main):
+                host = self.config_host(main=main, drop_ins={
+                    "00-gideon-key-only.conf": "PasswordAuthentication no\n",
+                    SSHD_RANGE_POLICY.name: "Match Address 198.51.100.0/25\nAllowGroups sudo\n",
+                    "50-example.conf": "Match User root\nPermitRootLogin yes\n",
+                    ".00-example.conf": "Match User root\nInclude /etc/ssh/other.conf\n",
+                    "00-example.conf.old": "Match User root\nInclude /etc/ssh/other.conf\n",
+                })
+                self.assertIsNone(ssh_range_precedence(host))
+                self.assertIsNone(ssh_range_allowgroups(host))
+                for name in (SSHD_RANGE_POLICY.name, ".00-example.conf", "00-example.conf.old"):
+                    self.assertNotIn(("read_text", str(SSHD_RANGE_POLICY.parent / name)), host.calls)
+
+        for main, reason in (
+            ("PasswordAuthentication no\n", "first Include or Match"),
+            ("Include /etc/ssh/other.conf\n" + self.INCLUDE, "first Include or Match"),
+            ('"mAtCh"\tUser root\n' + self.INCLUDE, "first Include or Match"),
+            ("Include /etc/ssh/sshd_config.d/*.conf /etc/ssh/other.conf\n", "alone"),
+            ("Include /etc/ssh/sshd_config.d/*.conf#suffix\n", "alone"),
+            (self.INCLUDE + '"INCLUDE"=/etc/ssh/other.conf\n', "additional Include"),
+        ):
+            with self.subTest(main=main):
+                problem = ssh_range_precedence(self.config_host(main=main))
+                self.assertIsInstance(problem, SshdConfigProblem)
+                assert problem is not None
+                self.assertEqual(problem.path, Path(self.CONFIG))
+                self.assertIn(reason, problem.reason)
+
+        for name, text, reason in (
+            ("00-example.conf", "Match Address 198.51.100.32/27\nPermitRootLogin yes\n", "Match block"),
+            ("00-example.conf", '\t"mAtCh"=User root\nPermitRootLogin yes\n', "Match block"),
+            ("00-example.conf", "MATCH\tUser root\n", "Match block"),
+            ("50-example.conf", "Include\t/etc/ssh/other.conf\n", "Include"),
+            ("50-example.conf", '\t"InClUdE" = /etc/ssh/other.conf\n', "Include"),
+        ):
+            with self.subTest(name=name, text=text):
+                problem = ssh_range_precedence(self.config_host(drop_ins={name: text}))
+                self.assertIsInstance(problem, SshdConfigProblem)
+                assert problem is not None
+                self.assertEqual(problem.path, SSHD_RANGE_POLICY.parent / name)
+                self.assertIn(reason, problem.reason)
+                self.assertNotIn("198.51.100.32", problem.reason)
+
+    def test_allowgroups_truth_table(self) -> None:
+        for main, drop_ins, expected_path in (
+            (
+                self.INCLUDE + "AllowGroups example-group\nMatch User root\nDenyGroups example-group\n",
+                {}, None,
+            ),
+            (
+                self.INCLUDE + 'Match User root\n  "aLlOwGrOuPs"=example-group\n',
+                {}, Path(self.CONFIG),
+            ),
+            (
+                self.INCLUDE,
+                {"50-example.conf": "AllowGroups example-group\nMatch User root\nAllowUsers alice\n"},
+                None,
+            ),
+            (
+                self.INCLUDE,
+                {"50-example.conf": "Match User root\nAllowGroups\texample-group\n"},
+                SSHD_RANGE_POLICY.parent / "50-example.conf",
+            ),
+            (
+                self.INCLUDE,
+                {"50-example.conf": '"Match" = User root\n"AllowGroups"\texample-group\n'},
+                SSHD_RANGE_POLICY.parent / "50-example.conf",
+            ),
+            (
+                self.INCLUDE,
+                {
+                    "50-example.conf": "Match User root\n# AllowGroups example-group\n",
+                    "60-example.conf": "AllowGroups example-group\n",
+                },
+                None,
+            ),
+            (
+                self.INCLUDE,
+                {
+                    "50-example.conf": "Match User root\n",
+                    ".00-example.conf": "Match User root\nAllowGroups example-group\n",
+                    "00-example.txt": "Match User root\nAllowGroups example-group\n",
+                },
+                None,
+            ),
+        ):
+            with self.subTest(main=main, drop_ins=drop_ins):
+                host = self.config_host(main=main, drop_ins=drop_ins)
+                problem = ssh_range_allowgroups(host)
+                if expected_path is None:
+                    self.assertIsNone(problem)
+                else:
+                    self.assertIsInstance(problem, SshdConfigProblem)
+                    assert problem is not None
+                    self.assertEqual(problem.path, expected_path)
+                    self.assertIn("AllowGroups", problem.reason)
+
+    def test_file_readers_use_first_refusal_in_name_order(self) -> None:
+        for reader, text in (
+            (ssh_range_precedence, "Match User root\n"),
+            (ssh_range_allowgroups, "Match User root\nAllowGroups example-group\n"),
+        ):
+            with self.subTest(reader=reader.__name__):
+                host = self.config_host(drop_ins={"00-b.conf": text, "00-A.conf": text})
+                problem = reader(host)
+                assert problem is not None
+                self.assertEqual(problem.path, SSHD_RANGE_POLICY.parent / "00-A.conf")
+
+    def test_file_readers_refuse_unreadable_configuration(self) -> None:
+        for reader in (ssh_range_precedence, ssh_range_allowgroups):
+            with self.subTest(reader=reader.__name__, path=self.CONFIG):
+                problem = reader(FakeHost())
+                assert problem is not None
+                self.assertEqual(problem.path, Path(self.CONFIG))
+                self.assertIn("cannot read", problem.reason)
+            with self.subTest(reader=reader.__name__, path=SSHD_RANGE_POLICY.parent):
+                host: FakeHost = PermissionErrorHost(SSHD_RANGE_POLICY.parent, files={self.CONFIG: self.INCLUDE})
+                problem = reader(host)
+                assert problem is not None
+                self.assertEqual(problem.path, SSHD_RANGE_POLICY.parent)
+                self.assertIn("cannot read", problem.reason)
+            for error in (PermissionError("fictitious read error"), UnicodeError("fictitious decoding error")):
+                with self.subTest(reader=reader.__name__, error=error):
+                    host = self.config_host()
+                    path = SSHD_RANGE_POLICY.parent / "50-example.conf"
+                    with patch.object(host, "listdir", return_value=[path.name]), patch.object(
+                        host, "read_text", side_effect=[self.INCLUDE, error]
+                    ):
+                        problem = reader(host)
+                    assert problem is not None
+                    self.assertEqual(problem.path, path)
+                    self.assertIn("cannot read", problem.reason)
+                    self.assertNotIn(str(error), problem.reason)
+
+    def test_rate_limit_truth_table(self) -> None:
+        for values in (
+            [], ["no"], ["authfail:0 noauth:1"], ["crash:123"], ["authfail:bad noauth:1"],
+            ["authfail:5"], ["authfail:5 noauth:0"], ["authfail:5 noauth:bad"],
+        ):
+            with self.subTest(penalties=values):
+                settings = {"persourcepenalties": values} if values else {}
+                self.assertEqual(ssh_range_rate_limit(settings, self.RANGES), "persourcepenalties")
+        penalties = {
+            "persourcepenalties": ["crash:123 authfail:17 noauth:19"], "persourcenetblocksize": ["32:128"],
+        }
+        for blocks in ([], ["24:128"], ["0:128"], ["bad"], ["32:128", "24:128"]):
+            with self.subTest(netblocks=blocks):
+                settings = {**penalties, "persourcenetblocksize": blocks}
+                self.assertEqual(ssh_range_rate_limit(settings, self.RANGES), "persourcenetblocksize")
+        for exemptions, expected in (
+            ([], None),
+            (["none"], None),
+            (["192.0.2.7,198.51.100.128/25,2001:db8::/32"], None),
+            (["198.51.100.7"], "persourcepenaltyexemptlist"),
+            (["203.0.113.0/24"], "persourcepenaltyexemptlist"),
+            (["192.0.2.0/24,203.0.113.32/27"], "persourcepenaltyexemptlist"),
+            (["198.51.100.7/32"], "persourcepenaltyexemptlist"),
+            (["not-an-address"], "persourcepenaltyexemptlist"),
+            (["192.0.2.*"], "persourcepenaltyexemptlist"),
+            (["2001:db8::1%*"], "persourcepenaltyexemptlist"),
+            (["!192.0.2.7"], "persourcepenaltyexemptlist"),
+            (["192.0.2.7,not-an-address"], "persourcepenaltyexemptlist"),
+        ):
+            with self.subTest(exemptions=exemptions):
+                settings = {**penalties, "persourcepenaltyexemptlist": exemptions} if exemptions else penalties
+                self.assertEqual(ssh_range_rate_limit(settings, self.RANGES), expected)
+
+    def test_configuration_test_returns_status_only(self) -> None:
+        argv = ("sshd", "-t")
+        for status in (0, 255):
+            with self.subTest(status=status):
+                host = FakeHost(commands={argv: subprocess.CompletedProcess(argv, status, "", "bad line: 198.51.100.7")})
+                self.assertEqual(sshd_config_test(host), status)
+                self.assertEqual(host.calls, [("run", (argv, False))])
+        with patch.object(host, "run", side_effect=OSError("198.51.100.7")) as run:
+            self.assertEqual(sshd_config_test(host), 126)
+            run.assert_called_once_with(argv)
 
 
 def disk_devices(*, data_children: list[dict[str, object]] | None = None) -> list[dict[str, object]]:
@@ -4681,6 +5001,21 @@ UFW_AFTER_RULES = (
 class NetworkStepTests(unittest.TestCase):
     UFW_STATUS = ("ufw", "status", "numbered")
     UFW_VERBOSE = ("ufw", "status", "verbose")
+    SSHD = ("sshd", "-T")
+    SSHD_TEST = ("sshd", "-t")
+    SSH_ACTIVE = ("systemctl", "is-active", "ssh")
+    SSH_RELOAD = ("systemctl", "reload", "ssh")
+    SSH_POLICY_PATH = str(SSHD_RANGE_POLICY)
+    SSHD_GLOBAL = (
+        "permitrootlogin prohibit-password\npasswordauthentication no\n"
+        "kbdinteractiveauthentication no\nauthenticationmethods any\n"
+        "pubkeyauthentication yes\npersourcepenalties crash:123 authfail:17 noauth:19\n"
+        "persourcenetblocksize 32:128\npersourcepenaltyexemptlist none\n"
+    )
+    SSHD_LIMITS = "".join(
+        f"{keyword} {value}\n"
+        for keyword, values in SshRangeLimitsTests.EFFECTIVE.items() for value in values
+    )
     LAN_ONLY_BLOCK = (
         "# GIDEON BEGIN provision:firewall\n"
         "*filter\n"
@@ -4718,17 +5053,21 @@ class NetworkStepTests(unittest.TestCase):
                 self.assertIs(ufw_active(FakeHost(commands={command: completed(command, stdout)})), expected)
         self.assertIsNone(ufw_active(FakeHost()))
 
-    def assert_firewall_refusal(self, host: FakeHost, *details: str) -> None:
+    def assert_firewall_refusal(
+        self, host: FakeHost, *details: str, site: SiteConfig | None = None,
+        read_commands: set[tuple[str, ...]] | None = None,
+    ) -> CheckResult:
         step = FirewallStep()
-        reading = step.check(context(host))
+        reading = step.check(context(host, site=site))
         self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
         for detail in details:
             self.assertIn(detail, reading.detail)
         host.calls.clear()
         with self.assertRaises(StepFailure) as raised:
-            step.apply(context(host))
+            step.apply(context(host, site=site))
         self.assertEqual((raised.exception.detail, raised.exception.fix), (reading.detail, reading.fix))
-        assert_no_host_mutation(self, host, {self.UFW_STATUS, self.UFW_VERBOSE})
+        assert_no_host_mutation(self, host, {self.UFW_STATUS, self.UFW_VERBOSE} | (read_commands or set()))
+        return reading
 
     def test_inactive_ufw_refuses_before_rule_changes(self) -> None:
         host = self.firewall_converged_host()
@@ -4879,6 +5218,10 @@ class NetworkStepTests(unittest.TestCase):
             super().__init__(commands=base.commands, files=base.files)
             self.rules: list[tuple[str, int]] = []
             self.files["/etc/ufw/after.rules"] = UFW_AFTER_RULES
+            self.active = True
+            self.insert_allows = False
+            self.loaded_ssh_policy: str | None = None
+            self.after_ssh_reload: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {}
 
         def run(
             self,
@@ -4893,31 +5236,45 @@ class NetworkStepTests(unittest.TestCase):
         ) -> subprocess.CompletedProcess[str]:
             command = tuple(argv)
             if command == ("ufw", "status", "numbered"):
-                lines = ["Status: active"]
-                for number, (source, port) in enumerate(self.rules, start=1):
-                    marker = " (v6)" if ":" in source else ""
-                    lines.append(
-                        f"[{number:2}] {port}/tcp{marker} ALLOW IN "
-                        f"{source.removesuffix('/32') if not marker else source} # gideon-provision"
-                    )
+                lines = ["Status: active" if self.active else "Status: inactive"]
+                if self.active:
+                    for number, (source, port) in enumerate(self.rules, start=1):
+                        marker = " (v6)" if ":" in source else ""
+                        lines.append(
+                            f"[{number:2}] {port}/tcp{marker} ALLOW IN "
+                            f"{source.removesuffix('/32') if not marker else source} # gideon-provision"
+                        )
                 self.commands[command] = completed(command, "\n".join(lines) + "\n")
-            elif command[:2] == ("ufw", "allow") or command[:3] == ("ufw", "--force", "delete"):
-                self.commands[command] = completed(command)
+            elif (
+                command[:2] == ("ufw", "allow") or command[:3] == ("ufw", "--force", "delete")
+                or command in {("ufw", "default", "deny", "incoming"), ("ufw", "--force", "enable")}
+            ):
+                self.commands.setdefault(command, completed(command))
             result = super().run(
                 argv, check=check, input=input, cwd=cwd, env=env,
                 timeout=timeout, passthrough=passthrough,
             )
             if result.returncode == 0:
                 if command[:2] == ("ufw", "allow"):
-                    self.rules.append((command[5], int(command[9])))
+                    rule = (command[5], int(command[9]))
+                    if rule not in self.rules:
+                        if self.insert_allows:
+                            self.rules.insert(0, rule)
+                        else:
+                            self.rules.append(rule)
                 elif command[:3] == ("ufw", "--force", "delete"):
                     self.rules.pop(int(command[3]) - 1)
+                elif command == ("ufw", "--force", "enable"):
+                    self.active = True
                 elif command == ("ufw", "reload"):
                     chain = ("iptables", "-w", "-S", "gideon-docker-user")
                     lines = self.files["/etc/ufw/after.rules"].splitlines()
                     self.commands[chain] = completed(
                         chain, "\n".join(line for line in lines if line.startswith("-A gideon-docker-user ")) + "\n",
                     )
+                elif command == ("systemctl", "reload", "ssh"):
+                    self.loaded_ssh_policy = self.files.get(str(SSHD_RANGE_POLICY))
+                    self.commands.update(self.after_ssh_reload)
             return result
 
     def ufw_mutations(self, host: FakeHost) -> list[str]:
@@ -4926,6 +5283,659 @@ class NetworkStepTests(unittest.TestCase):
             for argv, _, _ in host.runs
             if argv[:2] == ("ufw", "allow") or argv[:3] == ("ufw", "--force", "delete")
         ]
+
+    @staticmethod
+    def ssh_address_command(address: str) -> tuple[str, ...]:
+        return ("sshd", "-T", "-C", f"addr={address},lport=22")
+
+    @staticmethod
+    def ufw_allow_command(source: str, port: int) -> tuple[str, ...]:
+        return ("ufw", "allow", "proto", "tcp", "from", source, "to", "any", "port", str(port), "comment", "gideon-provision")
+
+    def ssh_endpoint_commands(self, site: SiteConfig) -> list[tuple[str, ...]]:
+        commands = []
+        for cidr in site.ssh_only_cidrs:
+            network = ipaddress.IPv4Network(cidr)
+            commands.append(self.ssh_address_command(str(network.network_address)))
+            if network.num_addresses > 1:
+                commands.append(self.ssh_address_command(str(network.broadcast_address)))
+        return commands
+
+    def ssh_site(self) -> SiteConfig:
+        site = load_site(EXAMPLE).config
+        assert site is not None
+        return replace(site, ssh_only_cidrs=["198.51.100.0/24"])
+
+    def ssh_firewall_host(self, site: SiteConfig, *, current_policy: bool = False) -> FirewallHost:
+        host = self.FirewallHost(self.firewall_converged_host())
+        host.rules = [(cidr, port) for cidr in site.lan_cidrs for port in (22, 443)]
+        host.files[str(AFTER_RULES)] = UFW_AFTER_RULES + "\n" + _docker_user_block(site.lan_cidrs, [])
+        chain = ("iptables", "-w", "-S", "gideon-docker-user")
+        host.commands[chain] = completed(chain, "\n".join(_docker_user_rules(site.lan_cidrs, [])) + "\n")
+        host.files[SshRangeLimitsTests.CONFIG] = SshRangeLimitsTests.INCLUDE
+        host.files[AccountStepTests.POLICY] = AccountStepTests.POLICY_TEXT
+        host.commands.update({
+            self.SSHD: completed(self.SSHD, self.SSHD_GLOBAL),
+            self.SSHD_TEST: completed(self.SSHD_TEST),
+            self.SSH_ACTIVE: completed(self.SSH_ACTIVE, "active\n"),
+            self.SSH_RELOAD: completed(self.SSH_RELOAD),
+        })
+        for command in self.ssh_endpoint_commands(site):
+            host.commands[command] = completed(command, self.SSHD_LIMITS)
+        for cidr in site.lan_cidrs:
+            network = ipaddress.ip_network(cidr)
+            if isinstance(network, ipaddress.IPv4Network):
+                command = self.ssh_address_command(str(next(iter(network.hosts()))))
+                host.commands[command] = completed(command, self.SSHD_GLOBAL)
+        if current_policy:
+            policy = ssh_range_policy_text(site.ssh_only_cidrs)
+            assert policy is not None
+            host.files[self.SSH_POLICY_PATH] = policy
+            host.loaded_ssh_policy = policy
+        return host
+
+    def run_firewall(self, host: FakeHost, site: SiteConfig) -> tuple[int, str]:
+        document = yaml.safe_load(EXAMPLE.read_text(encoding="utf-8"))
+        document.update({
+            "lan_cidrs": site.lan_cidrs, "https_only_cidrs": site.https_only_cidrs,
+            "ssh_only_cidrs": site.ssh_only_cidrs,
+        })
+        host.files["/etc/gideon/site.yaml"] = yaml.safe_dump(document)
+        host.files[str(LOCK)] = LOCK.read_text(encoding="utf-8")
+        host.files[str(MODELS)] = MODELS.read_text(encoding="utf-8")
+        args = type("Arguments", (), {"only": "firewall", "dry_run": False, "list": False})()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = run_provision(args, host=host, lock_path=LOCK, models_path=MODELS, steps=[FirewallStep()])
+        return code, output.getvalue()
+
+    def assert_firewall_message(self, text: str, *details: str) -> None:
+        for detail in details:
+            self.assertIn(detail, text)
+        self.assertNotRegex(text, r"(?:192\.0\.2|198\.51\.100|203\.0\.113)\.\d+|2001:db8:")
+
+    def assert_ssh_open_order(
+        self, host: FirewallHost, site: SiteConfig, *, written: bool = True, completes: bool = True,
+    ) -> None:
+        policy = ssh_range_policy_text(site.ssh_only_cidrs)
+        self.assertIsNotNone(policy)
+        self.assertEqual(host.loaded_ssh_policy, policy)
+        test = host.calls.index(("run", (self.SSHD_TEST, False)))
+        active = host.calls.index(("run", (self.SSH_ACTIVE, False)))
+        reload = host.calls.index(("run", (self.SSH_RELOAD, False)))
+        if written:
+            write = host.calls.index(("write_text", (self.SSH_POLICY_PATH, policy)))
+            self.assertLess(write, test)
+        else:
+            self.assertNotIn(("write_text", (self.SSH_POLICY_PATH, policy)), host.calls)
+        self.assertLess(test, active)
+        self.assertLess(active, reload)
+        expected_reads = [("run", (command, False)) for command in self.ssh_endpoint_commands(site)]
+        reads = [host.calls.index(call, reload + 1) for call in expected_reads]
+        opens = [host.calls.index(("run", (self.ufw_allow_command(cidr, 22), False))) for cidr in site.ssh_only_cidrs]
+        self.assertLess(max(reads), min(opens))
+        self.assertEqual([call for call in host.calls[reload + 1:min(opens)] if call in expected_reads], expected_reads)
+        firewall_reload = ("run", (("ufw", "reload"), True))
+        if completes:
+            self.assertLess(max(opens), host.calls.index(firewall_reload))
+        else:
+            self.assertNotIn(firewall_reload, host.calls)
+
+    def test_firewall_absent_and_empty_ssh_only_list_preserve_legacy_calls(self) -> None:
+        for suffix in ("", "\nssh_only_cidrs: []\n"):
+            with self.subTest(suffix=suffix):
+                site = load_site_text(EXAMPLE.read_text(encoding="utf-8") + suffix).config
+                assert site is not None
+                host = self.FirewallHost(self.firewall_converged_host())
+                ctx = context(host, site=site)
+                step = FirewallStep()
+                reading = step.check(ctx)
+                self.assertEqual(reading.disposition, Disposition.DRIFT)
+                self.assert_firewall_message(reading.detail + reading.fix, "port 22 for lan_cidrs[0] is missing", "port 443 for lan_cidrs[0] is missing")
+                host.calls.clear()
+                step.apply(ctx)
+                cidr, = site.lan_cidrs
+                after_rules = UFW_AFTER_RULES + "\n" + self.LAN_ONLY_BLOCK
+                self.assertEqual(host.calls, [
+                    ("run", (self.UFW_STATUS, False)),
+                    ("exists", self.SSH_POLICY_PATH),
+                    ("run", (self.UFW_VERBOSE, False)),
+                    ("run", (self.ufw_allow_command(cidr, 22), False)),
+                    ("run", (self.ufw_allow_command(cidr, 443), False)),
+                    ("read_text", str(AFTER_RULES)),
+                    ("write_text", (str(AFTER_RULES), after_rules)),
+                    ("run", (("ufw", "reload"), True)),
+                    ("read_text", str(DOCKER_USER_UNIT)),
+                    ("run", (("systemctl", "enable", "gideon-docker-user"), True)),
+                    ("run", (("systemctl", "start", "gideon-docker-user"), True)),
+                    ("run", (("iptables", "-w", "-S", "DOCKER-USER"), True)),
+                ])
+                self.assertEqual(host.rules, [(cidr, 22), (cidr, 443)])
+                self.assertEqual(host.files[str(AFTER_RULES)], after_rules)
+                host.calls.clear()
+                self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+                self.assertIn(("exists", self.SSH_POLICY_PATH), host.calls)
+                self.assertNotIn(("read_text", self.SSH_POLICY_PATH), host.calls)
+                self.assertFalse(any(argv[0] == "sshd" or argv == self.SSH_RELOAD for argv, _, _ in host.runs))
+
+    def test_firewall_ssh_only_and_shared_ranges_open_after_effective_limits(self) -> None:
+        ranges = ["198.51.100.0/25", "203.0.113.7/32"]
+        for https in ([], [ranges[1]]):
+            with self.subTest(https=https):
+                site = replace(self.ssh_site(), ssh_only_cidrs=ranges, https_only_cidrs=https)
+                host = self.ssh_firewall_host(site)
+                chain = ("iptables", "-w", "-S", "gideon-docker-user")
+                if https:
+                    # The shared range already has its HTTPS access.
+                    host.rules.append((https[0], 443))
+                    host.files[str(AFTER_RULES)] = UFW_AFTER_RULES + "\n" + _docker_user_block(site.lan_cidrs, https)
+                    host.commands[chain] = completed(chain, "\n".join(_docker_user_rules(site.lan_cidrs, https)) + "\n")
+                ctx = context(host, site=site)
+                step = FirewallStep()
+                reading = step.check(ctx)
+                self.assertEqual(reading.disposition, Disposition.DRIFT)
+                self.assert_firewall_message(reading.detail + reading.fix, "port 22 for ssh_only_cidrs[0] is missing", "port 22 for ssh_only_cidrs[1] is missing")
+                host.calls.clear()
+                step.apply(ctx)
+                self.assert_ssh_open_order(host, site)
+                self.assertEqual(self.ufw_mutations(host), [" ".join(self.ufw_allow_command(cidr, 22)) for cidr in ranges])
+                self.assertIn((self.SSH_POLICY_PATH, 0o644), host.write_modes)
+                self.assertEqual(set(host.rules), {
+                    *((cidr, port) for cidr in site.lan_cidrs for port in (22, 443)),
+                    *((cidr, 22) for cidr in ranges),
+                    *((cidr, 443) for cidr in https),
+                })
+                block = host.files[str(AFTER_RULES)]
+                self.assertEqual(block, UFW_AFTER_RULES + "\n" + _docker_user_block(site.lan_cidrs, https))
+                self.assertNotIn(ranges[0], block)
+                self.assertNotIn(ranges[0], host.commands[chain].stdout)
+                if https:
+                    self.assertIn(f"-s {ranges[1]} -p tcp -m conntrack --ctorigdstport 443", block)
+                    self.assertIn(f"-s {ranges[1]} -p tcp -m conntrack --ctorigdstport 443", host.commands[chain].stdout)
+                else:
+                    self.assertNotIn(ranges[1], block)
+                    self.assertNotIn(ranges[1], host.commands[chain].stdout)
+                reading = step.check(ctx)
+                self.assertEqual(reading.disposition, Disposition.CONVERGED)
+                self.assertIn("SSH range limits hold", reading.detail)
+                host.calls.clear()
+                # An unrelated missing LAN allow is repaired under the existing limits.
+                host.rules.remove((site.lan_cidrs[0], 443))
+                reading = step.check(ctx)
+                self.assertEqual(reading.disposition, Disposition.DRIFT)
+                self.assert_firewall_message(reading.detail + reading.fix, "port 443 for lan_cidrs[0] is missing")
+                step.apply(ctx)
+                self.assertNotIn(("run", (self.SSHD_TEST, False)), host.calls)
+                self.assertNotIn(("run", (self.SSH_RELOAD, False)), host.calls)
+                self.assertFalse(any(method == "write_text" for method, _ in host.calls))
+                self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_removes_ssh_allow_before_drop_in_in_one_apply(self) -> None:
+        site = self.ssh_site()
+        host = self.ssh_firewall_host(site, current_policy=True)
+        cidr, = site.ssh_only_cidrs
+        host.rules.append((cidr, 22))
+        cleared = replace(site, ssh_only_cidrs=[])
+        ctx = context(host, site=cleared)
+        step = FirewallStep()
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assert_firewall_message(reading.detail + reading.fix, "rule 3 on port 22 is stale")
+        host.calls.clear()
+        step.apply(ctx)
+        positions = [host.calls.index(call) for call in (
+            ("run", (("ufw", "--force", "delete", "3"), False)),
+            ("unlink", self.SSH_POLICY_PATH),
+            ("run", (self.SSHD_TEST, False)),
+            ("run", (self.SSH_RELOAD, False)),
+            ("run", (("ufw", "reload"), True)),
+        )]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(host.rules, [(cidr, port) for cidr in site.lan_cidrs for port in (22, 443)])
+        self.assertNotIn(self.SSH_POLICY_PATH, host.files)
+        self.assertIsNone(host.loaded_ssh_policy)
+        self.assertFalse(any(argv[:2] == self.SSHD for argv, _, _ in host.runs))
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_leftover_drop_in_is_drift_with_empty_key(self) -> None:
+        site = self.ssh_site()
+        host = self.ssh_firewall_host(site, current_policy=True)
+        ctx = context(host, site=replace(site, ssh_only_cidrs=[]))
+        step = FirewallStep()
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assert_firewall_message(reading.detail + reading.fix, self.SSH_POLICY_PATH, "ssh_only_cidrs empty")
+        step.apply(ctx)
+        self.assertNotIn(self.SSH_POLICY_PATH, host.files)
+        self.assertIsNone(host.loaded_ssh_policy)
+        self.assertEqual(self.ufw_mutations(host), [])
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_ssh_shortfalls_refuse_before_opening_or_writing(self) -> None:
+        site = self.ssh_site()
+        main = SshRangeLimitsTests.CONFIG
+        include = SshRangeLimitsTests.INCLUDE
+        early = str(SSHD_RANGE_POLICY.parent / "00-example.conf")
+        later = str(SSHD_RANGE_POLICY.parent / "50-example.conf")
+        penalties = "persourcepenalties crash:123 authfail:17 noauth:19\n"
+        exemptions = "persourcepenaltyexemptlist none\n"
+        cases: tuple[tuple[str, str, dict[str, str], str], ...] = (
+            ("penalties off", self.SSHD_GLOBAL.replace(penalties, "persourcepenalties no\n"), {}, "persourcepenalties"),
+            ("penalties absent", self.SSHD_GLOBAL.replace(penalties, ""), {}, "persourcepenalties"),
+            ("zero authfail", self.SSHD_GLOBAL.replace(penalties, "persourcepenalties crash:123 authfail:0 noauth:19\n"), {}, "persourcepenalties"),
+            ("zero noauth", self.SSHD_GLOBAL.replace(penalties, "persourcepenalties crash:123 authfail:17 noauth:0\n"), {}, "persourcepenalties"),
+            ("pooled penalties", self.SSHD_GLOBAL.replace("persourcenetblocksize 32:128", "persourcenetblocksize 24:128"), {}, "persourcenetblocksize"),
+            ("exempt address", self.SSHD_GLOBAL.replace(exemptions, "persourcepenaltyexemptlist 198.51.100.7\n"), {}, "persourcepenaltyexemptlist"),
+            ("malformed exemption", self.SSHD_GLOBAL.replace(exemptions, "persourcepenaltyexemptlist 198.51.100.7,not-an-address\n"), {}, "persourcepenaltyexemptlist"),
+            ("earlier subnet", self.SSHD_GLOBAL, {early: "Match Address 198.51.100.32/27\nPermitRootLogin yes\n"}, "Match block"),
+            ("earlier root", self.SSHD_GLOBAL, {early: "Match User root\nPermitRootLogin yes\n"}, "Match block"),
+            ("drop-in include", self.SSHD_GLOBAL, {later: "Include /etc/ssh/other.conf\n"}, "Include"),
+            ("main include ahead", self.SSHD_GLOBAL, {main: "Include /etc/ssh/other.conf\n" + include}, "first Include or Match"),
+            ("later allowed group", self.SSHD_GLOBAL, {later: "Match Address 198.51.100.32/27\nAllowGroups example-group\n"}, "AllowGroups"),
+        )
+        for label, global_text, files, expected in cases:
+            with self.subTest(case=label):
+                host = self.ssh_firewall_host(site)
+                host.files.update(files)
+                host.commands[self.SSHD] = completed(self.SSHD, global_text)
+                original_files, original_rules = dict(host.files), list(host.rules)
+                reading = self.assert_firewall_refusal(host, "SSH range limits", expected, *files, site=site, read_commands={self.SSHD})
+                self.assertEqual(reading.fix, BOX_WIDE_SHORTFALL_FIX)
+                self.assert_firewall_message(reading.detail + reading.fix, expected)
+                self.assertEqual(host.files, original_files)
+                self.assertEqual(host.rules, original_rules)
+        # With ufw inactive the same shortfall precedes enabling it.
+        host = self.ssh_firewall_host(site)
+        host.active = False
+        host.commands[self.SSHD] = completed(self.SSHD, "persourcepenalties no\n")
+        original_files, original_rules = dict(host.files), list(host.rules)
+        reading = self.assert_firewall_refusal(host, "persourcepenalties", site=site, read_commands={self.SSHD})
+        self.assert_firewall_message(reading.detail + reading.fix, "SSH range limits")
+        self.assertEqual(host.files, original_files)
+        self.assertEqual(host.rules, original_rules)
+        self.assertFalse(host.active)
+
+    def test_firewall_current_drop_in_refuses_limit_short_by_effect(self) -> None:
+        site = self.ssh_site()
+        host = self.ssh_firewall_host(site, current_policy=True)
+        first, last = self.ssh_endpoint_commands(site)
+        host.commands[last] = completed(last, self.SSHD_LIMITS.replace("permitrootlogin no", "permitrootlogin yes"))
+        original_files, original_rules = dict(host.files), list(host.rules)
+        reading = self.assert_firewall_refusal(
+            host, "SSH range limits", "permitrootlogin yes", "permitrootlogin no", "ssh_only_cidrs[0]",
+            site=site, read_commands={self.SSHD, first, last},
+        )
+        self.assertEqual(reading.fix, BOX_WIDE_SHORTFALL_FIX)
+        self.assert_firewall_message(reading.detail + reading.fix, "ssh_only_cidrs[0]")
+        self.assertLess(host.calls.index(("run", (first, False))), host.calls.index(("run", (last, False))))
+        self.assertEqual(host.files, original_files)
+        self.assertEqual(host.rules, original_rules)
+
+    def test_firewall_unreadable_sshd_configuration_row_omits_diagnostic(self) -> None:
+        site = self.ssh_site()
+        host = self.ssh_firewall_host(site)
+        diagnostic = "malformed PerSourcePenaltyExemptList 198.51.100.7,not-an-address"
+        host.commands[self.SSHD] = subprocess.CompletedProcess(self.SSHD, 255, "", diagnostic)
+        reading = self.assert_firewall_refusal(host, "SSH range limits", "sshd -T", "exit status 255", site=site, read_commands={self.SSHD})
+        self.assertEqual(reading.fix, SSHD_READ_FIX)
+        self.assert_firewall_message(reading.detail + reading.fix, "exit status 255")
+        self.assertNotIn(diagnostic, reading.detail + reading.fix)
+        host.calls.clear()
+        code, output = self.run_firewall(host, site)
+        self.assertEqual(code, 1)
+        self.assert_firewall_message(output, "firewall: failed", "SSH range limits", "exit status 255", SSHD_READ_FIX)
+        self.assertNotIn(diagnostic, output)
+        assert_no_host_mutation(self, host, {self.UFW_STATUS, self.SSHD})
+
+    def test_firewall_sshd_test_failure_restores_previous_drop_in(self) -> None:
+        site = self.ssh_site()
+        wanted = ssh_range_policy_text(site.ssh_only_cidrs)
+        for previous in (None, ssh_range_policy_text(["203.0.113.0/25"])):
+            with self.subTest(previous=previous):
+                host = self.ssh_firewall_host(site)
+                if previous is not None:
+                    host.files[self.SSH_POLICY_PATH] = previous
+                    host.loaded_ssh_policy = previous
+                host.commands[self.SSHD_TEST] = subprocess.CompletedProcess(self.SSHD_TEST, 255, "", "bad Match Address 198.51.100.0/24")
+                ctx = context(host, site=site)
+                step = FirewallStep()
+                reading = step.check(ctx)
+                self.assertEqual(reading.disposition, Disposition.DRIFT)
+                self.assert_firewall_message(reading.detail + reading.fix, "ssh_only_cidrs[0]")
+                host.calls.clear()
+                with self.assertRaises(StepFailure) as raised:
+                    step.apply(ctx)
+                self.assert_firewall_message(raised.exception.detail + raised.exception.fix, self.SSH_POLICY_PATH, "sshd -t", "exit status 255")
+                self.assertEqual(raised.exception.fix, SSHD_READ_FIX)
+                self.assertNotIn("bad Match Address", raised.exception.detail)
+                self.assertEqual(host.files.get(self.SSH_POLICY_PATH), previous)
+                rollback = ("unlink", self.SSH_POLICY_PATH) if previous is None else ("write_text", (self.SSH_POLICY_PATH, previous))
+                write = host.calls.index(("write_text", (self.SSH_POLICY_PATH, wanted)))
+                test = host.calls.index(("run", (self.SSHD_TEST, False)))
+                self.assertLess(write, test)
+                self.assertLess(test, host.calls.index(rollback))
+                self.assertNotIn(("run", (self.SSH_RELOAD, False)), host.calls)
+                self.assertEqual(self.ufw_mutations(host), [])
+
+    def test_firewall_moved_lan_reading_restores_and_reloads_previous_drop_in(self) -> None:
+        site = self.ssh_site()
+        host = self.ssh_firewall_host(site)
+        previous = ssh_range_policy_text(["203.0.113.0/25"])
+        assert previous is not None
+        host.files[self.SSH_POLICY_PATH] = previous
+        host.loaded_ssh_policy = previous
+        lan = ipaddress.IPv4Network(site.lan_cidrs[0])
+        lan_read = self.ssh_address_command(str(next(iter(lan.hosts()))))
+        host.after_ssh_reload[lan_read] = completed(lan_read, self.SSHD_GLOBAL.replace("permitrootlogin prohibit-password", "permitrootlogin no"))
+        ctx = context(host, site=site)
+        step = FirewallStep()
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assert_firewall_message(reading.detail + reading.fix, "ssh_only_cidrs[0]")
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(ctx)
+        self.assert_firewall_message(raised.exception.detail + raised.exception.fix, "lan_cidrs[0]", "changed effective settings", self.SSH_POLICY_PATH)
+        self.assertEqual(raised.exception.fix, BOX_WIDE_SHORTFALL_FIX)
+        self.assertEqual(host.files[self.SSH_POLICY_PATH], previous)
+        self.assertEqual(host.loaded_ssh_policy, previous)
+        calls = host.calls
+        first_lan = calls.index(("run", (lan_read, False)))
+        write = calls.index(("write_text", (self.SSH_POLICY_PATH, ssh_range_policy_text(site.ssh_only_cidrs))))
+        test = calls.index(("run", (self.SSHD_TEST, False)))
+        reload = calls.index(("run", (self.SSH_RELOAD, False)))
+        effect = calls.index(("run", (self.ssh_endpoint_commands(site)[-1], False)), reload + 1)
+        after_lan = calls.index(("run", (lan_read, False)), effect + 1)
+        rollback = calls.index(("write_text", (self.SSH_POLICY_PATH, previous)))
+        second_reload = calls.index(("run", (self.SSH_RELOAD, False)), rollback + 1)
+        order = [first_lan, write, test, reload, effect, after_lan, rollback, second_reload]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(self.ufw_mutations(host), [])
+
+    def test_firewall_range_moved_back_to_lan_beside_a_remaining_range_converges(self) -> None:
+        returning = "198.51.100.0/24"
+        generated = ssh_range_policy_text([returning, "203.0.113.0/24"])
+        assert generated is not None
+        quoted = generated.replace(f"Match Address {returning},203.0.113.0/24", f'"Match" Address "{returning},203.0.113.0/24"')
+        for label, previous in (("as written", generated), ("quoted by hand", quoted)):
+            with self.subTest(label):
+                site = replace(self.ssh_site(), ssh_only_cidrs=["203.0.113.0/24"])
+                host = self.ssh_firewall_host(site)
+                host.files[self.SSH_POLICY_PATH] = previous
+                host.loaded_ssh_policy = previous
+                host.rules.extend([(returning, 22), ("203.0.113.0/24", 22)])
+                site = replace(site, lan_cidrs=[*site.lan_cidrs, returning])
+                # While the old drop-in names it, the returning range reads the limits; after the reload, the global settings.
+                returning_read = self.ssh_address_command("198.51.100.1")
+                host.commands[returning_read] = completed(returning_read, self.SSHD_LIMITS)
+                host.after_ssh_reload[returning_read] = completed(returning_read, self.SSHD_GLOBAL)
+
+                FirewallStep().apply(context(host, site=site))
+
+                self.assertEqual(host.files[self.SSH_POLICY_PATH], ssh_range_policy_text(site.ssh_only_cidrs))
+                self.assertEqual(host.loaded_ssh_policy, host.files[self.SSH_POLICY_PATH])
+                self.assertIn((returning, 443), host.rules)
+                self.assertEqual(sorted(port for cidr, port in host.rules if cidr == "203.0.113.0/24"), [22])
+                self.assertNotIn(("run", (returning_read, False)), host.calls)
+
+    def test_firewall_hand_edited_previous_drop_in_converges(self) -> None:
+        site = self.ssh_site()
+        wanted = ssh_range_policy_text(site.ssh_only_cidrs)
+        for previous in ("", "# edited by hand\n", "Match Address not-a-range\n    PermitRootLogin no\n"):
+            with self.subTest(previous=previous):
+                host = self.ssh_firewall_host(site)
+                host.files[self.SSH_POLICY_PATH] = previous
+                host.loaded_ssh_policy = previous
+                FirewallStep().apply(context(host, site=site))
+                self.assertEqual(host.files[self.SSH_POLICY_PATH], wanted)
+                self.assertIn((site.ssh_only_cidrs[0], 22), host.rules)
+
+    def test_firewall_unreadable_ssh_state_refuses_before_opening_and_inactive_skips_reload(self) -> None:
+        site = self.ssh_site()
+        for label, state, opens in (
+            ("query failed", subprocess.CompletedProcess(self.SSH_ACTIVE, 1, "", "Failed to connect to bus"), False),
+            ("unit failed", subprocess.CompletedProcess(self.SSH_ACTIVE, 3, "failed\n", ""), False),
+            ("inactive", subprocess.CompletedProcess(self.SSH_ACTIVE, 3, "inactive\n", ""), True),
+        ):
+            with self.subTest(label):
+                host = self.ssh_firewall_host(site)
+                host.commands[self.SSH_ACTIVE] = state
+                if opens:
+                    FirewallStep().apply(context(host, site=site))
+                else:
+                    with self.assertRaises(StepFailure) as raised:
+                        FirewallStep().apply(context(host, site=site))
+                    self.assert_firewall_message(raised.exception.detail, "systemctl is-active ssh")
+                    self.assertNotIn("bus", raised.exception.detail)
+                    self.assertNotIn(self.SSH_POLICY_PATH, host.files)
+                self.assertNotIn(("run", (self.SSH_RELOAD, False)), host.calls)
+                self.assertEqual((site.ssh_only_cidrs[0], 22) in host.rules, opens)
+
+    def test_firewall_lan_move_closes_before_policy_write_and_opens_on_reload_retry(self) -> None:
+        site = self.ssh_site()
+        host = self.ssh_firewall_host(site)
+        cidr, = site.ssh_only_cidrs
+        former_lan = site.lan_cidrs + [cidr]
+        host.rules.extend([(cidr, 22), (cidr, 443)])
+        host.files[str(AFTER_RULES)] = UFW_AFTER_RULES + "\n" + _docker_user_block(former_lan, [])
+        chain = ("iptables", "-w", "-S", "gideon-docker-user")
+        host.commands[chain] = completed(chain, "\n".join(_docker_user_rules(former_lan, [])) + "\n")
+        host.commands[self.SSH_RELOAD] = subprocess.CompletedProcess(self.SSH_RELOAD, 1, "", "fictitious reload error")
+        ctx = context(host, site=site)
+        step = FirewallStep()
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assert_firewall_message(reading.detail + reading.fix, "rule 3 on port 22", "ssh_only_cidrs[0]", self.SSH_POLICY_PATH)
+        host.calls.clear()
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(ctx)
+        self.assert_firewall_message(raised.exception.detail + raised.exception.fix, "systemctl reload ssh", "exit status 1", self.SSH_POLICY_PATH)
+        self.assertNotIn("fictitious reload error", raised.exception.detail)
+        wanted = ssh_range_policy_text(site.ssh_only_cidrs)
+        positions = [host.calls.index(call) for call in (
+            ("run", (("ufw", "--force", "delete", "4"), False)),
+            ("run", (("ufw", "--force", "delete", "3"), False)),
+            ("write_text", (self.SSH_POLICY_PATH, wanted)),
+            ("run", (self.SSHD_TEST, False)),
+            ("run", (self.SSH_RELOAD, False)),
+        )]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn((cidr, 22), host.rules)
+        self.assertNotIn((cidr, 443), host.rules)
+        self.assertNotIn(cidr, host.files[str(AFTER_RULES)])
+        self.assertIsNone(host.loaded_ssh_policy)
+        self.assertNotIn(self.SSH_POLICY_PATH, host.files)
+        self.assertNotIn(("run", (self.ufw_allow_command(cidr, 22), False)), host.calls)
+
+        host.commands[self.SSH_RELOAD] = completed(self.SSH_RELOAD)
+        host.calls.clear()
+        step.apply(ctx)
+        self.assert_ssh_open_order(host, site)
+        self.assertIn((cidr, 22), host.rules)
+        self.assertNotIn((cidr, 443), host.rules)
+        self.assertNotIn(cidr, host.commands[chain].stdout)
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_missing_allow_reloads_current_policy_after_interrupted_run(self) -> None:
+        site = self.ssh_site()
+        host = self.ssh_firewall_host(site, current_policy=True)
+        # The policy was written but the daemon never loaded it.
+        host.loaded_ssh_policy = None
+        ctx = context(host, site=site)
+        step = FirewallStep()
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assert_firewall_message(reading.detail + reading.fix, "port 22 for ssh_only_cidrs[0] is missing")
+        host.calls.clear()
+        step.apply(ctx)
+        self.assert_ssh_open_order(host, site, written=False)
+        self.assertIn((site.ssh_only_cidrs[0], 22), host.rules)
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_runner_closes_only_overlapping_allow_on_shortfall(self) -> None:
+        site = replace(self.ssh_site(), https_only_cidrs=["203.0.113.0/24"])
+        cidr, = site.ssh_only_cidrs
+        earlier = str(SSHD_RANGE_POLICY.parent / "00-example.conf")
+        for shortfall, current_policy, expected in (
+            ("penalties", False, "persourcepenalties"),
+            ("precedence", False, earlier),
+            ("effective", True, "permitrootlogin yes"),
+        ):
+            with self.subTest(shortfall=shortfall):
+                host = self.ssh_firewall_host(site, current_policy=current_policy)
+                # The missing HTTPS allow and stale 443 allow are unrelated to closing 22.
+                host.rules.extend([(cidr, 22), (cidr, 443)])
+                if shortfall == "penalties":
+                    host.commands[self.SSHD] = completed(self.SSHD, "persourcepenalties no\n")
+                elif shortfall == "precedence":
+                    host.files[earlier] = "Match User root\nPermitRootLogin yes\n"
+                else:
+                    first = self.ssh_endpoint_commands(site)[0]
+                    host.commands[first] = completed(first, self.SSHD_LIMITS.replace("permitrootlogin no", "permitrootlogin yes"))
+                step = FirewallStep()
+                ctx = context(host, site=site)
+                reading = step.check(ctx)
+                self.assertEqual(reading.disposition, Disposition.DRIFT)
+                self.assert_firewall_message(reading.detail + reading.fix, "rule 3 on port 22", "ssh_only_cidrs[0]", expected)
+                host.calls.clear()
+                host.runs.clear()
+                original_rules = list(host.rules)
+                code, output = self.run_firewall(host, site)
+                self.assertEqual(code, 1)
+                self.assert_firewall_message(output, "firewall: failed", "SSH range limits", expected, BOX_WIDE_SHORTFALL_FIX)
+                self.assertEqual(self.ufw_mutations(host), ["ufw --force delete 3"])
+                self.assertEqual(host.rules, [rule for rule in original_rules if rule != (cidr, 22)])
+                self.assertNotIn((site.https_only_cidrs[0], 443), host.rules)
+                self.assertIn((cidr, 443), host.rules)
+                self.assertFalse(any(method in {"write_text", "unlink"} for method, _ in host.calls))
+                self.assertNotIn(("run", (self.SSH_RELOAD, False)), host.calls)
+
+                reading = step.check(ctx)
+                self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+                self.assert_firewall_message(reading.detail + reading.fix, expected)
+                host.calls.clear()
+                host.runs.clear()
+                code, output = self.run_firewall(host, site)
+                self.assertEqual(code, 1)
+                self.assert_firewall_message(output, "firewall: failed", expected, BOX_WIDE_SHORTFALL_FIX)
+                self.assertEqual(self.ufw_mutations(host), [])
+                self.assertNotIn((cidr, 22), host.rules)
+                self.assertFalse(any(method in {"write_text", "unlink"} for method, _ in host.calls))
+
+    def test_firewall_runner_preserves_split_lan_ssh_before_deleting_renumbered_allow(self) -> None:
+        site = replace(
+            self.ssh_site(), lan_cidrs=["192.0.2.0/25"], ssh_only_cidrs=["192.0.2.128/25"],
+            https_only_cidrs=["203.0.113.0/24"],
+        )
+        host = self.ssh_firewall_host(site)
+        old = "192.0.2.0/24"
+        lan, = site.lan_cidrs
+        host.rules = [(old, 22), (old, 443)]
+        host.insert_allows = True
+        host.commands[self.SSHD] = completed(self.SSHD, "persourcepenalties no\n")
+        ctx = context(host, site=site)
+        step = FirewallStep()
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assert_firewall_message(reading.detail + reading.fix, "rule 1 on port 22", "ssh_only_cidrs[0]", "persourcepenalties")
+        host.calls.clear()
+        host.runs.clear()
+        code, output = self.run_firewall(host, site)
+        self.assertEqual(code, 1)
+        self.assert_firewall_message(output, "firewall: failed", "persourcepenalties", BOX_WIDE_SHORTFALL_FIX)
+        allow = host.calls.index(("run", (self.ufw_allow_command(lan, 22), False)))
+        reread = host.calls.index(("run", (self.UFW_STATUS, False)), allow + 1)
+        delete = host.calls.index(("run", (("ufw", "--force", "delete", "2"), False)))
+        self.assertLess(allow, reread)
+        self.assertLess(reread, delete)
+        self.assertEqual(self.ufw_mutations(host), [" ".join(self.ufw_allow_command(lan, 22)), "ufw --force delete 2"])
+        self.assertEqual(host.rules, [(lan, 22), (old, 443)])
+        self.assertFalse(any(method in {"write_text", "unlink"} for method, _ in host.calls))
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+        self.assert_firewall_message(reading.detail + reading.fix, "persourcepenalties")
+        host.runs.clear()
+        host.calls.clear()
+        code, output = self.run_firewall(host, site)
+        self.assertEqual(code, 1)
+        self.assert_firewall_message(output, "firewall: failed", "persourcepenalties")
+        self.assertEqual(host.rules, [(lan, 22), (old, 443)])
+        self.assertEqual(self.ufw_mutations(host), [])
+        self.assertFalse(any(method in {"write_text", "unlink"} for method, _ in host.calls))
+
+    def test_firewall_inactive_ufw_deletes_saved_allow_before_removing_policy(self) -> None:
+        site = self.ssh_site()
+        host = self.ssh_firewall_host(site, current_policy=True)
+        cidr, = site.ssh_only_cidrs
+        host.rules.append((cidr, 22))
+        host.active = False
+        ctx = context(host, site=replace(site, ssh_only_cidrs=[]))
+        step = FirewallStep()
+        reading = step.check(ctx)
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assert_firewall_message(reading.detail + reading.fix, "ufw is inactive")
+        host.calls.clear()
+        step.apply(ctx)
+        enable = host.calls.index(("run", (("ufw", "--force", "enable"), True)))
+        for lan in site.lan_cidrs:
+            for port in (22, 443):
+                self.assertLess(host.calls.index(("run", (self.ufw_allow_command(lan, port), False))), enable)
+        numbered = host.calls.index(("run", (self.UFW_STATUS, False)), enable + 1)
+        delete = host.calls.index(("run", (("ufw", "--force", "delete", "3"), False)))
+        remove = host.calls.index(("unlink", self.SSH_POLICY_PATH))
+        test = host.calls.index(("run", (self.SSHD_TEST, False)))
+        reload = host.calls.index(("run", (self.SSH_RELOAD, False)))
+        order = [enable, numbered, delete, remove, test, reload]
+        self.assertEqual(order, sorted(order))
+        self.assertTrue(host.active)
+        self.assertEqual(host.rules, [(cidr, port) for cidr in site.lan_cidrs for port in (22, 443)])
+        self.assertNotIn(self.SSH_POLICY_PATH, host.files)
+        self.assertIsNone(host.loaded_ssh_policy)
+        self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+
+    def test_firewall_runner_reports_failed_allow_by_key_port_and_exit_status(self) -> None:
+        base = replace(self.ssh_site(), ssh_only_cidrs=[])
+        cidr = "198.51.100.0/24"
+        for key, site, port in (
+            ("lan_cidrs[1]", replace(base, lan_cidrs=base.lan_cidrs + [cidr]), 22),
+            ("https_only_cidrs[0]", replace(base, https_only_cidrs=[cidr]), 443),
+            ("ssh_only_cidrs[0]", replace(base, ssh_only_cidrs=[cidr]), 22),
+        ):
+            with self.subTest(key=key):
+                host = self.ssh_firewall_host(site)
+                host.rules = [(cidr, port) for cidr in base.lan_cidrs for port in (22, 443)]
+                command = self.ufw_allow_command(cidr, port)
+                diagnostic = f"fictitious ufw error for {cidr}"
+                host.commands[command] = subprocess.CompletedProcess(command, 1, "", diagnostic)
+                reading = FirewallStep().check(context(host, site=site))
+                self.assertEqual(reading.disposition, Disposition.DRIFT)
+                self.assert_firewall_message(reading.detail + reading.fix, key, f"port {port}")
+                code, output = self.run_firewall(host, site)
+                self.assertEqual(code, 1)
+                self.assert_firewall_message(output, "firewall: failed", key, f"port {port}", "exit status 1")
+                self.assertNotIn(diagnostic, output)
+                self.assertIn(("run", (command, False)), host.calls)
+                self.assertNotIn((cidr, port), host.rules)
+                if site.ssh_only_cidrs:
+                    self.assert_ssh_open_order(host, site, completes=False)
+
+    def test_firewall_runner_reports_failed_delete_by_number_port_and_exit_status(self) -> None:
+        site = replace(self.ssh_site(), ssh_only_cidrs=[])
+        host = self.ssh_firewall_host(site)
+        stale = ("203.0.113.0/24", 443)
+        host.rules.append(stale)
+        command = ("ufw", "--force", "delete", "3")
+        diagnostic = f"fictitious ufw error for {stale[0]}"
+        host.commands[command] = subprocess.CompletedProcess(command, 1, "", diagnostic)
+        reading = FirewallStep().check(context(host, site=site))
+        self.assertEqual(reading.disposition, Disposition.DRIFT)
+        self.assert_firewall_message(reading.detail + reading.fix, "rule 3 on port 443 is stale")
+        code, output = self.run_firewall(host, site)
+        self.assertEqual(code, 1)
+        self.assert_firewall_message(output, "firewall: failed", "rule 3", "port 443", "exit status 1")
+        self.assertNotIn(diagnostic, output)
+        self.assertIn(("run", (command, False)), host.calls)
+        self.assertIn(stale, host.rules)
 
     def test_firewall_absent_and_empty_https_only_list_preserve_rules_and_block(self) -> None:
         example = EXAMPLE.read_text(encoding="utf-8")
@@ -7457,6 +8467,7 @@ class BaselineCheckPass(unittest.TestCase):
             "archive-tools": Disposition.DRIFT,
             "session-hook": Disposition.DRIFT,
             "dev-wrappers": Disposition.UNFIXABLE,
+            "dev-account": Disposition.UNFIXABLE,
         }
         host = baseline_host()
         for step in STEPS:
@@ -7548,7 +8559,6 @@ class DevWrapperHost(FakeHost):
     current = home / "current"
     old = home / "old-copy"
     outside = Path("/opt/example-outside")
-    wrapper = wrappers.WRAPPER_HOME / next(spec.name for spec in wrappers.WRAPPERS if spec.grammar == "window-show")
     head = ("rev-parse", "--verify", "HEAD^{commit}")
     tags = ("for-each-ref", "--points-at", commit, "--format=%(objecttype)%09%(refname:strip=2)", "refs/tags")
     status = ("status", "--porcelain", "--untracked-files=no")
@@ -7574,6 +8584,7 @@ class DevWrapperHost(FakeHost):
         self.fail_after: int | None = None
         self.fail_tool: str | None = None
         self.archive_link = False
+        self.archive_without_sibling = False
         self.seed_file(self.outside / "keep", "outside survives")
         if old_copy:
             self.stats[str(self.home)] = directory_stat(0o755)
@@ -7581,6 +8592,9 @@ class DevWrapperHost(FakeHost):
             self.stats[str(self.old / "gideon")] = directory_stat(0o755)
             self.seed_file(self.old / wrappers.MARKER, "v9875.0.0\n" + "d" * 40 + "\n")
             self.seed_file(self.old / "gideon/__main__.py", "example old release")
+            for directory in ("tools", "tools/cistack"):
+                self.stats[str(self.old / directory)] = directory_stat(0o755)
+            self.seed_file(self.old / "tools/cistack/__main__.py", "example old sibling entry")
             self.seed_link(self.current, self.old.name)
             leftover = self.home / "interrupted-copy"
             self.stats[str(leftover)] = directory_stat(0o700)
@@ -7668,6 +8682,10 @@ class DevWrapperHost(FakeHost):
             assert str(command[command.index("--file") + 1]) in self.files
             self.stats[str(path / "gideon")] = directory_stat(0o700)
             self.seed_file(path / "gideon/__main__.py", "example current release", mode=0o600)
+            if not self.archive_without_sibling:
+                for directory in ("tools", "tools/cistack"):
+                    self.stats[str(path / directory)] = directory_stat(0o700)
+                self.seed_file(path / "tools/cistack/__main__.py", "example sibling entry", mode=0o600)
             if self.archive_link:
                 self.seed_link(path / "gideon/example.py", str(self.outside / "keep"))
         elif tool in {"chown", "chmod"}:
@@ -7730,6 +8748,9 @@ class DevWrappersStepTests(unittest.TestCase):
         return target
 
     def test_install_and_order(self) -> None:
+        self.assertEqual({spec.grammar for spec in wrappers.WRAPPERS},
+                         {"tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down"})
+        self.assertEqual(len(wrappers.WRAPPERS), 7)
         host = DevWrapperHost()
         self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
         announcement = self.apply(host)
@@ -7792,12 +8813,25 @@ class DevWrappersStepTests(unittest.TestCase):
         self.assertEqual(host.links[str(host.current)], host.old.name)
         self.assertFalse(any(action == "mv" for action, _ in host.operations))
 
+    def test_an_archive_without_the_sibling_entry_is_never_published(self) -> None:
+        host = DevWrapperHost()
+        host.archive_without_sibling = True
+        with self.assertRaises(StepFailure) as failure:
+            self.apply(host)
+        self.assertIn("invalid layout", failure.exception.detail)
+        self.assertEqual(host.links[str(host.current)], host.old.name)
+        self.assertFalse(any(action == "mv" for action, _ in host.operations))
+
     def test_each_copy_or_wrapper_drift_converges(self) -> None:
-        for fault in ("home mode", "home owner", "missing current", "current directory", "marker", "marker missing",
-                      "copy mode", "copy owner", "entry missing", "entry link",
-                      "inner directory writable", "inner file owner", "inner link", "wrapper text", "wrapper mode", "wrapper owner",
-                      "wrapper missing", "wrapper link", "leftover"):
-            with self.subTest(fault=fault):
+        faults: list[tuple[str, Path | None]] = [
+            (fault, None) for fault in ("home mode", "home owner", "missing current", "current directory", "marker", "marker missing",
+                                      "copy mode", "copy owner", "entry missing", "sibling entry missing", "entry link",
+                                      "inner directory writable", "inner file owner", "inner link", "leftover")
+        ]
+        faults.extend((fault, wrappers.WRAPPER_HOME / spec.name) for spec in wrappers.WRAPPERS
+                      for fault in ("wrapper text", "wrapper mode", "wrapper owner", "wrapper missing", "wrapper link"))
+        for fault, wrapper in faults:
+            with self.subTest(fault=fault, wrapper=wrapper):
                 host = DevWrapperHost(old_copy=False)
                 self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
                 self.apply(host)
@@ -7824,6 +8858,9 @@ class DevWrappersStepTests(unittest.TestCase):
                 elif fault == "entry missing":
                     del host.stats[str(target / "gideon/__main__.py")]
                     del host.files[str(target / "gideon/__main__.py")]
+                elif fault == "sibling entry missing":
+                    del host.stats[str(target / "tools/cistack/__main__.py")]
+                    del host.files[str(target / "tools/cistack/__main__.py")]
                 elif fault == "entry link":
                     host.seed_link(target / "gideon/__main__.py", str(host.outside / "keep"))
                 elif fault == "inner directory writable":
@@ -7832,17 +8869,18 @@ class DevWrappersStepTests(unittest.TestCase):
                     host.stats[str(target / "gideon/__main__.py")] = file_stat(0o644, 12345, 0)
                 elif fault == "inner link":
                     host.seed_link(target / "gideon/example.py", str(host.outside / "keep"))
-                elif fault == "wrapper text":
-                    host.files[str(host.wrapper)] = "changed"
-                elif fault == "wrapper mode":
-                    host.stats[str(host.wrapper)] = file_stat(0o700, 0, 0)
-                elif fault == "wrapper owner":
-                    host.stats[str(host.wrapper)] = file_stat(0o755, 12345, 0)
-                elif fault == "wrapper missing":
-                    del host.stats[str(host.wrapper)]
-                    del host.files[str(host.wrapper)]
-                elif fault == "wrapper link":
-                    host.seed_link(host.wrapper, str(host.outside / "keep"))
+                elif wrapper is not None:
+                    if fault == "wrapper text":
+                        host.files[str(wrapper)] = "changed"
+                    elif fault == "wrapper mode":
+                        host.stats[str(wrapper)] = file_stat(0o700, 0, 0)
+                    elif fault == "wrapper owner":
+                        host.stats[str(wrapper)] = file_stat(0o755, 12345, 0)
+                    elif fault == "wrapper missing":
+                        del host.stats[str(wrapper)]
+                        del host.files[str(wrapper)]
+                    else:
+                        host.seed_link(wrapper, str(host.outside / "keep"))
                 else:
                     host.stats[str(host.home / "leftover")] = directory_stat(0o700)
                 self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
@@ -7853,6 +8891,18 @@ class DevWrappersStepTests(unittest.TestCase):
                     self.assertFalse(any(action == "archive" for action, _ in host.operations))
                 else:
                     self.assertNotEqual(updated, target)
+
+    def test_unreadable_sibling_program_is_unfixable_before_writes(self) -> None:
+        host = DevWrapperHost()
+        with TemporaryDirectory() as temp, patch.object(wrappers.siblingtree, "__file__", temp):
+            reading = self.check(host)
+            self.assertEqual(reading.disposition, Disposition.UNFIXABLE, reading)
+            self.assertIn("cannot read the release's sibling wrapper source", reading.detail)
+            self.assertIn("Restore the sibling wrapper source", reading.fix)
+            with self.assertRaises(StepFailure) as failure:
+                self.apply(host)
+            self.assertEqual(failure.exception.detail, reading.detail)
+            self.assertEqual(host.operations, [])
 
     def test_outside_and_noncanonical_current_links_are_replaced(self) -> None:
         for link in (str(DevWrapperHost.outside), "../example-outside", "./old-copy", str(DevWrapperHost.home / "../example-outside")):

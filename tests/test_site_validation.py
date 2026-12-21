@@ -12,6 +12,7 @@ import yaml  # type: ignore[import-untyped]
 from gideon.host.site import (
     _EXAMPLE_LINES,
     FIELD_REGISTRY,
+    SSH_ONLY_MAX_ADDRESSES,
     derive_search_base,
     load_site,
     load_site_text,
@@ -43,6 +44,7 @@ REQUIRED_PATHS = {
 
 DEFAULTS = {
     "https_only_cidrs": [],
+    "ssh_only_cidrs": [],
     "auth.ldap.port": 636,
     "auth.ldap.search_base": "DC=example,DC=org",
     "auth.ldap.bind_user": "svc-gideon-ldap",
@@ -118,7 +120,7 @@ class SiteValidation(unittest.TestCase):
         self.assertIsNotNone(result.config)
         assert result.config is not None
 
-        self.assertEqual(len(DEFAULTS), 22)
+        self.assertEqual(len(DEFAULTS), 23)
         for path, expected in DEFAULTS.items():
             with self.subTest(path=path):
                 self.assertEqual(config_value(result.config, path), expected)
@@ -148,7 +150,7 @@ class SiteValidation(unittest.TestCase):
         self.assertEqual(
             render_errors(result.errors),
             "Missing required key 'auth.ldap.host'; see "
-            f"config/site.example.yaml:30. {GENERAL_FIX}",
+            f"config/site.example.yaml:31. {GENERAL_FIX}",
         )
 
     def test_bad_enum_fixtures_list_all_allowed_values(self) -> None:
@@ -279,7 +281,7 @@ class SiteValidation(unittest.TestCase):
         spec = next(spec for spec in FIELD_REGISTRY if spec.path == "https_only_cidrs")
         self.assertTrue(spec.office_value)
 
-    def test_https_only_cidrs_refusals_do_not_echo_office_values(self) -> None:
+    def test_optional_cidr_list_refusals_do_not_echo_office_values(self) -> None:
         first = "198.51.100.0/24"
         cases = (
             ("malformed", "not-a-cidr"),
@@ -291,34 +293,40 @@ class SiteValidation(unittest.TestCase):
             ("zero prefix", "0.0.0.0/0"),
             ("repeat", first),
         )
-        for label, item in cases:
-            with self.subTest(case=label):
-                document = self._example_document()
-                document["https_only_cidrs"] = [first, item]
-                result = self._load_document(document)
-                self.assertFalse(result.ok)
-                self.assertEqual([error.key_path for error in result.errors], ["https_only_cidrs"])
-                error = result.errors[0]
-                self.assertIn("https_only_cidrs[1]", error.problem)
-                rendered = render_errors(result.errors)
-                self.assertNotIn(first, rendered)
-                self.assertNotIn(str(item), rendered)
-                if label == "repeat":
-                    self.assertIn("https_only_cidrs[0]", error.problem)
-                if label == "zero prefix":
-                    self.assertIn("prefix length of 0", error.problem)
-                    self.assertIn("Name the networks", error.fix)
-                else:
-                    self.assertEqual(error.fix, GENERAL_FIX.removeprefix("Fix: "))
+        for key in ("https_only_cidrs", "ssh_only_cidrs"):
+            for label, item in cases:
+                with self.subTest(key=key, case=label):
+                    document = self._example_document()
+                    document[key] = [first, item]
+                    result = self._load_document(document)
+                    self.assertFalse(result.ok)
+                    self.assertEqual([error.key_path for error in result.errors], [key])
+                    error = result.errors[0]
+                    self.assertIn(f"{key}[1]", error.problem)
+                    rendered = render_errors(result.errors)
+                    self.assertNotIn(first, rendered)
+                    self.assertNotIn(str(item), rendered)
+                    if label == "repeat":
+                        self.assertIn(f"{key}[0]", error.problem)
+                    if label == "zero prefix":
+                        self.assertIn("prefix length of 0", error.problem)
+                        self.assertIn("Name the networks", error.fix)
+                        self.assertIn(key, error.fix)
+                        self.assertNotIn("HTTPS", error.fix)
+                        self.assertNotIn("SSH", error.fix)
+                    else:
+                        self.assertEqual(error.fix, GENERAL_FIX.removeprefix("Fix: "))
 
-    def test_https_only_cidrs_requires_a_list(self) -> None:
-        document = self._example_document()
-        document["https_only_cidrs"] = "198.51.100.0/24"
-        result = self._load_document(document)
-        self.assertEqual([error.key_path for error in result.errors], ["https_only_cidrs"])
-        self.assertIn("expected a list", result.errors[0].problem)
-        self.assertNotIn("198.51.100.0/24", render_errors(result.errors))
-        self.assertEqual(result.errors[0].fix, GENERAL_FIX.removeprefix("Fix: "))
+    def test_optional_cidr_lists_require_a_list(self) -> None:
+        for key in ("https_only_cidrs", "ssh_only_cidrs"):
+            with self.subTest(key=key):
+                document = self._example_document()
+                document[key] = "198.51.100.0/24"
+                result = self._load_document(document)
+                self.assertEqual([error.key_path for error in result.errors], [key])
+                self.assertIn("expected a list", result.errors[0].problem)
+                self.assertNotIn("198.51.100.0/24", render_errors(result.errors))
+                self.assertEqual(result.errors[0].fix, GENERAL_FIX.removeprefix("Fix: "))
 
     def test_https_only_cidrs_refuses_every_pair_of_equal_networks(self) -> None:
         document = self._example_document()
@@ -372,6 +380,103 @@ class SiteValidation(unittest.TestCase):
             result.errors[0].problem,
             "Missing required key 'lan_cidrs'; see config/site.example.yaml:19.",
         )
+
+    def test_ssh_only_cidrs_loads_empty_and_canonical_ipv4_networks(self) -> None:
+        """The optional list accepts the office VPN pool."""
+
+        for ranges in ([], ["198.51.100.0/25", "203.0.113.7/32"]):
+            with self.subTest(ranges=ranges):
+                document = self._example_document()
+                document["ssh_only_cidrs"] = ranges
+                result = self._load_document(document)
+                self.assertTrue(result.ok, render_errors(result.errors))
+                assert result.config is not None
+                self.assertEqual(result.config.ssh_only_cidrs, ranges)
+        spec = next(spec for spec in FIELD_REGISTRY if spec.path == "ssh_only_cidrs")
+        self.assertTrue(spec.office_value)
+
+    def test_ssh_only_cidrs_may_also_gain_https(self) -> None:
+        document = self._example_document()
+        document["lan_cidrs"] = ["192.0.2.0/24", "2001:db8::/32"]
+        document["https_only_cidrs"] = ["198.51.100.0/24"]
+        document["ssh_only_cidrs"] = ["198.51.100.0/24"]
+        result = self._load_document(document)
+        self.assertTrue(result.ok, render_errors(result.errors))
+        assert result.config is not None
+        self.assertEqual(result.config.ssh_only_cidrs, result.config.https_only_cidrs)
+
+    def test_ssh_only_cidrs_refuses_lan_overlap_in_either_direction(self) -> None:
+        for lan, ssh in (
+            ("192.0.2.0/24", "192.0.2.0/24"),
+            ("192.0.2.0/24", "192.0.2.128/25"),
+            ("192.0.2.128/25", "192.0.2.0/24"),
+        ):
+            with self.subTest(lan=lan, ssh=ssh):
+                document = self._example_document()
+                document["lan_cidrs"] = ["2001:db8::/32", lan]
+                document["ssh_only_cidrs"] = [ssh]
+                result = self._load_document(document)
+                self.assertFalse(result.ok)
+                self.assertEqual([error.key_path for error in result.errors], ["ssh_only_cidrs"])
+                error = result.errors[0]
+                self.assertEqual(error.problem, "ssh_only_cidrs[0] overlaps lan_cidrs[1].")
+                self.assertIn("already has SSH access through lan_cidrs", error.fix)
+                self.assertIn("keep it in one list", error.fix)
+                rendered = render_errors(result.errors)
+                for value in (lan, ssh):
+                    self.assertNotIn(value.split("/")[0], rendered)
+
+    def test_ssh_only_cidrs_counts_distinct_addresses_at_the_bound(self) -> None:
+        for ranges in (
+            ["198.51.100.0/24"],
+            ["198.51.100.0/25", "203.0.113.0/25"],
+            ["198.51.100.0/24", "198.51.100.128/25"],
+            ["198.51.100.128/25", "198.51.100.0/24"],
+        ):
+            with self.subTest(ranges=ranges):
+                document = self._example_document()
+                document["ssh_only_cidrs"] = ranges
+                result = self._load_document(document)
+                self.assertTrue(result.ok, render_errors(result.errors))
+                assert result.config is not None
+                self.assertEqual(result.config.ssh_only_cidrs, ranges)
+
+    def test_ssh_only_cidrs_refuses_first_entry_exceeding_address_bound(self) -> None:
+        cases = (
+            (["198.18.0.0/20"], 0),
+            (["198.51.100.0/24", "203.0.113.7/32"], 1),
+            (["198.51.100.0/25", "198.51.100.128/25", "203.0.113.7/32"], 2),
+            (["198.51.100.0/25", "198.51.100.0/24", "203.0.113.7/32", "203.0.113.8/32"], 2),
+        )
+        for ranges, index in cases:
+            with self.subTest(ranges=ranges):
+                document = self._example_document()
+                document["ssh_only_cidrs"] = ranges
+                result = self._load_document(document)
+                self.assertFalse(result.ok)
+                self.assertEqual([error.key_path for error in result.errors], ["ssh_only_cidrs"])
+                error = result.errors[0]
+                self.assertIn(f"ssh_only_cidrs[{index}]", error.problem)
+                self.assertIn(f"{SSH_ONLY_MAX_ADDRESSES} distinct addresses", error.problem)
+                self.assertIn("Name the VPN pool alone", error.fix)
+                for value in ranges:
+                    self.assertNotIn(value.split("/")[0], render_errors(result.errors))
+
+    def test_docker_address_pool_refuses_overlap_with_ssh_only_cidr(self) -> None:
+        document = self._example_document()
+        document["docker_address_pool"] = "198.18.0.0/16"
+        document["ssh_only_cidrs"] = ["203.0.113.7/32", "198.18.1.0/25"]
+        result = self._load_document(document)
+        self.assertFalse(result.ok)
+        self.assertEqual([error.key_path for error in result.errors], ["docker_address_pool"])
+        self.assertEqual(result.errors[0].problem, "docker_address_pool overlaps ssh_only_cidrs[1].")
+        self.assertEqual(
+            result.errors[0].fix,
+            "State a Docker address pool outside the office's networks in "
+            "/etc/gideon/site.yaml; consult config/site.example.yaml.",
+        )
+        for address in ("198.18.0.0", "198.18.1.0", "203.0.113.7"):
+            self.assertNotIn(address, render_errors(result.errors))
 
     def test_docker_address_pool_refuses_invalid_cidrs_with_fixes(self) -> None:
         """The address pool must be a canonical, sufficiently wide IPv4 network."""
@@ -579,6 +684,8 @@ class SiteValidation(unittest.TestCase):
         lines = EXAMPLE.read_text(encoding="utf-8").splitlines()
         self.assertEqual(_EXAMPLE_LINES["https_only_cidrs"], 20)
         self.assertTrue(lines[19].startswith("# https_only_cidrs: []"))
+        self.assertEqual(_EXAMPLE_LINES["ssh_only_cidrs"], 21)
+        self.assertTrue(lines[20].startswith("# ssh_only_cidrs: []"))
         for path, line_number in _EXAMPLE_LINES.items():
             with self.subTest(path=path):
                 key = path.rsplit(".", 1)[-1]

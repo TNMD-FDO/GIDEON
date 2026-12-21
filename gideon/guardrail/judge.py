@@ -100,6 +100,15 @@ def _is_restatement(
             figure_start, figure_end = form.span("echo_figure")
             if span_start <= figure_start and figure_end <= span_end:
                 return AFFIRMATION_NEAR.search(after[:30]) is None
+    if family.reaching_echo is not None:
+        tail_form, lead_form = family.reaching_echo
+        for tail in tail_form.finditer(window):
+            figure_start, figure_end = tail.span("echo_figure")
+            if (
+                span_start <= figure_start and figure_end <= span_end
+                and lead_form.search(window[:tail.start()]) is not None
+            ):
+                return AFFIRMATION_NEAR.search(after[:30]) is None
     # A refusal verb's object reaches the date with no clause break; a
     # reverse-shaped span ("June 5, 2027 is the deadline") only through the
     # refusal's that-clause, since outside it the shape asserts.

@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import cast
 from unittest.mock import patch as mock_patch
 
+import test_models_lock
+
 import gideon
+from gideon.host.models import load_models_lock_text
 from gideon.host.sysio import Host, PathLike
 from tools.pinwatch import bumped
 
@@ -339,6 +342,20 @@ class BumpedRendering(unittest.TestCase):
             f"- models.2x2v-2d.generator: new at this release ({NEW_MODEL_REVISION[:12]})",
             text,
         )
+
+    def test_unserved_pin_new_at_this_release(self) -> None:
+        old = _models_lock()
+        current = old + test_models_lock.UNSERVED
+        loaded = load_models_lock_text(current)
+        assert loaded.lock is not None, loaded.errors
+        pin = loaded.lock.unserved[0]
+        host = _host(current_images=_images_lock(moved=False), current_models=current, old_models=old)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(bumped.main(["--since", "v0.1.0", "--root", str(FAKE_ROOT)], host=cast(Host, host)), 0)
+        self.assertEqual(output.getvalue(), (
+            f"Since v0.1.0:\n- models.unserved.{pin.name}: new at this release ({pin.revision[:12]})\n"
+        ))
 
     def test_a_lock_absent_at_the_tag_makes_its_pins_new(self) -> None:
         """A lock the tag does not carry is an empty document, read through ls-tree, never git show."""

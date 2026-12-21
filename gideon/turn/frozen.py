@@ -7,7 +7,7 @@ from typing import Final
 from gideon.guardrail.writer import bounded_id
 from gideon.turn.citation import SECTION_LABELS, CanonicalSpan, PageFacts, PageRow
 from gideon.turn.finalset import FinalHit
-from gideon.turn.passages import Passage
+from gideon.turn.passagevalue import Passage
 from gideon.turn.tier import PRECEDENTIAL_VALUES, AuthorityTier
 
 # exempt: request shape bounds.

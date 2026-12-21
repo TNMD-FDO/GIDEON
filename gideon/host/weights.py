@@ -1,7 +1,8 @@
 """The weights tree: the hub-cache layout under /data/models and the pull record.
 
-The layout helpers are pure; the pull record journals the profile sets,
-candidates, and retiring snapshots as each model pull progresses.
+The layout helpers are pure; the pull record journals the model sets (a
+profile's models with the unserved ones), candidates, and retiring snapshots as
+each model pull progresses.
 """
 
 import os
@@ -31,6 +32,7 @@ from gideon.host.models import (
     HardwareProfile,
     ModelPin,
     PinnedFile,
+    UnservedPin,
     load_models_lock,
     select_profile,
 )
@@ -128,7 +130,7 @@ def refs_main_content(revision: str) -> str:
     return revision
 
 
-def resolve_url(pin: ModelPin | CandidatePin, file_path: str) -> str:
+def resolve_url(pin: ModelPin | CandidatePin | UnservedPin, file_path: str) -> str:
     """Build the pinned Hugging Face resolve URL for one file."""
 
     return (
@@ -202,7 +204,7 @@ type ModelSet = tuple[SnapshotRef, ...]
 
 @dataclass(frozen=True, slots=True)
 class PullEntry:
-    """A claimed or completed pull of one profile's model set."""
+    """A claimed or completed pull of one profile's models and the unserved ones."""
 
     profile: str
     models: ModelSet
@@ -256,15 +258,15 @@ _PullRecordLoader.add_constructor(
 )
 
 
-def snapshot_refs(models: Iterable[ModelPin]) -> ModelSet:
-    """Make the record's model set from a lock profile's models in order."""
+def snapshot_refs(models: Iterable[ModelPin | UnservedPin]) -> ModelSet:
+    """Make the record's model set from the profile and unserved pins in order."""
 
-    return tuple(SnapshotRef(model.role, model.repo, model.revision) for model in models)
+    return tuple(SnapshotRef(_row_label(model), model.repo, model.revision) for model in models)
 
 
 def new_pull_entry(
     profile: str,
-    models: Iterable[ModelPin],
+    models: Iterable[ModelPin | UnservedPin],
     identity: ProcessIdentity,
     started: str,
 ) -> PullEntry:
@@ -717,6 +719,22 @@ def _foreign_fix(path: str) -> str:
     )
 
 
+def _refuse_link(io: Host, path: Path, kind: str) -> Problem | None:
+    """Refuse a symbolic link standing where the pull keeps its own *kind*.
+
+    A service account owns the models root, so root follows no link it finds there.
+    """
+
+    target = _readlink(io, path)
+    if target is None or isinstance(target, Problem):
+        return target
+    return Problem(
+        f"{path} is a symbolic link, not a {kind}",
+        f"Find out who put the link at {path}, remove it, "
+        f"then re-run {report.command('models pull')}.",
+    )
+
+
 def _wget_fix() -> str:
     return f"Install wget with sudo apt-get install wget, then re-run {report.command('models pull')}."
 
@@ -791,7 +809,7 @@ def _readlink(io: Host, path: Path) -> str | None | Problem:
 
 def _verification_states(
     io: Host,
-    pin: ModelPin | CandidatePin,
+    pin: ModelPin | CandidatePin | UnservedPin,
     states: dict[str, FileState],
     root: PathLike,
 ) -> Problem | None:
@@ -840,7 +858,7 @@ def _file_blob_size(io: Host, path: Path) -> int | None:
 
 
 def _partial_path(
-    pin: ModelPin | CandidatePin, model_file: PinnedFile, root: PathLike
+    pin: ModelPin | CandidatePin | UnservedPin, model_file: PinnedFile, root: PathLike
 ) -> Path:
     return blob_path(pin.repo, model_file.sha256, root).with_name(
         f"{bare_digest(model_file.sha256)}.partial"
@@ -848,7 +866,7 @@ def _partial_path(
 
 
 def classify_model(
-    io: Host, pin: ModelPin | CandidatePin, root: PathLike
+    io: Host, pin: ModelPin | CandidatePin | UnservedPin, root: PathLike
 ) -> dict[str, FileState] | Problem:
     """Classify every lock file and verify reusable blobs in one pass."""
 
@@ -894,7 +912,7 @@ def _df_available(io: Host) -> int | None:
 
 def _shortfall(
     io: Host,
-    pin: ModelPin | CandidatePin,
+    pin: ModelPin | CandidatePin | UnservedPin,
     states: Mapping[str, FileState],
     root: PathLike,
     available: int,
@@ -921,12 +939,12 @@ def _shortfall(
     return max(0, -lowest)
 
 
-def _row_label(pin: ModelPin | CandidatePin) -> str:
-    return pin.name if isinstance(pin, CandidatePin) else pin.role
+def _row_label(pin: ModelPin | CandidatePin | UnservedPin) -> str:
+    return pin.role if isinstance(pin, ModelPin) else pin.name
 
 
 def _model_outcome(
-    pin: ModelPin | CandidatePin,
+    pin: ModelPin | CandidatePin | UnservedPin,
     started: float,
     *,
     kind: ModelKind,
@@ -996,10 +1014,31 @@ def _digest_from_output(result: CompletedText) -> str | None:
     return match.group(1).lower() if match else None
 
 
+def _make_directories(io: Host, directories: Iterable[Path], root: PathLike) -> Problem | None:
+    """Make each cache directory and every parent below the models root readable.
+
+    The mode is set explicitly, since the caller's umask narrows ``mkdir``'s.
+    """
+
+    base = Path(root)
+    below = {
+        path
+        for directory in directories
+        for path in (directory, *directory.parents)
+        if base in path.parents
+    }
+    for path in sorted(below):
+        linked = _refuse_link(io, path, "directory")
+        if linked is not None:
+            return linked
+        io.mkdir(path, mode=DIRECTORY_MODE, parents=True, exist_ok=True)
+        io.chmod(path, DIRECTORY_MODE)
+    return None
+
+
 def _link(io: Host, model_file: PinnedFile, link: Path) -> str | None:
     """Point the snapshot entry at its blob; the problem text when ``ln`` fails."""
 
-    io.mkdir(link.parent, mode=DIRECTORY_MODE, parents=True, exist_ok=True)
     argv = ["ln", "-sfn", blob_link_target(model_file.path, model_file.sha256), str(link)]
     result = io.run(argv)
     return None if result.returncode == 0 else _tool_failure(argv, result)
@@ -1008,7 +1047,7 @@ def _link(io: Host, model_file: PinnedFile, link: Path) -> str | None:
 def converge_model(
     io: Host,
     site: SiteConfig,
-    pin: ModelPin | CandidatePin,
+    pin: ModelPin | CandidatePin | UnservedPin,
     wgetrc: Wgetrc,
     *,
     root: PathLike,
@@ -1055,8 +1094,11 @@ def converge_model(
         snapshot_path(pin.repo, pin.revision, model_file.path, root).parent
         for model_file in pin.files
     )
-    for directory in sorted(directories, key=str):
-        io.mkdir(directory, mode=DIRECTORY_MODE, parents=True, exist_ok=True)
+    unmade = _make_directories(io, directories, root)
+    if unmade is not None:
+        return _model_outcome(
+            pin, started, kind="failed", problem=unmade.problem, fix=unmade.fix, clock=clock
+        )
 
     available = _df_available(io)
     if available is None:
@@ -1085,6 +1127,17 @@ def converge_model(
         state = states[model_file.path]
         blob = blob_path(pin.repo, model_file.sha256, root)
         link = snapshot_path(pin.repo, pin.revision, model_file.path, root)
+        partial = _partial_path(pin, model_file, root)
+        reused = state in (FileState.PRESENT, FileState.UNLINKED)
+        linked = _refuse_link(io, blob if reused else partial, "file")
+        if linked is not None:
+            return _model_outcome(
+                pin, started, kind="failed", files=outcomes, hosts=hosts,
+                problem=linked.problem, fix=linked.fix, clock=clock,
+            )
+        if reused:
+            # An interrupted pull may have left a verified blob closed to the services.
+            io.chmod(blob, BLOB_MODE)
         if state is FileState.PRESENT:
             outcomes.append(FileOutcome(model_file.path, "verified", model_file.size))
             continue
@@ -1102,7 +1155,6 @@ def converge_model(
         if state is FileState.MISMATCHED:
             io.unlink(blob, missing_ok=True)
             io.unlink(link, missing_ok=True)
-        partial = _partial_path(pin, model_file, root)
         prior_bytes = _file_blob_size(io, partial) or 0
         if state is FileState.PARTIAL and prior_bytes > model_file.size:
             io.unlink(partial, missing_ok=True)
@@ -1194,6 +1246,7 @@ def converge_model(
                 fix=_REPUBLISH_FIX,
                 clock=clock,
             )
+        io.chmod(partial, BLOB_MODE)
         move = ["mv", "-f", str(partial), str(blob)]
         moved = io.run(move)
         if moved.returncode != 0:
@@ -1201,7 +1254,6 @@ def converge_model(
                 pin, started, kind="failed", files=outcomes, hosts=hosts,
                 problem=_tool_failure(move, moved), fix=_tool_fix(), clock=clock,
             )
-        io.chmod(blob, BLOB_MODE)
         failure = _link(io, model_file, link)
         if failure is not None:
             return _model_outcome(
@@ -1435,12 +1487,13 @@ def pull_profile(
     allowlist: EgressAllowlist,
     *,
     candidates: tuple[CandidatePin, ...],
+    unserved: tuple[UnservedPin, ...],
     candidate: CandidatePin | None = None,
     models_root: PathLike = MODELS_ROOT,
     clock: Callable[[], float] = time.monotonic,
     now: Callable[[], str] = _now_iso,
 ) -> PullOutcome:
-    """Run the five journalled steps for one selected hardware profile."""
+    """Run the five journalled steps for one profile's models and the unserved ones."""
 
     root = Path(models_root)
     record_path = root / "gideon" / "pulls.yaml"
@@ -1467,9 +1520,10 @@ def pull_profile(
         return _problem_outcome(
             Problem(f"cannot establish the pull process identity: {exc}", _tool_fix())
         )
+    models = profile.models + unserved
     claimed = claim(
         record,
-        new_pull_entry(profile.name, profile.models, identity, now()),
+        new_pull_entry(profile.name, models, identity, now()),
         alive=alive,
     )
     if isinstance(claimed, Problem):
@@ -1503,7 +1557,7 @@ def pull_profile(
     if saved is not None:
         return _problem_outcome(saved)
 
-    pins: tuple[ModelPin | CandidatePin, ...] = profile.models + (
+    pins: tuple[ModelPin | CandidatePin | UnservedPin, ...] = models + (
         (candidate,) if candidate is not None else ()
     )
     keep = frozenset(
@@ -1632,6 +1686,7 @@ def run_models_pull(
         profile,
         egress_result.allowlist,
         candidates=models_result.lock.candidates,
+        unserved=models_result.lock.unserved,
         candidate=candidate,
     )
     # A failed model already printed its row; every other refusal has no row yet.

@@ -28,6 +28,8 @@ from gideon.turn.objects import CitationReading
 from gideon.turn.prompt import repair_messages
 from gideon.turn.research import ANALYSIS_REPAIR, RELEASE_UNIT, RESEARCH_CONFIG
 
+PARAGRAPH_CONFIG = MappingProxyType({**RESEARCH_CONFIG, RELEASE_UNIT: "paragraph"})
+
 
 def open_screen(screen: Callable[[str, int], object] | None = None) -> hold.OpenScreen:
     """Judge an open form as a fixture screen does, with no range to keep together."""
@@ -121,7 +123,7 @@ class SentenceRule(unittest.TestCase):
             checked.clear()
             reader = citation.TagReader(hits)
             paragraph_hold = hold.ParagraphHold[object](
-                hits, **citation_inputs(finder=finder, hits=tuple((hit, ()) for hit in hits)),
+                hits, PARAGRAPH_CONFIG, **citation_inputs(finder=finder, hits=tuple((hit, ()) for hit in hits)),
             )
             for part in parts:
                 paragraph_hold.feed(reader.feed(part))
@@ -177,7 +179,7 @@ class DetailHold(unittest.TestCase):
                     checked.clear()
                     reader = citation.TagReader(evidence.hits.values())
                     paragraph_hold = hold.ParagraphHold[object](
-                        evidence.hits.values(), citation_evidence=evidence.citation_evidence, finder=evidence.finder,
+                        evidence.hits.values(), PARAGRAPH_CONFIG, citation_evidence=evidence.citation_evidence, finder=evidence.finder,
                     )
                     with patch.object(hold, "_check_sentence", side_effect=capture):
                         for part in parts:
@@ -199,7 +201,7 @@ class DetailHold(unittest.TestCase):
             replace(base, number=number, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(text), text))
             for number, text in enumerate(passages, 1)
         )
-        paragraph_hold = hold.ParagraphHold[object](hits, **citation_inputs(hits=tuple((hit, ()) for hit in hits)))
+        paragraph_hold = hold.ParagraphHold[object](hits, PARAGRAPH_CONFIG, **citation_inputs(hits=tuple((hit, ()) for hit in hits)))
         reader = citation.TagReader(hits)
         paragraph_hold.feed(reader.feed(draft) + reader.finish())
         paragraph_hold.finish()
@@ -320,7 +322,7 @@ class FreeCitationHold(unittest.TestCase):
     ) -> tuple[hold.ParagraphHold[object], tuple[hold.Release, ...]]:
         finder = self.find_citations if finder is None else finder
         paragraph_hold = hold.ParagraphHold[object](
-            hits, **citation_inputs(finder=finder, messages=(question,) if question else ()),
+            hits, PARAGRAPH_CONFIG, **citation_inputs(finder=finder, messages=(question,) if question else ()),
         )
         reader = citation.TagReader(hits)
         releases = [release for part in drafts for release in paragraph_hold.feed(reader.feed(part))]
@@ -502,7 +504,7 @@ class FreeCitationHold(unittest.TestCase):
         passage = "The fictitious rule is Fed. R. Civ. P. 12 in full."
         base = fictitious_hit()
         hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
-        paragraph_hold = hold.ParagraphHold[object]((hit,), **citation_inputs(hits=((hit, ()),)))
+        paragraph_hold = hold.ParagraphHold[object]((hit,), PARAGRAPH_CONFIG, **citation_inputs(hits=((hit, ()),)))
         reader = citation.TagReader((hit,))
         paragraph_hold.feed(reader.feed("The court applied Fed. R. Civ. P. 12 [3] [SRC:1].") + reader.finish())
         paragraph_hold.finish()
@@ -519,7 +521,7 @@ class FreeCitationHold(unittest.TestCase):
         base = fictitious_hit()
         hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
         paragraph_hold = hold.ParagraphHold[object](
-            (hit,), **citation_inputs(messages=(question,), hits=((hit, ()),)),
+            (hit,), PARAGRAPH_CONFIG, **citation_inputs(messages=(question,), hits=((hit, ()),)),
         )
         reader = citation.TagReader((hit,))
         paragraph_hold.feed(reader.feed("The court applied Fed. R. Civ. P. [12] [SRC:1].") + reader.finish())
@@ -613,8 +615,8 @@ class FreeCitationHold(unittest.TestCase):
                 self.assertTrue(final.text.startswith(rewrite.removesuffix(".")))
 
     def test_nested_citations_requires_strict(self) -> None:
-        missing = {key: value for key, value in RESEARCH_CONFIG.items() if key != "nested_citations"}
-        for config in (missing, dict(RESEARCH_CONFIG, nested_citations="off"), dict(RESEARCH_CONFIG, nested_citations=None)):
+        missing = {key: value for key, value in PARAGRAPH_CONFIG.items() if key != "nested_citations"}
+        for config in (missing, dict(PARAGRAPH_CONFIG, nested_citations="off"), dict(PARAGRAPH_CONFIG, nested_citations=None)):
             with self.subTest(config=config), self.assertRaisesRegex(ValueError, "unsupported nested_citations"):
                 hold.ParagraphHold((), config, **citation_inputs())
 
@@ -624,7 +626,7 @@ class NestedCitationHold(unittest.TestCase):
         hit = fictitious_hit()
         caption = "Lantern v. Quay"
         cited = freeform.CitedCase("999 F.3d 248", caption)
-        paragraph_hold = hold.ParagraphHold[object]((hit,), **citation_inputs(hits=((hit, (cited,)),)))
+        paragraph_hold = hold.ParagraphHold[object]((hit,), PARAGRAPH_CONFIG, **citation_inputs(hits=((hit, (cited,)),)))
         reader = citation.TagReader((hit,))
         untagged_caption = f"The reasoning follows {caption}."
         draft = (
@@ -658,7 +660,7 @@ class ParagraphHold(unittest.TestCase):
         self.hit = fictitious_hit()
         self.hits = (self.hit,)
         self.reader = citation.TagReader(self.hits)
-        self.hold = hold.ParagraphHold[str](self.hits, **citation_inputs())
+        self.hold = hold.ParagraphHold[str](self.hits, PARAGRAPH_CONFIG, **citation_inputs())
         self.full = citation.render_citation(self.hit, pincite=NO_ANCHOR)
         self.short = citation.render_citation(self.hit, short=True)
         self.check = hold.CHECKS[0].id
@@ -744,7 +746,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(split=split):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 first, waiting, last = self.feed(draft[:split]) + self.feed(draft[split:]) + self.finish()
                 self.assertEqual(screened, [opening, placeholder, removal, placeholder + support, removal + support])
                 self.assertEqual(screened[0], first.text)
@@ -783,7 +785,7 @@ class ParagraphHold(unittest.TestCase):
     def test_first_shown_mention_carries_risk_after_a_withheld_mention(self) -> None:
         hit = replace(self.hit, risk=TREATMENT)
         reader = citation.TagReader((hit,))
-        paragraph_hold = hold.ParagraphHold[object]((hit,), **citation_inputs())
+        paragraph_hold = hold.ParagraphHold[object]((hit,), PARAGRAPH_CONFIG, **citation_inputs())
         self.assertEqual(paragraph_hold.feed(reader.feed("Fictitious withheld claim [SRC:1][SRC:9].\n\n")), ())
         held, shown, repeated = paragraph_hold.feed(reader.feed(
             "Fictitious shown claim [SRC:1].\n\nFictitious repeated claim [SRC:1].\n\n",
@@ -867,7 +869,7 @@ class ParagraphHold(unittest.TestCase):
         hit = replace(self.hit, risk=TREATMENT)
         self.hits = (hit,)
         self.reader = citation.TagReader(self.hits)
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
         full = citation.render_citation(hit, pincite=NO_ANCHOR)
         self.feed("Before [SRC:9]. Shown [SRC:1]. After [SRC:?].")
         (release,) = self.finish()
@@ -952,7 +954,7 @@ class ParagraphHold(unittest.TestCase):
         refusal, separator = "Fictitious refusal.", "\n\n"
         for trailing in ("", "\n\n"):
             with self.subTest(trailing=trailing):
-                paragraph = hold.ParagraphHold[str](self.hits, **citation_inputs())
+                paragraph = hold.ParagraphHold[str](self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                 (first,) = paragraph.feed(self.rewrite("[SRC:1]" + trailing)) + paragraph.finish()
                 self.assertEqual(first.text, trailing)
                 self.assertEqual(composed_text(first), self.full + trailing)
@@ -987,7 +989,7 @@ class ParagraphHold(unittest.TestCase):
             inputs.append(text)
             return "fixture release refusal" if text == attempted else None
 
-        self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screen), **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screen), **citation_inputs())
         (shown,) = self.feed(opening + "Fictitious failed claim [SRC:?]. Fictitious second claim [SRC:1].\n\n"
                              + "Fictitious later paragraph [SRC:1].\n\n")
         self.assertEqual(inputs, [screened_opening, attempted])
@@ -1008,7 +1010,7 @@ class ParagraphHold(unittest.TestCase):
         opening = "Fictitious opening [SRC:1].\n\n"
         removed = f"Fictitious opening.\n\n{notice.REMOVAL_NOTICE} Fictitious second claim.\n\n"
         self.hold = hold.ParagraphHold(
-            self.hits, screen=paragraph_screen(self, lambda displayed: "fixture removal refusal" if displayed == removed else None),
+            self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, lambda displayed: "fixture removal refusal" if displayed == removed else None),
             **citation_inputs(),
         )
         (shown,) = self.feed(opening + "Fictitious failed claim [SRC:?]. Fictitious second claim [SRC:1].\n\n")
@@ -1021,7 +1023,7 @@ class ParagraphHold(unittest.TestCase):
     def test_screen_can_refuse_the_whole_untagged_release(self) -> None:
         text = "Fictitious opening.\n\nFictitious ending."
         self.hold = hold.ParagraphHold(
-            self.hits, screen=paragraph_screen(self, lambda displayed: "fixture refusal" if displayed == text else None), **citation_inputs(),
+            self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, lambda displayed: "fixture refusal" if displayed == text else None), **citation_inputs(),
         )
         self.assertEqual(self.feed(text), ())
         self.assertEqual(self.finish(), ())
@@ -1039,7 +1041,7 @@ class ParagraphHold(unittest.TestCase):
             inputs.append(text)
             return "fixture resolution refusal" if text == attempted else None
 
-        self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screen), **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screen), **citation_inputs())
         (first,) = self.feed(opening + "Fictitious first claim [SRC:9]. Fictitious second claim [SRC:?].\n")
         (second,) = self.finish()
         self.assertEqual(self.hold.report, second.report)
@@ -1082,7 +1084,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(end=end):
                 self.reader = citation.TagReader(self.hits)
                 self.hold = hold.ParagraphHold(
-                    self.hits, screen=paragraph_screen(self, lambda text: refusal if "Fictitious discarded claim" in text else None),
+                    self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, lambda text: refusal if "Fictitious discarded claim" in text else None),
                     **citation_inputs(),
                 )
                 (released,) = self.feed(opening)
@@ -1151,7 +1153,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_unsupported_release_unit_is_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported release_unit"):
-            hold.ParagraphHold(self.hits, dict(RESEARCH_CONFIG, release_unit="fictitious_unit"), **citation_inputs())
+            hold.ParagraphHold(self.hits, dict(PARAGRAPH_CONFIG, release_unit="fictitious_unit"), **citation_inputs())
 
     def test_lean_report_counts_cascaded_removals_past_the_entry_limit(self) -> None:
         following = hold.HOLD_ENTRY_LIMIT + 1
@@ -1195,7 +1197,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 self.assertEqual(self.feed(broken[:offset]) + self.feed(broken[offset:]), ())
                 self.assertEqual(screened, [])
                 self.assertEqual(self.hold.held_sentences, ())
@@ -1219,7 +1221,7 @@ class ParagraphHold(unittest.TestCase):
     def test_untagged_answer_releases_whole_with_its_immediate_removals(self) -> None:
         reasoning = "That might explain the delay.\n\n"
         screened: list[str] = []
-        self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screened.append), **citation_inputs())
         self.assertEqual(self.feed(reasoning + "There were 19 unused lanterns."), ())
         (release,) = self.finish()
         expected = reasoning + notice.REMOVAL_NOTICE
@@ -1244,7 +1246,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 first, second = self.feed(draft[:offset]) + self.feed(draft[offset:])
                 self.assertEqual(first.text, f"{removed}\n\n")
                 self.assertEqual(second.text, f"{removed}\n{notice.VERIFYING_PLACEHOLDER}\n{shown}")
@@ -1271,7 +1273,7 @@ class ParagraphHold(unittest.TestCase):
         for offset in range(len(draft) + 1):
             with self.subTest(offset=offset):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                 self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
                 (release,) = self.finish()
                 span = release.sentences[1]
@@ -1287,7 +1289,7 @@ class ParagraphHold(unittest.TestCase):
         for offset in range(len(draft) + 1):
             with self.subTest(offset=offset):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                 self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
                 (release,) = self.finish()
                 self.assertEqual(self.hold.held_sentences, ())
@@ -1307,7 +1309,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
                 self.assertEqual(self.finish(), ())
                 self.assertEqual(self.hold.held_sentences, ())
@@ -1335,7 +1337,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screened.append), **citation_inputs())
                 (release,) = self.feed(draft[:offset]) + self.feed(draft[offset:])
                 self.assertEqual(release.text, pending + shown_support)
                 self.assertEqual(screened, [pending + screened_support, gone + screened_support])
@@ -1377,7 +1379,7 @@ class ParagraphHold(unittest.TestCase):
         for offset in range(len(draft) + 1):
             with self.subTest(offset=offset):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                 self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
                 (release,) = self.finish()
                 antecedent, dependent = self.hold.repairable_sentences
@@ -1399,7 +1401,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(offset=offset):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs(messages=(question,)))
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screened.append), **citation_inputs(messages=(question,)))
                 self.assertEqual(self.feed(draft[:offset]) + self.feed(draft[offset:]), ())
                 self.assertEqual(self.finish(), ())
                 self.assertEqual(screened, [])
@@ -1427,7 +1429,7 @@ class ParagraphHold(unittest.TestCase):
         for offset in range(len(draft) + 1):
             with self.subTest(offset=offset):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                 first, second = self.feed(draft[:offset]) + self.feed(draft[offset:])
                 placeholder = notice.VERIFYING_PLACEHOLDER
                 self.assertEqual(second.text, f"{placeholder}\n{placeholder}\n\n")
@@ -1444,7 +1446,7 @@ class ParagraphHold(unittest.TestCase):
             for offset in range(len(draft) + 1):
                 with self.subTest(items=items, offset=offset):
                     self.reader = citation.TagReader(self.hits)
-                    self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                    self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                     first, listing, last = self.feed(draft[:offset]) + self.feed(draft[offset:])
                     removed = notice.REMOVAL_NOTICE
                     self.assertEqual(first.text, f"{removed}\n\n")
@@ -1465,7 +1467,7 @@ class ParagraphHold(unittest.TestCase):
             for offset in range(len(draft) + 1):
                 with self.subTest(item=item, offset=offset):
                     self.reader = citation.TagReader(self.hits)
-                    self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                    self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                     first, listing, last = self.feed(draft[:offset]) + self.feed(draft[offset:])
                     self.assertEqual((first.text, listing.text), (f"{notice.VERIFYING_PLACEHOLDER}\n\n",) * 2)
                     (span,) = listing.sentences
@@ -1494,7 +1496,7 @@ class ParagraphHold(unittest.TestCase):
         for offset in range(len(draft) + 1):
             with self.subTest(offset=offset):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                 (release,) = self.feed(draft[:offset]) + self.feed(draft[offset:])
                 self.assertEqual(release.text, expected)
                 follow_on, later = release.sentences[2:4]
@@ -1513,7 +1515,7 @@ class ParagraphHold(unittest.TestCase):
         for offset in range(len(draft) + 1):
             with self.subTest(offset=offset):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs())
                 first, second = self.feed(draft[:offset]) + self.feed(draft[offset:])
                 self.assertEqual(first.text + second.text, expected)
                 self.assertEqual(tuple((span.shown, span.reason) for span in second.sentences), (("sentence", None),) * 2)
@@ -1535,7 +1537,7 @@ class ParagraphHold(unittest.TestCase):
         for reason, broken in breaks.items():
             with self.subTest(reason=reason):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, {**PARAGRAPH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
                 self.assertEqual(self.feed(broken + "\n\n"), ())
                 (pending,) = self.hold.held_sentences
                 self.assertEqual(pending.failures, {"analysis_rule": (hold.CheckFailure(reason, ()),)})
@@ -1562,7 +1564,7 @@ class ParagraphHold(unittest.TestCase):
         for label, text, expected in cases:
             with self.subTest(rewrite=label):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
+                self.hold = hold.ParagraphHold(self.hits, {**PARAGRAPH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
                 self.assertEqual(self.feed(broken), ())
                 self.assertEqual(self.finish(), ())
                 (pending,) = self.hold.held_sentences
@@ -1588,7 +1590,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_analysis_repair_off_removes_the_same_break_at_finish(self) -> None:
         """Keep the at-once removal and the finish's release under E57's off arm."""
-        self.hold = hold.ParagraphHold(self.hits, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "off"}, **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, {**PARAGRAPH_CONFIG, ANALYSIS_REPAIR: "off"}, **citation_inputs())
         self.assertEqual(self.feed("The fictitious log charged $719."), ())
         (release,) = self.finish()
         self.assertEqual(self.hold.held_sentences, ())
@@ -1607,8 +1609,8 @@ class ParagraphHold(unittest.TestCase):
 
     def test_analysis_repair_requires_an_admitted_arm(self) -> None:
         """Refuse missing and unsupported values of E57's research setting."""
-        missing = {key: value for key, value in RESEARCH_CONFIG.items() if key != ANALYSIS_REPAIR}
-        for config in (missing, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "fixture-arm"}):
+        missing = {key: value for key, value in PARAGRAPH_CONFIG.items() if key != ANALYSIS_REPAIR}
+        for config in (missing, {**PARAGRAPH_CONFIG, ANALYSIS_REPAIR: "fixture-arm"}):
             with self.subTest(config=config), self.assertRaisesRegex(ValueError, "unsupported analysis_repair"):
                 hold.ParagraphHold(self.hits, config, **citation_inputs())
 
@@ -1620,7 +1622,7 @@ class ParagraphHold(unittest.TestCase):
             "The fictitious log quoted “a dusty lantern” from memory.",
             "The fictitious lantern rule took 14 days [3].",
         )
-        self.hold = hold.ParagraphHold(self.hits, {**RESEARCH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
+        self.hold = hold.ParagraphHold(self.hits, {**PARAGRAPH_CONFIG, ANALYSIS_REPAIR: "on"}, **citation_inputs())
         self.assertEqual(self.feed("\n".join(draft)), ())
         self.assertEqual(self.finish(), ())
         held = self.hold.held_sentences
@@ -1631,7 +1633,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_the_users_abbreviated_date_passes_whole_as_one_sentence(self) -> None:
         answer = "The hearing was Jan. 3."
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(answer,)))
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=(answer,)))
         self.assertEqual(self.feed(answer), ())
         (release,) = self.finish()
         self.assertEqual(release.text, answer)
@@ -1643,7 +1645,7 @@ class ParagraphHold(unittest.TestCase):
         figure = "14 days"
         fact = f"I waited {figure} and paid $750."
         repeated = f"The delay was {figure}.\n\n"
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(f"I waited {figure}.",)))
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=(f"I waited {figure}.",)))
         self.assertEqual(self.feed(fact + "\n\n" + repeated), ())
         (pending,) = self.hold.held_sentences
         start = fact.index(figure)
@@ -1692,7 +1694,7 @@ class ParagraphHold(unittest.TestCase):
         for label, text, expected in cases:
             with self.subTest(case=label):
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(question,)))
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=(question,)))
                 self.assertEqual(self.feed(original), ())
                 self.assertEqual(self.finish(), ())
                 (pending,) = self.hold.held_sentences
@@ -1715,7 +1717,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_an_untagged_user_fact_rewrite_cannot_save_an_answer_with_only_failed_source_claims(self) -> None:
         question = "I waited 14 days."
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(question,)))
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=(question,)))
         self.assertEqual(self.feed("The ledger was missing [SRC:9].\n\nI waited 14 days and paid $719."), ())
         self.assertEqual(self.finish(), ())
         claim, fact = self.hold.held_sentences
@@ -1734,7 +1736,7 @@ class ParagraphHold(unittest.TestCase):
         self.assertIsNone(final.refusal)
 
     def test_a_trip_keeps_released_removals_and_drops_the_unreleased_paragraph(self) -> None:
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=("I waited 14 days.",)))
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=("I waited 14 days.",)))
         (first,) = self.feed("Supported [SRC:1].\n\n")
         (second,) = self.feed("The log had 19 entries. I waited 14 days and paid $750.\n\n")
         self.assertEqual(second.text, f"{notice.REMOVAL_NOTICE} {notice.VERIFYING_PLACEHOLDER}\n\n")
@@ -1782,7 +1784,7 @@ class ParagraphHold(unittest.TestCase):
             with self.subTest(source=source):
                 screened: list[str] = []
                 self.reader = citation.TagReader(self.hits)
-                self.hold = hold.ParagraphHold(self.hits, screen=paragraph_screen(self, screened.append), **citation_inputs(messages=(question,)))
+                self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screened.append), **citation_inputs(messages=(question,)))
                 (first,) = self.feed(opening)
                 self.assertEqual(self.feed(source), ())
                 (release,) = self.finish()
@@ -1803,7 +1805,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_tagged_rewrite_must_preserve_the_held_sentences_quotation_boundary(self) -> None:
         finder = Mock(wraps=empty_citation_finder)
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=("I waited 14 days. The watch ended.",), finder=finder))
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=("I waited 14 days. The watch ended.",), finder=finder))
         finder.reset_mock()
         self.feed('After 14 days the note said “The lantern broke.\nThe watch ended.”')
         self.finish()
@@ -1820,7 +1822,7 @@ class ParagraphHold(unittest.TestCase):
 
     def test_a_rewrite_inside_an_open_quotation_reads_the_untagged_part_as_quoted(self) -> None:
         stated = "The watch ended."
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(stated,)))
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=(stated,)))
         self.feed('The note said “The watch ended.\nThe next line [SRC:9].\nThe watch ended.”')
         self.finish()
         (held,) = self.hold.held_sentences
@@ -1833,7 +1835,7 @@ class ParagraphHold(unittest.TestCase):
                 self.assertEqual(self.hold.check_rewrite(text, held=held)[1], passes)
 
     def test_untagged_user_fact_rewrite_keeps_the_closing_quote(self) -> None:
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=("The watch ended.",)))
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=("The watch ended.",)))
         self.feed('The note began “The watch ended.\nThe watch ended” and I paid $719. That might help.')
         self.finish()
         (held,) = self.hold.held_sentences
@@ -1848,8 +1850,8 @@ class ParagraphHold(unittest.TestCase):
 
     def test_analysis_marker_accepts_only_on(self) -> None:
         for config in (
-            dict(RESEARCH_CONFIG, analysis_marker="off"),
-            {key: value for key, value in RESEARCH_CONFIG.items() if key != "analysis_marker"},
+            dict(PARAGRAPH_CONFIG, analysis_marker="off"),
+            {key: value for key, value in PARAGRAPH_CONFIG.items() if key != "analysis_marker"},
         ):
             with self.subTest(config=config), self.assertRaisesRegex(ValueError, "unsupported analysis_marker"):
                 hold.ParagraphHold(self.hits, config, **citation_inputs())
@@ -1858,7 +1860,7 @@ class ParagraphHold(unittest.TestCase):
         figure = "14 days"
         fact = f"The sign 🪧 confirms {figure}."
         question = f"The log says {figure}."
-        self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(question,)))
+        self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=(question,)))
         source = "The passage agrees."
         rewritten_source = "The next passage agrees."
         placeholder, removed = notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE
@@ -1924,7 +1926,7 @@ class ParagraphHold(unittest.TestCase):
         # Exercise the display safeguard with check 4's marker prohibition lifted.
         check_without_markers = tuple(check for check in hold.CHECKS if check.id != "free_citation")
         with patch.object(hold, "CHECKS", check_without_markers):
-            self.hold = hold.ParagraphHold(self.hits, **citation_inputs(messages=(stripped,)))
+            self.hold = hold.ParagraphHold(self.hits, PARAGRAPH_CONFIG, **citation_inputs(messages=(stripped,)))
             _, released, pending = self.feed(
                 f"The log agrees [SRC:1].\n\n{typed} {later}\n\nI waited {figure} and paid $750.\n\n",
             )
@@ -1994,7 +1996,7 @@ class SentenceRelease(unittest.TestCase):
             for lag in (0, 3, 13):
                 for split in range(len(draft) + 1):
                     with self.subTest(draft=draft, lag=lag, split=split):
-                        baseline = hold.ParagraphHold[str](self.hits, **inputs)
+                        baseline = hold.ParagraphHold[str](self.hits, PARAGRAPH_CONFIG, **inputs)
                         baseline_releases = self.drive_with_lag(baseline, draft, split, lag)
                         expected = baseline.resolve()
                         assert expected is not None
@@ -2141,7 +2143,7 @@ class SentenceRelease(unittest.TestCase):
         final = self.hold.trip("Fictitious refusal.", separator="\n")
         self.assertEqual(final.text, release.text)
 
-        paragraph = hold.ParagraphHold[str](self.hits, **citation_inputs())
+        paragraph = hold.ParagraphHold[str](self.hits, PARAGRAPH_CONFIG, **citation_inputs())
         reader = citation.TagReader(self.hits)
         self.assertEqual(paragraph.finish(reader.feed(first + tail) + reader.finish()), ())
         self.assertTrue(paragraph.held_sentences)
@@ -2465,7 +2467,7 @@ class QuotationHold(unittest.TestCase):
 
     def finish_draft(self, *parts: str) -> tuple[hold.ParagraphHold[object], tuple[hold.Release, ...]]:
         reader = citation.TagReader(self.hits)
-        paragraph_hold = hold.ParagraphHold[object](self.hits, **citation_inputs())
+        paragraph_hold = hold.ParagraphHold[object](self.hits, PARAGRAPH_CONFIG, **citation_inputs())
         releases = [release for part in parts for release in paragraph_hold.feed(reader.feed(part))]
         releases.extend(paragraph_hold.feed(reader.finish()))
         releases.extend(paragraph_hold.finish())
@@ -2550,7 +2552,7 @@ class QuotationHold(unittest.TestCase):
         for split in range(len(model) + 1):
             with self.subTest(split=split):
                 screen = Mock(return_value=None)
-                paragraph_hold = hold.ParagraphHold[object](self.hits, screen=paragraph_screen(self, screen), **citation_inputs())
+                paragraph_hold = hold.ParagraphHold[object](self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, screen), **citation_inputs())
                 reader = citation.TagReader(self.hits)
                 releases = paragraph_hold.feed(reader.feed(model[:split]))
                 releases += paragraph_hold.feed(reader.feed(model[split:]) + reader.finish()) + paragraph_hold.finish()
@@ -2654,7 +2656,7 @@ class QuotationHold(unittest.TestCase):
             with self.subTest(split=split):
                 reader = citation.TagReader(self.hits)
                 paragraph_hold = hold.ParagraphHold(
-                    self.hits, screen=paragraph_screen(self, lambda text: refusal if "The tail says" in text else None), **citation_inputs(),
+                    self.hits, PARAGRAPH_CONFIG, screen=paragraph_screen(self, lambda text: refusal if "The tail says" in text else None), **citation_inputs(),
                 )
                 first = paragraph_hold.feed(reader.feed(model[:split]))
                 second = paragraph_hold.feed(reader.feed(model[split:]))
@@ -2689,7 +2691,7 @@ class QuotationHold(unittest.TestCase):
         for as_rewrite in (False, True):
             with self.subTest(as_rewrite=as_rewrite):
                 screen = Mock(side_effect=judge)
-                paragraph_hold = hold.ParagraphHold[guardrail.Trip]((hit,), screen=paragraph_screen(self, screen), **citation_inputs())
+                paragraph_hold = hold.ParagraphHold[guardrail.Trip]((hit,), PARAGRAPH_CONFIG, screen=paragraph_screen(self, screen), **citation_inputs())
                 reader = citation.TagReader((hit,))
                 draft = "The fictitious lantern log agrees [SRC:?]." if as_rewrite else typed
                 self.assertEqual(paragraph_hold.feed(reader.feed(draft) + reader.finish()), ())
@@ -2716,7 +2718,7 @@ class QuotationHold(unittest.TestCase):
 
         def finish(draft: str, split: int) -> tuple[hold.ParagraphHold[guardrail.Trip], tuple[hold.Release, ...]]:
             reader = citation.TagReader((hit,))
-            paragraph_hold = hold.ParagraphHold((hit,), screen=paragraph_screen(self, screen), **citation_inputs(messages=(question,)))
+            paragraph_hold = hold.ParagraphHold((hit,), PARAGRAPH_CONFIG, screen=paragraph_screen(self, screen), **citation_inputs(messages=(question,)))
             releases = paragraph_hold.feed(reader.feed(draft[:split]))
             releases += paragraph_hold.feed(reader.feed(draft[split:]) + reader.finish()) + paragraph_hold.finish()
             return paragraph_hold, releases

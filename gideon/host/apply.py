@@ -42,6 +42,7 @@ from gideon.host.images import (
     parse_registry,
     proxy_environment,
 )
+from gideon.host.index import matters, record
 from gideon.host.render import RenderedSet, RenderInputs
 from gideon.host.render.command import (
     AppliedManifest,
@@ -466,6 +467,7 @@ class PullModels(Protocol):
         /,
         *,
         candidates: tuple[models.CandidatePin, ...],
+        unserved: tuple[models.UnservedPin, ...],
         candidate: models.CandidatePin | None = None,
     ) -> weights.PullOutcome: ...
 
@@ -504,6 +506,7 @@ def _models_stage(
             context.inputs.profile,
             allowlist_result.allowlist,
             candidates=models_result.lock.candidates,
+            unserved=models_result.lock.unserved,
         )
     except Exception as exc:  # noqa: BLE001  # command boundary must not traceback
         return StageResult(
@@ -863,6 +866,8 @@ def _stores_stage(
     rendered_dir: PathLike,
     context: _ApplyContext,
     sleep: Callable[[float], None],
+    *,
+    site_path: PathLike,
 ) -> StageResult:
     ready, detail, service = wait_for_store_tier(io, rendered_dir, sleep)
     if not ready:
@@ -898,6 +903,12 @@ def _stores_stage(
                 operation_result.problem or "pgBackRest convergence failed",
                 operation_result.fix,
             )
+    generation = matters.ensure_generation(
+        io, rendered_dir, Path(context.inputs.checkout), site_path,
+        command_path="apply", profile=context.inputs.profile,
+    )
+    if generation.problem is not None:
+        return StageResult("stores", False, generation.problem.problem, generation.problem.fix)
     changes: list[str] = []
     if result.created_roles:
         changes.append(f"created roles: {', '.join(result.created_roles)}")
@@ -910,6 +921,7 @@ def _stores_stage(
             f"applied migrations: {', '.join(result.applied_migrations)}"
         )
     changes.append(f"pgBackRest stanza {pgbackrest.STANZA} current; archiving verified")
+    changes.append(generation.clause)
     return StageResult(
         "stores",
         True,
@@ -1130,9 +1142,14 @@ def _verify_stage(
                 "verify", False, detail, service_fix(rendered_dir, service, expected)
             )
 
-    reader = derivedstores.verify_opensearch_turn_reader(io, rendered_dir)
-    if reader is not None:
-        return StageResult("verify", False, reader.problem, reader.fix)
+    rows = record.read_generations(io, rendered_dir, command_path="apply")
+    if isinstance(rows, report.Problem):
+        return StageResult("verify", False, rows.problem, rows.fix)
+    readers = derivedstores.verify_turn_readers(
+        io, rendered_dir, tuple(row.gen_id for row in rows if row.state == "live"),
+    )
+    if isinstance(readers, report.Problem):
+        return StageResult("verify", False, readers.problem, readers.fix)
 
     try:
         probe = tls.probe_ingress(io, context.inputs.site.hostname, sleep=sleep)
@@ -1204,6 +1221,7 @@ def _verify_stage(
     verify_detail += listing.success_clause()
     if slow_start_healthy_seconds is not None:
         verify_detail += f", model servers healthy {slow_start_healthy_seconds} s after start"
+    verify_detail += f"; {readers.clause}"
     return StageResult(
         "verify",
         True,
@@ -1495,7 +1513,7 @@ def converge(
         return 1
 
     start_stage("stores")
-    stores_result = _stores_stage(io, rendered_dir, context, sleep)
+    stores_result = _stores_stage(io, rendered_dir, context, sleep, site_path=site_path)
     print_stage(stores_result)
     if not stores_result.ok:
         return 1

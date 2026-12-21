@@ -30,6 +30,7 @@ from gideon.api.sse import (
 )
 from gideon.api.upstream import EngineClient
 from gideon.turn import (
+    amendment,
     auditlog,
     carry,
     chip,
@@ -80,7 +81,7 @@ from gideon.turn.embedder import (
     listing_repository,
 )
 from gideon.turn.frozen import FrozenEvidence
-from gideon.turn.fusion import LegHit, PinnedHit, fuse
+from gideon.turn.fusion import LegHit, PinnedHit, PoolEntry, fuse
 from gideon.turn.generation import (
     TURN_COLLECTION,
     Connect,
@@ -93,6 +94,7 @@ from gideon.turn.hold import ParagraphHold
 from gideon.turn.kinds import read_user_details
 from gideon.turn.opinions import SECTION_READ_TYPES, read_opinions
 from gideon.turn.provenance import (
+    AmendmentRun,
     CaseCiteOutcome,
     ControllingLegRun,
     LegRun,
@@ -153,6 +155,16 @@ class _Retrieval:
     through_rerank_ms: float | None
     exemption: finalset.SupportExemption | None
     out_of_corpus_scope: bool
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class _AmendmentSearch:
+    """The amendment search's ranked pool, read passages, counts, and elapsed seconds."""
+
+    entries: tuple[PoolEntry, ...]
+    passages: Mapping[str, passages.Passage]
+    run: AmendmentRun
+    seconds: float
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -715,6 +727,98 @@ class TurnEndpoint:
             )
         return outcome, self._clock() - started
 
+    async def _amendment_search(
+        self, clients: TurnClients, generation: PinnedGeneration, message: str, config: RetrievalConfig,
+        turn_log: TurnLog, *, rerank_gate: rerank.Gate, courts: tuple[str, ...] | None,
+        controlling_courts: frozenset[str], triggering_objects: tuple[int, ...],
+    ) -> _AmendmentSearch:
+        settings = self._settings
+        started = self._clock()
+        collapse = config["collapse"] == "on"
+        stage_scored = config["rerank.stage2"] == "on"
+        try:
+            text = amendment.search_text(message)
+            try:
+                embedded = await embed_query(clients.embedder, settings.embed_key_file, self._space, (text,))
+            except WindowExceeded:
+                bound_words = messagebound.message_bound(settings.embed_repository, stage_scored)
+                raise TurnFailure(State.MESSAGE_OUTSIDE_WINDOW, bound_words=bound_words) from None
+            reason = check_space(self._space, generation.embedding_space, embedded)
+            if reason is not None:
+                raise TurnFailure(State.EMBEDDER_OUTSIDE_SPACE, reason)
+
+            dense_search = partial(
+                dense.search, clients.dense, settings.qdrant_key_file, generation.stores.dense_collection,
+                embedded.vectors[0], collapse=collapse, rescore=config["dense.rescore"] == "on",
+                oversampling=config["dense.oversampling"], clock=self._clock,
+            )
+            dense_task = asyncio.create_task(dense_search(
+                config["leg_limit"], courts=frozenset(courts) if courts is not None else None, leg="dense",
+            ))
+            lexical_task = asyncio.create_task(lexical.search(
+                clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
+                generation.stores.lexical_index, text, config["leg_limit"],
+                collapse=collapse, courts=courts, clock=self._clock,
+            ))
+            store_tasks = [dense_task, lexical_task]
+            controlling_task = None
+            if courts is None or controlling_courts:
+                controlling_task = asyncio.create_task(dense_search(
+                    config["reservations.controlling"], courts=controlling_courts, leg="controlling",
+                ))
+                store_tasks.append(controlling_task)
+            try:
+                await asyncio.gather(*store_tasks)
+                dense_hits, _ = dense_task.result()
+                lexical_hits, _ = lexical_task.result()
+                controlling_hits = controlling_task.result()[0] if controlling_task is not None else ()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await _cancel_pending(*store_tasks)
+
+            leg_hits = {"dense": dense_hits, "lexical": lexical_hits, "controlling": controlling_hits}
+            substituted = 0
+            if collapse and (chunk_ids := tuple(dict.fromkeys(hit.chunk_id for hits in leg_hits.values() for hit in hits))):
+                copies = await self._read_later_copies(settings.record, generation.gen_id, chunk_ids, clock=self._clock)
+                for name, hits in leg_hits.items():
+                    leg_hits[name], records = latercopy.substitute(name, hits, copies.rows)
+                    substituted += len(records)
+            fused_controlling_hits = leg_hits.pop("controlling")
+            fusion = fuse(
+                leg_hits, rrf_k=config["rrf.k"], boilerplate_weight=config["boilerplate_weight"],
+                collapse=collapse, pool_cap=config["pool_cap"], controlling_hits=fused_controlling_hits,
+                controlling_reservation=config["reservations.controlling"],
+                tier_for=lambda hit: authority_tier(TURN_COLLECTION, hit.court, hit.precedential, self._jurisdiction),
+            )
+            candidates = rerank.select(fusion.entries, config["stage2_depth"])
+            documents = await passages.fetch(
+                clients.lexical, settings.opensearch_user, settings.opensearch_password_file,
+                generation.stores.lexical_index, candidates, word="rerank" if stage_scored else "passages",
+            )
+            ranked = fusion.entries
+            if stage_scored and candidates:
+                reranker = cast(httpx.AsyncClient, clients.reranker)
+                async with rerank_gate.seat(config["rerank.timeout_s"], clock=self._clock):
+                    try:
+                        scores = await rerank.score(reranker, settings.rerank_key_file, text, documents)
+                    except WindowExceeded:
+                        bound_words = messagebound.message_bound(settings.embed_repository, stage_scored)
+                        raise TurnFailure(State.PAIR_OUTSIDE_WINDOW, "rerank", bound_words=bound_words) from None
+                ranked = rerank.order(fusion.entries, scores)
+            run = AmendmentRun(
+                ran=True, triggering_objects=triggering_objects, dense_returned=len(dense_hits),
+                lexical_returned=len(lexical_hits), controlling_returned=len(controlling_hits),
+                later_copies_substituted=substituted, candidates_read=len(documents),
+            )
+        except TurnFailure as failure:
+            raise servable.for_pin(
+                TurnFailure(failure.state, "amendment_search", bound_words=failure.bound_words), generation,
+            ) from None
+        finally:
+            seconds = self._clock() - started
+            turn_log.timings_ms["amendment_search"] = seconds * 1000
+        return _AmendmentSearch(ranked, {document.chunk_id: document for document in documents}, run, seconds)
+
     async def _retrieve(
         self, clients: TurnClients, generation: PinnedGeneration, message: str,
         extracted: tuple[objects.TurnObject, ...], config: RetrievalConfig, started: float, record_seconds: float,
@@ -948,6 +1052,26 @@ class TurnEndpoint:
             final_set = finalset.emptied_by_scope(final_set)
             out_of_corpus_scope = True
             scope_courts = stated_scope.out_of_corpus
+        amendment_run = None
+        amendment_passages: Mapping[str, passages.Passage] = {}
+        amendment_seconds = 0.0
+        if (
+            config["amendment_search"] == "on" and final_set.support_level != "none"
+            and amendment.triggered(obj.exact for obj in extracted)
+        ):
+            search = await self._amendment_search(
+                clients, generation, message, config, turn_log, rerank_gate=rerank_gate,
+                courts=courts, controlling_courts=controlling_courts,
+                triggering_objects=tuple(obj.index for obj in extracted if obj.exact.type in amendment.TRIGGER_TYPES),
+            )
+            amendment_run = search.run
+            amendment_passages = search.passages
+            amendment_seconds = search.seconds
+            final_set = finalset.choose(
+                ranked.entries, by_chunk_id, config, held_chunk_ids, found_chunk_ids, stage_scored=stage_scored, route=route,
+                amendment_entries=search.entries, amendment_passages=amendment_passages,
+                amendment_seats=amendment.AMENDMENT_SEATS,
+            )
         exemption = finalset.support_exemption(route, final_set)
         turn_log.evidence = final_set.hits
         turn_log.support_level = final_set.support_level
@@ -977,7 +1101,7 @@ class TurnEndpoint:
                     passage_read_ms = (self._clock() - carry_started) * 1000
                     turn_log.timings_ms["carry"] = (turn_log.timings_ms.get("carry") or 0.0) + passage_read_ms
             selection = carry.select(
-                thread, final_set, ranked.entries, read.found, read.missing_ids, courts=courts,
+                thread, final_set, (*ranked.entries, *final_set.appended_entries), read.found, read.missing_ids, courts=courts,
                 tier_for=lambda court, precedential: authority_tier(TURN_COLLECTION, court, precedential, self._jurisdiction),
                 budget=config["context_budget_tokens"],
             )
@@ -993,7 +1117,7 @@ class TurnEndpoint:
         body = reply_body(
             generation, ranked, final_set, config=config, plan_outcome=plan_outcome, route=route, exemption=exemption,
             out_of_corpus_scope=out_of_corpus_scope, history_counts=history_counts, every_instance=every_instance,
-            later_copies=later_copies,
+            later_copies=later_copies, amendment_run=amendment_run,
             carry=carry.provenance_entry(thread, seated=final_set.carried_count, left_out=left_out),
             sub_queries=[{"source": "message"}] if planned is None else [
                 {"source": "plan", "index": index} for index in query_indices
@@ -1014,7 +1138,7 @@ class TurnEndpoint:
                 fusion=fusion_seconds, rerank_passages=rerank_passages, rerank_queue=rerank_queue,
                 rerank=rerank_seconds, passages=passages_seconds, total=finished - started, plan=plan_seconds,
                 servable=servable_spans, later_copies=later_copies_span,
-                carry=(turn_log.timings_ms.get("carry") or 0.0) / 1000,
+                carry=(turn_log.timings_ms.get("carry") or 0.0) / 1000, amendment_search=amendment_seconds,
             ),
         )
         # A copy: later stages add their timings here, never to the reply's own mapping.
@@ -1023,7 +1147,9 @@ class TurnEndpoint:
         turn_log.provenance = cast(dict[str, object], body["provenance"])
         turn_log.pool = cast(list[dict[str, object]], body["pool"])
         through_rerank_ms = timings_ms["total"] if run_rerank else None
-        selected = tuple(by_chunk_id[hit.chunk_id] for hit in final_set.hits)
+        selected = tuple(
+            (amendment_passages if hit.seat == "amendment" else by_chunk_id)[hit.chunk_id] for hit in final_set.hits
+        )
         return _Retrieval(body, final_set, selected, object_leg, through_rerank_ms, exemption, out_of_corpus_scope)
 
     def _fixed_answer(
@@ -1181,7 +1307,7 @@ class TurnEndpoint:
         size = len(hits)
         final_set = finalset.FinalSet(
             tuple(hits), {
-                "size": size, "tokens": sum(hit.tokens for hit in hits), "budget_dropped": 0,
+                "size": size, "own_hits": size, "tokens": sum(hit.tokens for hit in hits), "budget_dropped": 0,
                 "floor": None, "floor_dropped": 0, "best_under_floor": None,
             }, finalset.support_level(size, config["abstention.thin_below"]), (),
         )

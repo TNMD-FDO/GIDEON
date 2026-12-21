@@ -18,6 +18,7 @@ from unittest.mock import patch
 import httpx
 import test_turn_hold
 from legal_pipe_loader import load_pipe
+from test_turn_answer import CITATION_HIT, event_data, payload
 from test_turn_chip import recorded_names
 from test_turn_endpoint import replay_recorded_turns
 from test_turn_events import MALFORMED_CLOSING_PARTS
@@ -25,6 +26,7 @@ from test_turn_legs import turn_fixture
 from test_turn_notice import assert_no_green_state
 from test_turn_states import sample_failure
 
+from gideon import guardrail
 from gideon.api.upstream import (
     UPSTREAM_COMPLETION_READ_TIMEOUT_SECONDS,
     UPSTREAM_CONNECT_TIMEOUT_SECONDS,
@@ -36,7 +38,8 @@ from gideon.host.render.api import (
     api_base_url,
 )
 from gideon.turn import admission, chip, endpoint, events, notice, research
-from gideon.turn.answer import _sentence_payloads
+from gideon.turn.answer import AnswerMechanics, _sentence_payloads, stream_state
+from gideon.turn.citation import build_citation_parts
 from gideon.turn.finalset import FinalHit
 from gideon.turn.passages import Passage
 from gideon.turn.states import State, TurnFailure
@@ -456,6 +459,9 @@ class Calls(unittest.IsolatedAsyncioTestCase):
     async def emit(self, event: dict[str, Any]) -> None:
         self.emitted.append(event)
 
+    def drawings(self) -> list[str]:
+        return [event["data"]["content"] for event in self.emitted if event["type"] == "replace"]
+
     async def invoke(
         self, *chunks: bytes | BaseException, status_code: int = 200, streamed: bool = True,
         task: str | None = None, user: dict[str, str] | None = USER, body: dict[str, Any] = BODY,
@@ -522,13 +528,11 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 "metadata": [{"source": "fictitious-b"}, meta_b | {"source": "fictitious-b"}],
             }},
             status(RETRIEVE_LINE), status("Writing a fictitious answer"),
-            {"type": "message", "data": {"content": first}},
-            {"type": "message", "data": {"content": marked_second}},
+            {"type": "replace", "data": {"content": first}},
+            {"type": "replace", "data": {"content": first + marked_second}},
             status("Verifying a fictitious sentence"), status(RETRIEVE_LINE, done=True),
         ])
-        self.assertEqual(
-            "".join(item["data"]["content"] for item in self.emitted if item["type"] == "message"), first + marked_second,
-        )
+        self.assertEqual(self.drawings()[-1], first + marked_second)
         self.assertEqual(result, [final[:second_start] + marked_second])
         self.assertTrue(self.stream.closed)
         request, = self.requests
@@ -788,7 +792,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             f':::source{{subject="{name} [4]"}}\n{sentences[3]}[4]\n:::',
             f':::source{{subject="{name} [5]"}}\n{sentences[4]}[5]\n:::',
         ))
-        self.assertEqual([item["data"]["content"] for item in self.emitted if item["type"] == "message"], [cards])
+        self.assertEqual(self.drawings(), [cards])
         self.assertEqual(stored, "\n".join((
             cards, "", "| Source | Citation | Notes |", "| --- | --- | --- |",
             *(f"| [{number}] | {bare} | Published |" for number, (_, _, _, bare) in enumerate(opinions, 1)),
@@ -901,7 +905,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         )
         frames = (events.text(text, spans), events.answer(text, "complete", {}, sentences=spans))
         self.assertEqual(await self.invoke(*frames), [expected])
-        self.assertEqual(self.emitted, [{"type": "message", "data": {"content": expected}}])
+        self.assertEqual(self.emitted, [{"type": "replace", "data": {"content": expected}}])
         self.emitted.clear()
         self.assertEqual(await self.invoke(*frames, streamed=False), expected)
         self.assertEqual(self.emitted, [])
@@ -930,7 +934,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             with self.subTest(frames=frames):
                 self.emitted.clear()
                 self.assertEqual(await self.invoke(*frames), [text])
-                self.assertEqual(self.emitted, [{"type": "message", "data": {"content": text}}])
+                self.assertEqual(self.emitted, [{"type": "replace", "data": {"content": text}}])
 
     async def test_malformed_sentence_spans_and_pieces_fail_closed(self) -> None:
         text = " A fictitious detail. "
@@ -1030,7 +1034,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             events.answer(release.text, "complete", {}, sentences=[span]),
             look="cards",
         )
-        streamed, = [event["data"]["content"] for event in self.emitted if event["type"] == "message"]
+        streamed, = self.drawings()
         clean_words = re.findall(r"[^\W_]+", release.text[span["start"]:span["end"]])
         for rendered in (streamed, stored):
             lines = rendered.splitlines()
@@ -1054,37 +1058,164 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                         displayed.append((kind, await self.invoke(events.encode("answer", data), streamed=False)))
                 self.assertEqual(displayed, [(event["kind"], event["marked_text"]) for event in record["events"]])
 
+    def assert_closed_cards(self, drawing: str) -> None:
+        opened = False
+        for line in drawing.splitlines():
+            if line.startswith(":::source{"):
+                self.assertFalse(opened, "A card opened before the previous card closed.")
+                opened = True
+            elif line == ":::":
+                self.assertTrue(opened, "A closing fence had no opening fence.")
+                opened = False
+        self.assertFalse(opened, "A drawing left a card open.")
+
     async def test_answer_looks_match_the_fixture_through_the_stream(self) -> None:
-        for name, case in turn_fixture("answer-looks.json").items():
-            frames = answer_look_frames(case)
-            for look in LOOKS:
-                with self.subTest(case=name, look=look):
-                    self.emitted.clear()
-                    expected = case[look]
-                    stored, = await self.invoke(*frames, look=look)
-                    streamed = [item["data"]["content"] for item in self.emitted if item["type"] == "message"]
-                    self.assertEqual(streamed, expected["streamed"])
-                    self.assertEqual(stored, expected["stored"])
-                    followup_body = {"messages": [
-                        *BODY["messages"],
-                        {"role": "assistant", "content": stored},
-                        {"role": "user", "content": "Fictitious follow-up question."},
-                    ]}
-                    await self.invoke(
-                        events.answer("Fictitious follow-up answer.", "complete", {}),
-                        body=followup_body, look="cards" if look == "inline" else "inline",
-                    )
-                    history = json.loads(self.requests[-1].content)["history"]
-                    expected_history = [{"role": "user", "text": QUESTION}]
-                    if expected["history"]:
-                        expected_history.append({"role": "assistant", "text": expected["history"]})
-                    self.assertEqual(history, expected_history)
-                    if look == "cards":
-                        for displayed in (*streamed, stored):
-                            assert_no_green_state(self, displayed)
-                        for entry in history[1:]:
-                            self.assertNotRegex(entry["text"], r"(?m)^:::|^> \[!(?:CAUTION|WARNING|NOTE|IMPORTANT)\]|^\| ")
-                            self.assertNotRegex(entry["text"], r"\[\d+ sentences? removed\]|</?u>")
+        for fixture in ("answer-looks.json", "answer-drawings.json"):
+            for name, case in turn_fixture(fixture).items():
+                frames = answer_look_frames(case)
+                for look in LOOKS:
+                    with self.subTest(fixture=fixture, case=name, look=look):
+                        self.emitted.clear()
+                        expected = case[look]
+                        stored, = await self.invoke(*frames, look=look)
+                        drawings = self.drawings()
+                        self.assertEqual(len(drawings), len(case["texts"]))
+                        self.assertEqual(drawings, expected["streamed"])
+                        self.assertEqual(stored, expected["stored"])
+                        self.assertNotIn("message", [event["type"] for event in self.emitted])
+                        for drawing in drawings:
+                            self.assert_closed_cards(drawing)
+                            assert_no_green_state(self, drawing)
+
+                        if drawings and not any(
+                            span["shown"] == "placeholder"
+                            for event in case["texts"] for span in event.get("sentences", [])
+                        ):
+                            answer = case["answer"]
+                            if look == "cards":
+                                passages = {
+                                    entry["number"]: PIPE._read_passage(entry, keep=True)[1]
+                                    for entry in case["passages"]
+                                }
+                                text, spans = PIPE._read_spans(answer, passages=passages)
+                                names = PIPE._shown_names(spans, passages, PIPE._card_names(passages))
+                                body = PIPE._draw_cards_body(text, spans, passages, names)
+                            else:
+                                body = PIPE._insert_marks(*PIPE._read_spans(answer))
+                            if answer["end"] == "tripped":
+                                refusal, = (part["text"] for part in answer["parts"] if part["kind"] == "refusal")
+                                self.assertEqual(drawings[-1], body + "\n\n" + refusal)
+                                self.assertTrue(stored.startswith(body + "\n\n"))
+                            else:
+                                self.assertEqual(drawings[-1], body)
+
+                        if "history" in expected:
+                            followup_body = {"messages": [
+                                *BODY["messages"],
+                                {"role": "assistant", "content": stored},
+                                {"role": "user", "content": "Fictitious follow-up question."},
+                            ]}
+                            await self.invoke(
+                                events.answer("Fictitious follow-up answer.", "complete", {}),
+                                body=followup_body, look="cards" if look == "inline" else "inline",
+                            )
+                            history = json.loads(self.requests[-1].content)["history"]
+                            expected_history = [{"role": "user", "text": QUESTION}]
+                            if expected["history"]:
+                                expected_history.append({"role": "assistant", "text": expected["history"]})
+                            self.assertEqual(history, expected_history)
+                            if look == "cards":
+                                for entry in history[1:]:
+                                    self.assertNotRegex(
+                                        entry["text"], r"(?m)^:::|^> \[!(?:CAUTION|WARNING|NOTE|IMPORTANT)\]|^\| ",
+                                    )
+                                    self.assertNotRegex(entry["text"], r"\[\d+ sentences? removed\]|</?u>")
+                        if look == "cards":
+                            assert_no_green_state(self, stored)
+
+    async def test_sentence_and_paragraph_splits_finish_with_the_same_drawing(self) -> None:
+        cases = turn_fixture("answer-drawings.json")
+        by_paragraph, by_sentence = cases["paragraph-split"], cases["sentence-split"]
+        self.assertEqual(by_paragraph["answer"], by_sentence["answer"])
+        for look in LOOKS:
+            with self.subTest(look=look):
+                self.emitted.clear()
+                paragraph, = await self.invoke(*answer_look_frames(by_paragraph), look=look)
+                paragraph_drawing = self.drawings()[-1]
+                self.emitted.clear()
+                sentence, = await self.invoke(*answer_look_frames(by_sentence), look=look)
+                self.assertEqual(self.drawings()[-1], paragraph_drawing)
+                self.assertEqual(sentence, paragraph)
+                if look == "cards":
+                    for drawing in self.drawings():
+                        self.assertEqual(drawing.count(":::source{"), 1)
+
+    async def test_real_hold_draws_the_same_finished_answer_under_both_units(self) -> None:
+        hit = CITATION_HIT
+        tag = f"[SRC:{hit.number}]"
+        phrase = " the fictitious record describes the compass"
+        context = phrase * (guardrail.LAG_CHARS // len(phrase) + 1)
+        chunks = (
+            f"The fictitious compass points west {tag}. The ledger states" + context,
+            f" {tag}.\n\nThe fictitious keeper writes" + context,
+            f" {tag}.",
+        )
+        parts = build_citation_parts(hit)
+        passage = CARDS_PASSAGE | {
+            "number": hit.number, "chunk_id": hit.chunk_id, "name": f"{hit.case_name} [{hit.number}]",
+            "citation": parts.whole, "bare_citation": parts.bare, "badges": list(parts.badges),
+        }
+        counts = {}
+        answers = {}
+        for config in (
+            test_turn_hold.PARAGRAPH_CONFIG, {**research.RESEARCH_CONFIG, research.RELEASE_UNIT: "sentence"},
+        ):
+            unit = config[research.RELEASE_UNIT]
+            with self.subTest(unit=unit):
+                mechanics = AnswerMechanics(
+                    stream_state(QUESTION, guardrail.EVAL_SOURCE), (hit,), config,
+                    **test_turn_hold.citation_inputs(),
+                )
+                with patch.object(guardrail.writer, "dispatch_trip_row") as trip:
+                    steps = [
+                        mechanics.process(payload({"content": chunk}, finish_reason="stop" if index == len(chunks) - 1 else None))
+                        for index, chunk in enumerate(chunks)
+                    ]
+                    trip.assert_not_called()
+                terminal = steps[-1]
+                self.assertIsNone(mechanics.failure)
+                self.assertEqual((terminal.outcome, terminal.end), ("finished", "complete"))
+                released = [event.event for step in steps for event in step.events]
+                counts[unit] = len(released)
+                final = terminal.answer_event({})
+                assert final is not None
+                answer = event_data(final, "answer")
+                self.assertEqual(len(answer["sentences"]), 3)
+                self.assertEqual([span["shown"] for span in answer["sentences"]], ["sentence"] * 3)
+                self.assertEqual([c["passage"] for span in answer["sentences"] for c in span["citations"]], [hit.number] * 3)
+                self.assertEqual(answer["text"].count("\n\n"), 1)
+                stored_answers = {}
+                for look in LOOKS:
+                    with self.subTest(look=look):
+                        self.emitted.clear()
+                        stored, = await self.invoke(
+                            events.encode("passage", passage),
+                            events.phase("generate", 1, line="Writing a fictitious answer"),
+                            *released, final, look=look,
+                        )
+                        self.assertEqual(len(self.drawings()), len(released))
+                        if look == "cards":
+                            passages = {hit.number: PIPE._read_passage(passage, keep=True)[1]}
+                            text, spans = PIPE._read_spans(answer, passages=passages)
+                            names = PIPE._shown_names(spans, passages, PIPE._card_names(passages))
+                            body = PIPE._draw_cards_body(text, spans, passages, names)
+                        else:
+                            body = PIPE._insert_marks(*PIPE._read_spans(answer))
+                        self.assertEqual(self.drawings()[-1], body)
+                        stored_answers[look] = stored
+                answers[unit] = stored_answers
+        self.assertGreater(counts["sentence"], counts["paragraph"])
+        self.assertEqual(answers["sentence"], answers["paragraph"])
 
     async def test_statutes_are_composed_inline_and_shown_in_their_own_warning_box(self) -> None:
         case = turn_fixture("answer-looks.json")["statutes"]
@@ -1121,14 +1252,13 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(history["text"], case["cards"]["history"])
                 self.assertNotIn(paragraph, history["text"])
 
-    async def test_streamed_card_and_next_paragraph_start_after_a_blank_line(self) -> None:
+    async def test_cards_draw_a_box_on_its_own_lines_after_any_gap(self) -> None:
         case = turn_fixture("answer-looks.json")["thin"]
         card, = case["cards"]["streamed"]
         intro = "Fictitious opening text."
         next_paragraph = "Fictitious next paragraph."
-        for ending, between, padding in (
-            ("", (), "\n\n"), ("\n", (), "\n"), ("\n\n", (), ""),
-            ("\n", ("", "\n"), ""), ("\n\n ", (), "\n"), ("\r", (), "\n\n"),
+        for ending, between in (
+            ("", ()), ("\n", ()), ("\n\n", ()), ("\n", ("", "\n")), ("\n\n ", ()), ("\r", ()),
         ):
             with self.subTest(ending=ending, between=between):
                 self.emitted.clear()
@@ -1137,24 +1267,54 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                     *case["texts"], {"text": next_paragraph},
                 ]
                 stored, = await self.invoke(*answer_look_frames(case | {"texts": texts}), look="cards")
-                expected = [intro + ending, *between, padding + card, "\n\n" + next_paragraph]
-                streamed = [event["data"]["content"] for event in self.emitted if event["type"] == "message"]
-                self.assertEqual(streamed, expected)
-                self.assertRegex("".join(streamed), r"\n[ \t]*\r?\n:::source\{")
-                self.assertEqual(streamed[-2].splitlines()[-1], ":::")
+                drawings = self.drawings()
+                body = intro + "\n\n" + card
+                self.assertEqual(len(drawings), len(texts))
+                self.assertEqual(drawings[-2:], [body, body + "\n\n" + next_paragraph])
+                for drawing in drawings:
+                    self.assert_closed_cards(drawing)
                 self.assertEqual(stored, case["cards"]["stored"])
 
-    async def test_risk_box_is_emitted_once_across_text_events_and_once_in_the_terminal_reply(self) -> None:
-        case = turn_fixture("answer-looks.json")["same-name"]
-        stored, = await self.invoke(*answer_look_frames(case), look="cards")
-        first, later = [event["data"]["content"] for event in self.emitted if event["type"] == "message"]
-        for source in case["passages"]:
-            if source["risk_state"] is not None:
-                with self.subTest(source=source["name"]):
-                    signal = f"{source['name']}: treatment signal {source['risk_parenthetical']}."
-                    self.assertEqual(first.count(signal), 1)
-                    self.assertNotIn(signal, later)
-                    self.assertEqual(stored.count(signal), 1)
+    def assert_treatment_alerts(self, drawing: str, spans: list[Any], passages: dict[int, Any]) -> None:
+        names = PIPE._shown_names(spans, passages, PIPE._card_names(passages))
+        cited = {key for span in spans for key in PIPE._card_sources(span, passages)}
+        signals = {
+            names[key]: f"> {names[key]}: treatment signal {passage.risk_parenthetical}."
+            for key, passage in PIPE._first_passages(passages).items()
+            if key in cited and passage.risk_parenthetical is not None
+        }
+        self.assertEqual(drawing.count(": treatment signal "), len(signals))
+        for name, signal in signals.items():
+            self.assertEqual(drawing.splitlines().count(signal), 1)
+            first_card = next(
+                card for card in re.finditer(r'^:::source\{subject="([^"]+)"\}\n.*?^:::$', drawing, re.M | re.S)
+                if name in card[1].split("; ")
+            )
+            following = drawing[first_card.end():].split("\n\n")[1:]
+            alerts = []
+            for block in following:
+                if not block.startswith(("> [!CAUTION]\n", "> [!WARNING]\n")):
+                    break
+                alerts.append(block)
+            self.assertIn(signal, "\n".join(alerts).splitlines())
+
+    async def test_risk_alerts_stand_once_under_their_first_card_in_every_drawing(self) -> None:
+        for fixture in ("answer-looks.json", "answer-drawings.json"):
+            for name, case in turn_fixture(fixture).items():
+                with self.subTest(fixture=fixture, case=name):
+                    self.emitted.clear()
+                    passages = {
+                        entry["number"]: PIPE._read_passage(entry, keep=True)[1]
+                        for entry in case["passages"]
+                    }
+                    stored, = await self.invoke(*answer_look_frames(case), look="cards")
+                    spans: list[Any] = []
+                    for event, drawing in zip(case["texts"], self.drawings(), strict=True):
+                        _, checked = PIPE._read_spans(event, passages=passages)
+                        spans.extend(checked)
+                        self.assert_treatment_alerts(drawing, spans, passages)
+                    _, finished = PIPE._read_spans(case["answer"], passages=passages)
+                    self.assert_treatment_alerts(stored, finished, passages)
 
     async def test_answer_composes_parts_and_uses_wire_content_for_the_refusal_separator(self) -> None:
         refusal = "Fictitious refusal."
@@ -1211,7 +1371,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                 self.emitted.clear()
                 body = {"text": text, "sentences": [fields]}
                 self.assertEqual(await self.invoke(events.encode("text", body), events.encode("answer", body)), [text])
-                self.assertEqual(self.emitted, [{"type": "message", "data": {"content": text}}])
+                self.assertEqual(self.emitted, [{"type": "replace", "data": {"content": text}}])
 
     async def test_cards_join_a_lean_removal_with_an_adjacent_removal(self) -> None:
         removed = notice.REMOVAL_NOTICE
@@ -1227,7 +1387,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
             events.phase("generate", 1, line="Writing a fictitious answer"),
             events.text(text, spans), events.answer(text, "complete", {}, sentences=spans), look="cards",
         )
-        streamed = [event["data"]["content"] for event in self.emitted if event["type"] == "message"]
+        streamed = self.drawings()
         self.assertEqual(streamed, ["[2 sentences removed]"])
         self.assertEqual(stored, "[2 sentences removed]")
 
@@ -1267,14 +1427,18 @@ class Calls(unittest.IsolatedAsyncioTestCase):
 
     async def test_failure_keeps_painted_text_and_yields_only_the_frontend_error(self) -> None:
         failure = TurnFailure(State.INVALID_REQUEST)
-        partial = f"Fictitious partial text. {notice.VERIFYING_PLACEHOLDER}\n\n"
+        first = "Fictitious partial text. "
+        second = f"{notice.VERIFYING_PLACEHOLDER}\n\n"
         result = await self.invoke(
-            events.phase("retrieve", {}, line=RETRIEVE_LINE), events.text(partial), events.failure(failure),
+            events.phase("retrieve", {}, line=RETRIEVE_LINE), events.text(first), events.text(second),
+            events.failure(failure),
         )
         self.assertEqual(result, [error(cast(str, failure.to_body()["error"]["message"]))])
         self.assertEqual(self.emitted, [
-            status(RETRIEVE_LINE), {"type": "message", "data": {"content": partial}}, status(RETRIEVE_LINE, done=True),
+            status(RETRIEVE_LINE), {"type": "replace", "data": {"content": first}},
+            {"type": "replace", "data": {"content": first + second}}, status(RETRIEVE_LINE, done=True),
         ])
+        self.assertEqual(self.drawings()[-1], first + second)
 
     async def test_task_returns_empty_text_before_settings_or_any_request(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -1301,6 +1465,14 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result, whole)
         self.assertEqual(self.emitted, [status(RETRIEVE_LINE), status(RETRIEVE_LINE, done=True)])
+
+        case = turn_fixture("answer-drawings.json")["shared-box"]
+        for look in LOOKS:
+            with self.subTest(look=look):
+                self.emitted.clear()
+                stored = await self.invoke(*answer_look_frames(case), streamed=False, look=look)
+                self.assertEqual(stored, case[look]["stored"])
+                self.assertEqual(self.drawings(), [])
 
     async def test_nonstreamed_failures_return_the_frontend_error_value(self) -> None:
         failure = TurnFailure(State.INVALID_REQUEST)
@@ -1359,12 +1531,32 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.emitted, [])
 
     async def test_eof_without_terminal_event_keeps_the_prefix_and_returns_error(self) -> None:
-        text = "Fictitious paragraph.\n\n"
-        self.assertEqual(await self.invoke(events.phase("retrieve", {}, line=RETRIEVE_LINE), events.text(text)),
-                         [error(PIPE._INCOMPLETE_ERROR)])
+        first, second = "Fictitious paragraph.", " Fictitious next sentence.\n\n"
+        result = await self.invoke(
+            events.phase("retrieve", {}, line=RETRIEVE_LINE), events.text(first), events.text(second),
+        )
+        self.assertEqual(result, [error(PIPE._INCOMPLETE_ERROR)])
         self.assertEqual(self.emitted, [
-            status(RETRIEVE_LINE), {"type": "message", "data": {"content": text}}, status(RETRIEVE_LINE, done=True),
+            status(RETRIEVE_LINE), {"type": "replace", "data": {"content": first}},
+            {"type": "replace", "data": {"content": first + second}}, status(RETRIEVE_LINE, done=True),
         ])
+        self.assertEqual(self.drawings()[-1], first + second)
+
+    async def test_malformed_second_text_event_keeps_the_first_drawing(self) -> None:
+        case = turn_fixture("answer-drawings.json")["shared-box"]
+        second = case["texts"][1]
+        span, = second["sentences"]
+        malformed = {**second, "sentences": [span | {"end": len(second["text"]) + 1}]}
+        for look in LOOKS:
+            with self.subTest(look=look):
+                self.emitted.clear()
+                result = await self.invoke(
+                    *answer_look_frames(case)[:-2], events.encode("text", malformed),
+                    AssertionError("A malformed event must end the read."), look=look,
+                )
+                self.assertEqual(result, [error(PIPE._STREAM_ERROR)])
+                self.assertEqual(self.drawings(), case[look]["streamed"][:1])
+                self.assertTrue(self.stream.closed)
 
     async def test_incomplete_terminal_frame_is_a_stream_error(self) -> None:
         partial = events.answer("Fictitious incomplete answer.", "complete", {}).removesuffix(b"\n")
@@ -1377,7 +1569,9 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.emitted, [status(RETRIEVE_LINE), status(RETRIEVE_LINE, done=True)])
         self.assertTrue(self.stream.closed)
         self.emitted.clear()
+        text = "Fictitious released text."
         with self.assertRaises(asyncio.CancelledError):
-            await self.invoke(phase, asyncio.CancelledError())
-        self.assertEqual(self.emitted, [status(RETRIEVE_LINE)])
+            await self.invoke(phase, events.text(text), asyncio.CancelledError())
+        self.assertEqual(self.emitted, [status(RETRIEVE_LINE), {"type": "replace", "data": {"content": text}}])
+        self.assertEqual(self.drawings()[-1], text)
         self.assertTrue(self.stream.closed)

@@ -1,4 +1,4 @@
-"""The corpus inventory reads only the record through a fake host."""
+"""The generation inventory reads only the record through a fake host."""
 
 import argparse
 import contextlib
@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 import test_index_record
 import test_index_report
 import test_index_treatment
+from derivedstores_fake import matters_generation
 
 from gideon.host import caselaw, report, worker
 from gideon.host.corpus.record import CutRow, SourceBinding, database_fix
@@ -26,6 +27,7 @@ RENDERED = test_index_record.RENDERED
 
 def lockfile_for() -> CutRow:
     row = test_index_record.row_for()
+    assert row.corpus_lockfile is not None and row.pipeline is not None
     return CutRow(
         row.corpus_lockfile, 1, row.pipeline, "2099-01-03T10:00:00+00:00",
         "quarterly", None, None, "cut",
@@ -91,14 +93,15 @@ class FakeHost(test_index_record.FakeHost):
 
 def run_report(
     host: FakeHost, name: str | None = None,
-    *, collections: Sequence[generations.Collection] = generations.COLLECTIONS,
+    *, collections: Sequence[generations.Collection] | None = None,
 ) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = inventory.run_index_report(
-            argparse.Namespace(generation=name), host=host, rendered_dir=RENDERED,
-            collections=collections,
-        )
+        args = argparse.Namespace(generation=name)
+        if collections is None:
+            code = inventory.run_index_report(args, host=host, rendered_dir=RENDERED)
+        else:
+            code = inventory.run_index_report(args, host=host, rendered_dir=RENDERED, collections=collections)
     return code, out.getvalue(), err.getvalue()
 
 
@@ -125,10 +128,50 @@ class Inventory(unittest.TestCase):
             "lockfiles", "none", "generations", "none",
             *(f"inventory {item.name}: no live generation; name a generation to report it"
               for item in generations.COLLECTIONS),
+            *(f"inventory {item.name}: no live generation; run {report.command('apply')} to create it"
+              for item in generations.UPLOAD_COLLECTIONS),
         ])
         self.assertEqual(len(host.calls), 2)
         self.assertIn("FROM public.corpus_lockfiles", host.calls[0][1] or "")
         self.assertIn("FROM public.index_generations", host.calls[1][1] or "")
+
+    def test_default_subjects_include_live_matters_without_reading_a_build_report(self) -> None:
+        host = FakeHost()
+        corpus = live_for()
+        matter = matters_generation("fictitious-matter-space", "live")
+        host.generation_rows = (matter, corpus)
+        code, out, err = run_report(host)
+        self.assertEqual((code, err), (0, ""))
+        lines = out.splitlines()
+        self.assertEqual([line for line in lines if line.startswith("inventory ")], [
+            f"inventory {corpus.gen_id}", f"inventory {matter.gen_id}",
+        ])
+        self.assertTrue(any(line.startswith(f"{matter.gen_id}: live; matters; uploads; documents ready ")
+                            for line in lines))
+        block = lines[lines.index(f"inventory {matter.gen_id}"):]
+        self.assertEqual(block[1],
+                         f"{matter.gen_id}: live; matters; uploads; embedding space {matter.embedding_space}")
+        self.assertEqual(block[-1], "uploads feed this generation; no build report exists")
+        self.assertFalse(any(line.startswith("report:") for line in block))
+        self.assertEqual(len(host.calls), 3)
+        self.assertEqual(host.calls[-1][1], worker.bind("v_name", corpus.gen_id) + "\n" + buildreport.READ_REPORT_SQL)
+
+    def test_named_matters_inventory_never_reads_a_build_report(self) -> None:
+        for state in ("building", "live", "retired"):
+            with self.subTest(state=state):
+                host = FakeHost()
+                matter = matters_generation("fictitious-matter-space", state)
+                host.generation_rows = (live_for(), matter)
+                host.fail_read, host.code = "report", 3
+                code, out, err = run_report(host, matter.gen_id)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual([line for line in out.splitlines() if line.startswith("inventory ")],
+                                 [f"inventory {matter.gen_id}"])
+                self.assertIn(f"{matter.gen_id}: {state}; matters; uploads; embedding space {matter.embedding_space}", out)
+                self.assertIn("uploads feed this generation; no build report exists", out)
+                self.assertNotIn("report:", out)
+                self.assertNotIn("index build", out)
+                self.assertEqual(len(host.calls), 2)
 
     def test_bare_listing_formats_lockfiles_and_generations_and_selects_live_subjects(self) -> None:
         host = FakeHost()
@@ -302,7 +345,7 @@ class InventoryBlock(unittest.TestCase):
         code, out, err = run_report(self.host)
         self.assertEqual((code, err), (0, ""))
         lines = out.splitlines()
-        block = lines[lines.index(f"inventory {self.row.gen_id}"):]
+        block = lines[lines.index(f"inventory {self.row.gen_id}"):-1]
         row, counts, saved = self.row, self.row.counts, self.build_report
         self.assertGreater(row.bytes, 0)
         self.assertGreater(counts["dense_copied"], 0)
@@ -522,7 +565,7 @@ class InventoryBlock(unittest.TestCase):
         code, out, err = run_report(self.host)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("state failed; failed stage dense; reason embed;", out)
-        self.assertEqual(out.splitlines()[-1],
+        self.assertEqual(out.splitlines()[-2],
                          f"metadata changes: court present, precedential {changes['precedential']}, text_source present")
         self.assertNotIn("Fictitious private caption", out)
         self.assertNotIn("second line", out)
@@ -556,7 +599,7 @@ class InventoryBlock(unittest.TestCase):
                 self.assertNotIn("Example v. Example", line)
                 self.assertNotIn("999 F.4th 123", line)
                 self.assertNotIn("\r", line)
-        self.assertEqual(len(out.splitlines()), 19 + 7 * len(self.build_report.courts))
+        self.assertEqual(len(out.splitlines()), 20 + 7 * len(self.build_report.courts))
 
     def test_clustering_figures_come_from_the_generation_and_follow_the_dense_line(self) -> None:
         counts = {

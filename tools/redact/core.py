@@ -22,7 +22,7 @@ _AGE_SECRET_KEY: Final = re.compile(
 )
 _PLACEHOLDER: Final[re.Pattern[str]] = re.compile(
     r"<(?:[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*(?:\[[0-9]+\])?"
-    r"|address in (?:lan_cidrs|https_only_cidrs)\[[0-9]+\]|redacted)>"
+    r"|address in (?:lan_cidrs|https_only_cidrs|ssh_only_cidrs)\[[0-9]+\]|redacted)>"
 )
 _IPV4: Final[re.Pattern[str]] = re.compile(
     r"(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,2})?(?![0-9])"
@@ -196,6 +196,7 @@ def _allowed_networks(site: SiteConfig) -> Iterator[tuple[str, int, ipaddress.IP
     for key, cidrs in (
         ("lan_cidrs", site.lan_cidrs),
         ("https_only_cidrs", site.https_only_cidrs),
+        ("ssh_only_cidrs", site.ssh_only_cidrs),
     ):
         for index, value in enumerate(cidrs):
             try:

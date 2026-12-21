@@ -8,8 +8,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import unittest
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import (
     ExitStack,
     contextmanager,
@@ -153,6 +155,49 @@ class PassthroughRun(unittest.TestCase):
                     ))
                     self.assertEqual(dict(os.environ), parent)
                     self.assertNotIn(GIDEON_PASSTHROUGH_CHILD, explicit)
+
+    def test_only_a_passthrough_child_can_write_to_the_active_copy_descriptor(self) -> None:
+        child = """
+import os
+import sys
+
+name, descriptor = sys.argv[1:]
+try:
+    os.fstat(int(descriptor))
+except OSError:
+    inherited = False
+else:
+    inherited = True
+print(os.environ.get(name, 'absent'), inherited)
+if inherited and os.environ.get(name) == descriptor:
+    os.write(int(descriptor), b'fictitious copied line\\n')
+"""
+        reader, writer = os.pipe()
+        name = sysio._PLAIN_COPY_FD
+        argv = [sys.executable, "-B", "-c", child, name, str(writer)]
+        host = RealHost()
+        with (
+            os.fdopen(reader, encoding="utf-8") as plain,
+            tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdin,
+            tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as stdout,
+            redirect_stdout(stdout),
+            inherited_descriptors(stdin, stdout),
+            ThreadPoolExecutor(max_workers=1) as worker,
+        ):
+            try:
+                with sysio.plain_copy({name: str(writer)}):
+                    captured = host.run(argv, env={name: str(writer)}, timeout=5)
+                    self.assertEqual((captured.returncode, captured.stdout, captured.stderr), (0, "absent False\n", ""))
+                    active = worker.submit(host.run, argv, passthrough=True, timeout=5).result(timeout=10)
+                    self.assertEqual(active.returncode, 0)
+                after = host.run(argv, passthrough=True, timeout=5)
+                self.assertEqual(after.returncode, 0)
+            finally:
+                with suppress(OSError):
+                    os.close(writer)
+            stdout.seek(0)
+            self.assertEqual(stdout.read(), f"{writer} True\nabsent False\n")
+            self.assertEqual(plain.read(), "fictitious copied line\n")
 
 
 class Stream(unittest.TestCase):
@@ -316,6 +361,350 @@ def fixture_fifo(path: Path) -> Iterator[int]:
         yield descriptor
     finally:
         os.close(descriptor)
+
+
+class TerminalStream(unittest.TestCase):
+    """The command menu's two outputs over real descriptors."""
+
+    window = (91, 33)
+
+    def read_screen_through(self, stream: Iterator[sysio.TerminalEvent], marker: str) -> str:
+        screen = ""
+        while marker not in screen:
+            source, chunk = next(stream)
+            self.assertEqual(source, "screen")
+            screen += chunk
+        return screen
+
+    def test_child_has_two_terminal_outputs_and_streams_an_unfinished_line_before_exit(self) -> None:
+        child = """
+import os
+import signal
+
+signal.alarm(10)
+os.write(1, f'fictitious stdout {os.isatty(1)} {tuple(os.get_terminal_size(1))}\\n'.encode())
+os.write(2, f'fictitious stderr {os.isatty(2)} {tuple(os.get_terminal_size(2))}\\n'.encode())
+os.write(1, f'fictitious stdin {os.isatty(0)}; waiting at the fixture gate'.encode())
+with open('fixture-gate', 'rb', buffering=0) as gate:
+    if gate.read(1) != b'x':
+        raise SystemExit(90)
+raise SystemExit(23)
+"""
+        expected = (
+            f"fictitious stdout True {self.window}\n"
+            f"fictitious stderr True {self.window}\n"
+            "fictitious stdin False; waiting at the fixture gate"
+        )
+        argv = [sys.executable, "-B", "-c", child]
+        with (
+            tempfile.TemporaryDirectory() as root,
+            fixture_fifo(Path(root) / "fixture-gate") as gate,
+            RealHost().stream_terminal(argv, cwd=root, window=lambda: self.window) as stream,
+        ):
+            self.assertEqual(self.read_screen_through(stream, "; waiting at the fixture gate"), expected)
+            self.assertIsNone(stream.returncode)
+            os.write(gate, b"x")
+            self.assertEqual(list(stream), [])
+            self.assertEqual(stream.returncode, 23)
+
+    def test_plain_lines_arrive_apart_from_screen_chunks(self) -> None:
+        child = """
+import os
+import signal
+import sys
+
+signal.alarm(10)
+copy_fd = int(os.environ[sys.argv[1]])
+os.write(1, b'fictitious screen')
+os.write(copy_fd, b'fictitious plain line\\nfictitious plain fragment')
+os.write(2, b' on both streams\\n')
+"""
+        argv = [sys.executable, "-B", "-c", child, sysio._PLAIN_COPY_FD]
+        with tempfile.TemporaryDirectory() as root, RealHost().stream_terminal(
+            argv, cwd=root, window=lambda: self.window,
+        ) as stream:
+            events = list(stream)
+            self.assertEqual(stream.returncode, 0)
+        self.assertEqual("".join(text for source, text in events if source == "screen"), "fictitious screen on both streams\n")
+        self.assertEqual([text for source, text in events if source == "plain"], [
+            "fictitious plain line\n", "fictitious plain fragment",
+        ])
+
+    def test_drains_more_than_a_pipeful_from_each_output(self) -> None:
+        child = """
+import fcntl
+import os
+import signal
+import sys
+
+signal.alarm(10)
+copy_fd = int(os.environ[sys.argv[1]])
+capacity = fcntl.fcntl(copy_fd, fcntl.F_GETPIPE_SZ)
+with os.fdopen(copy_fd, 'wb') as plain:
+    plain.write(f'{capacity}\\n'.encode())
+    plain.write(b'p' * (capacity + 1) + b'\\n')
+    plain.flush()
+    sys.stdout.buffer.write(b's' * (capacity + 1))
+    sys.stdout.buffer.flush()
+"""
+        argv = [sys.executable, "-B", "-c", child, sysio._PLAIN_COPY_FD]
+        with tempfile.TemporaryDirectory() as root, RealHost().stream_terminal(
+            argv, cwd=root, window=lambda: self.window,
+        ) as stream:
+            events = list(stream)
+            self.assertEqual(stream.returncode, 0)
+        capacity, plain = [text for source, text in events if source == "plain"]
+        self.assertEqual(plain, "p" * (int(capacity) + 1) + "\n")
+        self.assertEqual("".join(text for source, text in events if source == "screen"), "s" * (int(capacity) + 1))
+
+    def test_an_interrupted_read_leaves_later_events_available(self) -> None:
+        child = """
+import os
+import signal
+import sys
+
+signal.alarm(10)
+os.write(1, b'fictitious ready')
+with open('fixture-gate', 'rb', buffering=0) as gate:
+    if gate.read(1) != b'x':
+        raise SystemExit(90)
+os.write(2, b'fictitious later screen')
+os.write(int(os.environ[sys.argv[1]]), b'fictitious later plain\\n')
+"""
+        argv = [sys.executable, "-B", "-c", child, sysio._PLAIN_COPY_FD]
+        with (
+            tempfile.TemporaryDirectory() as root,
+            fixture_fifo(Path(root) / "fixture-gate") as gate,
+            RealHost().stream_terminal(argv, cwd=root, window=lambda: self.window) as stream,
+        ):
+            self.assertEqual(self.read_screen_through(stream, "fictitious ready"), "fictitious ready")
+            with (
+                patch.object(selectors.DefaultSelector, "select", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                next(stream)
+            self.assertIsNone(stream.returncode)
+            os.write(gate, b"x")
+            events = list(stream)
+            self.assertEqual(stream.returncode, 0)
+        self.assertEqual("".join(text for source, text in events if source == "screen"), "fictitious later screen")
+        self.assertEqual([text for source, text in events if source == "plain"], ["fictitious later plain\n"])
+
+    def test_leaving_early_reaps_the_child_and_closes_all_stream_descriptors(self) -> None:
+        child = """
+import os
+import signal
+
+signal.alarm(10)
+os.write(1, f'{os.getpid()}\\n'.encode())
+signal.pause()
+"""
+        argv = [sys.executable, "-B", "-c", child]
+        with tempfile.TemporaryDirectory() as root:
+            descriptors = set(os.listdir("/proc/self/fd"))
+            with RealHost().stream_terminal(argv, cwd=root, window=lambda: self.window) as stream:
+                pid = int(self.read_screen_through(stream, "\n"))
+                self.addCleanup(reap_if_left, pid)
+                self.assertEqual(os.waitpid(pid, os.WNOHANG), (0, 0))
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+            self.assertEqual(set(os.listdir("/proc/self/fd")), descriptors)
+
+    def test_absent_binary_reports_once_on_each_output_and_returns_127(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            absent = str(Path(root) / "fictitious-missing-command")
+            with RealHost().stream_terminal([absent], cwd=root, window=lambda: self.window) as stream:
+                line = f"{absent}: command not found\n"
+                self.assertEqual(list(stream), [("screen", line), ("plain", line)])
+                self.assertEqual(stream.returncode, 127)
+
+    def test_a_silent_child_draws_its_final_row_at_the_resized_width(self) -> None:
+        child = """
+import os
+import signal
+import sys
+import time
+
+signal.alarm(5)
+width = os.get_terminal_size().columns
+print('fictitious waiting', flush=True)
+while os.get_terminal_size().columns == width:
+    time.sleep(0.01)
+columns, rows = os.get_terminal_size()
+if rows != int(sys.argv[1]):
+    raise SystemExit(90)
+label = 'fictitious final row'
+print(label.ljust(columns, '.'))
+"""
+        requested = self.window
+
+        def window() -> tuple[int, int]:
+            return requested
+
+        resized = (69, 26)
+        argv = [sys.executable, "-B", "-c", child, str(resized[1])]
+        with tempfile.TemporaryDirectory() as root, RealHost().stream_terminal(argv, cwd=root, window=window) as stream:
+            self.assertEqual(self.read_screen_through(stream, "fictitious waiting\n"), "fictitious waiting\n")
+            requested = resized
+            self.assertEqual("".join(text for _, text in stream), "fictitious final row".ljust(resized[0], ".") + "\n")
+            self.assertEqual(stream.returncode, 0)
+
+    def test_failed_window_reads_and_sets_keep_the_previous_size(self) -> None:
+        child = """
+import os
+import signal
+
+signal.alarm(5)
+print('fictitious waiting', flush=True)
+with open('fixture-gate', 'rb', buffering=0) as gate:
+    if gate.read(1) != b'x':
+        raise SystemExit(90)
+print(tuple(os.get_terminal_size()))
+"""
+        resized = (69, 26)
+        argv = [sys.executable, "-B", "-c", child]
+        set_window = termios.tcsetwinsize
+
+        def check_failure(failure: str, root: str, gate: int) -> None:
+            waiting = False
+
+            def window() -> tuple[int, int]:
+                if not waiting:
+                    return self.window
+                if failure == "read":
+                    os.write(gate, b"x")
+                    raise OSError("fictitious window read failure")
+                return resized
+
+            def resize(descriptor: int, size: tuple[int, int]) -> None:
+                if size == (resized[1], resized[0]):
+                    os.write(gate, b"x")
+                    raise OSError("fictitious window set failure")
+                set_window(descriptor, size)
+
+            with (
+                patch.object(termios, "tcsetwinsize", side_effect=resize),
+                RealHost().stream_terminal(argv, cwd=root, window=window) as stream,
+            ):
+                self.assertEqual(self.read_screen_through(stream, "fictitious waiting\n"), "fictitious waiting\n")
+                waiting = True
+                self.assertEqual("".join(text for _, text in stream), f"{self.window}\n")
+                self.assertEqual(stream.returncode, 0)
+
+        for failure in ("read", "set"):
+            with (
+                self.subTest(failure=failure),
+                tempfile.TemporaryDirectory() as root,
+                fixture_fifo(Path(root) / "fixture-gate") as gate,
+            ):
+                check_failure(failure, root, gate)
+
+    def test_unavailable_terminal_falls_back_to_merged_without_the_copy_variable(self) -> None:
+        child = """
+import os
+import sys
+
+print(os.isatty(1), sys.argv[1] in os.environ, flush=True)
+print('fictitious merged diagnostic', file=sys.stderr, end='')
+raise SystemExit(23)
+"""
+        name = sysio._PLAIN_COPY_FD
+        argv = [sys.executable, "-B", "-c", child, name]
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(os, "openpty", side_effect=OSError("fictitious unavailable terminal")),
+            RealHost().stream_terminal(argv, cwd=root, window=lambda: self.window, env={name: "fictitious stale value"}) as stream,
+        ):
+            self.assertIsNone(sys.exception())
+            self.assertEqual(list(stream), [
+                ("screen", "False False\n"), ("plain", "False False\n"),
+                ("screen", "fictitious merged diagnostic"), ("plain", "fictitious merged diagnostic"),
+            ])
+            self.assertEqual(stream.returncode, 23)
+
+    def test_the_fallback_reads_on_after_an_interrupt_between_lines(self) -> None:
+        class ScriptedLines(Iterator[str]):
+            def __init__(self, script: tuple[str | BaseException, ...]) -> None:
+                self._script = iter(script)
+
+            def __next__(self) -> str:
+                item = next(self._script)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        @contextmanager
+        def merged(
+            _host: RealHost, _argv: list[str], *, cwd: str, env: dict[str, str] | None = None,
+        ) -> Iterator[sysio.CommandStream[str]]:
+            script = ("fictitious first\n", KeyboardInterrupt(), "fictitious second\n")
+            yield sysio.CommandStream(ScriptedLines(script), lambda: (23, ""))
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(os, "openpty", side_effect=OSError("fictitious unavailable terminal")),
+            patch.object(RealHost, "stream_merged", merged),
+            RealHost().stream_terminal(["fictitious-command"], cwd=root, window=lambda: self.window) as stream,
+        ):
+            self.assertEqual([next(stream), next(stream)], [("screen", "fictitious first\n"), ("plain", "fictitious first\n")])
+            with self.assertRaises(KeyboardInterrupt):
+                next(stream)
+            self.assertIsNone(stream.returncode)
+            self.assertEqual(list(stream), [("screen", "fictitious second\n"), ("plain", "fictitious second\n")])
+            self.assertEqual(stream.returncode, 23)
+
+    def test_permission_error_starting_a_child_propagates_and_releases_descriptors(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            command = Path(root) / "fictitious-nonexecutable-command"
+            command.write_text("Fictitious nonexecutable command.", encoding="utf-8")
+            command.chmod(0o600)
+            descriptors = set(os.listdir("/proc/self/fd"))
+            with (
+                self.assertRaises(PermissionError) as caught,
+                RealHost().stream_terminal([str(command)], cwd=root, window=lambda: self.window),
+            ):
+                self.fail("a nonexecutable command must raise")
+            self.assertEqual(caught.exception.filename, str(command))
+            self.assertEqual(set(os.listdir("/proc/self/fd")), descriptors)
+
+
+class PlainCopy(unittest.TestCase):
+    """The inherited pipe preserves plain text for the menu."""
+
+    def test_taking_the_pipe_consumes_the_variable_and_copies_utf8(self) -> None:
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        environment = {sysio._PLAIN_COPY_FD: str(writer), "FIXTURE_VALUE": "fictitious run"}
+        text = "Fictitious résumé →\n"
+        with sysio.plain_copy(environment) as copy:
+            self.assertEqual(environment, {"FIXTURE_VALUE": "fictitious run"})
+            assert copy is not None
+            copy(text)
+        os.set_blocking(reader, False)
+        self.assertEqual(os.read(reader, 1024), text.encode("utf-8"))
+        self.assertEqual(os.read(reader, 1), b"")
+
+    def test_ignores_an_invalid_value_a_regular_file_and_a_read_only_pipe(self) -> None:
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        with tempfile.TemporaryFile() as regular:
+            for value in ("fictitious descriptor", str(regular.fileno()), str(reader)):
+                with self.subTest(value=value):
+                    environment = {sysio._PLAIN_COPY_FD: value}
+                    with sysio.plain_copy(environment) as copy:
+                        self.assertIsNone(copy)
+                        self.assertEqual(environment, {})
+
+    def test_a_closed_pipe_stops_copying_without_raising(self) -> None:
+        reader, writer = os.pipe()
+        os.close(reader)
+        environment = {sysio._PLAIN_COPY_FD: str(writer)}
+        with patch.object(os, "write", wraps=os.write) as write, sysio.plain_copy(environment) as copy:
+            assert copy is not None
+            copy("Fictitious first line\n")
+            copy("Fictitious later line\n")
+        self.assertEqual(write.call_count, 1)
 
 
 class SplitStream(unittest.TestCase):

@@ -560,6 +560,13 @@ class CloudImagePin(Pin):
         )
 
 
+def _file_records(files: tuple[models.PinnedFile, ...]) -> dict[str, dict[str, object]]:
+    return {
+        pinned.path: {"sha256": pinned.sha256, "size": pinned.size}
+        for pinned in files
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class ModelPin(Pin):
     """A Hugging Face model revision and its profile-specific file record."""
@@ -582,20 +589,47 @@ class ModelPin(Pin):
         if head == self.model.revision:
             return None
         files = hub.record_files(fetcher, self.model.repo, head)
-        prefix = f"profiles.{self.profile}.models.{self.model.role}"
-        old = {
-            pinned.path: {"sha256": pinned.sha256, "size": pinned.size}
-            for pinned in self.model.files
-        }
+        _, revision_path, files_path = self.key_paths
+        old = _file_records(self.model.files)
         old_size = sum(pinned.size for pinned in self.model.files)
         new_size = sum(cast(int, value["size"]) for value in files.values())
         return Bump(
             self.id,
             self.lock,
-            (Change(f"{prefix}.revision", self.model.revision, head),),
+            (Change(revision_path, self.model.revision, head),),
             f"{weights.HF_RESOLVE_ROOT}/{self.model.repo}/tree/{head}",
             (new_size != old_size and bool(self.memory_rows)) or self.space is not None,
-            (Block(f"{prefix}.files", old, files),),
+            (Block(files_path, old, files),),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class UnservedPin(Pin):
+    """An unserved model revision following the ref named by the lock."""
+
+    model: models.UnservedPin
+
+    @property
+    def key_paths(self) -> tuple[str, ...]:
+        prefix = f"unserved.{self.model.name}"
+        return (f"{prefix}.repo", f"{prefix}.revision", f"{prefix}.files")
+
+    def current(self) -> str:
+        return f"{self.model.repo}@{self.model.revision}"
+
+    def resolve(self, fetcher: Fetcher) -> Bump | None:
+        head = hub.model_head(fetcher, self.model.repo, self.model.follows)
+        if head == self.model.revision:
+            return None
+        files = hub.record_files(fetcher, self.model.repo, head)
+        _, revision_path, files_path = self.key_paths
+        return Bump(
+            self.id,
+            self.lock,
+            (Change(revision_path, self.model.revision, head),),
+            f"{weights.HF_RESOLVE_ROOT}/{self.model.repo}/tree/{head}",
+            False,
+            (Block(files_path, _file_records(self.model.files), files),),
         )
 
 
@@ -608,7 +642,7 @@ def pin_registry(
 
     The order is the plan's pins table: images in lock order, with each built
     image followed by its watched apt and PyPI arguments, then the host pins
-    and the models.
+    and the models of each profile, followed by the unserved models.
     """
 
     pins: list[Pin] = []
@@ -688,6 +722,10 @@ def pin_registry(
                 )
                 for profile in models_lock.profiles
                 for model in profile.models
+            ),
+            *(
+                UnservedPin(f"models.unserved.{model.name}", "models.lock", model)
+                for model in models_lock.unserved
             ),
         )
     )

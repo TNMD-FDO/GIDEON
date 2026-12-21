@@ -21,7 +21,7 @@ from gideon.host.render.compose import PROJECT_NAME
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.systemd import BackupServiceArtifact
 from gideon.host.steps import disk, network
-from gideon.host.steps.accounts import SSHD_POLICY
+from gideon.host.steps.accounts import SSHD_POLICY, SSHD_RANGE_POLICY
 from gideon.host.steps.command import COMMAND_PATH, INSTALL_HOME
 from gideon.host.steps.docker import JOURNALD_DROP_IN
 from gideon.host.steps.maintenance import AUTO_UPGRADES_DROP_IN, NEEDRESTART_DROP_IN
@@ -515,7 +515,8 @@ class UninstallContracts(unittest.TestCase):
 
     def test_files_and_configuration_plain_then_purge(self) -> None:
         host = FakeHost()
-        kept = (JOURNALD_DROP_IN, SSHD_POLICY, AUTO_UPGRADES_DROP_IN)
+        kept = (JOURNALD_DROP_IN, SSHD_POLICY, SSHD_RANGE_POLICY, AUTO_UPGRADES_DROP_IN)
+        self.assertEqual(tuple(item.path for item in uninstall.KEPT_DROP_INS), kept)
         purged = (PROXY_CONF, network.CHRONY_SOURCES, network.WAIT_ONLINE_DROPIN, NEEDRESTART_DROP_IN)
         for path in (*kept, *purged, ETC_GIDEON):
             host.files[os.fspath(path)] = "retained value"
@@ -524,12 +525,18 @@ class UninstallContracts(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertTrue(all(os.fspath(path) in host.files for path in (*kept, *purged, ETC_GIDEON)))
         self.assertIn("kept box-wide settings", out)
+        self.assertIn(f"{SSHD_RANGE_POLICY} (SSH range limits)", out)
+        self.assertEqual(host.files[str(SSHD_RANGE_POLICY)], "retained value")
+        self.assertNotIn(("systemctl", "reload", "ssh"), argv(host))
         self.assertIn(f"run {PURGE_FORM}.", out)
         self.assertNotIn(("chronyc", "reload", "sources"), argv(host))
         host.calls.clear()
         status, out, _ = execute(host, purge=True)
         self.assertEqual(status, 0)
         self.assertTrue(all(os.fspath(path) in host.files for path in kept))
+        self.assertIn(f"{SSHD_RANGE_POLICY} (SSH range limits)", out)
+        self.assertEqual(host.files[str(SSHD_RANGE_POLICY)], "retained value")
+        self.assertNotIn(("systemctl", "reload", "ssh"), argv(host))
         self.assertTrue(all(os.fspath(path) not in host.files for path in (*purged, ETC_GIDEON)))
         self.assertIn(("systemctl", "is-active", "chrony"), argv(host))
         self.assertIn(("chronyc", "reload", "sources"), argv(host))

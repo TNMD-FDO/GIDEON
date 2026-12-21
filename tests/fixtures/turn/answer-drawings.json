@@ -1,0 +1,1702 @@
+{
+  "shared-box": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-compass-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass, folio 1 [1]",
+        "document": "Fictitious passage 1 from Fictitious Compass.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass, folio 1",
+        "payload": {
+          "doc_id": "fictitious-compass",
+          "section_type": "majority",
+          "case": "fictitious-compass",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass points west.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 35,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 34,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, folio 1 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass, folio 1",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious compass has a brass rim.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 40,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 39,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass points west. The fictitious compass has a brass rim.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 35,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 34,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, folio 1 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass, folio 1",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 36,
+          "end": 75,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 74,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass points west Fictitious Compass, folio 1 [1].",
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1]."
+      ],
+      "stored": "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Compass, folio 1 | Published |"
+    }
+  },
+  "paragraph-split": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-compass-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass, folio 1 [1]",
+        "document": "Fictitious passage 1 from Fictitious Compass.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass, folio 1",
+        "payload": {
+          "doc_id": "fictitious-compass",
+          "section_type": "majority",
+          "case": "fictitious-compass",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass points west. The fictitious compass has a brass rim.\n\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 35,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 34,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, folio 1 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass, folio 1",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 36,
+            "end": 75,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 74,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "The fictitious rim may explain the scratch.\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 43,
+            "kind": "analysis",
+            "shown": "sentence",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass points west. The fictitious compass has a brass rim.\n\nThe fictitious rim may explain the scratch.\n",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 35,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 34,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, folio 1 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass, folio 1",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 36,
+          "end": 75,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 74,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 77,
+          "end": 120,
+          "kind": "analysis",
+          "shown": "sentence",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].\n\n",
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].\n\n[analysis] The fictitious rim may explain the scratch.\n"
+      ],
+      "stored": "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].\n\n[analysis] The fictitious rim may explain the scratch.\n"
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::\n\nThe fictitious rim may explain the scratch."
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::\n\nThe fictitious rim may explain the scratch.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Compass, folio 1 | Published |"
+    }
+  },
+  "sentence-split": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-compass-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass, folio 1 [1]",
+        "document": "Fictitious passage 1 from Fictitious Compass.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass, folio 1",
+        "payload": {
+          "doc_id": "fictitious-compass",
+          "section_type": "majority",
+          "case": "fictitious-compass",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass points west.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 35,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 34,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, folio 1 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass, folio 1",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious compass has a brass rim.\n\n",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 40,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 39,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "The fictitious rim may explain the scratch.\n",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 43,
+            "kind": "analysis",
+            "shown": "sentence",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass points west. The fictitious compass has a brass rim.\n\nThe fictitious rim may explain the scratch.\n",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 35,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 34,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, folio 1 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass, folio 1",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 36,
+          "end": 75,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 74,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 77,
+          "end": 120,
+          "kind": "analysis",
+          "shown": "sentence",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass points west Fictitious Compass, folio 1 [1].",
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].\n\n",
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].\n\n[analysis] The fictitious rim may explain the scratch.\n"
+      ],
+      "stored": "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].\n\n[analysis] The fictitious rim may explain the scratch.\n"
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::\n\nThe fictitious rim may explain the scratch."
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::\n\nThe fictitious rim may explain the scratch.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Compass, folio 1 | Published |"
+    }
+  },
+  "continued-paragraph": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-compass-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass, folio 1 [1]",
+        "document": "Fictitious passage 1 from Fictitious Compass.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass, folio 1",
+        "payload": {
+          "doc_id": "fictitious-compass",
+          "section_type": "majority",
+          "case": "fictitious-compass",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious delay may matter.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 32,
+            "kind": "analysis",
+            "shown": "sentence",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious gate may explain it.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 36,
+            "kind": "analysis",
+            "shown": "sentence",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious keeper wrote: “The pier opened.”",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 48,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 48,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, folio 1 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass, folio 1",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [
+              {
+                "start": 30,
+                "end": 48,
+                "whole": true
+              }
+            ],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " You described a fictitious blue hat.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 37,
+            "kind": "user_fact",
+            "shown": "sentence",
+            "details": [
+              [
+                15,
+                36
+              ]
+            ],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious hat may be relevant.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 36,
+            "kind": "analysis",
+            "shown": "sentence",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious delay may matter. The fictitious gate may explain it. The fictitious keeper wrote: “The pier opened.” You described a fictitious blue hat. The fictitious hat may be relevant.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 32,
+          "kind": "analysis",
+          "shown": "sentence",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 33,
+          "end": 68,
+          "kind": "analysis",
+          "shown": "sentence",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 69,
+          "end": 116,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 116,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, folio 1 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass, folio 1",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [
+            {
+              "start": 98,
+              "end": 116,
+              "whole": true
+            }
+          ],
+          "reason": null
+        },
+        {
+          "start": 117,
+          "end": 153,
+          "kind": "user_fact",
+          "shown": "sentence",
+          "details": [
+            [
+              131,
+              152
+            ]
+          ],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 154,
+          "end": 189,
+          "kind": "analysis",
+          "shown": "sentence",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "[analysis] The fictitious delay may matter.",
+        "[analysis] The fictitious delay may matter. [analysis] The fictitious gate may explain it.",
+        "[analysis] The fictitious delay may matter. [analysis] The fictitious gate may explain it. The fictitious keeper wrote: “The pier opened.” Fictitious Compass, folio 1 [1]",
+        "[analysis] The fictitious delay may matter. [analysis] The fictitious gate may explain it. The fictitious keeper wrote: “The pier opened.” Fictitious Compass, folio 1 [1] [analysis] You described <u>a fictitious blue hat</u>.",
+        "[analysis] The fictitious delay may matter. [analysis] The fictitious gate may explain it. The fictitious keeper wrote: “The pier opened.” Fictitious Compass, folio 1 [1] [analysis] You described <u>a fictitious blue hat</u>. [analysis] The fictitious hat may be relevant."
+      ],
+      "stored": "[analysis] The fictitious delay may matter. [analysis] The fictitious gate may explain it. The fictitious keeper wrote: “The pier opened.” Fictitious Compass, folio 1 [1] [analysis] You described <u>a fictitious blue hat</u>. [analysis] The fictitious hat may be relevant."
+    },
+    "cards": {
+      "streamed": [
+        "The fictitious delay may matter.",
+        "The fictitious delay may matter. The fictitious gate may explain it.",
+        "The fictitious delay may matter. The fictitious gate may explain it.\n\n:::source{subject=\"Fictitious Compass\"}\nThe fictitious keeper wrote:[1]\n\n> The pier opened.\n:::",
+        "The fictitious delay may matter. The fictitious gate may explain it.\n\n:::source{subject=\"Fictitious Compass\"}\nThe fictitious keeper wrote:[1]\n\n> The pier opened.\n:::\n\nYou described <u>a fictitious blue hat</u>.",
+        "The fictitious delay may matter. The fictitious gate may explain it.\n\n:::source{subject=\"Fictitious Compass\"}\nThe fictitious keeper wrote:[1]\n\n> The pier opened.\n:::\n\nYou described <u>a fictitious blue hat</u>. The fictitious hat may be relevant."
+      ],
+      "stored": "The fictitious delay may matter. The fictitious gate may explain it.\n\n:::source{subject=\"Fictitious Compass\"}\nThe fictitious keeper wrote:[1]\n\n> The pier opened.\n:::\n\nYou described <u>a fictitious blue hat</u>. The fictitious hat may be relevant.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Compass, folio 1 | Published |"
+    }
+  },
+  "flagged-source": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-reed-1",
+        "pool_rank": 1,
+        "name": "Fictitious Reed [1]",
+        "citation": "Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1]",
+        "document": "Fictitious passage 1 from Fictitious Reed.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
+        "badges": [],
+        "bare_citation": "Fictitious Reed, folio 8",
+        "payload": {
+          "doc_id": "fictitious-reed",
+          "section_type": "majority",
+          "case": "fictitious-reed",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious reed bends.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 26,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 25,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1]",
+                "form": "full",
+                "bare_text": "Fictitious Reed, folio 8",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious reed is hollow.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 31,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 30,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Reed [1]",
+                "form": "short",
+                "bare_text": "Fictitious Reed",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious reed floats.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 28,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 27,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Reed [1]",
+                "form": "short",
+                "bare_text": "Fictitious Reed",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious reed bends. The fictitious reed is hollow. The fictitious reed floats.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 26,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 25,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1]",
+              "form": "full",
+              "bare_text": "Fictitious Reed, folio 8",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 27,
+          "end": 57,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 56,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Reed [1]",
+              "form": "short",
+              "bare_text": "Fictitious Reed",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 58,
+          "end": 85,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 84,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Reed [1]",
+              "form": "short",
+              "bare_text": "Fictitious Reed",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious reed bends Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1].",
+        "The fictitious reed bends Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1]. The fictitious reed is hollow Fictitious Reed [1].",
+        "The fictitious reed bends Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1]. The fictitious reed is hollow Fictitious Reed [1]. The fictitious reed floats Fictitious Reed [1]."
+      ],
+      "stored": "The fictitious reed bends Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1]. The fictitious reed is hollow Fictitious Reed [1]. The fictitious reed floats Fictitious Reed [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Reed\"}\nThe fictitious reed bends.[1]\n:::\n\n> [!CAUTION]\n> Fictitious Reed: treatment signal (overruled in part — see Fictitious Marsh).",
+        ":::source{subject=\"Fictitious Reed\"}\nThe fictitious reed bends.[1] The fictitious reed is hollow.[1]\n:::\n\n> [!CAUTION]\n> Fictitious Reed: treatment signal (overruled in part — see Fictitious Marsh).",
+        ":::source{subject=\"Fictitious Reed\"}\nThe fictitious reed bends.[1] The fictitious reed is hollow.[1] The fictitious reed floats.[1]\n:::\n\n> [!CAUTION]\n> Fictitious Reed: treatment signal (overruled in part — see Fictitious Marsh)."
+      ],
+      "stored": ":::source{subject=\"Fictitious Reed\"}\nThe fictitious reed bends.[1] The fictitious reed is hollow.[1] The fictitious reed floats.[1]\n:::\n\n> [!CAUTION]\n> Fictitious Reed: treatment signal (overruled in part — see Fictitious Marsh).\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Reed, folio 8 | Published |"
+    }
+  },
+  "placeholder": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-compass-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass, folio 1 [1]",
+        "document": "Fictitious passage 1 from Fictitious Compass.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass, folio 1",
+        "payload": {
+          "doc_id": "fictitious-compass",
+          "section_type": "majority",
+          "case": "fictitious-compass",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass points west.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 35,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 34,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, folio 1 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass, folio 1",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " [verifying…]",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 13,
+            "kind": "source_claim",
+            "shown": "placeholder",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious compass is engraved.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass points west. The fictitious compass has a brass rim. The fictitious compass is engraved.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 35,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 34,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, folio 1 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass, folio 1",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 36,
+          "end": 75,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 74,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 76,
+          "end": 111,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 110,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass points west Fictitious Compass, folio 1 [1].",
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. [verifying…]",
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. [verifying…] The fictitious compass is engraved Fictitious Compass [1]."
+      ],
+      "stored": "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1]. The fictitious compass is engraved Fictitious Compass [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1]\n:::\n\n[verifying…]",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1]\n:::\n\n[verifying…]\n\n:::source{subject=\"Fictitious Compass\"}\nThe fictitious compass is engraved.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1] The fictitious compass is engraved.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Compass, folio 1 | Published |"
+    }
+  },
+  "tripped": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-compass-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass, folio 1 [1]",
+        "document": "Fictitious passage 1 from Fictitious Compass.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass, folio 1",
+        "payload": {
+          "doc_id": "fictitious-compass",
+          "section_type": "majority",
+          "case": "fictitious-compass",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass points west.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 35,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 34,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, folio 1 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass, folio 1",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious compass has a brass rim.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 40,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 39,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "\n\nThe fictitious turn could not continue.",
+        "sentences": []
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass points west. The fictitious compass has a brass rim.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 35,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 34,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, folio 1 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass, folio 1",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 36,
+          "end": 75,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 74,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "tripped",
+      "timings_ms": {},
+      "parts": [
+        {
+          "kind": "refusal",
+          "text": "The fictitious turn could not continue."
+        }
+      ]
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass points west Fictitious Compass, folio 1 [1].",
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].",
+        "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].\n\nThe fictitious turn could not continue."
+      ],
+      "stored": "The fictitious compass points west Fictitious Compass, folio 1 [1]. The fictitious compass has a brass rim Fictitious Compass [1].\n\nThe fictitious turn could not continue."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::\n\nThe fictitious turn could not continue."
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass points west.[1] The fictitious compass has a brass rim.[1]\n:::\n\n> [!CAUTION]\n> The fictitious turn could not continue.\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Compass, folio 1 | Published |"
+    }
+  },
+  "citation-only": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-compass-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass, folio 1 [1]",
+        "document": "Fictitious passage 1 from Fictitious Compass.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass, folio 1",
+        "payload": {
+          "doc_id": "fictitious-compass",
+          "section_type": "majority",
+          "case": "fictitious-compass",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass may matter. ",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 34,
+            "kind": "analysis",
+            "shown": "sentence",
+            "details": [],
+            "citations": [],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 0,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 0,
+                "passage": 1,
+                "before": "",
+                "text": "Fictitious Compass, folio 1 [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass, folio 1",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": "\n",
+        "sentences": []
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass may matter. \n",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 34,
+          "kind": "analysis",
+          "shown": "sentence",
+          "details": [],
+          "citations": [],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 35,
+          "end": 35,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 35,
+              "passage": 1,
+              "before": "",
+              "text": "Fictitious Compass, folio 1 [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass, folio 1",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "[analysis] The fictitious compass may matter. ",
+        "[analysis] The fictitious compass may matter. Fictitious Compass, folio 1 [1]",
+        "[analysis] The fictitious compass may matter. Fictitious Compass, folio 1 [1]\n"
+      ],
+      "stored": "[analysis] The fictitious compass may matter. Fictitious Compass, folio 1 [1]\n"
+    },
+    "cards": {
+      "streamed": [
+        "The fictitious compass may matter. ",
+        "The fictitious compass may matter.\n\n:::source{subject=\"Fictitious Compass\"}\n[1]\n:::",
+        "The fictitious compass may matter.\n\n:::source{subject=\"Fictitious Compass\"}\n[1]\n:::"
+      ],
+      "stored": "The fictitious compass may matter.\n\n:::source{subject=\"Fictitious Compass\"}\n[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Compass, folio 1 | Published |"
+    }
+  },
+  "same-name": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-west-1",
+        "pool_rank": 1,
+        "name": "Fictitious Weathervane [1]",
+        "citation": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [1]",
+        "document": "Fictitious passage 1 from Fictitious Weathervane.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
+        "badges": [],
+        "bare_citation": "Fictitious western vane, folio 2",
+        "payload": {
+          "doc_id": "fictitious-west",
+          "section_type": "majority",
+          "case": "fictitious-west",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-fictitious-east-2",
+        "pool_rank": 2,
+        "name": "Fictitious Weathervane [2]",
+        "citation": "Fictitious eastern vane, folio 4 [2]",
+        "document": "Fictitious passage 2 from Fictitious Weathervane.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious eastern vane, folio 4",
+        "payload": {
+          "doc_id": "fictitious-east",
+          "section_type": "majority",
+          "case": "fictitious-east",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 3,
+        "chunk_id": "fictitious-fictitious-west-3",
+        "pool_rank": 3,
+        "name": "Fictitious Weathervane [3]",
+        "citation": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
+        "document": "Fictitious passage 3 from Fictitious Weathervane.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
+        "badges": [],
+        "bare_citation": "Fictitious western vane, folio 2",
+        "payload": {
+          "doc_id": "fictitious-west",
+          "section_type": "majority",
+          "case": "fictitious-west",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious western vane is copper.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 38,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 37,
+                "passage": 3,
+                "before": " ",
+                "text": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
+                "form": "full",
+                "bare_text": "Fictitious western vane, folio 2",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious eastern vane is tin.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious eastern vane, folio 4 [2]",
+                "form": "full",
+                "bare_text": "Fictitious eastern vane, folio 4",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious western vane is copper. The fictitious eastern vane is tin.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 38,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 37,
+              "passage": 3,
+              "before": " ",
+              "text": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
+              "form": "full",
+              "bare_text": "Fictitious western vane, folio 2",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 39,
+          "end": 74,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 73,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious eastern vane, folio 4 [2]",
+              "form": "full",
+              "bare_text": "Fictitious eastern vane, folio 4",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious western vane is copper Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3].",
+        "The fictitious western vane is copper Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]. The fictitious eastern vane is tin Fictitious eastern vane, folio 4 [2]."
+      ],
+      "stored": "The fictitious western vane is copper Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]. The fictitious eastern vane is tin Fictitious eastern vane, folio 4 [2]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Weathervane\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane: treatment signal (overruled in part — see Fictitious Marsh).",
+        ":::source{subject=\"Fictitious Weathervane [3]\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane [3]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Weathervane [2]\"}\nThe fictitious eastern vane is tin.[2]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Weathervane [3]\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane [3]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Weathervane [2]\"}\nThe fictitious eastern vane is tin.[2]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [3] | Fictitious western vane, folio 2 | Published |\n| [2] | Fictitious eastern vane, folio 4 | Published |"
+    }
+  },
+  "lower-pill": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-fictitious-west-1",
+        "pool_rank": 1,
+        "name": "Fictitious Weathervane [1]",
+        "citation": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [1]",
+        "document": "Fictitious passage 1 from Fictitious Weathervane.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
+        "badges": [],
+        "bare_citation": "Fictitious western vane, folio 2",
+        "payload": {
+          "doc_id": "fictitious-west",
+          "section_type": "majority",
+          "case": "fictitious-west",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-fictitious-east-2",
+        "pool_rank": 2,
+        "name": "Fictitious Weathervane [2]",
+        "citation": "Fictitious eastern vane, folio 4 [2]",
+        "document": "Fictitious passage 2 from Fictitious Weathervane.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious eastern vane, folio 4",
+        "payload": {
+          "doc_id": "fictitious-east",
+          "section_type": "majority",
+          "case": "fictitious-east",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 3,
+        "chunk_id": "fictitious-fictitious-west-3",
+        "pool_rank": 3,
+        "name": "Fictitious Weathervane [3]",
+        "citation": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
+        "document": "Fictitious passage 3 from Fictitious Weathervane.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
+        "badges": [],
+        "bare_citation": "Fictitious western vane, folio 2",
+        "payload": {
+          "doc_id": "fictitious-west",
+          "section_type": "majority",
+          "case": "fictitious-west",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious western vane is copper.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 38,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 37,
+                "passage": 3,
+                "before": " ",
+                "text": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
+                "form": "full",
+                "bare_text": "Fictitious western vane, folio 2",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious eastern vane is tin.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious eastern vane, folio 4 [2]",
+                "form": "full",
+                "bare_text": "Fictitious eastern vane, folio 4",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious western vane is polished.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 41,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 40,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Weathervane [1]",
+                "form": "short",
+                "bare_text": "Fictitious Weathervane",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious western vane is copper. The fictitious eastern vane is tin. The fictitious western vane is polished.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 38,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 37,
+              "passage": 3,
+              "before": " ",
+              "text": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
+              "form": "full",
+              "bare_text": "Fictitious western vane, folio 2",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 39,
+          "end": 74,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 73,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious eastern vane, folio 4 [2]",
+              "form": "full",
+              "bare_text": "Fictitious eastern vane, folio 4",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 75,
+          "end": 115,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 114,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Weathervane [1]",
+              "form": "short",
+              "bare_text": "Fictitious Weathervane",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious western vane is copper Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3].",
+        "The fictitious western vane is copper Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]. The fictitious eastern vane is tin Fictitious eastern vane, folio 4 [2].",
+        "The fictitious western vane is copper Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]. The fictitious eastern vane is tin Fictitious eastern vane, folio 4 [2]. The fictitious western vane is polished Fictitious Weathervane [1]."
+      ],
+      "stored": "The fictitious western vane is copper Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]. The fictitious eastern vane is tin Fictitious eastern vane, folio 4 [2]. The fictitious western vane is polished Fictitious Weathervane [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Weathervane\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane: treatment signal (overruled in part — see Fictitious Marsh).",
+        ":::source{subject=\"Fictitious Weathervane [3]\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane [3]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Weathervane [2]\"}\nThe fictitious eastern vane is tin.[2]\n:::",
+        ":::source{subject=\"Fictitious Weathervane [1]\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane [1]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Weathervane [2]\"}\nThe fictitious eastern vane is tin.[2]\n:::\n\n:::source{subject=\"Fictitious Weathervane [1]\"}\nThe fictitious western vane is polished.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Weathervane [1]\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane [1]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Weathervane [2]\"}\nThe fictitious eastern vane is tin.[2]\n:::\n\n:::source{subject=\"Fictitious Weathervane [1]\"}\nThe fictitious western vane is polished.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [3] | Fictitious western vane, folio 2 | Published |\n| [2] | Fictitious eastern vane, folio 4 | Published |\n| [1] | Fictitious western vane, folio 2 | Published |"
+    }
+  }
+}

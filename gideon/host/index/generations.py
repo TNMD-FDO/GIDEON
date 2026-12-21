@@ -24,19 +24,23 @@ class Collection:
 COLLECTIONS: tuple[Collection, ...] = (
     Collection(worker.COLLECTION_NAMES[0], "caselaw", lambda source: source.carries_courts),
 )
+UPLOAD_COLLECTIONS: tuple[Collection, ...] = (
+    Collection(worker.UPLOAD_COLLECTION_NAMES[0], "matter", lambda source: False),
+)
+ALL_COLLECTIONS = COLLECTIONS + UPLOAD_COLLECTIONS
 
 
 def valid_generation_name(name: str) -> bool:
     """Check the generation grammar and index name byte limit."""
 
-    return re.fullmatch(worker.GENERATION_PATTERN, name) is not None and len(name.encode()) < 255
+    return re.fullmatch(worker.ALL_GENERATION_PATTERN, name) is not None and len(name.encode()) < 255
 
 
 def generation_name(collection: str, label: str, space_id: str) -> str:
     """Name a generation using safe components within the index byte limit."""
 
     name = f"{collection}__{label}__{space_id}"
-    if not valid_generation_name(name):
+    if collection not in worker.COLLECTION_NAMES or not valid_generation_name(name):
         raise ValueError(
             "Invalid generation name. Fix: use a registered collection, a corpus-YYYY-MM-DD "
             "label, and a lowercase embedding space id within the index name byte limit."

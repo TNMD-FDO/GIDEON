@@ -14,6 +14,8 @@ from typing import ClassVar, Self, cast
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+import test_models_lock
+
 from gideon.host import cotenants, gpus, nogpu, prometheus, worker
 from gideon.host.checks import (
     CHECKS,
@@ -80,6 +82,7 @@ from gideon.host.models import (
     ModelPin,
     ModelsLock,
     load_models_lock,
+    load_models_lock_text,
 )
 from gideon.host.prometheus import PROMETHEUS_QUERY_PATH, PROMETHEUS_TIMEOUT_SECONDS
 from gideon.host.render.services.prometheus import PROMETHEUS_LOOPBACK_ADDRESS
@@ -1014,6 +1017,30 @@ class DockerNetworks(unittest.TestCase):
             self.assertNotIn(address, report.detail)
             self.assertNotIn(address, report.fix)
 
+    def test_ssh_only_range_overlap_names_ssh_and_shared_ranges_without_addresses(self) -> None:
+        host, site = self.network_host((
+            "ssh-bridge\tother\t198.51.100.192/26",
+            "shared-bridge\tother\t203.0.113.0/24",
+        ))
+        site = dataclasses.replace(
+            site, https_only_cidrs=["203.0.113.0/25"],
+            ssh_only_cidrs=["198.51.100.128/25", "203.0.113.0/25"],
+        )
+        report = DockerNetworksCheck().run(context(host, site=site))
+        self.assertEqual(report.severity, Severity.REFUSE)
+        self.assertEqual(
+            report.detail,
+            "network ssh-bridge (project other) covers ssh_only_cidrs[0]; "
+            "network shared-bridge (project other) covers https_only_cidrs[0], ssh_only_cidrs[1]",
+        )
+        self.assertIn("set docker_address_pool clear of the office's networks", report.fix)
+        for address in (
+            "192.0.2.0", "198.51.100.128", "198.51.100.192", "203.0.113.0",
+            *(item for values in self.ADDRESSES.values() for item in values),
+        ):
+            self.assertNotIn(address, report.detail)
+            self.assertNotIn(address, report.fix)
+
     def test_unresolved_host_keeps_pass_text(self) -> None:
         rows = ("clear\tother\t203.0.113.0/24",)
         resolved, _ = self.report(rows)
@@ -1097,7 +1124,8 @@ class DockerNetworks(unittest.TestCase):
     def test_clear_network_reports_judged_counts(self) -> None:
         host, site = self.network_host(("clear\tother\t203.0.113.0/24",))
         explicit_empty = make_site(extra="registry: registry.test/example\nhttps_only_cidrs: []\n")
-        for config in (site, explicit_empty):
+        empty_ssh = make_site(extra="registry: registry.test/example\nssh_only_cidrs: []\n")
+        for config in (site, explicit_empty, empty_ssh):
             with self.subTest(config=config):
                 report = DockerNetworksCheck().run(context(host, site=config))
                 self.assertEqual(report.severity, Severity.PASS)
@@ -1114,6 +1142,23 @@ class DockerNetworks(unittest.TestCase):
             report.detail,
             "judged 1 Docker networks, 5 site hosts, and 1 LAN ranges and 2 HTTPS-only ranges",
         )
+
+    def test_clear_network_reports_ssh_only_count_when_set(self) -> None:
+        host, site = self.network_host(("clear\tother\t203.0.113.128/25",))
+        site = dataclasses.replace(
+            site, ssh_only_cidrs=["198.51.100.128/25", "203.0.113.0/25"],
+        )
+        for https, expected in (
+            ([], ""),
+            (["203.0.113.0/25"], " and 1 HTTPS-only ranges"),
+        ):
+            with self.subTest(https=https):
+                report = DockerNetworksCheck().run(context(host, site=dataclasses.replace(site, https_only_cidrs=https)))
+                self.assertEqual(report.severity, Severity.PASS)
+                self.assertEqual(
+                    report.detail,
+                    f"judged 1 Docker networks, 5 site hosts, and 1 LAN ranges{expected} and 2 SSH-only ranges",
+                )
 
     def test_expired_listing_refuses_with_bound_and_read_fix(self) -> None:
         base, site = self.network_host(("clear\tother\t203.0.113.0/24",))
@@ -2752,6 +2797,18 @@ class GpuMemory(unittest.TestCase):
     UUIDS = tuple(f"GPU-fictitious-{position}" for position in range(PROFILE.requires.gpu.count))
     TOTAL_MIB = _ceil_div(PROFILE.requires.gpu.vram_gb * GIGABYTE, MEBIBYTE)
     CONTAINER_ID = "a" * 64
+
+    def test_gpu_servers_only_reads_profile_models_when_unserved_are_pinned(self) -> None:
+        loaded = load_models_lock_text(test_models_lock.VALID + test_models_lock.UNSERVED)
+        self.assertTrue(loaded.ok, loaded.errors)
+        assert loaded.lock is not None
+        self.assertTrue(loaded.lock.unserved)
+        profile = loaded.lock.profile(loaded.lock.reference)
+        assert profile is not None
+        self.assertEqual(capacity.gpu_servers(profile), tuple(
+            capacity.GpuServer(model.role, model.gpu, Fraction(str(model.serve.flags[GPU_MEMORY_FLAG])))
+            for model in profile.models
+        ))
 
     def budgets(self) -> dict[int, int]:
         totals: dict[int, int] = {}

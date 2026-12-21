@@ -14,7 +14,7 @@ The rule applies to every answer: the model never computes a filing deadline, a 
 
 ## 2. Where a trip shows
 
-Two panels in folder GIDEON show trips. The Overview's *Guardrail trips* shows the users' daily trip count by pattern id over thirty days. On a GPU host, the Eval board's *Last eval trip* shows the age of the eval identity's last deliberate trip, which every `engine verify` refreshes, so a stale age means the writer has stopped ([`docs/runbooks/observability.md §3`](observability.md#3-the-boards-folder-gideon)). The eval identity is the account GIDEON's own test turns sign in as.
+Two panels in folder GIDEON show trips. The Overview's *Guardrail trips* shows the users' daily trip count by pattern id over thirty days. On a GPU host, the Evaluation board's *Last eval trip* shows the age of the eval identity's last deliberate trip, which every `engine verify` refreshes, so a stale age means the writer has stopped ([`docs/runbooks/observability.md §3`](observability.md#3-the-boards-folder-gideon)). The eval identity is the account GIDEON's own test turns sign in as.
 
 Behind both is the `guardrail_trips` table, with one row per trip and six facts in each row: the moment, the branch (the chat, `gideon-general` since `v0.3.10`; earlier rows hold the engine's model name), the family, the pattern id, the source (`user` or `eval`), and the id of the chat it tripped in.
 

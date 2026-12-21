@@ -18,7 +18,7 @@ GIDEON is a public-domain work of the United States government, so any office ma
 
 ## Status
 
-GIDEON is pre-release and runs at its first office, where staff can use the general-purpose assistant and can research Supreme Court and Sixth Circuit opinions in a second chat, whose citations and quotations code checks before they are shown. Case documents cannot be added yet, the collection holds no statutes, Sentencing Guidelines, or court rules, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.5.3`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
+GIDEON is pre-release and runs at its first office, where staff can use the general-purpose assistant and can research Supreme Court and Sixth Circuit opinions in a second chat, whose citations and quotations code checks before they are shown. Case documents cannot be added yet, the collection holds no statutes, Sentencing Guidelines, or court rules, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.5.4`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
 
 ## Install
 
@@ -29,7 +29,7 @@ GIDEON is pre-release and runs at its first office, where staff can use the gene
 - **Login.** Sign in with your own Linux account, one that can `sudo`, because that account will own `/opt/gideon`. Do not use root.
 - **Hardware.** The reference profile `2x96v-256d` needs 2 × NVIDIA RTX PRO 6000 Blackwell (any edition) with 96 GB VRAM per GPU, plus 256 GB RAM and a 4000 GB data volume. Preflight checks whether installation will work and refuses a hardware shortfall. You can instead declare a server without a GPU at step 2. That server runs no language model, so its chats do not answer, and it serves for rehearsing installation, backup, and restore; preflight does not check these figures on it.
 - **One server.** GIDEON runs on this server as one Docker Compose project, and the chat page people open in a browser, Open WebUI, is one of its services. Open WebUI reaches GIDEON's other services by name over the project's internal network, where they publish no port, so it cannot run on another server. GIDEON uses one project on one server because an orchestrator such as Kubernetes would add a control plane and a networking model without adding anything GIDEON uses. The [frontend contract](docs/frontend-contract.md) lists what GIDEON takes from Open WebUI.
-- **Download.** Apply turns your settings and the release into a running system. Allow about 54 GB of model files at the first apply, including on a server without a GPU.
+- **Download.** Apply turns your settings and the release into a running system. Allow about 55 GB of model files at the first apply, including on a server without a GPU.
 - **Office services.** Have your directory, DNS, backup target, certificates, and mail relay ready as described in [office services setup](docs/runbooks/office-services-setup.md).
 
 ### Steps
@@ -81,7 +81,7 @@ Step 1 creates your checkout, `/opt/gideon`, and the later steps run from it.
    sudo ./install.sh
    ```
 
-   Install runs preflight, apply, user reconciliation, engine verification, backup, and a restore drill, then prints your site's URL as the last line. The first apply generates the release's secrets and downloads the profile's models. It prints each break-glass password exactly once: an emergency administrator password for the chat interface or Grafana.
+   Install runs preflight, apply, user reconciliation, engine verification, backup, and a restore drill, then prints your site's URL as the last line. The first apply generates the release's secrets and downloads the release's model files. It prints each break-glass password exactly once: an emergency administrator password for the chat interface or Grafana.
 
    Install is safe to re-run on a live server: a re-run leaves an unchanged system running, takes a fresh incremental backup set, runs a restore drill, and prints the URL.
 

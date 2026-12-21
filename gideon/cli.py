@@ -24,7 +24,7 @@ from typing import Final, Literal
 
 import gideon
 from gideon.host import cli as host_cli
-from gideon.host import menu, report, startscreen, style, unitstate
+from gideon.host import menu, report, startscreen, style, sysio, unitstate
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.index.generations import COLLECTIONS
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK, STACKS
@@ -930,11 +930,15 @@ def main(argv: Sequence[str] | None = None, *, host: Host | None = None) -> int:
             return unitstate.clear_failed(RealHost() if host is None else host, args, parser.parse_silently)
 
         args.clear_unit = clear_unit
-        with style.styled_output(
-            plain=args.plain or not args.command_path,
-            environment=os.environ,
-            foreign_stdout=args.command_path in _FOREIGN_STDOUT_COMMANDS,
-            bound=partial(menu.display_command_bound, parser=parser),
+        with (
+            sysio.plain_copy(os.environ) as copier,
+            style.styled_output(
+                plain=args.plain or not args.command_path,
+                environment=os.environ,
+                foreign_stdout=args.command_path in _FOREIGN_STDOUT_COMMANDS,
+                bound=partial(menu.display_command_bound, parser=parser),
+                copier=copier,
+            ),
         ):
             result: int = args.handler(args)
             return clear_unit() if result == 0 else result
