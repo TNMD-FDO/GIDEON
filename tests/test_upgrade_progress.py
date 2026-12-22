@@ -26,6 +26,7 @@ from test_upgrade import (
     CHECKOUT,
     CURRENT,
     EXAMPLE,
+    FORWARD_ROWS,
     FROM_COMMIT,
     HIGHER,
     LOWER_PRE,
@@ -33,6 +34,7 @@ from test_upgrade import (
     NOW,
     PREVIOUS,
     PYTHON,
+    ROLLBACK_ROWS,
     TARGET_COMMIT,
     FakeAudit,
     FakeHost,
@@ -229,16 +231,16 @@ class UpgradeProgress(unittest.TestCase):
                 self.assertEqual(32 in sgr_codes(raw), colour)
                 screen = Screen(raw)
                 self.assertEqual(screen.partial, "")
-                stages = (*upgrade.UPGRADE_STAGES, "clear")
+                stages = upgrade.UPGRADE_STAGES
                 rows = [line for line in screen.lines if line.startswith("  √ ") and line.endswith("  0s")]
                 self.assertEqual(tuple(line.split()[1] for line in rows), stages)
-                self.assertEqual(len(upgrade.UPGRADE_STAGES), 15)
+                self.assertEqual(stages, tuple(FORWARD_ROWS))
                 frames = [frame.split() for frame in screen.frames]
                 counts = [tuple(map(int, frame[-2].split("/"))) for frame in frames]
                 self.assertEqual({total for _, total in counts}, {len(upgrade.UPGRADE_STAGES)})
                 done = [number for number, _ in counts]
                 self.assertEqual(done, sorted(done))
-                self.assertEqual(set(done), set(range(len(upgrade.UPGRADE_STAGES) + 1)))
+                self.assertEqual(set(done), set(range(len(stages))))
                 frames_by_place = {(frame[1], number) for frame, number in zip(frames, done, strict=True)}
                 for position, name in enumerate(stages):
                     self.assertIn((name, position), frames_by_place)
@@ -268,7 +270,7 @@ class UpgradeProgress(unittest.TestCase):
                     self.assertEqual(self.run_upgrade(host, stdout=out), 0, self.stderr.getvalue())
                 rows = [read_row(line) for line in out.getvalue().splitlines()]
                 self.assertTrue(all(row.kind == "stage" for row in rows))
-                self.assertEqual(tuple(row.name for row in rows), (*upgrade.UPGRADE_STAGES, "clear"))
+                self.assertEqual(tuple(row.name for row in rows), upgrade.UPGRADE_STAGES)
                 self.assertEqual(starts, [(row.name, index) for index, row in enumerate(rows)])
                 self.assertEqual(host.streamed, [])
                 self.assertEqual([call for call in host.calls if call[2]], [
@@ -489,7 +491,7 @@ class UpgradeProgress(unittest.TestCase):
         self.assertFalse(any(line.startswith("──") for line in lines))
         self.assertEqual(host.streamed, [])
 
-    def test_styled_rollback_heads_and_times_the_fifteen_parent_stages(self) -> None:
+    def test_styled_rollback_heads_and_times_the_parent_stages(self) -> None:
         headings = (
             ("Before the rollback", "preconditions"),
             ("Safety backup", "safety"),
@@ -527,17 +529,17 @@ class UpgradeProgress(unittest.TestCase):
 
                     screen = Screen(raw)
                     self.assertEqual(screen.partial, "")
-                    stages = (*upgrade.ROLLBACK_STAGES, "clear")
+                    stages = upgrade.ROLLBACK_STAGES
                     rows = [line.split()[1] for line in screen.lines if line.startswith("  √ ") and line.endswith("  0s")]
                     self.assertEqual(tuple(rows), stages)
-                    self.assertEqual(len(upgrade.ROLLBACK_STAGES), 15)
+                    self.assertEqual(stages, tuple(ROLLBACK_ROWS))
                     self.assertTrue(all(len(frame) < cap for frame in screen.frames))
                     frames = [frame.split() for frame in screen.frames]
                     figures = [tuple(map(int, frame[-2].split("/"))) for frame in frames]
                     self.assertEqual({total for _, total in figures}, {len(upgrade.ROLLBACK_STAGES)})
                     counts = [done for done, _ in figures]
                     self.assertEqual(counts, sorted(counts))
-                    self.assertEqual(set(counts), set(range(len(upgrade.ROLLBACK_STAGES) + 1)))
+                    self.assertEqual(set(counts), set(range(len(stages))))
                     positions = {(frame[1], done) for frame, done in zip(frames, counts, strict=True)}
                     self.assertEqual(positions, {(name, index) for index, name in enumerate(stages)})
                     transcript = "\n".join(screen.lines)
@@ -563,7 +565,7 @@ class UpgradeProgress(unittest.TestCase):
                     self.assertEqual(self.run_upgrade(host, stdout=out, rollback=True), 0, self.stderr.getvalue())
                 rows = [read_row(line) for line in out.getvalue().splitlines()]
                 self.assertTrue(all(row.kind == "stage" for row in rows))
-                self.assertEqual(tuple(row.name for row in rows), (*upgrade.ROLLBACK_STAGES, "clear"))
+                self.assertEqual(tuple(row.name for row in rows), upgrade.ROLLBACK_STAGES)
                 self.assertEqual(starts, [(row.name, index) for index, row in enumerate(rows)])
                 self.assertEqual(host.streamed, [])
                 expected_children = [("apply",), ("engine", "verify")]
@@ -573,6 +575,7 @@ class UpgradeProgress(unittest.TestCase):
                     [argv[3:] for argv, _, passthrough in host.calls if passthrough], expected_children,
                 )
                 details = {row.name: row.detail for row in rows}
+                self.assertEqual(details["wrappers"], "skipped (not the build box)")
                 if path != "restoring":
                     self.assertTrue(details["stop"].startswith("skipped"))
                     self.assertTrue(details["restore"].startswith("skipped"))
@@ -640,6 +643,12 @@ class UpgradeProgress(unittest.TestCase):
                 self.assertEqual(err.getvalue(), "")
                 screen = Screen(out.getvalue())
                 self.assertFalse(any(argv[3:4] == ("restore",) for argv, _ in host.streamed))
+                self.assertFalse(any(line.startswith("── Restore ") for line in screen.lines))
+                switch = next(index for index, line in enumerate(screen.lines) if line.startswith("── Switch back"))
+                restore = next(index for index, line in enumerate(screen.lines) if line.startswith("  √ restore "))
+                apply = next(index for index, line in enumerate(screen.lines) if line.startswith("── Apply "))
+                self.assertLess(switch, restore)
+                self.assertLess(restore, apply)
                 self.assertNotIn(report.NEXT_LABEL, "\n".join(screen.lines))
                 title = f"rolled back to {PREVIOUS}" if resumed else f"rolled back {CURRENT} → {PREVIOUS}"
                 self.assertIn(f"√ {title} in 0s", screen.lines[-2])

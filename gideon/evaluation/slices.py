@@ -492,16 +492,20 @@ _RESEARCH_QA_TREATMENT: Final[SliceSpec] = _with_answer_gates(replace(
     accepts_thinking_budget=False,
     turn_calls=research_qa_slice.turn_calls,
     gate_pass=(
-        "every reached answer showed the cited case's recorded risk state "
+        "every shown case showed its generation's recorded risk state, every required by form appeared, "
+        "every gated record comparison was equal, the run met its coverage rule, "
         'and every unquoted "good law" was directly preceded by "no longer" or "not"'
     ),
     gate_fail=(
-        'a turn failed, a state differed, unquoted "good law" lacked "no longer" or "not" directly before it, '
-        "or no case was reached"
+        "a turn failed, a shown state differed, a required by form was missing, a gated record differed, "
+        'unquoted "good law" lacked "no longer" or "not" directly before it, '
+        f"a full production run showed fewer than {research_qa_slice.TREATMENT_FLAGGED_FLOOR} flagged cases, "
+        "or a sample generation run reached no cited case"
     ),
     gate_fix=(
-        "Review the failing case ids by code in the report. If no case was reached, "
-        "check which cited cases the sample generation contains, then retry."
+        "Review the failing case ids by code in the report. For an unproven full production run, "
+        "check the count and floor on the treatment flagged line. For an unproven sample run, "
+        "check the treatment cited cases line and which cited cases the sample generation contains, then retry."
     ),
     gate_log="none",
 ))

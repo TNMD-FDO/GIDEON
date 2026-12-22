@@ -3,7 +3,7 @@
 # An entry's optional `expect` lists HTTP statuses that count as the host
 # answering, beyond the global rule (2xx/3xx, 401, 404) — e.g. signed-URL
 # CDNs answer 403 to every unsigned probe.
-version: 8
+version: 9
 
 groups:
   host-provisioning:
@@ -100,8 +100,8 @@ groups:
   # TNMD's before 1.0, the release pipeline from the public flip.
   # Probed by `python3 -m tools.imagebuild` before a build, never by preflight:
   # an office never builds. The base image needs no egress (it comes from the
-  # release registry); these serve apt, Python packages, and the OpenSearch
-  # plugin zip inside builds.
+  # release registry); these serve apt, Python packages, the OpenSearch
+  # plugin zip, and PyTorch's CPU wheels inside builds.
   image-build:
     - host: apt.postgresql.org
       probe_url: https://apt.postgresql.org/pub/repos/apt/
@@ -115,6 +115,14 @@ groups:
       probe_url: https://github.com/
     - host: release-assets.githubusercontent.com
       probe_url: https://release-assets.githubusercontent.com/
+    # PyTorch's CPU wheels for the parse image: its own index, then the host
+    # that index sends a wheel's download to. Live-verified 2026-12-20 with
+    # the preflight wget argv and no proxy: the CPU index's directory answers
+    # 200 on both, while the first host's root answers 403 to every request.
+    - host: download.pytorch.org
+      probe_url: https://download.pytorch.org/whl/cpu/
+    - host: download-r2.pytorch.org
+      probe_url: https://download-r2.pytorch.org/whl/cpu/
 
   # The build box's archive push alone probes these before any copy;
   # preflight never does, since an office has no archive. Live-verified

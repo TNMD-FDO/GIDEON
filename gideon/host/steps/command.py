@@ -15,13 +15,21 @@ COMMAND_FIX = "Run sudo python3 -m gideon host provision --only gideon-command f
 COMMAND_ANNOUNCEMENT = "The gideon command is installed: run gideon from any directory to see where to start."
 
 
+def home_refusals(home: Path) -> tuple[tuple[str, str], tuple[str, str]]:
+    """The problem and fix for an install home with no checkout, then for one that cannot be entered."""
+
+    return (
+        (f"{home} holds no GIDEON checkout.",
+         f"clone the release tag to {home} as docs/runbooks/install-upgrade.md §1 says, then re-run."),
+        (f"cannot enter {home}.", f"repair access to {home}, then re-run."),
+    )
+
+
 def command_text(home: Path) -> str:
     """The wrapper for the release installed at *home*: refuse without a checkout, re-run under sudo, run from home."""
-    refusal = (
-        f"gideon: {home} holds no GIDEON checkout. Fix: clone the release tag to {home} "
-        "as docs/runbooks/install-upgrade.md §1 says, then re-run."
-    )
-    enter_refusal = f"gideon: cannot enter {home}. Fix: repair access to {home}, then re-run."
+    (missing, missing_fix), (unenterable, enter_fix) = home_refusals(home)
+    refusal = f"gideon: {missing} Fix: {missing_fix}"
+    enter_refusal = f"gideon: {unenterable} Fix: {enter_fix}"
     installed = shlex.quote(str(COMMAND_PATH))
     return (
         "#!/bin/sh\n"

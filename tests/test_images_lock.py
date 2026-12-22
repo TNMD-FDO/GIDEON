@@ -1,12 +1,16 @@
 """Image-lock contracts: the committed artifact loads, refusal shapes, registry parsing."""
 
+import hashlib
 import os
 import re
+import shlex
 import subprocess
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import (
     DIGEST,
     SOURCE_REFERENCE,
@@ -145,6 +149,10 @@ def load_text(text: str):
     return load_image_lock("/tmp/images.lock", host=FakeHost(files={"/tmp/images.lock": text}))
 
 
+def with_build_files(block: str, text: str = BUILT_LOCK) -> str:
+    return text.replace("    inputs_digest:", f"    build_files:{block}\n    inputs_digest:")
+
+
 class CommittedLock(unittest.TestCase):
     def test_committed_lock_pins_images_by_index_digest(self) -> None:
         result = load_image_lock(LOCK)
@@ -201,6 +209,80 @@ class CommittedLock(unittest.TestCase):
                     declared = set(re.findall(r"^ARG ([A-Z][A-Z0-9_]*)$", dockerfile, re.MULTILINE))
                     self.assertTrue({"BASE", *pin.build_args} <= declared)
 
+    def test_committed_build_directories_hold_only_the_inputs_named_by_the_lock(self) -> None:
+        result = load_image_lock(LOCK)
+        assert result.lock is not None
+        for pin in result.lock.images:
+            if isinstance(pin, BuiltImagePin):
+                with self.subTest(image=pin.name):
+                    directory = ROOT / pin.build
+                    self.assertEqual({path.name for path in directory.iterdir()}, {"Dockerfile", *pin.build_files})
+                    dockerfile = (directory / "Dockerfile").read_text()
+                    copied: set[str] = set()
+                    for line in dockerfile.replace("\\\n", " ").splitlines():
+                        if line.startswith("COPY "):
+                            words = shlex.split(line)
+                            if not any(word.startswith("--from=") for word in words):
+                                copied.update(word for word in words[1:-1] if not word.startswith("--"))
+                    for name in pin.build_files:
+                        self.assertTrue((directory / name).is_file(), name)
+                        self.assertIn(name, copied)
+
+    def test_committed_parse_build_files_hold_the_resolved_watched_set(self) -> None:
+        result = load_image_lock(LOCK)
+        assert result.lock is not None
+        pin = next(pin for pin in result.lock.images if pin.name == "gideon-parse")
+        assert isinstance(pin, BuiltImagePin)
+        self.assertEqual(set(pin.build_args), {"DOCLING_VERSION"})
+        argument, = pin.build_args
+        self.assertEqual(dict(pin.watch), {argument: PypiWatch(project="docling")})
+        self.assertEqual(dict(pin.build_files), {
+            "requirements.txt": argument, "requirements-torch.txt": argument,
+        })
+        egress = load_egress_allowlist(ROOT / "config/egress.yaml")
+        self.assertTrue(egress.ok, egress.errors)
+        assert egress.allowlist is not None
+        group = egress.allowlist.group("image-build")
+        assert group is not None
+        allowed = {entry.host for entry in group.hosts}
+        packages: dict[str, str] = {}
+        for filename in pin.build_files:
+            with self.subTest(file=filename):
+                torch_file = filename == "requirements-torch.txt"
+                names = []
+                options = []
+                for line in (ROOT / pin.build / filename).read_text().splitlines():
+                    if line.startswith("#"):
+                        continue
+                    if line.startswith("--"):
+                        options.append(line)
+                        continue
+                    match = re.fullmatch(
+                        r"([a-z0-9]+(?:-[a-z0-9]+)*)==([0-9][A-Za-z0-9.!_+-]*) --hash=sha256:[0-9a-f]{64}",
+                        line,
+                    )
+                    self.assertIsNotNone(match, line)
+                    assert match is not None
+                    name, version = match.groups()
+                    self.assertNotIn(name, packages)
+                    if torch_file:
+                        self.assertEqual(version.partition("+")[2], "cpu", name)
+                    else:
+                        self.assertNotIn("+", version, name)
+                    names.append(name)
+                    packages[name] = version
+                self.assertTrue(names)
+                self.assertEqual(names, sorted(names))
+                if torch_file:
+                    self.assertEqual(set(names), {"torch", "torchvision"})
+                indexes = [line.removeprefix("--index-url ") for line in options if line.startswith("--index-url ")]
+                self.assertEqual(len(indexes), 1)
+                index, = indexes
+                self.assertEqual(urlsplit(index).scheme, "https")
+                self.assertIn(urlsplit(index).hostname, allowed)
+                self.assertCountEqual(options, [f"--index-url {index}", "--only-binary=:all:", "--require-hashes"])
+        self.assertEqual(packages["docling"], pin.build_args[argument])
+
     def test_watch_and_build_args_are_optional(self) -> None:
         text = BUILT_LOCK.replace(
             "    build_args:\n      PGBACKREST_VERSION: 1000.0.0-1.example\n"
@@ -215,6 +297,23 @@ class CommittedLock(unittest.TestCase):
         pin = result.lock.images[0]
         assert isinstance(pin, BuiltImagePin)
         self.assertEqual((dict(pin.build_args), dict(pin.watch)), ({}, {}))
+        self.assertEqual(dict(pin.build_files), {})
+
+    def test_build_files_are_loaded_by_name_and_optional(self) -> None:
+        block = " {z-pins.txt: {resolved_with: PGBACKREST_VERSION}, a.pins: {resolved_with: PYPI_VERSION}}"
+        for text, expected in (
+            (BUILT_LOCK_WITH_PYPI, {}),
+            (with_build_files(block, BUILT_LOCK_WITH_PYPI), {
+                "z-pins.txt": "PGBACKREST_VERSION", "a.pins": "PYPI_VERSION",
+            }),
+        ):
+            with self.subTest(expected=expected):
+                result = load_text(text)
+                self.assertEqual(result.errors, ())
+                assert result.lock is not None
+                pin = result.lock.images[0]
+                assert isinstance(pin, BuiltImagePin)
+                self.assertEqual(dict(pin.build_files), expected)
 
     def test_fictitious_lock_accepts_both_pin_kinds(self) -> None:
         mirrored = load_text(VALID).lock
@@ -236,16 +335,42 @@ class CommittedLock(unittest.TestCase):
         self.assertTrue(pin.built)
 
     def test_inputs_digest_is_canonical_and_sorted(self) -> None:
+        dockerfile = b"FROM example\n"
+        arguments = {"Z_ARG": "z", "A_ARG": "a"}
+        files = {"z-pins.txt": b"fictitious z\n", "a-pins.txt": b"fictitious a\n"}
         text = inputs_digest_text(
             CADDY_DIGEST,
-            {"Z_ARG": "z", "A_ARG": "a"},
-            b"FROM example\n",
+            arguments,
+            dockerfile,
+            files,
         )
         self.assertEqual(
-            text.splitlines()[:3],
-            [f"base_digest={CADDY_DIGEST}", "arg A_ARG=a", "arg Z_ARG=z"],
+            text,
+            f"base_digest={CADDY_DIGEST}\n"
+            "arg A_ARG=a\n"
+            "arg Z_ARG=z\n"
+            f"file a-pins.txt sha256={hashlib.sha256(files['a-pins.txt']).hexdigest()}\n"
+            f"file z-pins.txt sha256={hashlib.sha256(files['z-pins.txt']).hexdigest()}\n"
+            f"dockerfile sha256={hashlib.sha256(dockerfile).hexdigest()}",
         )
-        self.assertTrue(compute_inputs_digest(CADDY_DIGEST, {"A_ARG": "a"}, b"x").startswith("sha256:"))
+        self.assertEqual(
+            inputs_digest_text(CADDY_DIGEST, arguments, dockerfile, {}),
+            f"base_digest={CADDY_DIGEST}\n"
+            "arg A_ARG=a\n"
+            "arg Z_ARG=z\n"
+            f"dockerfile sha256={hashlib.sha256(dockerfile).hexdigest()}",
+        )
+        self.assertEqual(
+            compute_inputs_digest(CADDY_DIGEST, arguments, dockerfile, files),
+            "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        )
+        self.assertTrue(compute_inputs_digest(CADDY_DIGEST, {"A_ARG": "a"}, b"x", {}).startswith("sha256:"))
+
+    def test_one_changed_build_file_byte_moves_the_inputs_digest(self) -> None:
+        self.assertNotEqual(
+            compute_inputs_digest(CADDY_DIGEST, {"A_ARG": "a"}, b"FROM example\n", {"pins.txt": b"a\n"}),
+            compute_inputs_digest(CADDY_DIGEST, {"A_ARG": "a"}, b"FROM example\n", {"pins.txt": b"b\n"}),
+        )
 
     def test_committed_built_inputs_would_be_recomputed(self) -> None:
         result = load_image_lock(LOCK)
@@ -255,7 +380,12 @@ class CommittedLock(unittest.TestCase):
                 dockerfile = ROOT / pin.build / "Dockerfile"
                 self.assertEqual(
                     pin.inputs_digest,
-                    compute_inputs_digest(pin.base_digest, pin.build_args, dockerfile.read_bytes()),
+                    compute_inputs_digest(
+                        pin.base_digest,
+                        pin.build_args,
+                        dockerfile.read_bytes(),
+                        {name: (dockerfile.parent / name).read_bytes() for name in pin.build_files},
+                    ),
                 )
 
 
@@ -394,6 +524,57 @@ class Refusals(unittest.TestCase):
             "PGBACKREST_VERSION: |\n        1000.0.0-1.example\n        second-line",
         )
         self.assertTrue(any("single-line" in error.problem for error in load_text(text).errors))
+
+    def test_build_files_refuse_non_mapping_and_invalid_names(self) -> None:
+        path = "images.postgres.build_files"
+        self.assert_single_error(with_build_files(" []"), path, "expected a mapping")
+        for name in ("sub/pins.txt", "Pins.txt", "Dockerfile", ".", ".."):
+            with self.subTest(name=name):
+                self.assert_single_error(
+                    with_build_files(f" {{'{name}': {{resolved_with: PGBACKREST_VERSION}}}}"),
+                    f"{path}.{name}", "expected a single file name",
+                )
+
+    def test_build_file_entries_refuse_invalid_resolution(self) -> None:
+        path = "images.postgres.build_files.pins.txt"
+        for entry, suffix, fragment in (
+            ("[]", "", "expected a mapping"),
+            ("{resolved_with: PGBACKREST_VERSION, resolved_wit: PGBACKREST_VERSION}",
+             ".resolved_wit", "nearest valid key is 'resolved_with'"),
+            ("{}", ".resolved_with", "missing required key"),
+            ("{resolved_with: FICTITIOUS_VERSION}", ".resolved_with", "present in build_args"),
+            ("{resolved_with: UNWATCHED_VERSION}", ".resolved_with", "with a watch entry"),
+        ):
+            with self.subTest(entry=entry):
+                text = BUILT_LOCK.replace("    watch:\n", "      UNWATCHED_VERSION: 1000.0.0\n    watch:\n")
+                self.assert_single_error(with_build_files(f" {{pins.txt: {entry}}}", text), path + suffix, fragment)
+
+    def test_build_file_validation_collects_all_refusals(self) -> None:
+        result = load_text(with_build_files(
+            "\n      bad/filename: {resolved_with: PGBACKREST_VERSION}"
+            "\n      missing.txt: {}"
+            "\n      invalid.txt: []"
+            "\n      orphan.txt: {resolved_with: FICTITIOUS_VERSION}"
+            "\n      unknown.txt: {resolved_with: PGBACKREST_VERSION, resolved_wit: PGBACKREST_VERSION}"
+        ))
+        self.assertIsNone(result.lock)
+        expected = {
+            "bad/filename": "expected a single file name",
+            "missing.txt.resolved_with": "missing required key",
+            "invalid.txt": "expected a mapping",
+            "orphan.txt.resolved_with": "present in build_args",
+            "unknown.txt.resolved_wit": "nearest valid key is 'resolved_with'",
+        }
+        self.assertCountEqual(
+            [error.key_path for error in result.errors],
+            [f"images.postgres.build_files.{path}" for path in expected],
+        )
+        for error in result.errors:
+            assert error.key_path is not None
+            with self.subTest(path=error.key_path):
+                self.assertIn(expected[error.key_path.removeprefix("images.postgres.build_files.")], error.problem)
+                self.assertTrue(error.fix)
+        self.assertEqual(render_errors(result.errors).count("Fix:"), len(expected))
 
     def test_unbuilt_sentinels_must_be_paired_and_reference_refuses(self) -> None:
         unbuilt = BUILT_LOCK.replace(BUILT_DIGEST, "unbuilt")

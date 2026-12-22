@@ -1,9 +1,11 @@
 """The upload-fed generation's identity, store layout, and host boundary."""
 
+import ast
 import hashlib
 import json
 import os
 import subprocess
+import sys
 import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -16,14 +18,15 @@ from derivedstores_fake import (
     matters_generation,
     matters_record_result,
 )
-from test_host_import_boundary import violations
+from test_host_import_boundary import absolute_targets, iter_imports, violations
 from test_index_record import row_for
 
 from gideon.host import models, report, site
-from gideon.host.index import matters, record
+from gideon.host.index import matters, matterslayout, record
 from gideon.host.render import worker
 from gideon.host.render.opensearch import OPENSEARCH_SERVICE_NAME
 from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
+from gideon.host.render.services.worker import WorkerService
 from gideon.host.sysio import Command, PathLike, RealHost
 from gideon.worker import lexical
 
@@ -40,20 +43,20 @@ class Layout(unittest.TestCase):
             1: "718d29a870ab7c7777c4dc244d9b4e7e63cf75d19bdd57bb0c6c88874711e15f",
         }
         canonical = json.dumps(
-            [matters.INDEX_BODY, matters.collection_body(DIMENSIONS), matters.PAYLOAD_INDEXES],
+            [matterslayout.INDEX_BODY, matterslayout.collection_body(DIMENSIONS), matterslayout.PAYLOAD_INDEXES],
             sort_keys=True, separators=(",", ":"),
         )
         self.assertEqual(
-            hashlib.sha256(canonical.encode()).hexdigest(), digests[matters.LAYOUT_NUMBER],
+            hashlib.sha256(canonical.encode()).hexdigest(), digests[matterslayout.LAYOUT_NUMBER],
             "Move the layout number when any store body changes.",
         )
 
     def test_lexical_mapping_is_strict_and_uses_the_worker_citation_analyzer(self) -> None:
-        body = matters.INDEX_BODY
+        body = matterslayout.INDEX_BODY
         self.assertEqual(body["settings"]["analysis"], lexical.INDEX_SETTINGS["analysis"])
         mapping = body["mappings"]
         self.assertEqual(mapping["dynamic"], "strict")
-        self.assertEqual(mapping["_meta"], {"layout_number": matters.LAYOUT_NUMBER})
+        self.assertEqual(mapping["_meta"], {"layout_number": matterslayout.LAYOUT_NUMBER})
         expected = {
             "text": {"type": "text", "analyzer": "citation"},
             **{key: {"type": "keyword"} for key in (
@@ -67,17 +70,29 @@ class Layout(unittest.TestCase):
 
     def test_vector_width_and_tenant_payload_indexes(self) -> None:
         for dimensions in (DIMENSIONS, DIMENSIONS + 1):
-            body = matters.collection_body(dimensions)
+            body = matterslayout.collection_body(dimensions)
             self.assertEqual(body["vectors"], {
                 "size": dimensions, "distance": "Cosine", "datatype": "float16", "on_disk": True,
             })
             self.assertEqual(body["hnsw_config"]["m"], 0)
             self.assertGreater(body["hnsw_config"]["payload_m"], 0)
             self.assertEqual(body["quantization_config"], {"scalar": {"type": "int8", "always_ram": True}})
-        self.assertEqual(matters.PAYLOAD_INDEXES, {
+        self.assertEqual(matterslayout.PAYLOAD_INDEXES, {
             "kb_id": {"type": "keyword", "is_tenant": True},
             **dict.fromkeys(("doc_id", "doc_type", "profile", "section_type", "dupe_cluster"), "keyword"),
         })
+
+    def test_field_tuples_follow_the_store_bodies(self) -> None:
+        self.assertEqual(matterslayout.LEXICAL_FIELDS, tuple(matterslayout.INDEX_BODY["mappings"]["properties"]))
+        self.assertEqual(matterslayout.PAYLOAD_KEYS, (*matterslayout.PAYLOAD_INDEXES, "chunk_id", "boilerplate"))
+
+    def test_layout_is_a_stdlib_only_worker_source(self) -> None:
+        path = Path(matterslayout.__file__).resolve()
+        self.assertIn(path.relative_to(ROOT).as_posix(), WorkerService.sources)
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in iter_imports(tree, module_level_only=False):
+            for name in absolute_targets(node, path):
+                self.assertIn(name.partition(".")[0], sys.stdlib_module_names)
 
     def test_host_import_boundary(self) -> None:
         self.assertEqual(violations(frozenset({Path(matters.__file__).resolve()}), module_level_only=False), [])
@@ -85,13 +100,14 @@ class Layout(unittest.TestCase):
 
 class Identity(unittest.TestCase):
     def test_name_and_hash_use_collection_layout_and_space(self) -> None:
-        collection = worker.UPLOAD_COLLECTION_NAMES[0]
-        self.assertEqual(matters.generation_name(SPACE), f"{collection}__m{matters.LAYOUT_NUMBER}__{SPACE}")
-        canonical = f"{collection}\n{matters.LAYOUT_NUMBER}\n{SPACE}\n"
+        collection = matterslayout.COLLECTION_NAME
+        self.assertEqual(collection, worker.UPLOAD_COLLECTION_NAMES[0])
+        self.assertEqual(matters.generation_name(SPACE), f"{collection}__m{matterslayout.LAYOUT_NUMBER}__{SPACE}")
+        canonical = f"{collection}\n{matterslayout.LAYOUT_NUMBER}\n{SPACE}\n"
         digest = matters.inputs_hash(SPACE)
         self.assertEqual(digest, hashlib.sha256(canonical.encode()).hexdigest())
         self.assertNotEqual(digest, matters.inputs_hash("another-fixture-space"))
-        with patch.object(matters, "LAYOUT_NUMBER", matters.LAYOUT_NUMBER + 1):
+        with patch.object(matters, "LAYOUT_NUMBER", matterslayout.LAYOUT_NUMBER + 1):
             self.assertNotEqual(digest, matters.inputs_hash(SPACE))
 
     def test_invalid_space_and_byte_limit(self) -> None:
@@ -151,7 +167,7 @@ class Ensure(unittest.TestCase):
         assert isinstance(profile, models.HardwareProfile) and profile.embedding_space is not None
         self.space = profile.embedding_space
         self.name = matters.generation_name(self.space.id)
-        self.collection = worker.UPLOAD_COLLECTION_NAMES[0]
+        self.collection = matterslayout.COLLECTION_NAME
         self.lexical_read = f"{OPENSEARCH_SERVICE_NAME} GET /{self.name}/_mapping"
         self.dense_read = f"{QDRANT_SERVICE_NAME} GET /collections/{self.name}"
         self.dense_create = f"{QDRANT_SERVICE_NAME} PUT /collections/{self.name}"
@@ -174,11 +190,11 @@ class Ensure(unittest.TestCase):
         self.assertEqual(host.rows[self.name].state, "live")
         for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
             self.assertEqual(host.stores.aliases[store][self.collection], (self.name,))
-        self.assertEqual(host.stores.indices[self.name], matters.INDEX_BODY)
+        self.assertEqual(host.stores.indices[self.name], matterslayout.INDEX_BODY)
         info = host.stores.collections[self.name]
-        vector = matters.collection_body(self.space.dimensions)
+        vector = matterslayout.collection_body(self.space.dimensions)
         self.assertEqual(info["config"]["params"]["vectors"], vector["vectors"])
-        for field, schema in matters.PAYLOAD_INDEXES.items():
+        for field, schema in matterslayout.PAYLOAD_INDEXES.items():
             entry = info["payload_schema"][field]
             if isinstance(schema, str):
                 self.assertEqual(entry["data_type"], schema)
@@ -210,16 +226,16 @@ class Ensure(unittest.TestCase):
         self.assertEqual(host.stores.events, [
             "record read", "record insert", self.lexical_read, self.dense_read,
             f"{OPENSEARCH_SERVICE_NAME} PUT /{self.name}", self.dense_create, self.dense_read,
-            *[self.payload_create for _ in matters.PAYLOAD_INDEXES], self.dense_read, "record make live",
+            *[self.payload_create for _ in matterslayout.PAYLOAD_INDEXES], self.dense_read, "record make live",
             f"{OPENSEARCH_SERVICE_NAME} GET /_alias/{self.collection}", f"{QDRANT_SERVICE_NAME} GET /aliases",
             f"{OPENSEARCH_SERVICE_NAME} POST /_aliases", f"{QDRANT_SERVICE_NAME} POST /collections/aliases",
         ])
         self.assertEqual(host.stores.writes[:2], [
-            (OPENSEARCH_SERVICE_NAME, "PUT", f"/{self.name}", matters.INDEX_BODY),
-            (QDRANT_SERVICE_NAME, "PUT", f"/collections/{self.name}", matters.collection_body(self.space.dimensions)),
+            (OPENSEARCH_SERVICE_NAME, "PUT", f"/{self.name}", matterslayout.INDEX_BODY),
+            (QDRANT_SERVICE_NAME, "PUT", f"/collections/{self.name}", matterslayout.collection_body(self.space.dimensions)),
         ])
         self.assertEqual([body for _, _, path, body in host.stores.writes if path.endswith("/index?wait=true")], [
-            {"field_name": field, "field_schema": schema} for field, schema in matters.PAYLOAD_INDEXES.items()
+            {"field_name": field, "field_schema": schema} for field, schema in matterslayout.PAYLOAD_INDEXES.items()
         ])
 
     def test_live_rerun_writes_nothing_and_converges_stale_aliases(self) -> None:
@@ -255,7 +271,7 @@ class Ensure(unittest.TestCase):
 
     @staticmethod
     def seed_live_objects(host: "MattersHost", name: str) -> None:
-        host.stores.indices[name] = matters.INDEX_BODY
+        host.stores.indices[name] = matterslayout.INDEX_BODY
         host.stores.collections[name] = {"config": {}, "payload_schema": {}}
 
     def test_another_live_generation_leaves_the_new_one_building(self) -> None:
@@ -272,7 +288,7 @@ class Ensure(unittest.TestCase):
                 self.assertIn("another generation is live", result.clause)
                 self.assertEqual(host.rows[self.name].state, "building")
                 self.assertIn(self.name, host.stores.indices)
-                self.assertEqual(set(host.stores.collections[self.name]["payload_schema"]), set(matters.PAYLOAD_INDEXES))
+                self.assertEqual(set(host.stores.collections[self.name]["payload_schema"]), set(matterslayout.PAYLOAD_INDEXES))
                 for store in (OPENSEARCH_SERVICE_NAME, QDRANT_SERVICE_NAME):
                     self.assertEqual(host.stores.aliases[store][self.collection], (old.gen_id,))
                 self.assertNotIn("record make live", host.stores.events)
@@ -351,12 +367,12 @@ class Ensure(unittest.TestCase):
                     self.assertEqual(host.stores.writes, [])
                     self.assertNotIn("record make live", host.stores.events)
             host = self.ready(state)
-            host.stores.indices[self.name]["mappings"]["_meta"]["layout_number"] = matters.LAYOUT_NUMBER + 1
+            host.stores.indices[self.name]["mappings"]["_meta"]["layout_number"] = matterslayout.LAYOUT_NUMBER + 1
             self.assert_refused(host, "opensearch layout number differs")
             self.assertEqual(host.stores.writes, [])
 
     def test_missing_live_indexes_and_different_indexes_refuse_without_writes(self) -> None:
-        for field in matters.PAYLOAD_INDEXES:
+        for field in matterslayout.PAYLOAD_INDEXES:
             with self.subTest(field=field):
                 host = self.ready()
                 del host.stores.collections[self.name]["payload_schema"][field]
@@ -402,7 +418,7 @@ class Ensure(unittest.TestCase):
                     body for _, method, _, body in host.stores.writes if method == "PUT"
                 ], [
                     {"field_name": field, "field_schema": schema}
-                    for field, schema in matters.PAYLOAD_INDEXES.items() if field not in present
+                    for field, schema in matterslayout.PAYLOAD_INDEXES.items() if field not in present
                 ])
                 promoted = host.stores.events.index("record make live")
                 self.assertEqual(host.stores.events[promoted - 1], self.dense_read)
@@ -419,5 +435,5 @@ class Ensure(unittest.TestCase):
         self.assertEqual(self.ensure(host).outcome, "created")
         self.assert_live(host)
         self.assertEqual([body for _, method, _, body in host.stores.writes if method == "PUT"], [
-            {"field_name": "kb_id", "field_schema": matters.PAYLOAD_INDEXES["kb_id"]},
+            {"field_name": "kb_id", "field_schema": matterslayout.PAYLOAD_INDEXES["kb_id"]},
         ])

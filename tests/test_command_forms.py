@@ -50,6 +50,8 @@ OLD_LOG_COMMAND_ENTRIES = (
     ("gideon/host/apply.py", "journalctl -xe", "systemd's daemon reload has no GIDEON unit"),
     ("gideon/host/upgrade.py", "Read sudo journalctl -u ", "the restored tree may predate reading units by full name"),
     ("gideon/host/logs.py", "journalctl --version", "the journal reader asks for its tool's diagnostic"),
+    ("gideon/host/boxstate.py", "/usr/bin/journalctl", "the root wrapper runs its journal tool by fixed path"),
+    ("gideon/host/steps/runnerdaemon.py", "journalctl --user -u ", "the runner daemon belongs to the account's user manager and has no system unit in the logs registry"),
 )
 LOG_INSTRUCTION_ENTRIES = (
     ("gideon/worker/__main__.py", "check the worker's mounted secret and database logs", "the refusal prints inside the worker container"),

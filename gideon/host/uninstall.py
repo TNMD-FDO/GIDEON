@@ -53,7 +53,7 @@ class PurgedDropIn:
 
 KEPT_DROP_INS: Final[tuple[KeptDropIn, ...]] = (
     KeptDropIn(JOURNALD_DROP_IN, "journald retention"),
-    KeptDropIn(SSHD_POLICY, "key-only SSH login"),
+    KeptDropIn(SSHD_POLICY, "SSH login rule"),
     KeptDropIn(SSHD_RANGE_POLICY, "SSH range limits"),
     KeptDropIn(AUTO_UPGRADES_DROP_IN, "automatic upgrades"),
 )

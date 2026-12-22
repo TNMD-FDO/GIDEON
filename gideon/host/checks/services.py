@@ -4,6 +4,7 @@ import shlex
 import smtplib
 import ssl
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
 
@@ -268,6 +269,52 @@ class BackupSshCheck(PreflightCheck):
                 "docs/runbooks/office-services-setup.md §3, then re-run preflight.",
             )
         return CheckReport(Severity.PASS, f"backup target path is writable: {target.path}")
+
+
+class BackupProtectedCheck(PreflightCheck):
+    """Read the protected backup copies and check the login's write refusals."""
+
+    name = "backup-protected"
+    summary = "check that the backup login cannot write to the protected copies"
+
+    def run(self, context: PreflightContext) -> CheckReport:
+        """Judge the protection of the newest copy without judging its age."""
+
+        # The reading imports the backup set's model, which imports render,
+        # which registers these checks; importing here breaks that cycle.
+        from gideon.host import protectedcopy
+
+        fix = protectedcopy.protected_fix("preflight")
+        ssh_report = context.earlier_reports.get(BackupSshCheck.name)
+        if ssh_report is not None and ssh_report.severity is Severity.REFUSE:
+            return CheckReport(
+                Severity.WARN,
+                "protected copies were not read because backup-ssh refused",
+                fix,
+            )
+        if context.site.backup.target.protected_path is None:
+            return CheckReport(Severity.WARN, "backup.target.protected_path is unset", fix)
+
+        verdict = protectedcopy.read_protected_copy(
+            context.host, context.site, now=datetime.now(UTC),
+        )
+        # A new office's target takes its first copy after the first push,
+        # and preflight judges no age, so only an unreadable or writable
+        # copy refuses.
+        severity = {
+            "ok": Severity.PASS,
+            "stale": Severity.PASS,
+            "unset": Severity.WARN,
+            "no-copy": Severity.WARN,
+            "unverified": Severity.WARN,
+            "unreadable": Severity.REFUSE,
+            "writable": Severity.REFUSE,
+        }[verdict.state]
+        return CheckReport(
+            severity,
+            verdict.describe(judge_age=False),
+            "" if severity is Severity.PASS else fix,
+        )
 
 
 SmtpTransport = Callable[[str, int, str, Sequence[str], str, str | None, str | None], None]

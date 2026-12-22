@@ -39,6 +39,9 @@ class SiteSchema(unittest.TestCase):
             kind = spec.kind
             if kind in ("string", "non-empty string", "timezone", "CIDR"):
                 self.assertEqual(leaf["type"], "string")
+            elif kind == "IPv4 address or empty":
+                self.assertEqual(leaf["type"], "string")
+                self.assertEqual(leaf["anyOf"], [{"const": ""}, {"format": "ipv4"}])
             elif kind == "int":
                 self.assertEqual(leaf["type"], "integer")
             elif kind == "enum":
@@ -87,6 +90,14 @@ class SiteSchema(unittest.TestCase):
 
         self._assert_required_arrays(schema, expected_required)
 
+    def test_https_address_is_an_optional_ipv4_address_allowing_empty(self) -> None:
+        schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
+        leaf = schema_at(schema, "https_address")
+        self.assertEqual(leaf["type"], "string")
+        self.assertEqual(leaf["anyOf"], [{"const": ""}, {"format": "ipv4"}])
+        self.assertEqual(leaf["default"], "")
+        self.assertNotIn("https_address", schema["required"])
+
     def test_https_only_cidrs_is_an_optional_array_allowing_empty(self) -> None:
         schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
         self.assertEqual(schema_at(schema, "https_only_cidrs"), {
@@ -114,6 +125,15 @@ class SiteSchema(unittest.TestCase):
     def test_additional_properties_is_false_at_every_object_level(self) -> None:
         schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
         self._assert_closed_objects(schema)
+
+    def test_protected_path_is_optional_non_empty_string(self) -> None:
+        schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
+        target = schema_at(schema, "backup.target")
+        path = schema_at(schema, "backup.target.protected_path")
+        self.assertEqual(path["type"], "string")
+        self.assertEqual(path["minLength"], 1)
+        self.assertIsNone(path["default"])
+        self.assertNotIn("protected_path", target["required"])
 
     def _assert_required_arrays(
         self, node: dict, expected: dict[str, list[str]], path: str = ""

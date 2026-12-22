@@ -17,6 +17,7 @@ from gideon.parse.readers import READERS
 # A change to the list's content takes a new version and a new digest.
 VERSION_DIGESTS = {
     1: "4301f845402d45b4e7c567b17fb3df3ab0905156376d24a413999e98b2ab8b1b",
+    2: "88ddd77fcde716d7f0f3de2406e0292c2a55c427f7b8c938cc3ac8f394ee9267",
 }
 
 
@@ -37,10 +38,10 @@ class Allowlist(unittest.TestCase):
     def test_entries_and_verdicts(self) -> None:
         entries = allowlist.ACCEPTED_TYPES
         self.assertTrue(entries)
+        self.assertEqual({entry.reader_key for entry in entries.values()}, READERS.keys() - {"filetype"})
         for key, entry in entries.items():
             with self.subTest(key=key):
                 self.assertEqual(entry.key, key)
-                self.assertIn(entry.reader_key, READERS)
                 self.assertTrue(entry.words)
         for key, verdict in allowlist.FORMAT_VERDICTS.items():
             with self.subTest(format_key=key):
@@ -55,6 +56,13 @@ class Allowlist(unittest.TestCase):
             {*entries.values(), *allowlist.REFUSAL_REASONS},
         )
         self.assertEqual(allowlist.verdict_for("fictitious-moon-format"), "unlisted")
+        sheet = entries["sheet"]
+        self.assertEqual(sheet.reader_key, "sheet")
+        self.assertEqual(sheet.words, "Excel (.xlsx) and CSV spreadsheets")
+        for key in ("ooxml-sheet", "delimited"):
+            self.assertIs(allowlist.verdict_for(key), sheet)
+        for key in ("zip", "ole2"):
+            self.assertEqual(allowlist.verdict_for(key), "unlisted")
 
     def test_refusal_words_match_limits_and_child(self) -> None:
         reasons = allowlist.REFUSAL_REASONS
@@ -73,7 +81,7 @@ class Allowlist(unittest.TestCase):
 
     def test_accepted_sentence(self) -> None:
         words = [entry.words for entry in allowlist.ACCEPTED_TYPES.values()]
-        self.assertEqual(allowlist.accepted_sentence(), f"GIDEON reads {words[0]}.")
+        self.assertEqual(allowlist.accepted_sentence(), f"GIDEON reads {' and '.join(words)}.")
         fictitious = {
             key: allowlist.AcceptedType(key, key, wording)
             for key, wording in (

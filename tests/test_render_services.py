@@ -171,6 +171,7 @@ class Registry(unittest.TestCase):
                     "gideon/worker", "gideon/parse", "gideon/host/cas.py", "gideon/host/sysio.py",
                     "gideon/host/report.py", "gideon/casecite", "gideon/extraction",
                     "gideon/host/index/sample.py", "gideon/host/index/header.py",
+                    "gideon/host/index/matterslayout.py",
                 ),
                 **dict.fromkeys(parse_service_names(), ("gideon/parse",)),
                 EGRESS_SERVICE_NAME: ("gideon/egress",),

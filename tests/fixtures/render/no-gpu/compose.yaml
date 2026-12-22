@@ -467,6 +467,9 @@ services:
       GIDEON_WORKER_QDRANT_KEY_FILE: "/run/secrets/qdrant_api_key"
       GIDEON_WORKER_EMBED_URL: "http://gideon-embed:8000"
       GIDEON_WORKER_EMBED_KEY_FILE: "/run/secrets/embed_api_key"
+      GIDEON_WORKER_EMBED_MODEL: "gideon-embed"
+      GIDEON_WORKER_EMBED_SPACE: "qwen3-embedding-8b-1024-bf16"
+      GIDEON_WORKER_EMBED_DIMENSIONS: "1024"
       GIDEON_WORKER_PARSE_SOCKETS: "/data/spool/parse-1/parse.sock,/data/spool/parse-2/parse.sock"
       GIDEON_WORKER_PARSE_CLIENT_DIRECTORY: "/data/spool/parse-client"
       HTTPS_PROXY: "http://gideon-egress:3128"
@@ -490,7 +493,7 @@ services:
       - "internal"
     mem_limit: 12000000000
   gideon-parse-1:
-    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:8b5da68cee4c81a272a54a4f90dd8b8dfdf3f77b3d74bf573ae0e542dcb6a16a"
+    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:92f69b5a56a8720efa913866f638b077ebd5839f92ce0d9fba74793d986ddb7a"
     restart: "unless-stopped"
     init: false
     command:
@@ -537,7 +540,7 @@ services:
     mem_limit: 12000000000
     memswap_limit: 12000004096
   gideon-parse-2:
-    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:8b5da68cee4c81a272a54a4f90dd8b8dfdf3f77b3d74bf573ae0e542dcb6a16a"
+    image: "ghcr.io/tnmd-fdo/gideon-parse@sha256:92f69b5a56a8720efa913866f638b077ebd5839f92ce0d9fba74793d986ddb7a"
     restart: "unless-stopped"
     init: false
     command:

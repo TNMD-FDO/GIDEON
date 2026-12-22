@@ -5,7 +5,7 @@ import hashlib
 import os
 import stat
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -128,6 +128,7 @@ class RenderOutcome:
     classifications: list[tuple[str, FileChange, str]] = field(default_factory=list)
     stale: set[str] = field(default_factory=set)
     exit_code: int = 1
+    problem: Problem | None = None
 
 
 def _refusal(problem: object, fix: str, command: str = "render") -> str:
@@ -931,6 +932,7 @@ def render_to_disk(
     root: PathLike,
     diff: bool,
     command: str,
+    check: Callable[[RenderInputs], Problem | None] | None = None,
 ) -> RenderOutcome:
     """Render, classify, and optionally write files for a host command."""
 
@@ -948,6 +950,10 @@ def render_to_disk(
     if loaded is None:
         return RenderOutcome()
     inputs, site_text, lock_text, models_lock_text, egress_text, substituted_names = loaded
+    if check is not None:
+        problem = check(inputs)
+        if problem is not None:
+            return RenderOutcome(inputs=inputs, problem=problem)
     try:
         rendered = render_all(inputs)
     except Exception as exc:  # noqa: BLE001  # command boundary must not traceback

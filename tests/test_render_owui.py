@@ -34,7 +34,7 @@ from gideon.host.render.api import (
     UPLOAD_SECRET_NAME,
     api_base_url,
 )
-from gideon.host.render.ci import CI_BASE_URL
+from gideon.host.render.ci import CI_BASE_URL, ci_compose_document
 from gideon.host.render.compose import NETWORK_NAME, service_names
 from gideon.host.render.drill import (
     DRILL_PORT,
@@ -289,6 +289,18 @@ class Environment(unittest.TestCase):
                 ValueError, r"Correct hostname in /etc/gideon/site\.yaml, then re-run render\.$"
             ):
                 webui_origin(url)
+
+    def test_explicit_webui_url_keeps_its_one_origin_with_https_address(self) -> None:
+        base = inputs(SECOND)
+        self.assertTrue(base.site.https_address)
+        for url, origin in (
+            (f"https://{base.site.hostname}", f"https://{base.site.hostname}"),
+            ("https://FRONTEND.EXAMPLE.INVALID:8443/chat", "https://frontend.example.invalid:8443"),
+        ):
+            with self.subTest(url=url):
+                environment = owui_environment(base, webui_url=url)
+                self.assertEqual(environment["WEBUI_URL"], url)
+                self.assertEqual(environment["CORS_ALLOW_ORIGIN"], origin)
 
     def test_interface_defaults_apply_to_every_frontend_environment(self) -> None:
         for frontend, environment in _frontend_environments().items():
@@ -1245,6 +1257,41 @@ class ComposeShape(unittest.TestCase):
         environment = compose["services"]["open-webui"]["environment"]
         self.assertEqual(environment["WEBUI_URL"], f"https://{hostname}")
         self.assertEqual(environment["CORS_ALLOW_ORIGIN"], f"https://{hostname.lower()}")
+
+    def test_site_with_https_address_lists_both_origins_in_order(self) -> None:
+        base = inputs(SECOND)
+        self.assertTrue(base.site.https_address)
+        hostname = base.site.hostname.upper()
+        site = replace(base.site, hostname=hostname)
+        for no_gpu in (False, True):
+            with self.subTest(no_gpu=no_gpu):
+                rendered = render_all(replace(base, site=site, no_gpu=no_gpu))
+                compose = yaml.safe_load(rendered.by_path["compose.yaml"].content)
+                environment = compose["services"][OpenWebuiService.name]["environment"]
+                self.assertEqual(environment["WEBUI_URL"], f"https://{hostname}")
+                self.assertEqual(
+                    environment["CORS_ALLOW_ORIGIN"].split(";"),
+                    [f"https://{hostname.lower()}", f"https://{site.https_address}"],
+                )
+
+    def test_loopback_projects_keep_their_single_origin_with_https_address(self) -> None:
+        base = inputs(SECOND)
+        self.assertTrue(base.site.https_address)
+        for builder, rendered_inputs, url in (
+            (drill_compose_document, replace(base, no_gpu=True), f"http://127.0.0.1:{DRILL_PORT}"),
+            (ci_compose_document, base, CI_BASE_URL),
+        ):
+            with self.subTest(url=url):
+                document = builder(rendered_inputs)
+                unset_inputs = replace(
+                    rendered_inputs, site=replace(rendered_inputs.site, https_address="")
+                )
+                self.assertEqual(document, builder(unset_inputs))
+                services = cast(Mapping[str, object], document["services"])
+                frontend = cast(Mapping[str, object], services[OpenWebuiService.name])
+                environment = cast(Mapping[str, str], frontend["environment"])
+                self.assertEqual(environment["WEBUI_URL"], url)
+                self.assertEqual(environment["CORS_ALLOW_ORIGIN"], webui_origin(url))
 
     def test_every_rendered_service_carries_the_site_timezone(self) -> None:
         for site_path in (EXAMPLE, SECOND):

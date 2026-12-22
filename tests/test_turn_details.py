@@ -103,6 +103,12 @@ class DetailRule(unittest.TestCase):
 
 
 class DetailEquivalence(unittest.TestCase):
+    def test_tab_separated_cells_keep_distinct_numbers(self) -> None:
+        passage = "Fictitious red\t12\t345\n\nFictitious green\t67\t890"
+        self.assertEqual(details.read_source(passage), frozenset(
+            details.NumberValue(Decimal(value)) for value in (12, 345, 67, 890)
+        ))
+
     def test_recorded_pairs(self) -> None:
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         self.assertEqual(details.EQUIVALENCE_LIST, fixture["version"])

@@ -7,13 +7,24 @@ import json
 import os
 import shlex
 import subprocess
+import tempfile
 import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest import mock
 
-from gideon.host import backup, backuplock, backupset, report, site, sshtarget, stack
+from gideon.host import (
+    backup,
+    backuplock,
+    backupset,
+    protectedcopy,
+    report,
+    site,
+    sshtarget,
+    stack,
+)
 from gideon.host.steps.site_dirs import AGE_RECIPIENT_PATH
 from gideon.host.sysio import Command, PathLike
 
@@ -25,6 +36,7 @@ NOW = datetime(2026, 9, 2, 12, 0, tzinfo=UTC)
 RECIPIENT = "age1" + "a" * 58
 OLD_SNAPSHOTS = ("20260701T120000Z", "20260702T120000Z", "20260703T120000Z")
 OLD_LISTING = "".join(f"{name}\t1\n" for name in OLD_SNAPSHOTS)
+PROTECTED_PATH = "/backup/fictitious 'protected # path"
 
 SITE = """\
 office:
@@ -140,6 +152,7 @@ class FakeHost:
         removal_seconds: Mapping[str, float] | None = None,
         removal_exits: Mapping[str, int] | None = None,
         transfer_seconds: float = 0.0,
+        protected_replies: Mapping[str, tuple[int, str]] | None = None,
     ) -> None:
         self.files = dict(files)
         self.names = list(names)
@@ -158,6 +171,7 @@ class FakeHost:
         self.removal_seconds = dict(removal_seconds or {})
         self.removal_exits = dict(removal_exits or {})
         self.transfer_seconds = transfer_seconds
+        self.protected_replies = dict(protected_replies or {})
         self.calls: list[tuple[tuple[str, ...], str | None, float | None]] = []
         self.writes: list[str] = []
         self.locks: dict[str, str] = {}
@@ -198,6 +212,17 @@ class FakeHost:
             if command[-1] == "true":
                 return result(command, returncode=int(self.fail_target))
             remote_word = command[-1]
+            if remote_word.startswith("sh -c "):
+                remote_script = shlex.split(remote_word)[2]
+                if remote_script.startswith("marker="):
+                    returncode, stdout = self.protected_replies.get("marker", (0, ""))
+                    return result(command, returncode=returncode, stdout=stdout)
+                if "for copy in " in remote_script:
+                    returncode, stdout = self.protected_replies.get("listing", (0, ""))
+                    return result(command, returncode=returncode, stdout=stdout)
+                if remote_script.startswith("copy="):
+                    returncode, stdout = self.protected_replies.get("attempts", (0, "refused\trefused\n"))
+                    return result(command, returncode=returncode, stdout=stdout)
             if "rm -rf --" in remote_word:
                 script = shlex.split(shlex.split(remote_word)[2])
                 name = os.path.basename(script[script.index("rm") + 3])
@@ -322,6 +347,8 @@ def host(
     removal_seconds: Mapping[str, float] | None = None,
     removal_exits: Mapping[str, int] | None = None,
     transfer_seconds: float = 0.0,
+    protected_path: str | None = None,
+    protected_replies: Mapping[str, tuple[int, str]] | None = None,
 ) -> FakeHost:
     value = local_set_manifest or manifest()
     files = {
@@ -334,6 +361,11 @@ def host(
     }
     if cgroup is not None:
         files["/proc/self/cgroup"] = cgroup
+    if protected_path is not None:
+        files[SITE_PATH] = SITE.replace(
+            "    path: /backup/snapshots\n",
+            f"    path: /backup/snapshots\n    protected_path: {json.dumps(protected_path)}\n",
+        )
     if listing_text is not None:
         for pin in value.listings.values():
             files[os.path.join(backupset.set_dir(value.label), pin.file)] = listing_text
@@ -362,14 +394,15 @@ def host(
         removal_seconds=removal_seconds,
         removal_exits=removal_exits,
         transfer_seconds=transfer_seconds,
+        protected_replies=protected_replies,
     )
 
 
-def push(fake: FakeHost) -> tuple[int, str]:
+def push(fake: FakeHost, *, verify_all: bool = False) -> tuple[int, str]:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         code = backup.run_backup_push(
-            argparse.Namespace(verify_all=False), host=fake, now=NOW,
+            argparse.Namespace(verify_all=verify_all), host=fake, now=NOW,
             clock=fake.clock, environ=fake.environ,
         )
     return code, out.getvalue()
@@ -500,7 +533,7 @@ class PushContracts(unittest.TestCase):
         self.assertNotIn(backuplock.BACKUP_LOCK.path, fake.locks)
         self.assertEqual(
             [line.split(":", 1)[0] for line in out.getvalue().splitlines()],
-            ["record", "list", "push", "check", "finalize", "audit", "prune"],
+            ["record", "list", "push", "check", "finalize", "protected", "audit", "prune"],
         )
         record_path = os.path.join(backupset.STAGING, backupset.PUSH_RECORD_NAME)
         parsed = backupset.parse_push_record(fake.files[record_path])
@@ -859,6 +892,152 @@ class PushContracts(unittest.TestCase):
             "Total transferred file size: 987,654 bytes\n"
         )
         self.assertEqual(parsed, backup.PushStats(1_234_567, 987_654))
+
+
+class ProtectedPushContracts(unittest.TestCase):
+    def test_each_protected_state_is_printed_and_recorded_without_stopping_prune(self) -> None:
+        recent = backupset.nightly_label(NOW - timedelta(hours=24))
+        stale = backupset.nightly_label(NOW - timedelta(hours=protectedcopy.PROTECTED_MAX_AGE_HOURS + 1))
+        cases = (
+            ("unset", None, "", (0, ""), 0, "is unset"),
+            ("ok", PROTECTED_PATH, f"copy\tc\t1\nsnapshot\tc\t{recent}\t1\n", (0, "refused\trefused\n"), 0, "refused both"),
+            ("stale", PROTECTED_PATH, f"copy\tc\t1\nsnapshot\tc\t{stale}\t1\n", (0, "refused\trefused\n"), 0, "older than"),
+            ("no-copy", PROTECTED_PATH, "", (0, ""), 0, "no protected copy"),
+            ("unverified", PROTECTED_PATH, f"copy\tc\t0\nsnapshot\tc\t{recent}\t1\n", (0, "refused\tnot-attempted\n"), 0, "holds the marker"),
+            ("unreadable", PROTECTED_PATH, "", (0, ""), 1, "could not be read"),
+            ("writable", PROTECTED_PATH, f"copy\tc\t1\nsnapshot\tc\t{recent}\t1\n", (0, "succeeded\tsucceeded\n"), 0, "writable"),
+        )
+        for state, path, listing, attempts, listing_exit, sentence in cases:
+            with self.subTest(state=state):
+                fake = host(
+                    remote_listing=OLD_LISTING, protected_path=path,
+                    protected_replies={"listing": (listing_exit, listing), "attempts": attempts},
+                )
+                code, output = push(fake)
+                passing = state in {"unset", "ok"}
+                self.assertEqual(code, 0 if passing else 1, output)
+                row = next(line for line in output.splitlines() if line.startswith("protected:"))
+                self.assertIn("protected: ok" if passing else "protected: refuse", row)
+                self.assertIn(sentence, row)
+                if passing:
+                    self.assertNotIn("Fix:", row)
+                else:
+                    self.assertIn(protectedcopy.protected_fix("backup push"), row)
+                self.assertLess(output.index("protected:"), output.index("audit: ok"))
+                self.assertLess(output.index("audit: ok"), output.index("prune: ok"))
+                detail = audit_details(fake, "backup_push")[0]["protected"]
+                assert isinstance(detail, dict)
+                self.assertEqual(detail["state"], state)
+                self.assertTrue(detail["marker_written"])
+                self.assertEqual(audit_details(fake, "backup_prune")[0]["removed"], len(OLD_SNAPSHOTS))
+                self.assertEqual(len(removal_scripts(fake)), len(OLD_SNAPSHOTS))
+                if state in {"ok", "stale", "unverified", "writable"}:
+                    label = stale if state == "stale" else recent
+                    age = protectedcopy.PROTECTED_MAX_AGE_HOURS + 1 if state == "stale" else 24
+                    self.assertEqual(detail, {
+                        "state": state, "marker_written": True, "copies": 1,
+                        "newest_label": label, "newest_age_hours": float(age),
+                        "oldest_label": label, "oldest_age_days": round(age / 24, 1),
+                        "create": attempts[1].split()[0], "remove": attempts[1].split()[1],
+                    })
+                if state == "unset":
+                    marker_commands = [
+                        shlex.split(argv[-1])[2] for argv, _, _ in fake.calls
+                        if argv[0] == "ssh" and "set -C" in argv[-1]
+                    ]
+                    self.assertEqual(len(marker_commands), 1)
+                    self.assertEqual(shlex.split(marker_commands[0].splitlines()[0]), [
+                        f"marker=/backup/snapshots/{protectedcopy.MARKER_NAME}",
+                    ])
+
+    def test_unset_marker_failure_is_reported_but_push_passes(self) -> None:
+        fake = host(protected_replies={"marker": (1, "")})
+        code, output = push(fake)
+        self.assertEqual(code, 0, output)
+        self.assertIn("live marker could not be written", output)
+        detail = audit_details(fake, "backup_push")[0]["protected"]
+        assert isinstance(detail, dict)
+        self.assertEqual((detail["state"], detail["marker_written"]), ("unset", False))
+
+    def test_verify_all_also_reads_and_records_protection(self) -> None:
+        newest = backupset.nightly_label(NOW - timedelta(hours=24))
+        fake = host(
+            protected_path=PROTECTED_PATH,
+            protected_replies={"listing": (0, f"copy\tfictitious\t1\nsnapshot\tfictitious\t{newest}\t1\n")},
+        )
+        code, output = push(fake, verify_all=True)
+        self.assertEqual(code, 0, output)
+        self.assertIn("protected: ok", output)
+        row = audit_details(fake, "backup_push")[0]
+        self.assertTrue(row["verify_all"])
+        detail = row["protected"]
+        assert isinstance(detail, dict)
+        self.assertEqual((detail["state"], detail["newest_label"]), ("ok", newest))
+
+    def test_outcome_distinguishes_stage_failure_from_failed_protection_and_success(self) -> None:
+        for fake, stages_ok, state in (
+            (host(check_output="fictitious-file: FAILED\n"), False, None),
+            (host(protected_path=PROTECTED_PATH), True, "no-copy"),
+            (host(), True, "unset"),
+            (host(remote_listing=OLD_LISTING, removal_exits={OLD_SNAPSHOTS[0] + backupset.REMOVING_SUFFIX: 1}), False, "unset"),
+        ):
+            with self.subTest(stages_ok=stages_ok, state=state), contextlib.redirect_stdout(io.StringIO()):
+                outcome = backup.run_backup_push_outcome(
+                    argparse.Namespace(), host=fake, now=NOW, clock=fake.clock, environ=fake.environ,
+                )
+                self.assertEqual(outcome.stages_ok, stages_ok)
+                self.assertEqual(outcome.protected.state if outcome.protected else None, state)
+                self.assertEqual(outcome.ok, stages_ok and state == "unset")
+                self.assertNotIn(backuplock.BACKUP_LOCK.path, fake.locks)
+
+    def test_prune_keeps_a_selected_old_label_in_both_guards(self) -> None:
+        kept, *others = OLD_SNAPSHOTS
+        fake = host(remote_listing=OLD_LISTING)
+        config = site.load_site(SITE_PATH, host=fake).config
+        assert config is not None
+        self.assertGreater((NOW - datetime.strptime(kept, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)).days, config.backup.remote_days)
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = backup.run_backup_push_outcome(
+                argparse.Namespace(), host=fake, now=NOW, clock=fake.clock, environ=fake.environ,
+                keep_labels=frozenset({kept}),
+            )
+        self.assertTrue(outcome.ok)
+        self.assertIn(f"{kept}\t1\n", fake.remote_listing)
+        self.assertEqual(
+            [os.path.basename(script[script.index("rm") + 3]) for script in removal_scripts(fake)],
+            [name + backupset.REMOVING_SUFFIX for name in others],
+        )
+        self.assertIsNone(backup._safe_remote_snapshot_path(config, kept, PUSH_LABEL, frozenset({kept})))
+
+    def test_live_marker_and_non_label_directory_are_passed_over(self) -> None:
+        fake = host()
+        config = site.load_site(SITE_PATH, host=fake).config
+        assert config is not None
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / protectedcopy.MARKER_NAME).touch()
+            (root / "#snapshot").mkdir()
+            old = root / OLD_SNAPSHOTS[0]
+            old.mkdir()
+            (old / backupset.PUSH_RECORD_NAME).write_text("fictitious")
+            local = replace(config, backup=replace(config.backup, target=replace(config.backup.target, path=directory)))
+            listed = subprocess.run(
+                ["sh", "-c", backup._remote_listing_script(local)], text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertNotIn(protectedcopy.MARKER_NAME, listed.stdout)
+        snapshots = backup._parse_remote_listing(listed.stdout)
+        assert isinstance(snapshots, tuple)
+        self.assertEqual({snapshot.label: snapshot.complete for snapshot in snapshots},
+                         {"#snapshot": False, OLD_SNAPSHOTS[0]: True})
+        self.assertEqual(backup._push_prune_names(
+            snapshots, now=NOW, remote_days=config.backup.remote_days, current_label=PUSH_LABEL,
+        ), (OLD_SNAPSHOTS[0],))
+        fake = host(remote_listing=listed.stdout)
+        code, output = push(fake)
+        self.assertEqual(code, 0, output)
+        self.assertIn("#snapshot\t0\n", fake.remote_listing)
+        self.assertEqual(len(removal_scripts(fake)), 1)
 
 
 class PruneContracts(unittest.TestCase):

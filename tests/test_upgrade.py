@@ -8,7 +8,9 @@ import itertools
 import json
 import os
 import shutil
+import stat
 import subprocess
+import sys
 import unittest
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -22,6 +24,7 @@ from forms_harness import command_form
 from test_announcements import window_query_argv
 from test_apply import lock_stat, lock_table
 from test_owui import ADMIN_KEY, Frontend, factory_for
+from test_style import FakeTerminal, terminal_output
 
 import gideon
 from gideon.host import (
@@ -36,13 +39,20 @@ from gideon.host import (
     releasetag,
     report,
     secrets,
+    style,
     sysio,
     upgrade,
 )
 from gideon.host.checks import CheckReport, PreflightCheck, PreflightContext, Severity
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.site import load_site
-from gideon.host.steps import CheckResult, Disposition, ProvisionContext, Step
+from gideon.host.steps import (
+    CheckResult,
+    Disposition,
+    ProvisionContext,
+    Step,
+    devwrappers,
+)
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
 from gideon.host.sysio import Command, PathLike
 
@@ -70,7 +80,7 @@ FORWARD_ROWS = [
 ]
 ROLLBACK_ROWS = [
     "preconditions", "select", "plan", "safety", "audit-intent", "announce", "stop", "identity", "checkout",
-    "restore", "units", "apply", "verify", "engine-verify", "audit-applied", "clear",
+    "wrappers", "restore", "units", "apply", "verify", "engine-verify", "audit-applied", "clear",
 ]
 # The release a rollback returns to: the current version's own pre-release, so the
 # fictitious set names a release other than the running one.
@@ -238,6 +248,7 @@ class FakeHost:
         self.calls: list[tuple[tuple[str, ...], str | None, bool]] = []
         self.child_environments: list[Mapping[str, str] | None] = []
         self.files: dict[str, str] = {str(EXAMPLE): EXAMPLE.read_text()}
+        self.links: dict[str, str] = {}
         self.held_files: dict[str, str] = {}
         self.lock_log: list[tuple[str, str]] = []
         self.reseed_entries: list[str] = []
@@ -411,9 +422,10 @@ class FakeHost:
         if os.fspath(path) == os.fspath(AGE_IDENTITY_PATH) and self.identity_unlink_error:
             raise OSError("identity unlink refused")
         self.unlinked.append(os.fspath(path))
-        if os.fspath(path) not in self.files and not missing_ok:
+        if os.fspath(path) not in self.files and os.fspath(path) not in self.links and not missing_ok:
             raise FileNotFoundError(os.fspath(path))
         self.files.pop(os.fspath(path), None)
+        self.links.pop(os.fspath(path), None)
 
     def listdir(self, path: PathLike) -> list[str]:
         if os.fspath(path) == os.fspath(derivedstores.OPENSEARCH_RESEED_ASIDE.parent):
@@ -432,6 +444,14 @@ class FakeHost:
         if key == os.fspath(AGE_IDENTITY_PATH) and key in self.files:
             return os.stat_result((0o100400, 1, 0, 1, 0, 0, 9, 0, 0, 0))
         raise FileNotFoundError(key)
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key in self.links:
+            return os.stat_result((stat.S_IFLNK | 0o777, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        if key in self.files:
+            return os.stat_result((stat.S_IFREG | 0o644, 1, 0, 1, 0, 0, 0, 0, 0, 0))
+        return self.stat(path)
 
     def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
         assert os.fspath(path) == backuplock.LOCK_DIR
@@ -847,13 +867,40 @@ class UpgradeTests(CommandRunner):
             (FakeHost(applied_release=HIGHER.removeprefix("v")), False),
             (rollback_host(), True),
         ):
-            with self.subTest(rollback=rollback):
+            with self.subTest(rollback=rollback), patch.dict(os.environ, {report.GIDEON_SESSION_WRAPPER: "1"}):
                 code, out, err, _, _ = self.run_upgrade(
                     host, tag=None if rollback else HIGHER, rollback=rollback
                 )
                 self.assertEqual(code, 0, out + err)
                 self.assertGreater(len(host.child_environments), 0)
                 self.assertEqual(host.child_environments, [None] * len(host.child_environments))
+
+    def test_upgrade_children_receive_the_session_wrapper_invocation(self) -> None:
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {report.GIDEON_SESSION_WRAPPER: "1"}):
+            checkout = Path(temporary)
+            package = checkout / "gideon"
+            package.mkdir()
+            (package / "__init__.py").touch()
+            observation = checkout / "example-invocation.json"
+            (package / "__main__.py").write_text(
+                "import json, os, sys\nfrom pathlib import Path\n"
+                f"Path({observation.name!r}).write_text(json.dumps([sys.argv[1:], "
+                f"os.environ.get({report.GIDEON_SESSION_WRAPPER!r})]))\n"
+            )
+            for styled in (False, True):
+                for arguments in (("host", "provision"), ("apply",)):
+                    with self.subTest(styled=styled, arguments=arguments), contextlib.ExitStack() as stack:
+                        if styled:
+                            stack.enter_context(terminal_output(FakeTerminal(), FakeTerminal()))
+                        live = stack.enter_context(style.live_run("upgrade", enabled=styled, threaded=False))
+                        self.assertEqual(live.drawing, styled)
+                        observation.unlink(missing_ok=True)
+                        result = upgrade._child_stage(
+                            sysio.RealHost(), live=live, executable=sys.executable, checkout=checkout,
+                            name=arguments[-1], arguments=arguments, fix="Correct the example child.",
+                        )
+                        self.assertTrue(result.ok, result.detail)
+                        self.assertEqual(json.loads(observation.read_text()), [list(arguments), "1"])
 
     def test_forward_path_stage_order_argv_and_rows(self) -> None:
         host = FakeHost(applied_release=HIGHER.removeprefix("v"))
@@ -1843,6 +1890,7 @@ class RollbackTests(CommandRunner):
         self.assertEqual(runners.calls[0][1].label, safety_label)
         self.assertIn("stop: ok — stack stopped", out)
         self.assertIn(f"checkout: ok — checked out {LOWER_PRE} for {FROM_COMMIT} as {OWNER}", out)
+        self.assertIn("wrappers: ok — skipped (not the build box)", out)
 
         git = host.git_calls()
         self.assertIn(git_as_owner("cat-file", "-e", f"{FROM_COMMIT}^{{commit}}"), git)
@@ -1885,6 +1933,7 @@ class RollbackTests(CommandRunner):
         self.assertTrue(intent.detail["restore_needed"])
         self.assertEqual(applied.detail["phase"], "applied")
         self.assertTrue(applied.detail["intent_recorded"])
+        self.assertEqual(applied.detail["wrappers"], "skipped")
         self.assertEqual(applied.run_id, intent.run_id)
         durations = applied.detail["durations"]
         assert isinstance(durations, Mapping)
@@ -2172,6 +2221,7 @@ class RollbackTests(CommandRunner):
                 self.assertEqual([r.detail["phase"] for r in backend.rows], ["intent", "failed"])
                 self.assertEqual(backend.rows[-1].detail["failed_phase"], row)
                 self.assertTrue(backend.rows[-1].detail["intent_recorded"])
+                self.assertEqual(backend.rows[-1].detail["wrappers"], "skipped")
                 self.assertEqual(rows_of(out)[-2:], ["audit-applied", "clear"])
                 self.assertEqual(host.lock_log[-1], ("release", backuplock.UNAVAILABLE_LOCK.path))
                 self.assertEqual(host.held_files, {})
@@ -2262,6 +2312,227 @@ def load_state(unit: str) -> tuple[str, ...]:
 
 def systemd_calls(host: FakeHost) -> list[tuple[str, ...]]:
     return [command for command, _, _ in host.calls if command[0] in {"find", "systemctl"}]
+
+
+class RollbackWrappersTests(CommandRunner):
+    """The build box's wrappers are withdrawn before the rollback restores."""
+
+    def setUp(self) -> None:
+        self.current = os.fspath(devwrappers.SNAPSHOT_HOME / "current")
+        self.newer_copy = os.fspath(devwrappers.SNAPSHOT_HOME / "example-newer-copy")
+        self.older_copy = os.fspath(devwrappers.SNAPSHOT_HOME / "example-older-copy")
+        # Every wrapper this release lists is withdrawn; a file it does not list, such as a runner wrapper, stays.
+        self.install_wrappers = tuple(os.fspath(devwrappers.WRAPPER_HOME / spec.name) for spec in devwrappers.WRAPPERS)
+        self.kept_wrappers = (os.fspath(devwrappers.WRAPPER_HOME / "gideon-mask"),)
+        self.withdrawals = (self.current, *self.install_wrappers)
+        self.provision = (("host", "provision", "--only", "session-hook"),
+                          ("host", "provision", "--only", "dev-wrappers"))
+
+    def host(self, *, build_box: bool = True, carries_wrappers: bool = True, **kwargs: Any) -> FakeHost:
+        host = rollback_host(**kwargs)
+        if build_box:
+            host.files[os.fspath(nogpu.BUILD_BOX_PATH)] = "example build box\n"
+        if carries_wrappers:
+            host.files[os.fspath(Path(CHECKOUT) / Path(devwrappers.__file__).relative_to(ROOT))] = "# example step\n"
+        host.links[self.current] = self.newer_copy
+        for path in (*self.install_wrappers, *self.kept_wrappers):
+            host.files[path] = "example wrapper\n"
+        return host
+
+    def assert_withdrawn(self, host: FakeHost) -> None:
+        self.assertNotIn(self.current, host.links)
+        self.assertFalse(set(self.install_wrappers) & host.files.keys())
+        self.assertTrue(set(self.kept_wrappers) <= host.files.keys())
+
+    def assert_children(self, host: FakeHost, steps: Sequence[tuple[str, ...]], *, restores: bool = True) -> None:
+        expected = [((PYTHON, "-m", "gideon", *arguments), CHECKOUT, True) for arguments in steps]
+        if restores:
+            expected.append(((PYTHON, "-m", "gideon", "restore", "--from", "staging", "--set", f"pre-{HIGHER}"),
+                             CHECKOUT, True))
+        expected.extend([
+            ((PYTHON, "-m", "gideon", "apply"), CHECKOUT, True),
+            ((PYTHON, "-m", "gideon", "--version"), CHECKOUT, False),
+            ((PYTHON, "-m", "gideon", "engine", "verify"), CHECKOUT, True),
+        ])
+        self.assertEqual([call for call in host.calls if call[0][:3] == (PYTHON, "-m", "gideon")], expected)
+
+    def run_with_children(self, host: FakeHost) -> tuple[int, str, str, FakeRunners, FakeAudit]:
+        run = host.run
+
+        def child(argv: Command, **kwargs: Any) -> sysio.CompletedText:
+            arguments = tuple(argv[3:]) if tuple(argv[:3]) == (PYTHON, "-m", "gideon") else ()
+            if arguments in self.provision:
+                # Both children must see the withdrawal, including on a resumed rollback.
+                self.assert_withdrawn(host)
+            result = run(argv, **kwargs)
+            if arguments == self.provision[1]:
+                # Export can publish the link before writing every wrapper.
+                host.links[self.current] = self.older_copy
+                if result.returncode != 0:
+                    host.files[self.install_wrappers[0]] = "example partial write\n"
+            return result
+
+        with patch.object(host, "run", side_effect=child):
+            return self.run_rollback(host)
+
+    def assert_repair(self, out: str) -> None:
+        row, = [line for line in out.splitlines() if line.startswith("wrappers:")]
+        self.assertIn("Once the rollback has finished", row)
+        commands = [report.command(" ".join(args)) for args in self.provision]
+        self.assertLess(row.index(commands[0]), row.index(commands[1]))
+
+    def test_office_skips_without_reading_or_touching_the_wrappers(self) -> None:
+        host = self.host(build_box=False)
+        with (
+            patch.object(host, "exists", wraps=host.exists) as exists,
+            patch.object(host, "lstat", wraps=host.lstat) as lstat,
+            patch.object(host, "unlink", wraps=host.unlink) as unlink,
+            patch.object(host, "run", wraps=host.run) as run,
+        ):
+            row = upgrade._rollback_wrappers_stage(cast(sysio.LstatHost, host), live=style.LiveRun.inert("upgrade"), executable=PYTHON,
+                                                   checkout=Path(CHECKOUT), tag=LOWER_PRE)
+            self.assertEqual(row, report.StageResult("wrappers", True, "skipped (not the build box)", ""))
+            exists.assert_called_once_with(nogpu.BUILD_BOX_PATH)
+            lstat.assert_not_called()
+            unlink.assert_not_called()
+            run.assert_not_called()
+        code, out, err, _, backend = self.run_with_children(host)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(report.stage_line(row), out)
+        self.assertEqual(host.links[self.current], self.newer_copy)
+        self.assertTrue(set(self.install_wrappers) <= host.files.keys())
+        self.assert_children(host, ())
+        self.assertEqual(backend.rows[-1].detail["wrappers"], "skipped")
+
+    def test_reconverges_before_restore_on_all_three_rollback_paths(self) -> None:
+        for path in ("restoring", "checkout-only", "resumed"):
+            with self.subTest(path=path):
+                host = self.host(render_release=HIGHER.removeprefix("v") if path == "restoring" else PREVIOUS,
+                                 head=FROM_COMMIT if path == "resumed" else TARGET_COMMIT)
+                if path == "resumed":
+                    host.files[MARKER] = marker_json(f"pre-{HIGHER}", restored=True)
+                code, out, err, _, backend = self.run_with_children(host)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertEqual(rows_of(out), ROLLBACK_ROWS)
+                self.assertIn(f"wrappers: ok — re-converged {LOWER_PRE}", out)
+                self.assertEqual(host.links[self.current], self.older_copy)
+                self.assertFalse(set(self.install_wrappers) & host.files.keys())
+                self.assertEqual([name for name in host.unlinked if name in self.withdrawals], list(self.withdrawals))
+                self.assert_children(host, self.provision, restores=path == "restoring")
+                self.assertEqual(backend.rows[-1].detail["wrappers"], "re-converged")
+                durations = backend.rows[-1].detail["durations"]
+                assert isinstance(durations, Mapping)
+                self.assertIn("wrappers", durations)
+                if path != "resumed":
+                    checkout = next(i for i, call in enumerate(host.calls) if call[0] == git_as_owner("checkout", "--detach", LOWER_PRE))
+                    provision = next(i for i, call in enumerate(host.calls) if call[0][3:] == self.provision[0])
+                    self.assertLess(checkout, provision)
+
+    def test_tree_predating_wrappers_stays_withdrawn_and_restores(self) -> None:
+        host = self.host(carries_wrappers=False)
+        code, out, err, _, backend = self.run_with_children(host)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("wrappers: ok — withdrawn (the release predates the session wrappers)", out)
+        self.assert_withdrawn(host)
+        self.assert_children(host, ())
+        self.assertEqual(backend.rows[-1].detail["wrappers"], "withdrawn")
+
+    def test_either_refused_child_withdraws_again_and_restores(self) -> None:
+        for index, args in enumerate(self.provision):
+            for installed in (False, True):
+                with self.subTest(step=args[-1], installed=installed), command_form(installed):
+                    host = self.host(failing_child=" ".join(args))
+                    code, out, err, _, backend = self.run_with_children(host)
+                    self.assertEqual((code, err), (0, ""), out)
+                    self.assertIn(f"wrappers: ok — withdrawn ({' '.join(args)} failed (exit 1)", out)
+                    self.assert_repair(out)
+                    self.assert_withdrawn(host)
+                    self.assertEqual([name for name in host.unlinked if name in self.withdrawals], list(self.withdrawals) * 2)
+                    self.assert_children(host, self.provision[:index + 1])
+                    self.assertEqual(backend.rows[-1].detail["wrappers"], "withdrawn")
+
+    def test_initial_withdrawal_reads_surviving_links_and_files_and_restores(self) -> None:
+        for remaining in (self.current, self.install_wrappers[0]):
+            for raises in (False, True):
+                with self.subTest(remaining=remaining, raises=raises):
+                    host = self.host()
+                    def held(path: PathLike, *, missing_ok: bool = False, remaining: str = remaining,
+                             raises: bool = raises, host: FakeHost = host) -> None:
+                        if os.fspath(path) == remaining:
+                            if raises:
+                                raise PermissionError("example removal refused")
+                            return
+                        FakeHost.unlink(host, path, missing_ok=missing_ok)
+
+                    with patch.object(host, "unlink", side_effect=held):
+                        code, out, err, _, backend = self.run_with_children(host)
+                    self.assertEqual((code, err), (0, ""), out)
+                    self.assertIn(f"still in place: {remaining}", out)
+                    self.assert_repair(out)
+                    self.assertEqual(set(self.withdrawals) & (host.links.keys() | host.files.keys()), {remaining})
+                    self.assert_children(host, ())
+                    self.assertEqual(backend.rows[-1].detail["wrappers"], "incomplete")
+
+    def test_incomplete_withdrawal_toward_a_release_without_the_step_names_no_provision(self) -> None:
+        host = self.host(carries_wrappers=False)
+
+        def held(path: PathLike, *, missing_ok: bool = False) -> None:
+            if os.fspath(path) != self.current:
+                FakeHost.unlink(host, path, missing_ok=missing_ok)
+
+        with patch.object(host, "unlink", side_effect=held):
+            code, out, err, _, _ = self.run_with_children(host)
+        self.assertEqual((code, err), (0, ""), out)
+        row, = [line for line in out.splitlines() if line.startswith("wrappers:")]
+        self.assertIn(f"still in place: {self.current}", row)
+        self.assertIn("no wrapper step to run", row)
+        self.assertNotIn("host provision", row)
+        self.assert_children(host, ())
+
+    def test_last_withdrawal_reads_back_a_link_republished_by_a_refused_child(self) -> None:
+        host = self.host(failing_child=" ".join(self.provision[1]))
+        unlink = host.unlink
+
+        def held(path: PathLike, *, missing_ok: bool = False) -> None:
+            if os.fspath(path) == self.current and host.links.get(self.current) == self.older_copy:
+                raise PermissionError("example removal refused")
+            unlink(path, missing_ok=missing_ok)
+
+        with patch.object(host, "unlink", side_effect=held):
+            code, out, err, _, backend = self.run_with_children(host)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("dev-wrappers failed (exit 1)", out)
+        self.assertIn(f"still in place: {self.current}", out)
+        self.assert_repair(out)
+        self.assertEqual(host.links[self.current], self.older_copy)
+        self.assertFalse(set(self.install_wrappers) & host.files.keys())
+        self.assert_children(host, self.provision)
+        self.assertEqual(backend.rows[-1].detail["wrappers"], "incomplete")
+
+    def test_readback_of_absence_wins_over_an_unlink_error(self) -> None:
+        host = self.host(carries_wrappers=False)
+        unlink = host.unlink
+
+        def removed(path: PathLike, *, missing_ok: bool = False) -> None:
+            unlink(path, missing_ok=missing_ok)
+            if os.fspath(path) in self.withdrawals:
+                raise OSError("example error after removal")
+
+        with patch.object(host, "unlink", side_effect=removed):
+            code, out, err, _, backend = self.run_with_children(host)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assert_withdrawn(host)
+        self.assertIn("wrappers: ok — withdrawn (the release predates the session wrappers)", out)
+        self.assert_children(host, ())
+        self.assertEqual(backend.rows[-1].detail["wrappers"], "withdrawn")
+
+    def test_failed_restore_audits_the_wrapper_verdict(self) -> None:
+        host = self.host(failing_child=f"restore --from staging --set pre-{HIGHER}")
+        code, out, _, _, backend = self.run_with_children(host)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(host.links[self.current], self.older_copy)
+        self.assertEqual(backend.rows[-1].detail["failed_phase"], "restore")
+        self.assertEqual(backend.rows[-1].detail["wrappers"], "re-converged")
 
 
 class RollbackUnitsTests(CommandRunner):

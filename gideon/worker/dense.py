@@ -21,6 +21,7 @@ import psycopg
 
 import gideon.host.cas
 import gideon.host.index.header as header
+import gideon.host.index.matterslayout as matterslayout
 from gideon.host.index.sample import source_id
 from gideon.host.sysio import BytesHost, RealHost
 from gideon.worker import caselaw, chunker, lexical, settings, staging, treatment
@@ -177,7 +178,7 @@ class GenerationRecord(Protocol):
     def chunks(self, doc_id: str, pipeline: str) -> tuple[chunker.NewChunk, ...]: ...
     def opinion(self, doc_id: str) -> caselaw.NewOpinion: ...
     def keys_for(self, name: str, hashes: Sequence[str]) -> dict[str, lexical.TextKeys]: ...
-    def ledger_rows(self, space: str, pairs: Sequence[EmbeddingKey]) -> tuple[LedgerRow, ...]: ...
+    def ledger_rows(self, space: str, collection: str, pairs: Sequence[EmbeddingKey]) -> tuple[LedgerRow, ...]: ...
     def start(self, name: str, counts: DenseCounts) -> None: ...
     def progress(self, name: str, counts: DenseCounts, inserts: Sequence[LedgerRow] = (), rehomes: Sequence[LedgerRow] = (), documents: Sequence[lexical.Document] = ()) -> DenseCounts: ...
     def finish(self, name: str, counts: DenseCounts, at: datetime, limited: bool) -> None: ...
@@ -313,8 +314,9 @@ MANIFEST_INSERT_SQL: Final = (
     "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING"
 )
 LEDGER_ROWS_SQL: Final = (
-    "SELECT content_hash, header_hash, gen_id, point_id FROM chunk_embeddings "
-    "WHERE embedding_space = %s AND (content_hash, header_hash) IN "
+    "SELECT e.content_hash, e.header_hash, e.gen_id, e.point_id FROM chunk_embeddings AS e "
+    "JOIN index_generations AS g ON g.gen_id = e.gen_id "
+    "WHERE e.embedding_space = %s AND g.collection = %s AND (e.content_hash, e.header_hash) IN "
     "(SELECT * FROM unnest(%s::text[], %s::text[]))"
 )
 LEDGER_INSERT_SQL: Final = (
@@ -326,6 +328,10 @@ LEDGER_REHOME_SQL: Final = (
     "UPDATE chunk_embeddings SET gen_id = %s, point_id = %s, embedded_at = now() "
     "WHERE content_hash = %s AND header_hash = %s AND embedding_space = "
     "(SELECT embedding_space FROM index_generations WHERE gen_id = %s)"
+)
+LEDGER_MATTERS_REHOME_SQL: Final = LEDGER_REHOME_SQL + (
+    " AND EXISTS (SELECT 1 FROM index_generations AS home WHERE home.gen_id = chunk_embeddings.gen_id "
+    f"AND home.collection = '{matterslayout.COLLECTION_NAME}' AND home.embedding_space = chunk_embeddings.embedding_space)"
 )
 START_SQL: Final = (
     "UPDATE index_generations SET counts = (counts - %s::text[]) || %s::jsonb WHERE gen_id = %s"
@@ -372,10 +378,10 @@ class PsycopgGenerations(lexical.PsycopgGenerations):
         rows = self._run(CHUNK_COUNTS_SQL, (list(doc_ids), pipeline), read=True, corpus=True)
         return dict(rows)
 
-    def ledger_rows(self, space: str, pairs: Sequence[EmbeddingKey]) -> tuple[LedgerRow, ...]:
+    def ledger_rows(self, space: str, collection: str, pairs: Sequence[EmbeddingKey]) -> tuple[LedgerRow, ...]:
         content_hashes = [content_hash for content_hash, _ in pairs]
         header_hashes = [header_hash for _, header_hash in pairs]
-        rows = self._run(LEDGER_ROWS_SQL, (space, content_hashes, header_hashes), read=True)
+        rows = self._run(LEDGER_ROWS_SQL, (space, collection, content_hashes, header_hashes), read=True)
         return tuple(LedgerRow(row[0], row[1], row[2], str(row[3])) for row in rows)
 
     def _write(
@@ -591,6 +597,29 @@ class HttpxVectorStore:
     def upsert(self, name: str, points: Sequence[Point]) -> None:
         result = self._result(self._request("PUT", f"/collections/{name}/points", params={"wait": "true"}, json={
             "points": [asdict(point) for point in points],
+        }))
+        self._completed(result)
+
+    @staticmethod
+    def _filter(terms: Mapping[str, str]) -> dict[str, Any]:
+        return {"must": [{"key": key, "match": {"value": value}} for key, value in terms.items()]}
+
+    def count(self, name: str, terms: Mapping[str, str]) -> int:
+        """Read the exact count of points matching every payload term."""
+
+        result = self._result(self._request("POST", f"/collections/{name}/points/count", json={
+            "filter": self._filter(terms), "exact": True,
+        }))
+        count = result.get("count") if isinstance(result, dict) else None
+        if type(count) is not int or count < 0:
+            raise DenseFailure("store", error="InvalidCount")
+        return count
+
+    def delete_matching(self, name: str, terms: Mapping[str, str]) -> None:
+        """Delete matching points and wait for the operation to complete."""
+
+        result = self._result(self._request("POST", f"/collections/{name}/points/delete", params={"wait": "true"}, json={
+            "filter": self._filter(terms),
         }))
         self._completed(result)
 
@@ -890,7 +919,7 @@ def _fill(
                         header_texts[chunk.chunk_id] = line
                         pairs[chunk.chunk_id] = (chunk.content_hash, header.header_hash(line))
             existing = {(row.content_hash, row.header_hash): row for row in record.ledger_rows(
-                parsed.embedding_space, tuple(dict.fromkeys(pairs.values())),
+                parsed.embedding_space, parsed.collection, tuple(dict.fromkeys(pairs.values())),
             )}
             repairs: dict[EmbeddingKey, LedgerRow] = {}
             missing: dict[EmbeddingKey, list[chunker.NewChunk]] = {}

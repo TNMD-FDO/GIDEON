@@ -31,6 +31,7 @@ from gideon.host import (
     backuplock,
     backupset,
     derivedstores,
+    nogpu,
     owui,
     preflight,
     releasetag,
@@ -46,11 +47,12 @@ from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.render.command import read_applied_manifest
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.stages import aware_now, site_problem
-from gideon.host.steps import Step
+from gideon.host.steps import Step, devwrappers
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
 from gideon.host.sysio import (
     Host,
     LockingHost,
+    LstatHost,
     PathLike,
     ReadBytesHost,
     RealHost,
@@ -58,17 +60,17 @@ from gideon.host.sysio import (
 )
 
 
-class UpgradeHost(ReadBytesHost, LockingHost, Protocol):
-    """The locking host with byte reads needed by upgrade's preflight."""
+class UpgradeHost(ReadBytesHost, LockingHost, LstatHost, Protocol):
+    """The host with byte reads, backup locks and link inspection for rollback."""
 
 
-UPGRADE_STAGES: Final = (
+UPGRADE_STAGES: Final[tuple[str, ...]] = (
     "preconditions", "fetch", "signature", "version", "preflight", "backup", "audit-intent",
-    "announce", "checkout", "provision", "preflight", "apply", "verify", "engine-verify", "audit-applied",
+    "announce", "checkout", "provision", "preflight", "apply", "verify", "engine-verify", "audit-applied", "clear",
 )
-ROLLBACK_STAGES: Final = (
+ROLLBACK_STAGES: Final[tuple[str, ...]] = (
     "preconditions", "select", "plan", "safety", "audit-intent", "announce", "stop", "identity",
-    "checkout", "restore", "units", "apply", "verify", "engine-verify", "audit-applied",
+    "checkout", "wrappers", "restore", "units", "apply", "verify", "engine-verify", "audit-applied", "clear",
 )
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -141,7 +143,7 @@ def _after_apply_fix() -> str:
     return f"Run {_rollback()}."
 
 
-# Rollback's next step is always the same command; only the by-hand cases differ.
+# A refused rollback stage normally resumes through the rollback command.
 def _rollback_fix() -> str:
     return f"Correct the refusal, then re-run {_rollback()}."
 
@@ -1449,6 +1451,78 @@ def _rollback_checkout_stage(io: Host, plan: _RollbackPlan) -> StageResult:
     return StageResult("checkout", True, f"checked out {ref} for {plan.target_commit} as {plan.owner.name}", "")
 
 
+def _withdraw_wrappers(io: LstatHost) -> list[str]:
+    """Withdraw the running release's wrappers and read back any remaining entries."""
+
+    # Every wrapper this release lists goes, so the checked-out tree writes back exactly its own.
+    paths = (
+        devwrappers.SNAPSHOT_HOME / "current",
+        *(devwrappers.WRAPPER_HOME / spec.name for spec in devwrappers.WRAPPERS),
+    )
+    for path in paths:
+        # Read back every entry, even one whose removal raised or returned normally.
+        with contextlib.suppress(OSError):
+            io.unlink(path, missing_ok=True)
+    remaining = []
+    for path in paths:
+        try:
+            io.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            remaining.append(f"cannot confirm withdrawal of {path}: {exc}")
+        else:
+            remaining.append(f"still in place: {path}")
+    return remaining
+
+
+def _rollback_wrappers_stage(
+    io: LstatHost, *, live: style.LiveRun, executable: str, checkout: Path, tag: str,
+) -> StageResult:
+    """Re-converge the session wrappers without holding the product's rollback."""
+
+    steps = ("session-hook", "dev-wrappers")
+    commands = [report.command(f"host provision --only {step}") for step in steps]
+    fix = f"Once the rollback has finished, run {commands[0]}, then {commands[1]}."
+    try:
+        build_box = io.exists(nogpu.BUILD_BOX_PATH)
+    except OSError as exc:
+        return StageResult("wrappers", True, f"unknown (cannot read {nogpu.BUILD_BOX_PATH}: {exc})", fix)
+    if not build_box:
+        return StageResult("wrappers", True, "skipped (not the build box)", "")
+
+    module = checkout / "gideon/host/steps/devwrappers.py"
+    unreadable = ""
+    try:
+        has_step = io.exists(module)
+    except OSError as exc:
+        has_step, unreadable = True, f"cannot read {module}: {exc}"
+    removal = "Once the rollback has finished, remove each entry named here by hand and read that it is gone"
+    leftover_fix = (f"{removal}, then run {commands[0]}, then {commands[1]}." if has_step
+                    else f"{removal}; the checked-out release has no wrapper step to run.")
+
+    remaining = _withdraw_wrappers(io)
+    if remaining:
+        return StageResult("wrappers", True, f"incomplete withdrawal; {'; '.join(remaining)}", leftover_fix)
+    if unreadable:
+        return StageResult("wrappers", True, f"withdrawn ({unreadable})", fix)
+    if not has_step:
+        return StageResult("wrappers", True, "withdrawn (the release predates the session wrappers)", "")
+
+    for step in steps:
+        child = _child_stage(
+            io, live=live, executable=executable, checkout=checkout, name="wrappers",
+            arguments=("host", "provision", "--only", step), fix=fix,
+        )
+        if not child.ok:
+            remaining = _withdraw_wrappers(io)
+            if remaining:
+                return StageResult("wrappers", True, f"incomplete withdrawal ({child.detail}); {'; '.join(remaining)}",
+                                   leftover_fix)
+            return StageResult("wrappers", True, f"withdrawn ({child.detail})", fix)
+    return StageResult("wrappers", True, f"re-converged {tag}", "")
+
+
 def _read_unit_links(io: Host, unit_dir: Path) -> dict[str, list[Path]] | str:
     """Read links to rendered units, including links whose targets are gone."""
 
@@ -1681,6 +1755,8 @@ def _run_rollback(
         )
     print_stage(intent_result)
 
+    wrappers_verdict = "not-run"
+
     def failed(phase: str) -> int:
         report.start_stage("audit-applied")
         with timer.timed("audit-applied"):
@@ -1693,6 +1769,7 @@ def _run_rollback(
                     failed_phase=phase,
                     durations=dict(timer.durations),
                     intent_recorded=intent_recorded,
+                    wrappers=wrappers_verdict,
                 ),
                 stage="audit-applied",
                 detail=f"rollback failure recorded at {phase}",
@@ -1737,7 +1814,18 @@ def _run_rollback(
         if not checkout_result.ok:
             return failed("checkout")
 
-        live.heading("Restore")
+        # The checked-out tree's own provision steps run in children, before
+        # any restore, even on a resumed or checkout-only rollback.
+        report.start_stage("wrappers")
+        with timer.timed("wrappers"):
+            wrappers_result = _rollback_wrappers_stage(
+                io, live=live, executable=executable, checkout=plan.checkout, tag=f"v{plan.target_version}",
+            )
+        print_stage(wrappers_result)
+        wrappers_verdict = wrappers_result.detail.split(maxsplit=1)[0]
+
+        if plan.restore_needed:
+            live.heading("Restore")
         report.start_stage("restore")
         if plan.restore_needed:
             with timer.timed("restore"):
@@ -1835,6 +1923,7 @@ def _run_rollback(
                     "applied",
                     durations=dict(timer.durations),
                     intent_recorded=intent_recorded,
+                    wrappers=wrappers_verdict,
                 ),
                 stage="audit-applied",
                 detail="rollback applied",

@@ -9,7 +9,7 @@ from .sections import Section
 
 ANCHOR_KINDS: Final = (
     "reporter_page", "pdf_page", "bates", "tr_page", "tr_line",
-    "uslm_id", "guideline_id",
+    "uslm_id", "guideline_id", "sheet_row",
 )
 
 

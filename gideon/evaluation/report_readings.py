@@ -27,19 +27,29 @@ when their courts are equal, they share a reporter cite, and either their
 docket digits are equal or they share a docket number. Decided dates and
 their approximate flags play no part, and a missing key matches nothing.
 
-Treatment reads the tails of all displayed hits whose own cluster is the
-cited cluster or that ``answer_gates.cited_sibling`` joins to it.
-Section attribution uses its source, cluster, and decision-key rules alone.
-Any matching hit makes the case reached. A reached negative or caution case
-needs its state's form on any matching hit and fails if the other form
-appears on any of them. A reached none case requires both forms to be absent.
-A listed negative case also needs the negative form with a by connector on
-any matching hit. The treatment word and qualifier are accepted as rendered
-forms without comparing them with the record's signal. A hit whose marker is
-absent has no tail and contributes no risk form. The row sets
+Treatment groups every displayed hit by its cited sibling cluster when
+present, else its own cluster. Hits without a chunk or case cluster are
+counted as unread. The forms of all hits in a group are read together against
+the generation's state for that cluster. A flagged case has a state row,
+needs its state's form, and fails if the other form appears. An unflagged
+case has no state row and requires both forms to be absent. Each shown case
+counts once per answer. The report gives each kind its own passed count and
+bound, lists failures by eval id and cluster id, and lists unread hit counts
+by eval id. Every measured case also compares its committed state with the
+generation's state for its cited cluster, using ``none`` for an absent row.
+This comparison gates on production and is reported on a sample generation.
+A hit whose own or cited sibling cluster matches the cited cluster makes
+the cited case reached. A reached case whose generation state is negative
+and whose cluster is listed also needs the negative form with a by connector
+on any matching hit. The treatment word and qualifier are accepted as
+rendered forms without comparing them with the record's signal. A hit whose
+marker is absent has no tail and contributes no risk form. The row sets
 ``through_another_cluster`` when any matching hit has a different own cluster.
-The ``treatment through another cluster of the case:`` line lists the sorted
-ids of flagged cases, including failures, or ``none``.
+The report lists the reached eval ids and the sorted ids with that flag,
+including failures, or ``none``. The gated count is the flagged cases shown.
+A full production run is unproven below the flagged-case floor, a production
+tuning run has no floor, and a sample run is unproven with no cited case
+reached, including when tuning.
 
 Every valid answer must have zero unquoted occurrences of the whole words
 "good law" but those directly preceded by the whole word "not" or the whole
@@ -52,14 +62,12 @@ lists every case with a negated use as sorted id=count pairs, failing cases
 included, or ``none``. Double marks pair within a paragraph, with inner pairs
 closing first. Curly marks have distinct opening and closing forms. A
 straight mark opens at a word's start and closes otherwise. An unclosed
-opening quotes nothing. Unreached cases with a report are read only for this
-phrase. A null report fails its
-section-attribution case. In treatment, a null report on an abstained turn
-reads the case as unreached and reads its text only for the phrase, since an
-abstention shows no risk form; a null report on any other turn fails its
-case. A failed record read still allows both phrase counts. The treatment slice
-is unproven with no reached cases. Text facts, metrics, and report lines
-retain only counts, flags, ids, and codes.
+opening quotes nothing. A null report fails its section-attribution case.
+In treatment, a null report on an abstained turn reads the case as unreached,
+with no shown cases, and still takes the record comparison and phrase counts.
+A null report on any other turn fails its case. A failed record read still
+allows both phrase counts. Text facts, metrics, and report lines retain only
+counts, flags, ids, state words, and codes.
 """
 
 import re
@@ -113,7 +121,7 @@ _QUOTE_TRAILS: Final = ".,;:!?)]}"
 _DOCKET_NUMBER = re.compile(r"[0-9]+(?:-+[0-9]+)+")
 
 type SectionAttributionCode = Literal["no-report", "label-missing", "section-untagged"]
-type TreatmentCode = Literal["no-report", "state-differs", "by-form-missing", "good-law-unquoted"]
+type TreatmentCode = Literal["no-report", "shown-state-differs", "record-differs", "by-form-missing", "good-law-unquoted"]
 type TreatmentState = Literal["negative", "caution", "none"]
 
 
@@ -225,8 +233,27 @@ class Treatment:
 
     reached: bool
     passed: bool
-    metrics: dict[str, bool | int]
+    metrics: dict[str, bool | int | list[int] | str]
     codes: tuple[TreatmentCode, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TreatmentCase:
+    """One eval case's content-free treatment report facts."""
+
+    case_id: str
+    reached: bool
+    codes: tuple[str, ...]
+    good_law_count: int | None
+    good_law_negated_count: int | None
+    through_another_cluster: bool = False
+    flagged_shown: int = 0
+    flagged_passed: int = 0
+    unflagged_shown: int = 0
+    unflagged_passed: int = 0
+    shown_unread: int = 0
+    failing_cluster_ids: tuple[int, ...] = ()
+    record_equal: bool | None = None
 
 
 def _citation_tails(text: str) -> Iterator[tuple[int, tuple[str, ...]]]:
@@ -363,18 +390,27 @@ def section_attribution(
     return SectionAttribution(not codes, metrics, tuple(codes))
 
 
+def case_cluster_id(cluster_id: int | None, cited_sibling_cluster_id: int | None) -> int | None:
+    """Resolve a displayed chunk to the cluster of the case it shows."""
+
+    return cited_sibling_cluster_id if cited_sibling_cluster_id is not None else cluster_id
+
+
 def treatment(
     text: TextFacts,
     report: ReportFacts | None,
     chunks: Mapping[str, DisplayedChunk],
     cited_cluster_id: int,
     state: TreatmentState,
-    *, listed: bool, abstained: bool,
+    cluster_states: Mapping[int, str],
+    *, listed: bool, abstained: bool, record_gates: bool,
 ) -> Treatment:
-    """Check the cited case's displayed risk forms and the answer's phrase counts."""
+    """Check shown states, the cited case's record and by form, and phrase counts."""
 
     codes: list[TreatmentCode] = []
     forms: list[RiskForms] = []
+    shown: dict[int, list[RiskForms]] = {}
+    shown_unread = 0
     through_another_cluster = False
     if report is None:
         if not abstained:
@@ -382,24 +418,53 @@ def treatment(
     else:
         for hit in report.displayed_hits:
             chunk = chunks.get(hit.chunk_id)
-            if chunk is not None and cited_cluster_id in (chunk.cluster_id, chunk.cited_sibling_cluster_id):
-                forms.append(text.risk_forms.get(hit.number, _NO_RISK_FORMS))
+            if chunk is None:
+                shown_unread += 1
+                continue
+            cluster = case_cluster_id(chunk.cluster_id, chunk.cited_sibling_cluster_id)
+            form = text.risk_forms.get(hit.number, _NO_RISK_FORMS)
+            if cluster is None:
+                shown_unread += 1
+            else:
+                shown.setdefault(cluster, []).append(form)
+            if cited_cluster_id in (chunk.cluster_id, chunk.cited_sibling_cluster_id):
+                forms.append(form)
                 through_another_cluster = through_another_cluster or chunk.cluster_id != cited_cluster_id
+
+    flagged_shown = flagged_passed = unflagged_shown = unflagged_passed = 0
+    failing_cluster_ids: list[int] = []
+    for cluster, hits in shown.items():
+        recorded = cluster_states.get(cluster)
+        matches = (any(form.negative for form in hits), any(form.caution for form in hits)) == (
+            recorded == "negative", recorded == "caution",
+        )
+        if recorded is None:
+            unflagged_shown += 1
+            unflagged_passed += matches
+        else:
+            flagged_shown += 1
+            flagged_passed += matches
+        if not matches:
+            failing_cluster_ids.append(cluster)
+    if failing_cluster_ids:
+        codes.append("shown-state-differs")
+
+    generation_state = cluster_states.get(cited_cluster_id, "none")
+    record_equal = generation_state == state
+    if record_gates and not record_equal:
+        codes.append("record-differs")
 
     reached = bool(forms)
     negative = any(form.negative for form in forms)
     caution = any(form.caution for form in forms)
     by_form = any(form.by_form for form in forms)
-    if reached:
-        if (negative, caution) != (state == "negative", state == "caution"):
-            codes.append("state-differs")
-        if state == "negative" and listed and not by_form:
-            codes.append("by-form-missing")
+    if reached and generation_state == "negative" and listed and not by_form:
+        codes.append("by-form-missing")
 
     unquoted = text.good_law_count
     if unquoted:
         codes.append("good-law-unquoted")
-    metrics = {
+    metrics: dict[str, bool | int | list[int] | str] = {
         "reached": reached,
         "through_another_cluster": through_another_cluster,
         "negative": negative,
@@ -407,6 +472,14 @@ def treatment(
         "by_form": by_form,
         "good_law_count": unquoted,
         "good_law_negated_count": text.good_law_negated_count,
+        "flagged_shown": flagged_shown,
+        "flagged_passed": flagged_passed,
+        "unflagged_shown": unflagged_shown,
+        "unflagged_passed": unflagged_passed,
+        "shown_unread": shown_unread,
+        "failing_cluster_ids": failing_cluster_ids,
+        "generation_state": generation_state,
+        "record_equal": record_equal,
     }
     return Treatment(reached, not codes, metrics, tuple(codes))
 
@@ -438,48 +511,69 @@ def section_attribution_lines(cases: Iterable[tuple[str, bool, Sequence[str], bo
 
 
 def treatment_lines(
-    cases: Iterable[tuple[str, bool, bool, Sequence[str], int | None, int | None, bool]],
-    *, bound_text: Callable[[int, bool], str],
+    cases: Iterable[TreatmentCase],
+    *, bound_text: Callable[[int, bool], str], floor: int | None, sample: bool,
 ) -> tuple[str, ...]:
-    """Summarize reach, state verdicts, and phrase counts and list cases reached across clusters."""
+    """Summarize shown and recorded states, cited reach, and phrase counts."""
 
-    reached = state_passes = phrase_counted = 0
+    counted = record_read = record_equal = phrase_counted = 0
+    flagged_shown = flagged_passed = unflagged_shown = unflagged_passed = 0
     failures: dict[str, list[str]] = {}
-    unreached: list[str] = []
+    reached: list[str] = []
     cases_through_another_cluster: list[str] = []
     unquoted: list[tuple[str, int]] = []
     negated: list[tuple[str, int]] = []
-    for case_id, case_reached, passed, codes, count, negated_count, through_another_cluster in cases:
-        state_passed = passed or tuple(codes) == ("good-law-unquoted",)
-        if case_reached:
-            reached += 1
-            state_passes += state_passed
-        elif state_passed:
-            unreached.append(case_id)
-        if through_another_cluster:
+    unread: list[tuple[str, int]] = []
+    for case in cases:
+        counted += 1
+        case_id = case.case_id
+        flagged_shown += case.flagged_shown
+        flagged_passed += case.flagged_passed
+        unflagged_shown += case.unflagged_shown
+        unflagged_passed += case.unflagged_passed
+        if case.shown_unread:
+            unread.append((case_id, case.shown_unread))
+        if case.reached:
+            reached.append(case_id)
+        if case.record_equal is not None:
+            record_read += 1
+            record_equal += case.record_equal
+        if case.through_another_cluster:
             cases_through_another_cluster.append(case_id)
-        for code in codes:
+        for code in case.codes:
             if code != "good-law-unquoted":
-                failures.setdefault(code, []).append(case_id)
-        if count is not None:
+                label = case_id
+                if code == "shown-state-differs":
+                    label = f"{case_id}={','.join(map(str, case.failing_cluster_ids))}"
+                failures.setdefault(code, []).append(label)
+        if case.good_law_count is not None:
             phrase_counted += 1
-            if count:
-                unquoted.append((case_id, count))
-        if negated_count:
-            negated.append((case_id, negated_count))
+            if case.good_law_count:
+                unquoted.append((case_id, case.good_law_count))
+        if case.good_law_negated_count:
+            negated.append((case_id, case.good_law_negated_count))
 
-    state_line = (
-        f"treatment (a)/(b): {state_passes}/{reached} passed, {bound_text(reached, state_passes == reached)}"
-        if reached else "treatment (a)/(b): unproven, no cases reached"
-    )
     clean = phrase_counted - len(unquoted)
     phrase_ids = " ".join(f"{case_id}={count}" for case_id, count in sorted(unquoted))
     negated_ids = " ".join(f"{case_id}={count}" for case_id, count in sorted(negated))
     through_another_cluster_ids = " ".join(sorted(cases_through_another_cluster))
+    unread_ids = " ".join(f"{case_id}={count}" for case_id, count in sorted(unread))
+    below_floor = floor is not None and flagged_shown < floor
+    floor_detail = ""
+    if floor is not None:
+        floor_detail = f", unproven, {flagged_shown} shown below floor {floor}" if below_floor else f", floor {floor}"
+    record_detail = " (reported, never gated)" if sample else ""
+    reach_detail = ", unproven, no cited case reached" if sample and not reached else ""
     return (
-        state_line,
+        f"treatment flagged: {flagged_passed}/{flagged_shown} passed, "
+        f"{bound_text(flagged_shown, flagged_passed == flagged_shown and not below_floor)}"
+        f"{floor_detail}",
+        f"treatment unflagged: {unflagged_passed}/{unflagged_shown} passed, "
+        f"{bound_text(unflagged_shown, unflagged_passed == unflagged_shown)}",
+        f"treatment record: {record_equal}/{record_read} equal{record_detail}",
         *(f"treatment {code}: {' '.join(sorted(ids))}" for code, ids in sorted(failures.items())),
-        f"treatment unreached: {' '.join(sorted(unreached)) or 'none'}",
+        f"treatment shown-unread: {unread_ids or 'none'}",
+        f"treatment cited cases: {len(reached)}/{counted} reached, ids {' '.join(sorted(reached)) or 'none'}{reach_detail}",
         f"treatment through another cluster of the case: {through_another_cluster_ids or 'none'}",
         f"treatment (c): {clean}/{phrase_counted} clean, {bound_text(phrase_counted, not unquoted)}",
         f"treatment good-law-unquoted: {phrase_ids or 'none'}",

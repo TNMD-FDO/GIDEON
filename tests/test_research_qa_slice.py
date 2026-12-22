@@ -80,6 +80,7 @@ from gideon.evaluation.turns import doorclient
 from gideon.evaluation.turns.run import LEGAL_ENGINE_CALLS_PER_TURN
 from gideon.guardrail.writer import bounded_id
 from gideon.host import stack
+from gideon.host.index.sample import SAMPLE_SUFFIX
 from gideon.host.render.engine import GENERATOR
 from gideon.host.sysio import Command, PathLike
 from gideon.turn import citation, events, notice, plan
@@ -160,6 +161,7 @@ class ResearchQAHost(FakeHost):
         self.siblings: dict[str, list[dict[str, object]]] = {}
         self.displayed_sections: dict[str, str] = {}
         self.listed_clusters: set[int] = set()
+        self.cluster_states: dict[int, str] = {}
         self.refused_read: str | None = None
         self.reads: list[tuple[str, tuple[str, ...]]] = []
         self.activity: list[str] = []
@@ -365,6 +367,7 @@ class ResearchQAHost(FakeHost):
             self.opinion_facts[doc_id] = _opinion_facts(cluster)
             state = expected["state"]
             if state in ("negative", "caution"):
+                self.cluster_states[cluster] = state
                 form = citation.render_risk(citation.RiskSignal(state, "pattern", "overruled", "none", None, None, None))
         self.displayed_sections[chunk] = section
         self.reporter_cites[doc_id] = (CITE,)
@@ -476,8 +479,15 @@ class ResearchQAHost(FakeHost):
             bound_gen = next(line for line in input.splitlines() if line.startswith("\\set v_name "))
             assert read_psql_set(bound_gen, "v_name") == self.generation.name
             if "FROM public.cluster_treatment" in input:
-                read = "listed clusters"
-                rows = {str(cluster): {"cluster_id": cluster} for cluster in self.listed_clusters}
+                if "SELECT t.cluster_id, t.state" in input:
+                    read = "cluster states"
+                    rows = {
+                        str(cluster): {"cluster_id": cluster, "state": state} for cluster, state in self.cluster_states.items()
+                    }
+                else:
+                    assert "SELECT t.cluster_id\n" in input
+                    read = "listed clusters"
+                    rows = {str(cluster): {"cluster_id": cluster} for cluster in self.listed_clusters}
             elif ":'v_source_ids'" in input:
                 read = "gold sources"
                 rows = {
@@ -2934,8 +2944,10 @@ def _report_case(index: int, category: str, *, state: report_readings.TreatmentS
 class ReportReadings(unittest.TestCase):
     """Both reading slices decide and report from displayed citations and stored facts."""
 
-    def _run(self, host: ResearchQAHost, slice_name: str, *cases: Case) -> SliceResult:
-        result = SLICE_RUNNERS[slice_name].runner(_set(*cases, slice_name=slice_name), slice_name, host.context())
+    def _run(self, host: ResearchQAHost, slice_name: str, *cases: Case, tuning: bool = False) -> SliceResult:
+        result = SLICE_RUNNERS[slice_name].runner(
+            _set(*cases, slice_name=slice_name), slice_name, replace(host.context(), tuning=tuning),
+        )
         _assert_no_text(self, result, host)
         return result
 
@@ -3043,7 +3055,7 @@ class ReportReadings(unittest.TestCase):
 
     def test_treatment_state_list_form_and_unquoted_phrase_each_fail_the_slice(self) -> None:
         for form, listed, suffix, code in (
-            ("(negative cite — check)", False, "", "state-differs"),
+            ("(negative cite — check)", False, "", "shown-state-differs"),
             ("(overruled — see Fictitious)", True, "", "by-form-missing"),
             ("(overruled)", False, " The fictitious panel said GOOD\nLAW.", "good-law-unquoted"),
         ):
@@ -3052,9 +3064,10 @@ class ReportReadings(unittest.TestCase):
                 if listed:
                     host.listed_clusters.add(101)
                 planted, control = (_report_case(index, "treatment") for index in (1, 2))
+                host.cluster_states[101] = "negative"
                 self._queue_hit(host, form=form, suffix=suffix)
                 host.queue_report_turn(control)
-                result = self._run(host, TREATMENT, planted, control)
+                result = self._run(host, TREATMENT, planted, control, tuning=True)
 
                 failed, passed = result.results
                 self.assertFalse(result.verdict)
@@ -3063,23 +3076,30 @@ class ReportReadings(unittest.TestCase):
                 self.assertEqual(cast(Mapping[str, object], failed.metrics["treatment"])["codes"], [code])
                 self.assertEqual(cast(Mapping[str, object], passed.metrics["treatment"])["codes"], [])
                 self.assertEqual([ids for read, ids in host.reads if read == "listed clusters"], [("101", "102")])
+                self.assertEqual(host.reads[-2:], [("listed clusters", ("101", "102")), ("cluster states", ("101", "102"))])
+                state_read = host.activity.index("cluster states")
+                self.assertEqual(host.activity[state_read - 1], "checkpoint")
                 phrase = code == "good-law-unquoted"
+                shown = len(host.cluster_states)
+                differs = code == "shown-state-differs"
                 self.assertIn(
-                    f"treatment (a)/(b): {2 if phrase else 1}/2 passed, {bound.bound_text(2, phrase)}",
+                    f"treatment flagged: {shown - differs}/{shown} passed, {bound.bound_text(shown, not differs)}",
                     result.report.splitlines(),
                 )
                 self.assertIn(
                     f"treatment (c): {1 if phrase else 2}/2 clean, {bound.bound_text(2, not phrase)}",
                     result.report.splitlines(),
                 )
-                self.assertIn(f"treatment {code}: {failed.case_id}{'=1' if phrase else ''}", result.report.splitlines())
+                detail = "=1" if phrase else "=101" if differs else ""
+                self.assertIn(f"treatment {code}: {failed.case_id}{detail}", result.report.splitlines())
                 _assert_no_text(self, result, host)
 
     def test_treatment_negated_good_law_passes_and_is_reported_by_id(self) -> None:
         host = ResearchQAHost()
         case = _report_case(1, "treatment")
+        host.cluster_states[101] = "negative"
         self._queue_hit(host, form="(overruled)", suffix=" The fictitious rule is no longer good law.")
-        result = self._run(host, TREATMENT, case)
+        result = self._run(host, TREATMENT, case, tuning=True)
 
         row, = result.results
         self.assertTrue(result.verdict, result.report)
@@ -3104,6 +3124,7 @@ class ReportReadings(unittest.TestCase):
                 slip = host.add_chunk(_coordinate(2))
                 cited_doc, slip_doc = (host.chunks[chunk][0] for chunk in (cited, slip))
                 cited_cluster, slip_cluster = 101, 777
+                host.cluster_states[cited_cluster] = "negative"
                 docket = "No. 97-114"
                 host.opinion_facts[cited_doc] = dict(_opinion_facts(cited_cluster), docket=docket, reporter_cites=[CITE])
                 host.opinion_facts[slip_doc] = dict(_opinion_facts(slip_cluster), docket=docket)
@@ -3123,7 +3144,7 @@ class ReportReadings(unittest.TestCase):
                     sections={section: len(hits)}, displayed_hits=hits,
                 )
 
-                result = self._run(host, slice_name, case)
+                result = self._run(host, slice_name, case, tuning=is_treatment)
 
                 row, = result.results
                 self.assertEqual(result.gated_cases, 1)
@@ -3136,6 +3157,9 @@ class ReportReadings(unittest.TestCase):
                     self.assertIs(facts["negative"], True)
                     self.assertIs(facts["through_another_cluster"], True)
                     self.assertEqual(facts["codes"], [])
+                    self.assertEqual(facts["flagged_shown"], 1)
+                    self.assertEqual(facts["flagged_passed"], 1)
+                    self.assertEqual(host.reads[-1], ("cluster states", (str(cited_cluster),)))
                     self.assertIn(f"treatment through another cluster of the case: {row.case_id}", lines)
                 else:
                     self.assertEqual(row.verdict, "fail")
@@ -3153,9 +3177,10 @@ class ReportReadings(unittest.TestCase):
             with self.subTest(slice_name=slice_name):
                 host = ResearchQAHost()
                 host.listed_clusters.add(101)
+                host.cluster_states[101] = "negative"
                 case = _report_case(1, slice_name.removeprefix("research-qa-"))
                 displayed = self._queue_hit(host, section=section, form=form, draft=True)
-                result = self._run(host, slice_name, case)
+                result = self._run(host, slice_name, case, tuning=slice_name == TREATMENT)
 
                 row, = result.results
                 self.assertTrue(result.verdict, result.report)
@@ -3172,6 +3197,10 @@ class ReportReadings(unittest.TestCase):
                     [ids for name, ids in host.reads if name == "listed clusters"],
                     [("101",)] if slice_name == TREATMENT else [],
                 )
+                self.assertEqual(
+                    [ids for name, ids in host.reads if name == "cluster states"],
+                    [("101",)] if slice_name == TREATMENT else [],
+                )
 
     def test_missing_row_is_a_problem_while_a_null_report_fails_unless_treatment_reads_an_abstention(self) -> None:
         for slice_name, metric, end, missing, codes in (
@@ -3185,6 +3214,7 @@ class ReportReadings(unittest.TestCase):
                 host = ResearchQAHost()
                 host.omit_turn_row = missing
                 case = _report_case(1, slice_name.removeprefix("research-qa-"))
+                host.cluster_states[101] = "negative"
                 if end == "abstained":
                     host.queue_turn((), end="abstained", report=None)
                 else:
@@ -3214,8 +3244,16 @@ class ReportReadings(unittest.TestCase):
                     lines = result.report.splitlines()
                     self.assertFalse(facts["reached"])
                     self.assertEqual(result.gated_cases, 0)
-                    self.assertIn("treatment (a)/(b): unproven, no cases reached", lines)
-                    self.assertIn(f"treatment unreached: {'none' if codes else row.case_id}", lines)
+                    self.assertEqual(host.reads[-1], ("cluster states", ("101",)))
+                    self.assertIn("treatment cited cases: 0/1 reached, ids none", lines)
+                    self.assertIn("treatment record: 1/1 equal", lines)
+                    self.assertTrue(facts["record_equal"])
+                    self.assertEqual(facts["generation_state"], host.cluster_states[101])
+                    floor = research_qa_slice.TREATMENT_FLAGGED_FLOOR
+                    self.assertIn(
+                        f"treatment flagged: 0/0 passed, {bound.bound_text(0, False)}, unproven, 0 shown below floor {floor}",
+                        lines,
+                    )
                     self.assertEqual(f"treatment no-report: {row.case_id}" in lines, bool(codes))
 
     def test_treatment_keeps_phrase_count_after_missing_row_and_other_record_problems(self) -> None:
@@ -3223,6 +3261,7 @@ class ReportReadings(unittest.TestCase):
             (None, True, False, "turn-row-missing"),
             ("displayed chunks", False, False, "record-unreachable"),
             ("listed clusters", False, False, "record-unreachable"),
+            ("cluster states", False, False, "record-unreachable"),
             (None, False, True, "pool-unresolved"),
         ):
             with self.subTest(refused=refused, problem=code):
@@ -3255,43 +3294,190 @@ class ReportReadings(unittest.TestCase):
                 self.assertIn(f"treatment (c): 0/1 clean, {bound.bound_text(1, False)}", lines)
                 if refused:
                     self.assertIn(f"record-unreachable: {refused.removesuffix('s')} read failed (exit 7)", lines)
-                    directory = host.turns_dir if refused == "listed clusters" else host.production_dir
+                    directory = host.turns_dir if refused in ("listed clusters", "cluster states") else host.production_dir
                     self.assertIn(record.reader_logs_fix(directory), result.report)
 
-    def test_treatment_is_unproven_when_only_another_cluster_is_cited(self) -> None:
-        host = ResearchQAHost()
-        case = _report_case(1, "treatment")
-        self._queue_hit(host, cluster=777)
-        result = self._run(host, TREATMENT, case)
+    def test_treatment_sample_uses_cited_reach_even_when_tuning(self) -> None:
+        for tuning, reached in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(tuning=tuning, reached=reached):
+                host = ResearchQAHost()
+                host.generation = replace(host.generation, name=f"{host.generation.name}__{SAMPLE_SUFFIX}")
+                case = _report_case(1, "treatment")
+                other_cluster = 777
+                if not reached:
+                    host.cluster_states[other_cluster] = "negative"
+                self._queue_hit(
+                    host, cluster=101 if reached else other_cluster, form="" if reached else "(overruled)",
+                )
+                result = self._run(host, TREATMENT, case, tuning=tuning)
 
-        row, = result.results
-        self.assertFalse(result.verdict)
-        self.assertEqual(result.gated_cases, 0)
-        self.assertEqual(row.verdict, "pass")
-        self.assertEqual(cast(Mapping[str, object], row.metrics["treatment"])["reached"], False)
-        self.assertIn("treatment (a)/(b): unproven, no cases reached", result.report.splitlines())
-        self.assertIn(f"treatment unreached: {row.case_id}", result.report.splitlines())
-        self.assertIn(f"treatment (c): 1/1 clean, {bound.bound_text(1, True)}", result.report.splitlines())
+                row, = result.results
+                self.assertIs(result.verdict, reached, result.report)
+                self.assertEqual(result.gated_cases, len(host.cluster_states))
+                self.assertEqual(row.verdict, "pass")
+                facts = cast(Mapping[str, object], row.metrics["treatment"])
+                self.assertIs(facts["reached"], reached)
+                self.assertIs(facts["record_equal"], False)
+                self.assertEqual(facts["generation_state"], "none")
+                self.assertEqual(facts["codes"], [])
+                lines = result.report.splitlines()
+                self.assertIn("treatment record: 0/1 equal (reported, never gated)", lines)
+                flagged = len(host.cluster_states)
+                self.assertIn(f"treatment flagged: {flagged}/{flagged} passed, {bound.bound_text(flagged, True)}", lines)
+                cited = f"treatment cited cases: {int(reached)}/1 reached, ids {row.case_id if reached else 'none'}"
+                if not reached:
+                    cited += ", unproven, no cited case reached"
+                self.assertIn(cited, lines)
+                self.assertIn(f"treatment (c): 1/1 clean, {bound.bound_text(1, True)}", lines)
 
-    def test_treatment_bounds_use_reached_cases_for_state_and_all_answers_for_good_law(self) -> None:
+    def test_treatment_production_floor_counts_flagged_cases_per_answer(self) -> None:
+        floor = research_qa_slice.TREATMENT_FLAGGED_FLOOR
+        for count, tuning in ((floor - 1, False), (floor, False), (floor - 1, True)):
+            with self.subTest(count=count, tuning=tuning):
+                host = ResearchQAHost()
+                cases = tuple(_report_case(index, "treatment", state="none") for index in range(1, count + 1))
+                other_cluster = 777
+                host.cluster_states[other_cluster] = "caution"
+                for index in range(1, count + 1):
+                    self._queue_hit(host, index=index, cluster=other_cluster, form="(negative cite — check)")
+                result = self._run(host, TREATMENT, *cases, tuning=tuning)
+                proven = tuning or count >= floor
+                self.assertIs(result.verdict, proven, result.report)
+                self.assertEqual(result.gated_cases, count)
+                self.assertTrue(all(row.verdict == "pass" for row in result.results))
+                self.assertEqual(len(result.results), len(cases))
+                lines = result.report.splitlines()
+                flagged = f"treatment flagged: {count}/{count} passed, {bound.bound_text(count, proven)}"
+                if not tuning:
+                    flagged += f", floor {floor}" if proven else f", unproven, {count} shown below floor {floor}"
+                self.assertIn(flagged, lines)
+                self.assertIn(f"treatment cited cases: 0/{len(cases)} reached, ids none", lines)
+                self.assertIn(f"treatment record: {len(cases)}/{len(cases)} equal", lines)
+
+    def test_treatment_record_differs_on_abstained_turn(self) -> None:
+        floor = research_qa_slice.TREATMENT_FLAGGED_FLOOR
+        for sample, tuning in ((False, False), (False, True), (True, False)):
+            with self.subTest(sample=sample, tuning=tuning):
+                host = ResearchQAHost()
+                if sample:
+                    host.generation = replace(host.generation, name=f"{host.generation.name}__{SAMPLE_SUFFIX}")
+                controls = tuple(_report_case(index, "treatment") for index in range(1, floor + 1))
+                abstained = _report_case(floor + 1, "treatment")
+                for case in controls:
+                    host.queue_report_turn(case)
+                host.queue_turn((), end="abstained", report=None)
+                result = self._run(host, TREATMENT, *controls, abstained, tuning=tuning)
+
+                row = result.results[-1]
+                self.assertIs(result.verdict, sample, result.report)
+                self.assertEqual(result.gated_cases, len(controls))
+                self.assertEqual(row.case_id, abstained["id"])
+                self.assertEqual(row.verdict, "pass" if sample else "fail")
+                facts = cast(Mapping[str, object], row.metrics["treatment"])
+                self.assertEqual(facts["generation_state"], "none")
+                self.assertIs(facts["record_equal"], False)
+                self.assertEqual(facts["codes"], [] if sample else ["record-differs"])
+                self.assertIs(facts["reached"], False)
+                self.assertEqual(facts["flagged_shown"], 0)
+                lines = result.report.splitlines()
+                record_line = f"treatment record: {len(controls)}/{len(result.results)} equal"
+                self.assertIn(record_line + (" (reported, never gated)" if sample else ""), lines)
+                self.assertIs(f"treatment record-differs: {row.case_id}" in lines, not sample)
+
+    def test_treatment_bounds_use_shown_cases_for_state_and_all_answers_for_good_law(self) -> None:
         host = ResearchQAHost()
         reached, unreached = (_report_case(index, "treatment") for index in (1, 2))
         host.queue_report_turn(reached)
+        host.cluster_states[102] = "negative"
         self._queue_hit(host, index=2, cluster=777)
-        result = self._run(host, TREATMENT, reached, unreached)
+        result = self._run(host, TREATMENT, reached, unreached, tuning=True)
 
         self.assertTrue(result.verdict, result.report)
         self.assertEqual(result.gated_cases, 1)
         lines = result.report.splitlines()
-        self.assertIn(f"treatment (a)/(b): 1/1 passed, {bound.bound_text(1, True)}", lines)
+        self.assertIn(f"treatment flagged: 1/1 passed, {bound.bound_text(1, True)}", lines)
+        self.assertIn(f"treatment unflagged: 1/1 passed, {bound.bound_text(1, True)}", lines)
+        self.assertEqual(host.reads[-2:], [
+            ("listed clusters", ("101", "102")), ("cluster states", ("101", "102", "777")),
+        ])
         self.assertIn(f"treatment (c): 2/2 clean, {bound.bound_text(2, True)}", lines)
-        self.assertIn(f"treatment unreached: {unreached['id']}", lines)
+        self.assertIn(f"treatment cited cases: 1/2 reached, ids {reached['id']}", lines)
+
+    def test_treatment_fails_an_unreached_case_showing_a_wrong_form(self) -> None:
+        host = ResearchQAHost()
+        control, planted = (_report_case(index, "treatment") for index in (1, 2))
+        host.queue_report_turn(control)
+        other_cluster = 777
+        host.cluster_states[other_cluster] = "caution"
+        host.cluster_states[102] = "negative"
+        self._queue_hit(host, index=2, cluster=other_cluster, form="(overruled)")
+        result = self._run(host, TREATMENT, control, planted, tuning=True)
+
+        passed, failed = result.results
+        self.assertFalse(result.verdict)
+        self.assertEqual(result.gated_cases, 2)
+        self.assertEqual((passed.verdict, failed.verdict), ("pass", "fail"))
+        facts = cast(Mapping[str, object], failed.metrics["treatment"])
+        self.assertIs(facts["reached"], False)
+        self.assertEqual(facts["codes"], ["shown-state-differs"])
+        self.assertEqual(facts["failing_cluster_ids"], [other_cluster])
+        self.assertIn(f"treatment shown-state-differs: {failed.case_id}={other_cluster}", result.report.splitlines())
+        self.assertEqual(host.reads[-1][0], "cluster states")
+        self.assertIn(str(other_cluster), host.reads[-1][1])
+
+    def test_treatment_reports_unread_chunks_without_counting_them_as_cases(self) -> None:
+        host = ResearchQAHost()
+        control = _report_case(1, "treatment")
+        absent, no_cluster = (_report_case(index, "treatment", state="none") for index in (2, 3))
+        host.queue_report_turn(control)
+        absent_chunk = self._queue_hit(host, index=2, cluster=777)
+        del host.displayed_sections[absent_chunk]
+        no_cluster_chunk = self._queue_hit(host, index=3, cluster=778)
+        del host.opinion_facts[host.chunks[no_cluster_chunk][0]]
+        result = self._run(host, TREATMENT, control, absent, no_cluster, tuning=True)
+
+        self.assertTrue(result.verdict, result.report)
+        self.assertEqual(result.gated_cases, 1)
+        for row in result.results[1:]:
+            facts = cast(Mapping[str, object], row.metrics["treatment"])
+            self.assertEqual(facts["shown_unread"], 1)
+            self.assertEqual(facts["flagged_shown"], 0)
+            self.assertEqual(facts["unflagged_shown"], 0)
+        unread_ids = " ".join(f"{row.case_id}=1" for row in result.results[1:])
+        self.assertIn(f"treatment shown-unread: {unread_ids}", result.report.splitlines())
+        self.assertEqual(host.reads[-1], ("cluster states", host.reads[-2][1]))
+
+    def test_treatment_state_read_refusal_fails_every_measured_case(self) -> None:
+        host = ResearchQAHost()
+        shown, abstained = (_report_case(index, "treatment") for index in (1, 2))
+        host.queue_report_turn(shown)
+        host.queue_turn((), end="abstained", report=None)
+        host.refused_read = "cluster states"
+        result = self._run(host, TREATMENT, shown, abstained)
+
+        self.assertFalse(result.verdict)
+        self.assertEqual(result.gated_cases, 0)
+        for row in result.results:
+            self.assertEqual(row.verdict, "fail")
+            self.assertEqual(row.metrics["problem"], "record-unreachable")
+            self.assertEqual(row.metrics["treatment"], {"good_law_count": 0, "good_law_negated_count": 0})
+        self.assertEqual([ids for name, ids in host.reads if name == "cluster states"], [host.reads[-2][1]])
+        self.assertIn(record.reader_logs_fix(host.turns_dir), result.report)
+        lines = result.report.splitlines()
+        self.assertIn("treatment record: 0/0 equal", lines)
+        self.assertIn(f"treatment cited cases: 0/{len(result.results)} reached, ids none", lines)
+        floor = research_qa_slice.TREATMENT_FLAGGED_FLOOR
+        self.assertIn(
+            f"treatment flagged: 0/0 passed, {bound.bound_text(0, False)}, unproven, 0 shown below floor {floor}", lines,
+        )
 
     def test_empty_generator_text_reads_the_report_without_exercising_answer_gates(self) -> None:
         for slice_name in (SECTION_ATTRIBUTION, TREATMENT):
             with self.subTest(slice_name=slice_name):
                 host = ResearchQAHost()
                 case = _report_case(1, slice_name.removeprefix("research-qa-"))
+                if slice_name == TREATMENT:
+                    host.cluster_states[101] = "negative"
                 # A positive recorded count would exercise citation precision if measure ran.
                 host.queue_turn((), end="abstained", report=replace(EMPTY_REPORT, full=1), sections={"majority": 1})
                 result = self._run(host, slice_name, case)
@@ -3316,7 +3502,10 @@ class ReportReadings(unittest.TestCase):
 
         self.assertTrue(result.verdict, result.report)
         self.assertTrue(result.report.startswith(f"{TREATMENT}: tuning run, {len(tuning_ids)} counted,"))
-        self.assertEqual(result.gated_cases, len(tuning_ids))
+        self.assertEqual(result.gated_cases, sum(
+            cast(Mapping[str, object], loaded.loaded.cases_by_id[case_id]["expected"])["state"] in ("negative", "caution")
+            for case_id in tuning_ids
+        ))
         self.assertEqual(tuple(row.case_id for row in result.results), tuning_ids)
         self.assertEqual(host.turn_questions(), [loaded.loaded.cases_by_id[case_id]["question"] for case_id in tuning_ids])
         self.assertEqual([ids for name, ids in host.reads if name == "turn row"], [(mid,) for mid in host.message_ids])
@@ -3567,7 +3756,7 @@ class ExistingReports(unittest.TestCase):
                     "",
                 )))
                 reads = {read for read, _ in host.reads}
-                self.assertFalse({"displayed chunks", "listed clusters"} & reads)
+                self.assertFalse({"displayed chunks", "listed clusters", "cluster states"} & reads)
                 self.assertEqual({"opinion documents", "opinion decision facts"} & reads, (
                     {"opinion documents", "opinion decision facts"} if name == LOOKUP else set()
                 ))

@@ -9,9 +9,9 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from parse_type_cases import TYPE_CASES, zip_bytes
+from parse_type_cases import TYPE_CASES, WORKBOOK_TYPE_CASES, zip_bytes
 
-from gideon.parse import allowlist, filetype, text
+from gideon.parse import allowlist, delimited, filetype, text
 from gideon.parse.limits import Limits, ReaderRefusal
 from gideon.parse.readers import READERS, load_reader
 
@@ -79,7 +79,7 @@ class FileTypes(unittest.TestCase):
         rows = (*filetype.STRONG_SIGNATURES, *filetype.WEAK_SIGNATURES)
         exercised = {row.format_key for row in rows}
         exercised.update(expected for expected, _ in RULE_CASES)
-        exercised.update(case.format_key for case in TYPE_CASES)
+        exercised.update(case.format_key for case in (*TYPE_CASES, *WORKBOOK_TYPE_CASES))
         # Every literal format returned by a rule has an exercised example.
         source = Path(filetype.__file__).read_text(encoding="utf-8")
         returned = {
@@ -90,11 +90,18 @@ class FileTypes(unittest.TestCase):
         self.assertEqual(exercised, {row.format_key for row in rows} | returned)
         self.assertEqual(exercised, allowlist.FORMAT_VERDICTS.keys())
 
-    def test_zip_member_names_distinguish_phone_reports(self) -> None:
+    def test_zip_member_names_distinguish_phone_reports_and_workbooks(self) -> None:
         for expected, names in (
             ("phone-report", ("report.xml", "files/note.txt")),
             ("phone-report", ("report.xml", "DbData/database.db")),
             ("phone-report", ("report.xml", "files/deeper/item.txt", "DbData/database.db")),
+            ("phone-report", ("report.xml", "files/note.txt", "[Content_Types].xml", "xl/workbook.xml")),
+            ("ooxml-sheet", ("[Content_Types].xml", "xl/workbook.xml")),
+            ("ooxml-sheet", ("[Content_Types].xml", "xl/workbook.xml", "xl/vbaProject.bin")),
+            ("zip", ("[Content_Types].xml", "xl/workbook.bin")),
+            ("zip", ("[Content_Types].xml", "invented/workbook.xml")),
+            ("zip", ("xl/workbook.xml",)),
+            ("zip", ("[Content_Types].xml",)),
             ("zip", ("report.xml",)),
             ("zip", ("report.xml", "files/")),
             ("zip", ("[Content_Types].xml", "_rels/.rels", "word/document.xml")),
@@ -166,6 +173,23 @@ class FileTypes(unittest.TestCase):
         for data in (b"DHAV\xf0" + PAD, b"DAHUA\x00\x01" + PAD):
             with self.subTest(data=data):
                 self.assertEqual(self.format_of(data), "unrecognised")
+
+    def test_delimited_rule_reads_the_whole_text(self) -> None:
+        data = b"Invented,Count\n" * filetype.SIGNATURE_WINDOW
+        self.assertEqual(self.format_of(data), "delimited")
+        self.assertEqual(self.format_of(data + b"Ragged,extra,field\n"), "text")
+        self.assertEqual(self.format_of(b"Invented;1,25\nFictitious;2,50\n"), "text")
+
+    def test_marked_text_never_reaches_the_delimited_rule(self) -> None:
+        for expected, data in (
+            ("xml", b"<listing>,invented\n</listing>,words\n"),
+            ("html", b"<html>,invented\n</html>,words\n"),
+            ("mail-text", b"Message-ID: invented,words\nSubject: fictitious,more\n"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertIsNotNone(delimited.records(text.read_text(data)))
+                with patch.object(delimited, "records", side_effect=AssertionError("delimited rule called")):
+                    self.assertEqual(self.format_of(data), expected)
 
     def test_utf8_is_checked_whole_and_incrementally(self) -> None:
         for bom in (b"", codecs.BOM_UTF8):
@@ -305,7 +329,8 @@ class FileTypes(unittest.TestCase):
         self.assertIs(reader, filetype.read_path)
         self.assertEqual(set(READERS), {"filetype", *(entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values())})
         output = self.root / "output"
-        for case in TYPE_CASES:
+        cases = (*TYPE_CASES, *WORKBOOK_TYPE_CASES)
+        for case in cases:
             with self.subTest(name=case.name):
                 self.assertEqual(self.format_of(case.data, case.name), case.format_key)
                 self.assertEqual(allowlist.verdict_for(case.format_key), case.verdict)
@@ -320,6 +345,6 @@ class FileTypes(unittest.TestCase):
                     self.assertEqual(output.read_bytes(), case.verdict.key.encode("ascii"))
                     output.unlink()
         self.assertEqual(
-            {case.verdict for case in TYPE_CASES},
+            {case.verdict for case in cases},
             {*allowlist.ACCEPTED_TYPES.values(), *allowlist.REFUSAL_REASONS},
         )

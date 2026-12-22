@@ -64,6 +64,7 @@ class BuiltImagePin(ImagePin):
     base_digest: str
     build_args: Mapping[str, str]
     watch: Mapping[str, WatchEntry]
+    build_files: Mapping[str, str]
     inputs_digest: str
 
     @property
@@ -139,10 +140,12 @@ _BUILT_KEYS: Final = (
     "base_digest",
     "build_args",
     "watch",
+    "build_files",
     "inputs_digest",
     "digest",
 )
 BUILD_ARG_NAME: Final = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_BUILD_FILE_NAME: Final = re.compile(r"[a-z0-9.-]+")
 _SECRET_ARG_TOKENS: Final = frozenset(
     {"PASSWORD", "PASSWD", "SECRET", "TOKEN", "KEY", "CREDENTIAL", "CREDENTIALS", "PRIVATE"}
 )
@@ -493,6 +496,44 @@ def _validate_built_pin(
         ):
             watch[key] = AptWatch(apt_index=apt_index, package=package)
 
+    _validate_build_files(image_path, pin.get("build_files", {}), build_args, watch, errors)
+
+
+def _validate_build_files(
+    image_path: str,
+    value: object,
+    build_args: Mapping[str, str],
+    watch: Mapping[str, WatchEntry],
+    errors: list[ImageLockError],
+) -> None:
+    path = f"{image_path}.build_files"
+    if not isinstance(value, Mapping):
+        errors.append(_mapping_error(path, value))
+        return
+    for name, entry in value.items():
+        file_path = _path(path, name)
+        if (
+            not isinstance(name, str)
+            or _BUILD_FILE_NAME.fullmatch(name) is None
+            or name in (".", "..")
+        ):
+            errors.append(_error(
+                file_path,
+                "expected a single file name of lowercase letters, digits, dots, and hyphens",
+            ))
+        if not isinstance(entry, Mapping):
+            errors.append(_mapping_error(file_path, entry))
+            continue
+        _walk_unknown(entry, ("resolved_with",), file_path, errors)
+        arg_path = f"{file_path}.resolved_with"
+        argument = _string(entry, "resolved_with", errors, error_path=arg_path)
+        if argument is None:
+            continue
+        if argument not in build_args:
+            errors.append(_error(arg_path, "must name a key present in build_args"))
+        elif argument not in watch:
+            errors.append(_error(arg_path, "must name a build argument with a watch entry"))
+
 
 def _validate_mirrored_pin(
     image_path: str,
@@ -586,6 +627,7 @@ def _construct_pin(name: str, pin: Mapping[str, object]) -> ImagePin:
         )
     build_args_value = pin.get("build_args", {})
     watch_value = pin.get("watch", {})
+    build_files_value = cast(Mapping[str, Mapping[str, str]], pin.get("build_files", {}))
     build_args = {
         cast(str, key): cast(str, value)
         for key, value in cast(Mapping[object, object], build_args_value).items()
@@ -610,6 +652,7 @@ def _construct_pin(name: str, pin: Mapping[str, object]) -> ImagePin:
         base_digest=cast(str, pin["base_digest"]),
         build_args=build_args,
         watch=watch,
+        build_files={name: entry["resolved_with"] for name, entry in build_files_value.items()},
         inputs_digest=cast(str, pin["inputs_digest"]),
     )
 
@@ -618,11 +661,16 @@ def inputs_digest_text(
     base_digest: str,
     build_args: Mapping[str, str],
     dockerfile_bytes: bytes,
+    build_files: Mapping[str, bytes],
 ) -> str:
     """Return canonical text for the inputs of a built image."""
 
     lines = [f"base_digest={base_digest}"]
     lines.extend(f"arg {name}={build_args[name]}" for name in sorted(build_args))
+    lines.extend(
+        f"file {name} sha256={hashlib.sha256(build_files[name]).hexdigest()}"
+        for name in sorted(build_files)
+    )
     lines.append(f"dockerfile sha256={hashlib.sha256(dockerfile_bytes).hexdigest()}")
     return "\n".join(lines)
 
@@ -631,11 +679,12 @@ def compute_inputs_digest(
     base_digest: str,
     build_args: Mapping[str, str],
     dockerfile_bytes: bytes,
+    build_files: Mapping[str, bytes],
 ) -> str:
     """Compute the digest recorded for a built image's inputs."""
 
     return "sha256:" + hashlib.sha256(
-        inputs_digest_text(base_digest, build_args, dockerfile_bytes).encode("utf-8")
+        inputs_digest_text(base_digest, build_args, dockerfile_bytes, build_files).encode("utf-8")
     ).hexdigest()
 
 

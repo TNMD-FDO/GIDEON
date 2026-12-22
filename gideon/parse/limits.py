@@ -15,6 +15,9 @@ CPU_SECONDS: Final = 6_000
 SCRATCH_BYTES: Final = 2 * 1024**3
 # E73 starting value: four times the scratch bound, allowing reuse of the space.
 WRITTEN_BYTES: Final = 8 * 1024**3
+# E73 starting value: headroom for 100,000 eight-column rows; corrected by
+# measured matter sheet sizes and the worker's peak memory during assembly.
+SHEET_OUTPUT_BYTES: Final = 128 * 1024**2
 # E73 starting value: room for sequential OCR helpers and their parent.
 # Threads are counted separately.
 PROCESSES: Final = 8

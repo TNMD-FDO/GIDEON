@@ -100,16 +100,19 @@ jobs:
     # The one CI step only the box can perform: copy every images.lock pin into
     # the loopback release registry by digest. Runs only for code already on
     # main, after checks — never pull-request code:
-    # the runner is persistent and holds Docker access, and untrusted PR code
-    # could compromise it (runner hardening is deferred to the public flip; the
-    # private flag keeps the box jobs off the public export).
+    # the runner is persistent. The mirror, frontend contract and search sentinel
+    # use the runner's own rootless Docker daemon. From the release carrying
+    # rootless runner provisioning, the account is in no container group.
+    # The private flag keeps the box jobs off the public export.
     # One runner instance takes all four box jobs, one at a time. A box job from
     # another run queues behind this run's jobs and waits its turn; the shared
-    # loopback port and Docker socket are never held by two jobs. No concurrency
-    # group is needed; a group would cancel a queued job instead.
+    # loopback port and the runner's daemon are never held by two jobs. No
+    # concurrency group is needed; a group would cancel a queued job instead.
     if: github.event_name == 'push' && github.event.repository.private
     needs: checks
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
+    env:
+      DOCKER_CONTEXT: gideon-runner
     steps:
       - uses: actions/checkout@v7
       - name: Mirror images.lock into the release registry
@@ -127,10 +130,12 @@ jobs:
     # The Open WebUI contract: a throwaway Postgres + frontend pair on loopback
     # from the mirrored digests proves a hand-added Function is removed by the apply manifest and that a second
     # push changes nothing. Same trust posture as mirror-images: pushes to
-    # main only, after the mirror, on the box's runner with Docker access.
+    # main only, after the mirror, using the runner's own rootless daemon.
     if: github.event_name == 'push' && github.event.repository.private
     needs: mirror-images
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
+    env:
+      DOCKER_CONTEXT: gideon-runner
     steps:
       - uses: actions/checkout@v7
       - name: Frontend contract (stdlib unittest, no pip)
@@ -141,11 +146,13 @@ jobs:
   search-sentinel:
     # The search sentinel proves the query marker is absent from every log the
     # throwaway stack writes. It shares the frontend contract's loopback port
-    # on the one runner instance; pytest never collects this module on either
+    # and the runner's rootless daemon; pytest never collects this module on either
     # runner.
     if: github.event_name == 'push' && github.event.repository.private
     needs: frontend-contract
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
+    env:
+      DOCKER_CONTEXT: gideon-runner
     steps:
       - uses: actions/checkout@v7
       - name: Search sentinel contract (stdlib unittest, no pip)
@@ -153,22 +160,22 @@ jobs:
 
   smoke:
     # The push smoke: the frozen smoke slice run against the served engine on
-    # the standing gideon-ci sibling, which the tool first converges from this
-    # pushed tree, gating on a guardrail positive unblocked, a leak, an error,
+    # the standing gideon-ci sibling. The provision-owned wrapper copies the
+    # pushed tree's named inputs into a root-owned tree copy and runs the
+    # installed release's code over it, converging the sibling before the run.
+    # The run gates on a guardrail positive unblocked, a leak, an error,
     # a frontend sample disagreeing, or a case regressed against its committed
     # reference. It skips when the engine lock is held elsewhere, the backup
     # lock is held by a backup or restore, a sample job is live on the sibling,
-    # or the production stack is down with a network absent. Each skip exits 0
+    # or the production stack is down with a network absent. A held sibling
+    # wrapper lock is the fifth skip, checked before copying. Each skip exits 0
     # with the sibling untouched. The Skipped on a busy engine step keeps its
     # name because the dispatcher reads it by name. It concludes success on a
     # skip and skipped otherwise, so the run's jobs tell a skip from an
     # evaluated smoke without reading its log, and a reader of the run takes
     # its verdict from the newest evaluated one. The run still concludes success.
-    # The provision-owned wrapper is pinned to this instance's checkout and
-    # carries -B, keeping root's bytecode out of it, which its next clean
-    # could not remove; the transcript sits in the runner's temporary
-    # directory, so the checkout reads clean, and it holds ids, classes, and
-    # verdicts alone.
+    # The transcript sits in the runner's temporary directory and holds ids,
+    # classes, and verdicts alone.
     if: github.event_name == 'push' && github.event.repository.private
     needs: search-sentinel
     runs-on: [self-hosted, linux, x64, gpu, dl385-gen11]
@@ -186,7 +193,7 @@ jobs:
       - name: Skipped on a busy engine
         if: steps.smoke.outputs.skipped == 'true'
         shell: bash
-        run: echo 'Smoke skipped — the engine busy, a sample job live, the backup lock held, or the stack down; the verdict stands on the newest evaluated run.'
+        run: echo 'Smoke skipped — the engine busy, a sample job live, the backup lock held, the stack down, or the sibling wrapper lock held; the verdict stands on the newest evaluated run.'
       - name: Job summary
         if: always()
         shell: bash

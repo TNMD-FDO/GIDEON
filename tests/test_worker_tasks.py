@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import procrastinate
@@ -32,6 +32,7 @@ from gideon.host.index import sample
 from gideon.host.render import worker
 from gideon.worker import (
     agreement,
+    binding,
     caselaw,
     dense,
     dupes,
@@ -138,7 +139,7 @@ class RecoveryTask(unittest.TestCase):
             {tasks.VERIFY_TASK, tasks.RECOVERY_TASK, fetch.FETCH_TASK,
              staging.STAGE_TASK, caselaw.CASELAW_TASK, agreement.AGREEMENT_TASK,
              lexical.LEXICAL_TASK, dense.DENSE_TASK, worker.OVERRULED_TASK, dupes.DUPES_TASK,
-             upload.UPLOAD_TASK},
+             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK},
         )
         fetching = app.tasks[fetch.FETCH_TASK]
         self.assertEqual(fetching.queue, fetch.FETCH_QUEUE)
@@ -180,6 +181,137 @@ class RecoveryTask(unittest.TestCase):
         self.assertIsNone(uploaded.retry_strategy)
         self.assertIs(uploaded.func, tasks.upload)
         self.assertFalse(inspect.iscoroutinefunction(tasks.upload))
+        for name, function in ((binding.BIND_TASK, tasks.bind), (binding.UNBIND_TASK, tasks.unbind)):
+            registered_binding = app.tasks[name]
+            self.assertEqual((registered_binding.queue, registered_binding.priority), (binding.BINDING_QUEUE, binding.BINDING_PRIORITY))
+            self.assertTrue(registered_binding.pass_context)
+            self.assertIsNone(registered_binding.queueing_lock)
+            self.assertIsNone(registered_binding.retry_strategy)
+            self.assertIs(registered_binding.func, function)
+            self.assertFalse(inspect.iscoroutinefunction(function))
+
+    def test_bind_task_refuses_local_without_embed_identity(self) -> None:
+        doc_id = "a" * 64
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=17, queue=binding.BINDING_QUEUE, lock=doc_id,
+                                      queueing_lock=None, task_name=binding.BIND_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        configuration = SimpleNamespace(embed_model=None, embed_dimensions=None, embed_space=None)
+        with (
+            patch.object(settings, "load_settings", return_value=configuration),
+            patch.object(binding, "PsycopgBindingRecord") as record,
+            patch.object(dense, "HttpxVectorStore") as vector_store,
+            patch.object(lexical, "HttpxStore") as lexical_store,
+            patch.object(dense, "HttpxEmbedder") as embedder,
+            self.assertRaisesRegex(binding.BindingFailure, "local"),
+        ):
+            tasks.bind(context, "fictitious-tenant", doc_id)
+        for constructor in (record, vector_store, lexical_store, embedder):
+            constructor.assert_not_called()
+
+    def test_bind_task_passes_the_rendered_identity_and_closes_clients(self) -> None:
+        doc_id, tenant = "a" * 64, "fictitious-tenant"
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=17, queue=binding.BINDING_QUEUE, lock=doc_id,
+                                      queueing_lock=None, task_name=binding.BIND_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        configuration = SimpleNamespace(embed_model="fictitious-model", embed_dimensions=3, embed_space="fictitious-space")
+        for failure in (None, binding.BindingFailure("store"), dense.DenseFailure("local")):
+            with self.subTest(failure=failure):
+                record, vector_store, lexical_store, embedder = Mock(), Mock(), Mock(), Mock()
+                constructor_failure = isinstance(failure, dense.DenseFailure)
+                with (
+                    patch.object(settings, "load_settings", return_value=configuration),
+                    patch.object(binding, "PsycopgBindingRecord", return_value=record) as make_record,
+                    patch.object(dense, "HttpxVectorStore", return_value=vector_store) as make_vectors,
+                    patch.object(lexical, "HttpxStore", return_value=lexical_store) as make_lexical,
+                    patch.object(dense, "HttpxEmbedder", return_value=embedder,
+                                 side_effect=failure if constructor_failure else None) as make_embedder,
+                    patch.object(binding, "bind", side_effect=failure if not constructor_failure else None) as run,
+                ):
+                    if failure is None:
+                        tasks.bind(context, tenant, doc_id)
+                    else:
+                        with self.assertRaises(binding.BindingFailure) as raised:
+                            tasks.bind(context, tenant, doc_id)
+                        self.assertEqual(raised.exception.reason, failure.reason)
+                    make_record.assert_called_once_with(worker_settings=configuration)
+                    make_vectors.assert_called_once_with(configuration)
+                    make_lexical.assert_called_once_with(configuration)
+                    make_embedder.assert_called_once_with(configuration.embed_model, configuration.embed_dimensions, configuration)
+                    if constructor_failure:
+                        run.assert_not_called()
+                        embedder.close.assert_not_called()
+                    else:
+                        run.assert_called_once_with(configuration, tenant, doc_id, context.job.id, record, vector_store, lexical_store, embedder)
+                        embedder.close.assert_called_once_with()
+                for client in (record, vector_store, lexical_store):
+                    client.close.assert_called_once_with()
+
+    def test_unbind_task_requires_the_space_before_opening_clients(self) -> None:
+        doc_id = "a" * 64
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=17, queue=binding.BINDING_QUEUE, lock=doc_id,
+                                      queueing_lock=None, task_name=binding.UNBIND_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        with (
+            patch.object(settings, "load_settings", return_value=SimpleNamespace(embed_space=None)),
+            patch.object(binding, "PsycopgBindingRecord") as record,
+            patch.object(dense, "HttpxVectorStore") as vector_store,
+            patch.object(lexical, "HttpxStore") as lexical_store,
+            patch.object(dense, "HttpxEmbedder") as embedder,
+            self.assertRaisesRegex(binding.BindingFailure, "local"),
+        ):
+            tasks.unbind(context, "fictitious-tenant", doc_id)
+        for constructor in (record, vector_store, lexical_store, embedder):
+            constructor.assert_not_called()
+
+    def test_unbind_task_uses_no_embedder_and_closes_clients(self) -> None:
+        doc_id, tenant = "a" * 64, "fictitious-tenant"
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=17, queue=binding.BINDING_QUEUE, lock=doc_id,
+                                      queueing_lock=None, task_name=binding.UNBIND_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        configuration = SimpleNamespace(embed_space="fictitious-space")
+        for failure in (None, binding.BindingFailure("store"), lexical.LexicalFailure("local")):
+            with self.subTest(failure=failure):
+                record, vector_store, lexical_store = Mock(), Mock(), Mock()
+                constructor_failure = isinstance(failure, lexical.LexicalFailure)
+                with (
+                    patch.object(settings, "load_settings", return_value=configuration),
+                    patch.object(binding, "PsycopgBindingRecord", return_value=record) as make_record,
+                    patch.object(dense, "HttpxVectorStore", return_value=vector_store) as make_vectors,
+                    patch.object(lexical, "HttpxStore", return_value=lexical_store,
+                                 side_effect=failure if constructor_failure else None) as make_lexical,
+                    patch.object(dense, "HttpxEmbedder") as make_embedder,
+                    patch.object(binding, "unbind", side_effect=failure if not constructor_failure else None) as run,
+                ):
+                    if failure is None:
+                        tasks.unbind(context, tenant, doc_id)
+                    else:
+                        with self.assertRaises(binding.BindingFailure) as raised:
+                            tasks.unbind(context, tenant, doc_id)
+                        self.assertEqual(raised.exception.reason, failure.reason)
+                    make_record.assert_called_once_with(worker_settings=configuration)
+                    make_vectors.assert_called_once_with(configuration)
+                    make_lexical.assert_called_once_with(configuration)
+                    make_embedder.assert_not_called()
+                    if constructor_failure:
+                        run.assert_not_called()
+                        lexical_store.close.assert_not_called()
+                    else:
+                        run.assert_called_once_with(configuration, tenant, doc_id, context.job.id, record, vector_store, lexical_store)
+                        lexical_store.close.assert_called_once_with()
+                for client in (record, vector_store):
+                    client.close.assert_called_once_with()
 
     def test_upload_task_runs_off_the_event_loop_with_its_attempt_and_store(self) -> None:
         app = procrastinate.App(connector=InMemoryConnector())

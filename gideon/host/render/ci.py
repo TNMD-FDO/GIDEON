@@ -3,11 +3,16 @@
 Four relays reach production's engine, corpus record, embedder, and reranker
 on their networks. The reranker relay follows the profile's pin. The worker
 and API mount the sibling's case-law store read-only and its upload store
-read-write.
+read-write. Both corpus connections sign in to production's record as the
+sibling reader, whose grants and row policies admit the public corpus alone.
+Production's password for that role and its model-server keys are the only
+files mounted from production's secrets directory; each service's own record
+is the sibling's Postgres, under the sibling's own passwords.
 """
 
 import hashlib
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Final
 
 from gideon.host import secrets, weights
@@ -16,6 +21,7 @@ from gideon.host.models import GIGABYTE
 from gideon.host.render import RenderInputs, relay
 from gideon.host.render.api import (
     API_CORPUS_DATABASE_HOST_ENV,
+    API_CORPUS_DATABASE_ROLE_ENV,
     API_CORPUS_PASSWORD_FILE_ENV,
     API_EMBED_URL_ENV,
     API_ENGINE_URL_ENV,
@@ -23,7 +29,6 @@ from gideon.host.render.api import (
     API_SECRET_NAME,
     API_SERVICE_NAME,
     API_UPLOAD_STORE_ROOT_ENV,
-    TURN_READER_SECRET_NAME,
 )
 from gideon.host.render.compose import (
     NETWORK_NAME,
@@ -85,8 +90,6 @@ from gideon.host.render.worker import (
     CORPUS_DATABASE_ROLE_ENV,
     CORPUS_PASSWORD_FILE_ENV,
     EMBED_URL_ENV,
-    METRICS_ROLE,
-    METRICS_SECRET_NAME,
     UPLOAD_STORE_ROOT_ENV,
     WORK_ROOT,
     WORKER_DATABASE_NAME,
@@ -105,7 +108,8 @@ CI_CAS_ROOT: Final[str] = f"{CI_ROOT}/cas"
 CI_CASELAW_CAS_ROOT: Final[str] = f"{CI_ROOT}/caselaw-cas"
 CI_SECRETS_DIR: Final[str] = f"{CI_ROOT}/secrets"
 CI_CORPUS_SECRET_NAME: Final[str] = "postgres_corpus_password"
-CI_API_CORPUS_SECRET_NAME: Final[str] = "postgres_turn_corpus_password"
+SIBLING_READER_ROLE: Final[str] = "gideon_ro_sibling"
+SIBLING_READER_SECRET_NAME: Final[str] = "postgres_gideon_ro_sibling_password"
 CI_PORT: Final[int] = 18100
 CI_BASE_URL: Final[str] = f"http://127.0.0.1:{CI_PORT}"
 # The sibling's four relays, with the reranker relay present under its pin.
@@ -167,10 +171,12 @@ CI_SECRET_NAMES: Final[tuple[str, ...]] = (
     API_SECRET_NAME,
     QDRANT_SECRET_NAME,
 )
-# The sibling mints its own lexical-store password and transport pair. It
-# skips the three model-server keys, which it mounts from production by path,
-# the reranker's where the profile pins it, and Grafana's password and
-# SearXNG's key, which have no sibling consumer.
+# The sibling mints its own lexical-store password and transport pair, and all
+# the role passwords for its own Postgres. The corpus mount uses the production
+# file for the sibling reader so its connections can sign in to production.
+# The model-server keys are skipped because the sibling mounts production's
+# copies where the profile uses them. Grafana's password and SearXNG's key are
+# skipped because they have no sibling consumer.
 CI_SKIPPED_SECRETS: Final[tuple[str, ...]] = (
     ENGINE_SECRET_NAME,
     EMBED_SECRET_NAME,
@@ -246,16 +252,27 @@ def _relay_base_url() -> str:
     return f"http://{RELAY_SERVICE_NAME}:{ENGINE_PORT}/v1"
 
 
+_PRODUCTION_SECRET_MOUNTS: Final = {
+    ENGINE_SECRET_NAME: ENGINE_SECRET_NAME,
+    EMBED_SECRET_NAME: EMBED_SECRET_NAME,
+    RERANK_SECRET_NAME: RERANK_SECRET_NAME,
+    CI_CORPUS_SECRET_NAME: SIBLING_READER_SECRET_NAME,
+}
+
+
+def ci_production_secret_files(inputs: RenderInputs) -> tuple[Path, ...]:
+    """The production files mounted by the sibling's document under this profile."""
+
+    return tuple(
+        secrets.PRODUCTION_SECRETS_DIR / name
+        for mount, name in _PRODUCTION_SECRET_MOUNTS.items()
+        if mount != RERANK_SECRET_NAME or has_reranker(inputs.profile, no_gpu=inputs.no_gpu)
+    )
+
+
 def _ci_secret_file(name: str) -> str:
-    shared = {
-        ENGINE_SECRET_NAME: ENGINE_SECRET_NAME,
-        EMBED_SECRET_NAME: EMBED_SECRET_NAME,
-        RERANK_SECRET_NAME: RERANK_SECRET_NAME,
-        CI_CORPUS_SECRET_NAME: METRICS_SECRET_NAME,
-        CI_API_CORPUS_SECRET_NAME: TURN_READER_SECRET_NAME,
-    }
-    if name in shared:
-        return str(secrets.PRODUCTION_SECRETS_DIR / shared[name])
+    if name in _PRODUCTION_SECRET_MOUNTS:
+        return str(secrets.PRODUCTION_SECRETS_DIR / _PRODUCTION_SECRET_MOUNTS[name])
     return f"{CI_SECRETS_DIR}/{name}"
 
 
@@ -338,7 +355,8 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         **api_environment,
         API_ENGINE_URL_ENV: _relay_base_url(),
         API_CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
-        API_CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_API_CORPUS_SECRET_NAME}",
+        API_CORPUS_DATABASE_ROLE_ENV: SIBLING_READER_ROLE,
+        API_CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_CORPUS_SECRET_NAME}",
         API_UPLOAD_STORE_ROOT_ENV: CI_CAS_ROOT,
         API_EMBED_URL_ENV: embed_relay_url,
     }
@@ -351,7 +369,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     api["environment"] = environment
     api_secrets = api["secrets"]
     assert isinstance(api_secrets, list)
-    api["secrets"] = [*api_secrets, CI_API_CORPUS_SECRET_NAME]
+    api["secrets"] = [*api_secrets, CI_CORPUS_SECRET_NAME]
     api["depends_on"] = {
         "postgres": {"condition": "service_healthy"},
         RELAY_SERVICE_NAME: {"condition": "service_started"},
@@ -377,7 +395,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
         CORPUS_DATABASE_PORT_ENV: str(WORKER_DATABASE_PORT),
         CORPUS_DATABASE_NAME_ENV: WORKER_DATABASE_NAME,
-        CORPUS_DATABASE_ROLE_ENV: METRICS_ROLE,
+        CORPUS_DATABASE_ROLE_ENV: SIBLING_READER_ROLE,
         CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_CORPUS_SECRET_NAME}",
         EMBED_URL_ENV: embed_relay_url,
         UPLOAD_STORE_ROOT_ENV: CI_CAS_ROOT,

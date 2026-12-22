@@ -26,6 +26,7 @@ from gideon.host import (
     report,
     secrets,
     stack,
+    tls,
     weights,
 )
 from gideon.host.render import RenderedSet, RenderInputs, render_all
@@ -179,7 +180,7 @@ def _preconditions(
     images_path: PathLike,
     models_path: PathLike,
     root: Path,
-    name: str,
+    entry: secrets.GeneratedSecret,
 ) -> tuple[StageResult, _RotationContext | None]:
     """Docker Compose, the rendered tree, the applied record, and no pending change."""
 
@@ -245,6 +246,17 @@ def _preconditions(
             ),
             None,
         )
+    if entry.rotation != "seeded" and inputs.site.https_address:
+        command = report.command(f"secrets rotate {entry.name}")
+        problem = tls.certificate_address_problem(
+            io,
+            inputs.site.https_address,
+            after_reissue=f"run {report.command('tls reload')}, then re-run {command}",
+            after_withdrawal=f"run {_apply_command()}, then re-run {command}",
+            retry=f"then re-run {command}",
+        )
+        if problem is not None:
+            return StageResult("preconditions", False, problem.problem, problem.fix), None
     return (
         StageResult(
             "preconditions",
@@ -252,7 +264,7 @@ def _preconditions(
             "Docker Compose is available, a verified apply is recorded, and no change is pending",
             "",
         ),
-        _RotationContext(inputs, rendered_set, consumers_of(inputs, name)),
+        _RotationContext(inputs, rendered_set, consumers_of(inputs, entry.name)),
     )
 
 
@@ -503,7 +515,7 @@ def run_secrets_rotate(
         images_path=actual_images,
         models_path=actual_models,
         root=checkout,
-        name=name,
+        entry=entry,
     )
     if not preconditions.ok or context is None:
         print_stage(preconditions)

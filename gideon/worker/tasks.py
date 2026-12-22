@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping
 from contextlib import suppress
-from typing import Final
+from typing import Final, Literal, cast
 
 import procrastinate
 from procrastinate.exceptions import UniqueViolation
@@ -15,10 +16,10 @@ import gideon.worker.dupes
 import gideon.worker.upload
 
 from . import agreement as citation_agreement
+from . import binding, settings, staging
 from . import caselaw as document_ingest
 from . import lexical as lexical_build
 from . import overruled as listed_overrulings
-from . import settings, staging
 from .fetch import (
     FETCH_QUEUE,
     FETCH_TASK,
@@ -141,6 +142,59 @@ def upload(context: procrastinate.JobContext, doc_id: str, sha256: str) -> None:
         doc_id, sha256, job_id,
         gideon.worker.upload.PsycopgUploadRecord(worker_settings=configuration),
     )
+
+
+def bind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
+    """Write one matter binding outside the worker's event loop."""
+
+    _binding_task(context, kb_id, doc_id, "bind")
+
+
+def unbind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
+    """Remove one matter binding outside the worker's event loop."""
+
+    _binding_task(context, kb_id, doc_id, "unbind")
+
+
+def _binding_task(context: procrastinate.JobContext, kb_id: str, doc_id: str, operation: Literal["bind", "unbind"]) -> None:
+    job_id = context.job.id
+    started = time.monotonic()
+    clients: list[binding.BindingRecord | binding.VectorStore | binding.LexicalStore | gideon.worker.dense.Embedder] = []
+    try:
+        try:
+            if type(job_id) is not int or job_id < 1:
+                raise binding.BindingFailure("invalid")
+            binding.validate_arguments(kb_id, doc_id)
+            configuration = settings.load_settings()
+            if configuration.embed_space is None or (operation == "bind" and (
+                configuration.embed_model is None or configuration.embed_dimensions is None
+            )):
+                raise binding.BindingFailure("local")
+            record = binding.PsycopgBindingRecord(worker_settings=configuration)
+            clients.append(record)
+            vector_store = gideon.worker.dense.HttpxVectorStore(configuration)
+            clients.append(vector_store)
+            lexical_store = lexical_build.HttpxStore(configuration)
+            clients.append(lexical_store)
+            if operation == "bind":
+                embedder = gideon.worker.dense.HttpxEmbedder(cast(str, configuration.embed_model),
+                                                            cast(int, configuration.embed_dimensions), configuration)
+                clients.append(embedder)
+        except (binding.BindingFailure, settings.WorkerSettingsError,
+                gideon.worker.dense.DenseFailure, lexical_build.LexicalFailure) as exc:
+            failure = (exc if isinstance(exc, binding.BindingFailure)
+                       else binding.BindingFailure("local") if isinstance(exc, settings.WorkerSettingsError)
+                       else binding.store_failure(exc))
+            binding.log_failure(operation, job_id, doc_id, failure, time.monotonic() - started)
+            raise failure from None
+        if operation == "bind":
+            binding.bind(configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store, embedder)
+        else:
+            binding.unbind(configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store)
+    finally:
+        for client in reversed(clients):
+            with suppress(Exception):
+                client.close()
 
 
 def agreement(
@@ -337,3 +391,17 @@ def register_tasks(app: procrastinate.App) -> None:
         pass_context=True,
         retry=False,
     )(upload)
+    app.task(
+        name=binding.BIND_TASK,
+        queue=binding.BINDING_QUEUE,
+        priority=binding.BINDING_PRIORITY,
+        pass_context=True,
+        retry=False,
+    )(bind)
+    app.task(
+        name=binding.UNBIND_TASK,
+        queue=binding.BINDING_QUEUE,
+        priority=binding.BINDING_PRIORITY,
+        pass_context=True,
+        retry=False,
+    )(unbind)

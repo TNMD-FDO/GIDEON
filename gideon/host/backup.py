@@ -28,6 +28,7 @@ from gideon.host import (
     backupset,
     derivedstores,
     pgbackrest,
+    protectedcopy,
     report,
     secrets,
     site,
@@ -58,7 +59,7 @@ from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
 RUN_STAGES: Final = (
     "intent", "indexes", "files", "secrets", "postgres", "complete", "counts", "manifest", "prune", "applied",
 )
-PUSH_STAGES: Final = ("record", "list", "push", "check", "finalize", "audit", "prune")
+PUSH_STAGES: Final = ("record", "list", "push", "check", "finalize", "protected", "audit", "prune")
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
@@ -81,6 +82,7 @@ _PUSH_FULL_COPY_FIX: Final = (
     "Keep every snapshot under one path on one filesystem on the target "
     "(docs/runbooks/office-services-setup.md §3), then re-run backup push."
 )
+_PROTECTED_PASS_STATES: Final = frozenset({"unset", "ok"})
 _RSYNC_STAT_PATTERN = re.compile(
     r"^\s*Total (file size|transferred file size):\s*([0-9][0-9,]*) bytes\s*$"
 )
@@ -1686,13 +1688,15 @@ def _push_prune_names(
     now: datetime,
     remote_days: int,
     current_label: str,
+    keep_labels: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     complete_cutoff = now - timedelta(days=remote_days)
     partial_cutoff = now - timedelta(days=1)
     removing: list[str] = []
     names: list[str] = []
+    kept = keep_labels | {current_label}
     for snapshot in snapshots:
-        if backupset.remote_base_label(snapshot.label) == current_label:
+        if backupset.remote_base_label(snapshot.label) in kept:
             continue
         if snapshot.label.endswith(backupset.REMOVING_SUFFIX):
             removing.append(snapshot.label)
@@ -1714,6 +1718,7 @@ def _safe_remote_snapshot_path(
     config: SiteConfig,
     name: str,
     current_label: str,
+    keep_labels: frozenset[str] = frozenset(),
 ) -> str | None:
     root = os.path.normpath(_push_remote_root(config))
     path = os.path.normpath(_push_remote_path(config, name))
@@ -1721,7 +1726,7 @@ def _safe_remote_snapshot_path(
         inside = path.startswith(os.sep) and path != root
     else:
         inside = path.startswith(root + os.sep)
-    if not inside or backupset.remote_base_label(name) == current_label:
+    if not inside or backupset.remote_base_label(name) in keep_labels | {current_label}:
         return None
     return path
 
@@ -1733,6 +1738,7 @@ def _push_prune_stage(
     snapshots: Sequence[backupset.RemoteSnapshot],
     now: datetime,
     current_label: str,
+    keep_labels: frozenset[str] = frozenset(),
     deadline: _PruneDeadline,
     clock: Callable[[], float],
     rendered_dir: PathLike,
@@ -1745,6 +1751,7 @@ def _push_prune_stage(
         now=now,
         remote_days=config.backup.remote_days,
         current_label=current_label,
+        keep_labels=keep_labels,
     )
     removed = 0
     deadline_reached = False
@@ -1754,7 +1761,7 @@ def _push_prune_stage(
         if remaining < 1:
             deadline_reached = True
             break
-        path = _safe_remote_snapshot_path(config, name, current_label)
+        path = _safe_remote_snapshot_path(config, name, current_label, keep_labels)
         if path is None:
             return StageResult(
                 "prune",
@@ -1980,6 +1987,15 @@ def _push_check_stage(
     )
 
 
+def _push_protected_stage(
+    io: Host, config: SiteConfig, *, now: datetime,
+) -> tuple[StageResult, protectedcopy.ProtectedVerdict]:
+    verdict = protectedcopy.read_protected_copy(io, config, now=now)
+    ok = verdict.state in _PROTECTED_PASS_STATES
+    fix = "" if ok else protectedcopy.protected_fix("backup push")
+    return StageResult("protected", ok, verdict.describe(), fix), verdict
+
+
 def _push_audit_stage(
     io: Host,
     rendered_dir: PathLike,
@@ -1992,6 +2008,7 @@ def _push_audit_stage(
     stats: PushStats,
     checked: _PushCheck,
     verify_all: bool,
+    protected: protectedcopy.ProtectedVerdict,
 ) -> StageResult:
     row = audit.AuditRow(
         run_id,
@@ -2009,6 +2026,7 @@ def _push_audit_stage(
             "verified": checked.verified,
             "failed": checked.failed,
             "verify_all": verify_all,
+            "protected": protected.audit_detail(),
         },
     )
     problem = audit.write_rows(io, rendered_dir, (row,))
@@ -2027,6 +2045,23 @@ def _push_audit_stage(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class PushOutcome:
+    """The push's stage completion and the reading of its protected copies."""
+
+    stages_ok: bool
+    protected: protectedcopy.ProtectedVerdict | None
+
+    @property
+    def ok(self) -> bool:
+        """Whether the push completed with a passing protected verdict."""
+
+        return (
+            self.stages_ok and self.protected is not None
+            and self.protected.state in _PROTECTED_PASS_STATES
+        )
+
+
 def run_backup_push(
     args: object,
     *,
@@ -2039,25 +2074,48 @@ def run_backup_push(
 ) -> int:
     """Push the complete local staging tree to the configured backup target."""
 
+    outcome = run_backup_push_outcome(
+        args, host=host, rendered_dir=rendered_dir, site_path=site_path,
+        now=now, clock=clock, environ=environ,
+    )
+    return int(not outcome.ok)
+
+
+def run_backup_push_outcome(
+    args: object,
+    *,
+    host: LockingHost | None = None,
+    rendered_dir: PathLike = _RENDERED_DIR,
+    site_path: PathLike = _SITE_PATH,
+    now: datetime | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    environ: Mapping[str, str] = os.environ,
+    keep_labels: frozenset[str] = frozenset(),
+) -> PushOutcome:
+    """Push staging, keeping the given labels and returning both readings."""
+
     io = host or RealHost()
     if io.geteuid() != 0:
-        return _refuse("root is required.", _push_root_fix(), command="backup push")
+        _refuse("root is required.", _push_root_fix(), command="backup push")
+        return PushOutcome(False, None)
     started = aware_now(now)
     if started is None:
-        return _refuse(
+        _refuse(
             "backup push's clock value must be timezone-aware.",
             "Use an aware UTC time, then retry.",
             command="backup push",
         )
+        return PushOutcome(False, None)
     started_monotonic = clock()
     now_was_supplied = now is not None
     outcome = backuplock.take(io, command=report.command_name("backup push"), now=started)
     if outcome.problem is not None:
-        return _refuse(
+        _refuse(
             outcome.problem.problem,
             outcome.problem.fix,
             command="backup push",
         )
+        return PushOutcome(False, None)
     try:
         return _backup_push_body(
             args,
@@ -2069,6 +2127,7 @@ def run_backup_push(
             started_monotonic=started_monotonic,
             clock=clock,
             environ=environ,
+            keep_labels=keep_labels,
         )
     finally:
         # A nested run is its holder's; the holder releases.
@@ -2087,12 +2146,13 @@ def _backup_push_body(
     started_monotonic: float,
     clock: Callable[[], float],
     environ: Mapping[str, str],
-) -> int:
+    keep_labels: frozenset[str],
+) -> PushOutcome:
     prerequisites = _push_preconditions(
         io, site_path=site_path, rendered_dir=rendered_dir
     )
     if prerequisites is None:
-        return 1
+        return PushOutcome(False, None)
     config, local_set, local_sets = prerequisites
     report.start_stage("record")
     label = backupset.nightly_label(started)
@@ -2107,13 +2167,13 @@ def _backup_push_body(
     )
     print_stage(record_result)
     if not record_result.ok or record is None or record_text is None:
-        return 1
+        return PushOutcome(False, None)
 
     report.start_stage("list")
     list_result, snapshots, previous = _push_list_stage(io, config)
     print_stage(list_result)
     if not list_result.ok:
-        return 1
+        return PushOutcome(False, None)
 
     report.start_stage("push")
     arrived = (
@@ -2126,7 +2186,7 @@ def _backup_push_body(
     )
     print_stage(push_result)
     if not push_result.ok or stats is None:
-        return 1
+        return PushOutcome(False, None)
 
     report.start_stage("check")
     check_result, checked = _push_check_stage(
@@ -2139,7 +2199,7 @@ def _backup_push_body(
     )
     print_stage(check_result)
     if not check_result.ok:
-        return 1
+        return PushOutcome(False, None)
 
     report.start_stage("finalize")
     remote_partial = _push_remote_path(
@@ -2155,7 +2215,15 @@ def _backup_push_body(
     )
     print_stage(finalize)
     if not finalize.ok:
-        return 1
+        return PushOutcome(False, None)
+
+    report.start_stage("protected")
+    protected_result, verdict = _push_protected_stage(io, config, now=started)
+    print_stage(protected_result)
+    # This one stage never stops the run: it reads the target's own copies,
+    # the night's snapshot is already final, and stopping here would leave
+    # the push unrecorded and the target unpruned. A failed verdict still
+    # makes the command exit non-zero.
 
     report.start_stage("audit")
     finished = started if now_was_supplied else datetime.now(UTC)
@@ -2170,10 +2238,11 @@ def _backup_push_body(
         stats=stats,
         checked=checked,
         verify_all=verify_all,
+        protected=verdict,
     )
     print_stage(audit_result)
     if not audit_result.ok:
-        return 1
+        return PushOutcome(False, verdict)
 
     report.start_stage("prune")
     deadline = _prune_deadline(
@@ -2185,6 +2254,7 @@ def _backup_push_body(
         snapshots=snapshots,
         now=started,
         current_label=label,
+        keep_labels=keep_labels,
         deadline=deadline,
         clock=clock,
         rendered_dir=rendered_dir,
@@ -2192,4 +2262,4 @@ def _backup_push_body(
         now_was_supplied=now_was_supplied,
     )
     print_stage(prune_result)
-    return int(not prune_result.ok)
+    return PushOutcome(prune_result.ok, verdict)

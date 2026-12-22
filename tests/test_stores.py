@@ -17,6 +17,7 @@ from gideon.evaluation import (
     self_agreement,
     span_grounding,
 )
+from gideon.guardrail.writer import TRIP_CHAT_ID_PATTERN
 from gideon.host import keptturns, models, tablesread
 from gideon.host.index import header, sample
 from gideon.host.render import worker
@@ -32,7 +33,7 @@ from gideon.host.sysio import Command, PathLike
 from gideon.improvement import keptfeedback
 from gideon.parse.allowlist import RECHECKED_REASONS, REFUSAL_REASONS
 from gideon.parse.limits import BOUND_REASONS
-from gideon.worker import latercopies, sectionauthors, upload
+from gideon.worker import latercopies, sectionauthors, sheets, upload
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/etc/gideon/rendered"
@@ -46,6 +47,7 @@ SECRETS = {
     "/etc/gideon/secrets/postgres_gideon_ro_turn_password": "fixture-turn-reader-pw\n",
     "/etc/gideon/secrets/postgres_gideon_keeper_password": "fixture-keeper-pw\n",
     "/etc/gideon/secrets/postgres_gideon_upload_password": "fixture-upload-pw\n",
+    "/etc/gideon/secrets/postgres_gideon_ro_sibling_password": "fixture-sibling-reader-pw\n",
 }
 MIGRATIONS = {
     f"{ROOT}/migrations/0001_audit_log.sql": (ROOT / "migrations/0001_audit_log.sql").read_text(),
@@ -124,6 +126,9 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0063_upload_type_refusals.sql": (
         ROOT / "migrations/0063_upload_type_refusals.sql"
     ).read_text(),
+    f"{ROOT}/migrations/0064_sibling_reader.sql": (ROOT / "migrations/0064_sibling_reader.sql").read_text(),
+    f"{ROOT}/migrations/0065_matter_bindings.sql": (ROOT / "migrations/0065_matter_bindings.sql").read_text(),
+    f"{ROOT}/migrations/0066_sheet_rows.sql": (ROOT / "migrations/0066_sheet_rows.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -142,7 +147,8 @@ SESSION_PASSWORD_RESET = (
 )
 CONNECT_GRANT = (
     "GRANT CONNECT ON DATABASE gideon TO gideon_audit, gideon_ro_metrics, "
-    "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload;\n"
+    "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload, "
+    "gideon_ro_sibling;\n"
 )
 TEMPORARY_GRANT = "GRANT TEMPORARY ON DATABASE gideon TO gideon_worker;\n"
 PUBLIC_DATABASE_REVOKE = (
@@ -284,6 +290,7 @@ class Converge(unittest.TestCase):
             (
                 "openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval",
                 "gideon_worker", "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
+                "gideon_ro_sibling",
             ),
         )
         self.assertEqual(report.created_databases, ("openwebui", "gideon"))
@@ -346,6 +353,9 @@ class Converge(unittest.TestCase):
                 "0061_upload_parse_reasons",
                 "0062_matters_generation",
                 "0063_upload_type_refusals",
+                "0064_sibling_reader",
+                "0065_matter_bindings",
+                "0066_sheet_rows",
             ),
         )
 
@@ -365,6 +375,10 @@ class Converge(unittest.TestCase):
         gideon_sql = role_statements[1][1] or ""
         self.assertIn("\\set pw 'gid''eon-pw'\n", gideon_sql)
         self.assertIn("CREATE ROLE gideon LOGIN PASSWORD :'pw';", gideon_sql)
+        self.assertEqual(
+            role_statements[-1],
+            (admin_statement, "\\set pw 'fixture-sibling-reader-pw'\nCREATE ROLE gideon_ro_sibling LOGIN PASSWORD :'pw';\n"),
+        )
         for command, _ in host.calls:
             joined = " ".join(command)
             self.assertNotIn("owui-pw", joined)
@@ -376,6 +390,7 @@ class Converge(unittest.TestCase):
             self.assertNotIn("fixture-turn-reader-pw", joined)
             self.assertNotIn("fixture-keeper-pw", joined)
             self.assertNotIn("fixture-upload-pw", joined)
+            self.assertNotIn("fixture-sibling-reader-pw", joined)
         last_role = host.calls.index(role_statements[-1])
         migration_setup = argvs.index(psql("gideon", "gideon", *STATEMENT))
         self.assertEqual(host.calls[last_role + 1:migration_setup], [
@@ -441,7 +456,7 @@ class Converge(unittest.TestCase):
         server = FreshServer()
         server.roles.extend((
             "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn",
-            "gideon_ro_session", "gideon_keeper", "gideon_upload",
+            "gideon_ro_session", "gideon_keeper", "gideon_upload", "gideon_ro_sibling",
         ))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
@@ -643,6 +658,9 @@ class Converge(unittest.TestCase):
                 "0061_upload_parse_reasons",
                 "0062_matters_generation",
                 "0063_upload_type_refusals",
+                "0064_sibling_reader",
+                "0065_matter_bindings",
+                "0066_sheet_rows",
             ),
         )
 
@@ -1975,3 +1993,417 @@ class Migration0063(unittest.TestCase):
         )
         self.assertEqual(len(grants), 3)
         self.assertEqual(text[new.end():].strip().splitlines(), grants)
+
+
+class Migration0064(unittest.TestCase):
+    """The sibling reads only the corpus, with mixed tables under row security."""
+
+    MIXED = ("documents", "sections", "anchors", "chunks")
+    CASE_LAW_ONLY = {
+        "opinions": "only the case-law ingest writes a row; an upload writes none",
+        "section_authors": "only the case-law author pass writes a row; an upload writes none",
+        "citations": "only the case-law citation pass writes a row; an upload writes none",
+        "citation_signals": "only the case-law treatment pass writes a row; an upload writes none",
+    }
+
+    @staticmethod
+    def _sql(text: str) -> str:
+        text = re.sub(r"--[^\n]*|/\*.*?\*/", " ", text, flags=re.S)
+        return " ".join(text.split())
+
+    def setUp(self) -> None:
+        self.migrations = {
+            path.name: path.read_text(encoding="utf-8")
+            for path in sorted((ROOT / "migrations").glob("*.sql"))
+        }
+        self.sql = self._sql(self.migrations["0064_sibling_reader.sql"])
+
+    def _assert_grants(self, migrations: Mapping[str, str]) -> None:
+        expected = set(self.MIXED) | self.CASE_LAW_ONLY.keys()
+        granted: set[str] = set()
+        document_references: set[str] = set()
+        schema_usage = False
+        grant = re.compile(r"\b(ALTER DEFAULT PRIVILEGES(?: [^;]+?)? )?GRANT ([^;]+?) TO ([^;]+);", re.I)
+        for migration, text in migrations.items():
+            sql = re.sub(r"\s*\.\s*", ".", self._sql(text).replace('"', "")).lower()
+            for table, definition in re.findall(r"\bcreate table (?:if not exists )?([\w.]+)\s*\(([^;]+);", sql):
+                if re.search(r"\breferences (?:public\.)?documents\b", definition):
+                    document_references.add(table.removeprefix("public."))
+            for default, privilege, grantees in grant.findall(sql):
+                recipients = re.split(r" with | granted by ", grantees, maxsplit=1)[0]
+                roles = {role.strip().removeprefix("group ") for role in recipients.split(",")}
+                if roles.isdisjoint({"gideon_ro_sibling", "public"}):
+                    continue
+                detail = f"{migration}: {privilege} TO {grantees}"
+                self.assertFalse(default, detail)
+                self.assertEqual(grantees, recipients, detail)
+                if privilege == "usage on schema public":
+                    schema_usage = schema_usage or "gideon_ro_sibling" in roles
+                    continue
+                tables = re.fullmatch(r"select on (?:table )?((?:[\w.]+\s*,\s*)*[\w.]+)", privilege)
+                self.assertIsNotNone(tables, detail)
+                assert tables is not None
+                granted.update(table.strip().removeprefix("public.") for table in tables[1].split(","))
+            for privilege, grantees in re.findall(r"\brevoke ([^;]+?) from ([^;]+);", sql):
+                self.assertNotRegex(grantees, r"\bgideon_ro_sibling\b", f"{migration}: {privilege}")
+
+        self.assertTrue(schema_usage, "public: missing sibling schema USAGE")
+        for table in sorted((granted & document_references) - set(self.MIXED)):
+            self.assertIn(table, self.CASE_LAW_ONLY, f"{table}: references documents without a case-law-only declaration")
+        self.assertEqual(granted, expected, "The sibling's granted tables must match their declarations.")
+
+    def _assert_policies(self, migrations: Mapping[str, str]) -> None:
+        enabled: set[str] = set()
+        policies: dict[str, dict[str, str]] = {table: {} for table in self.MIXED}
+        for migration, text in migrations.items():
+            sql = re.sub(r"\s*\.\s*", ".", self._sql(text).replace('"', ""))
+            for relation, operation in re.findall(
+                r"\bALTER TABLE (?:IF EXISTS )?(?:ONLY )?([\w.]+) ([^;]+);", sql, re.I,
+            ):
+                table = relation.lower().removeprefix("public.")
+                if table not in self.MIXED:
+                    continue
+                self.assertNotRegex(
+                    operation.upper(), r"(?:^|,\s*)(?:FORCE|DISABLE) ROW LEVEL SECURITY\b",
+                    f"{migration}: {table}",
+                )
+                if re.search(r"(?:^|,\s*)ENABLE ROW LEVEL SECURITY\b", operation, re.I):
+                    enabled.add(table)
+            for action, name, relation, body in re.findall(
+                r"\b(CREATE|DROP|ALTER) POLICY (?:IF EXISTS )?(\w+) ON ([\w.]+)([^;]*);", sql, re.I,
+            ):
+                table = relation.lower().removeprefix("public.")
+                if table not in self.MIXED:
+                    continue
+                if action.upper() == "DROP":
+                    policies[table].pop(name, None)
+                elif action.upper() == "CREATE":
+                    self.assertNotIn(name, policies[table], f"{migration}: {table}")
+                    policies[table][name] = body.strip()
+                else:
+                    self.fail(f"{migration}: {table}: altered policy {name}")
+            # A migration is one transaction. A drop and recreation within it
+            # can converge, but no committed version may lose either policy.
+            if enabled or any(policies.values()):
+                self._assert_policy_state(enabled, policies)
+        self._assert_policy_state(enabled, policies)
+
+    def _assert_policy_state(self, enabled: set[str], policies: Mapping[str, dict[str, str]]) -> None:
+        self.assertEqual(enabled, set(self.MIXED), "Missing row security on mixed tables.")
+        for table in self.MIXED:
+            profiles = "profile IN ('caselaw', 'authority')"
+            condition = profiles if table == "documents" else (
+                f"EXISTS ( SELECT 1 FROM public.documents AS d WHERE d.doc_id = {table}.doc_id "
+                f"AND d.{profiles} )"
+            )
+            self.assertCountEqual(
+                policies[table].values(),
+                (
+                    "AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)",
+                    f"AS RESTRICTIVE FOR ALL TO gideon_ro_sibling USING ({condition})",
+                ),
+                f"{table}: keep both policies with their written profile list and unchanged reach.",
+            )
+
+    def test_every_statement_converges_when_run_under_a_new_stem(self) -> None:
+        statements = [statement.strip() for statement in self.sql.split(";") if statement.strip()]
+        self.assertRegex(statements[0], r"^SET LOCAL lock_timeout = '[1-9][0-9]*s'$")
+        dropped: set[tuple[str, str]] = set()
+        for statement in statements[1:]:
+            if statement.startswith("GRANT "):
+                continue
+            if statement in {f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY" for table in self.MIXED}:
+                continue
+            if match := re.fullmatch(r"DROP POLICY IF EXISTS (\w+) ON (\w+)", statement):
+                self.assertIn(match[2], self.MIXED)
+                dropped.add((match[1], match[2]))
+            elif match := re.fullmatch(r"CREATE POLICY (\w+) ON (\w+) AS .+", statement):
+                key = (match[1], match[2])
+                self.assertIn(key, dropped, statement)
+                dropped.remove(key)
+            else:
+                self.fail(f"Non-converging statement: {statement}")
+        self.assertEqual(dropped, set())
+
+    def test_the_role_has_only_the_named_grants_and_mixed_table_policies(self) -> None:
+        self._assert_grants(self.migrations)
+        self._assert_policies(self.migrations)
+        self.assertNotRegex(self.sql.upper(), r"\bREVOKE\b")
+        renumbered = {**self.migrations, "fixture.sql": self.migrations["0064_sibling_reader.sql"]}
+        self._assert_grants(renumbered)
+        self._assert_policies(renumbered)
+
+    def test_each_unapproved_grant_fails_naming_its_target(self) -> None:
+        for target, sql in (
+            ("fixture_table", "GRANT SELECT ON TABLE public.fixture_table TO gideon_ro_sibling;"),
+            ("fixture_notes: references documents", (
+                "CREATE TABLE fixture_notes (doc_id text REFERENCES public.documents(doc_id)); "
+                "GRANT SELECT ON TABLE fixture_notes TO gideon_ro_sibling;"
+            )),
+            ("documents", "GRANT UPDATE ON TABLE documents TO gideon_ro_sibling;"),
+            ("documents", "GRANT SELECT (doc_id) ON TABLE documents TO gideon_ro_sibling;"),
+            ("public", "GRANT CREATE ON SCHEMA public TO gideon_ro_sibling;"),
+            ("fixture_function", "GRANT EXECUTE ON FUNCTION fixture_function() TO gideon_ro_sibling;"),
+            ("fixture_sequence", "GRANT USAGE ON SEQUENCE fixture_sequence TO gideon_ro_sibling;"),
+            ("tables", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO gideon_ro_sibling;"),
+            ("documents", "GRANT SELECT ON TABLE documents TO gideon_ro_sibling WITH GRANT OPTION;"),
+            ("fixture_role", "GRANT fixture_role TO gideon_ro_sibling;"),
+            ("fixture_table", "GRANT SELECT ON TABLE fixture_table TO PUBLIC;"),
+            ("chunks", "REVOKE SELECT ON TABLE chunks FROM gideon_ro_sibling;"),
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(AssertionError, target):
+                self._assert_grants({**self.migrations, "fixture.sql": sql})
+        for missing, fragment in (
+            ("public", "GRANT USAGE ON SCHEMA public TO gideon_ro_sibling;"),
+            ("opinions", "opinions, "),
+        ):
+            with self.subTest(missing=missing), self.assertRaisesRegex(AssertionError, missing):
+                self._assert_grants({
+                    **self.migrations, "0064_sibling_reader.sql": self.sql.replace(fragment, ""),
+                })
+
+    def test_each_unapproved_policy_change_fails_naming_its_table(self) -> None:
+        for table in self.MIXED:
+            for sql in (
+                f"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;",
+                f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY;",
+                f"DROP POLICY all_rows ON {table};",
+                f"DROP POLICY sibling_public_rows ON {table};",
+                f"CREATE POLICY fixture_policy ON {table} FOR ALL TO PUBLIC USING (true);",
+                f"CREATE POLICY all_rows ON {table} FOR ALL TO PUBLIC USING (true);",
+                f"ALTER POLICY sibling_public_rows ON {table} USING (true);",
+            ):
+                with self.subTest(sql=sql), self.assertRaisesRegex(AssertionError, table):
+                    self._assert_policies({**self.migrations, "fixture.sql": sql})
+            with self.subTest(table=table), self.assertRaisesRegex(AssertionError, table):
+                self._assert_policies({
+                    **self.migrations,
+                    "0064_sibling_reader.sql": self.sql.replace(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;", ""),
+                })
+        for role, condition in (
+            ("PUBLIC", "profile IN ('caselaw', 'authority')"),
+            ("gideon_ro_sibling, PUBLIC", "profile IN ('caselaw', 'authority')"),
+            ("gideon_ro_sibling", "profile NOT IN ('matter')"),
+            ("gideon_ro_sibling", "profile <> 'matter'"),
+            ("gideon_ro_sibling", "profile IN ('caselaw', 'authority', 'matter')"),
+        ):
+            sql = (
+                "DROP POLICY sibling_public_rows ON documents; "
+                f"CREATE POLICY sibling_public_rows ON documents AS RESTRICTIVE FOR ALL TO {role} "
+                f"USING ({condition});"
+            )
+            with self.subTest(sql=sql), self.assertRaisesRegex(AssertionError, "documents"):
+                self._assert_policies({**self.migrations, "fixture.sql": sql})
+        for body in (
+            "AS PERMISSIVE FOR SELECT TO PUBLIC USING (true)",
+            "AS PERMISSIVE FOR ALL TO gideon_ro_sibling USING (true) WITH CHECK (true)",
+            "AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (false)",
+        ):
+            sql = f"DROP POLICY all_rows ON sections; CREATE POLICY all_rows ON sections {body};"
+            with self.subTest(sql=sql), self.assertRaisesRegex(AssertionError, "sections"):
+                self._assert_policies({**self.migrations, "fixture.sql": sql})
+        for table in self.MIXED[1:]:
+            with self.subTest(table=table), self.assertRaisesRegex(AssertionError, table):
+                self._assert_policies({
+                    **self.migrations, "fixture.sql": self.sql.replace(f"d.doc_id = {table}.doc_id", "true"),
+                })
+
+    def test_no_copy_from_targets_a_mixed_table(self) -> None:
+        tables = "|".join(self.MIXED)
+        copy_from = re.compile(
+            rf"\bCOPY\s+(?:public\s*\.\s*)?(?:{tables})\b\s*(?:\([^)]*\)\s*)?FROM\b", re.I,
+        )
+        for path in (ROOT / "gideon").rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    self.assertNotRegex(node.value.replace('"', ""), copy_from, str(path))
+
+
+class Migration0065(unittest.TestCase):
+    """The matter binding record and its schema-owned queue requests."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/{worker.BINDING_MIGRATION_STEM}.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.functions = dict(re.findall(r"CREATE OR REPLACE FUNCTION public\.(binding_\w+)(\(.*?\$function\$;)", self.sql))
+
+    def test_every_create_converges_when_run_under_a_new_stem(self) -> None:
+        creates = re.findall(r"\bCREATE (?:UNIQUE )?\w+(?: \w+ \w+)?", self.sql)
+        self.assertEqual(creates, [
+            "CREATE TABLE IF NOT", "CREATE TABLE IF NOT", "CREATE INDEX IF NOT",
+            "CREATE OR REPLACE FUNCTION", "CREATE OR REPLACE FUNCTION",
+        ])
+        self.assertNotRegex(self.sql, r"\bDROP\b|\bADD (?:COLUMN|CONSTRAINT)\b")
+
+    def test_tables_hold_tenant_grammar_and_binding_state(self) -> None:
+        bounded_id = TRIP_CHAT_ID_PATTERN.pattern
+        self.assertEqual(worker.TENANT_PATTERN, f"(session:)?{bounded_id}")
+        ddl = self.sql.split("CREATE OR REPLACE FUNCTION", 1)[0]
+        states = ", ".join(f"'{state}'" for state in worker.BINDING_STATES)
+        for clause in (
+            "CREATE TABLE IF NOT EXISTS kb_registry (",
+            f"kb_id text PRIMARY KEY CHECK (kb_id ~ '^{worker.TENANT_PATTERN}$')",
+            "profile text NOT NULL CHECK (profile = 'matter')",
+            "retention_class text NOT NULL CHECK (retention_class IN ('session', 'matter'))",
+            "CHECK ((retention_class = 'session') = (kb_id LIKE 'session:%'))",
+            f"created_by text NOT NULL CHECK (created_by ~ '^{bounded_id}$')",
+            "created_at timestamptz NOT NULL DEFAULT now()",
+            "expires_at timestamptz,",
+            "CREATE TABLE IF NOT EXISTS kb_documents (",
+            "kb_id text NOT NULL REFERENCES public.kb_registry(kb_id)",
+            "doc_id text NOT NULL REFERENCES public.documents(doc_id)",
+            f"added_by text NOT NULL CHECK (added_by ~ '^{bounded_id}$')",
+            "added_at timestamptz NOT NULL DEFAULT now()",
+            f"state text NOT NULL CHECK (state IN ({states}))",
+            "indexed_at timestamptz, CHECK ((state = 'indexed') = (indexed_at IS NOT NULL))",
+            "PRIMARY KEY (kb_id, doc_id)",
+            "CREATE INDEX IF NOT EXISTS kb_documents_doc_id_idx ON public.kb_documents (doc_id);",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, ddl)
+
+    def test_definers_and_grants_are_limited_to_the_worker(self) -> None:
+        signatures = {
+            "binding_open": "p_kb_id text, p_doc_id text, p_added_by text",
+            "binding_close": "p_kb_id text, p_doc_id text",
+        }
+        self.assertEqual(self.functions.keys(), signatures.keys())
+        grants = []
+        for name, parameters in signatures.items():
+            with self.subTest(function=name):
+                self.assertTrue(self.functions[name].startswith(
+                    f"({parameters}) RETURNS text LANGUAGE plpgsql SECURITY DEFINER "
+                    "SET search_path = pg_catalog, public, pg_temp AS $function$"
+                ))
+                types = ", ".join(parameter.split()[-1] for parameter in parameters.split(", "))
+                signature = f"public.{name}({types})"
+                self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+                self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+                grants.append(f"GRANT EXECUTE ON FUNCTION {signature} TO {worker.WORKER_ROLE};")
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), [
+            *grants,
+            f"GRANT SELECT, UPDATE, DELETE ON TABLE public.kb_documents TO {worker.WORKER_ROLE};",
+            f"GRANT SELECT ON TABLE public.kb_registry TO {worker.WORKER_ROLE};",
+            f"GRANT DELETE ON TABLE public.chunk_embeddings TO {worker.WORKER_ROLE};",
+        ])
+
+    def test_defer_rows_match_the_binding_identity_and_deduplicate_waiting_jobs(self) -> None:
+        self.assertEqual(worker.BINDING_PRIORITY, upload.UPLOAD_PRIORITY)
+        documents = MIGRATIONS[f"{ROOT}/migrations/0010_documents_opinions.sql"]
+        doc_id = re.search(r"doc_id text PRIMARY KEY CHECK \(doc_id ~ '([^']+)'\)", documents)
+        assert doc_id is not None
+        for name, task in (("binding_open", worker.BIND_TASK), ("binding_close", worker.UNBIND_TASK)):
+            with self.subTest(function=name):
+                function = self.functions[name]
+                self.assertIn(f"IF p_kb_id IS NULL OR p_kb_id !~ '^{worker.TENANT_PATTERN}$' THEN RAISE EXCEPTION", function)
+                self.assertIn(f"IF p_doc_id IS NULL OR p_doc_id !~ '{doc_id[1]}' THEN RAISE EXCEPTION", function)
+                self.assertIn("v_args := jsonb_build_object('kb_id', p_kb_id, 'doc_id', p_doc_id);", function)
+                self.assertIn(
+                    "NOT EXISTS ( SELECT 1 FROM public.procrastinate_jobs AS j "
+                    f"WHERE j.status = 'todo' AND j.task_name = '{task}' AND j.args = v_args ) THEN",
+                    function,
+                )
+                defer = (
+                    "v_job_id := (public.procrastinate_defer_jobs_v1(ARRAY[ "
+                    f"ROW('{worker.BINDING_QUEUE}', '{task}', {worker.BINDING_PRIORITY}, p_doc_id, NULL, v_args, NULL) "
+                    "]::public.procrastinate_job_to_defer_v1[]))[1];"
+                )
+                self.assertIn(defer, function)
+                self.assertLess(function.rindex("FOR UPDATE"), function.index(defer))
+                self.assertIn("IF v_job_id IS NULL THEN RAISE EXCEPTION", function)
+
+    def test_open_locks_and_returns_the_binding_state(self) -> None:
+        function = self.functions["binding_open"]
+        pending, indexed, removing = worker.BINDING_STATES
+        self.assertEqual(worker.BINDING_OPEN_ANSWERS, (pending, indexed))
+        for clause in (
+            f"IF p_added_by IS NULL OR p_added_by !~ '^{TRIP_CHAT_ID_PATTERN.pattern}$' THEN RAISE EXCEPTION",
+            "SELECT 1 FROM public.documents AS d WHERE d.doc_id = p_doc_id AND d.profile = 'matter'",
+            "INSERT INTO public.kb_registry (kb_id, profile, retention_class, created_by) "
+            "VALUES (p_kb_id, 'matter', CASE WHEN p_kb_id LIKE 'session:%' THEN 'session' ELSE 'matter' END, p_added_by) "
+            "ON CONFLICT (kb_id) DO NOTHING; "
+            "PERFORM 1 FROM public.kb_registry AS k WHERE k.kb_id = p_kb_id FOR UPDATE;",
+            "LOOP INSERT INTO public.kb_documents (kb_id, doc_id, added_by, state) "
+            f"VALUES (p_kb_id, p_doc_id, p_added_by, '{pending}') ON CONFLICT (kb_id, doc_id) DO NOTHING; "
+            "SELECT b.state INTO v_state FROM public.kb_documents AS b "
+            "WHERE b.kb_id = p_kb_id AND b.doc_id = p_doc_id FOR UPDATE; EXIT WHEN FOUND; END LOOP;",
+            f"IF v_state = '{removing}' THEN UPDATE public.kb_documents AS b SET state = '{pending}', indexed_at = NULL "
+            "WHERE b.kb_id = p_kb_id AND b.doc_id = p_doc_id RETURNING b.state INTO v_state; END IF;",
+            f"IF v_state = '{pending}' AND NOT EXISTS",
+            "RETURN v_state;",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, function)
+
+    def test_close_locks_marks_removing_and_returns_the_answer(self) -> None:
+        function = self.functions["binding_close"]
+        self.assertCountEqual(re.findall(r"RETURN '([^']+)';", function), worker.BINDING_CLOSE_ANSWERS)
+        removing, absent = worker.BINDING_CLOSE_ANSWERS
+        self.assertIn(removing, worker.BINDING_STATES)
+        self.assertIn(
+            "PERFORM 1 FROM public.kb_documents AS b WHERE b.kb_id = p_kb_id AND b.doc_id = p_doc_id FOR UPDATE; "
+            f"IF NOT FOUND THEN RETURN '{absent}'; END IF;",
+            function,
+        )
+        self.assertIn(
+            f"UPDATE public.kb_documents AS b SET state = '{removing}', indexed_at = NULL "
+            "WHERE b.kb_id = p_kb_id AND b.doc_id = p_doc_id;",
+            function,
+        )
+        self.assertTrue(function.endswith(f"RETURN '{removing}'; END; $function$;"))
+
+
+class Migration0066(unittest.TestCase):
+    """Spreadsheet rows and sections widen the existing record shapes."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0066_sheet_rows.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.statements = [statement.strip() for statement in sql.split(";") if statement.strip()]
+        self.assertEqual(len(self.statements), 3)
+
+    def _original_values(self, filename: str, column: str) -> list[str]:
+        text = (ROOT / "migrations" / filename).read_text()
+        match = re.search(rf"{column} IN \(([^)]+)\)", text)
+        assert match is not None
+        return re.findall(r"'([^']+)'", match[1])
+
+    def test_every_added_constraint_is_dropped_first(self) -> None:
+        """The sibling holds this migration under its earlier number, so a second run converges."""
+        for statement in self.statements:
+            added = re.findall(r"ADD CONSTRAINT (\w+)", statement)
+            dropped = re.findall(r"DROP CONSTRAINT IF EXISTS (\w+)", statement)
+            self.assertTrue(added)
+            self.assertEqual(added, dropped)
+
+    def test_anchor_kind_and_required_attributes(self) -> None:
+        kinds = [*self._original_values("0012_anchors.sql", "kind"), "sheet_row"]
+        self.assertEqual(tuple(kinds), worker.ANCHOR_KINDS)
+        names = ", ".join(f"'{kind}'" for kind in kinds)
+        self.assertEqual(self.statements[0], (
+            "ALTER TABLE anchors DROP CONSTRAINT IF EXISTS anchors_kind_check, "
+            "DROP CONSTRAINT IF EXISTS anchors_sheet_row_attrs_check, "
+            f"ADD CONSTRAINT anchors_kind_check CHECK (kind IN ( {names} )), "
+            "ADD CONSTRAINT anchors_sheet_row_attrs_check CHECK ( "
+            "kind <> 'sheet_row' OR COALESCE( jsonb_typeof(attrs -> 'scheme') = 'string' AND "
+            "jsonb_typeof(attrs -> 'cells') = 'array', false ) )"
+        ))
+
+    def test_section_type_widening_matches_the_sheet_types(self) -> None:
+        for relation, filename, statement in zip(
+            ("sections", "chunks"), ("0011_sections.sql", "0016_chunks.sql"),
+            self.statements[1:], strict=True,
+        ):
+            with self.subTest(relation=relation):
+                previous = self._original_values(filename, "section_type")
+                self.assertEqual(tuple(previous), worker.SECTION_TYPES)
+                self.assertTrue(set(previous).isdisjoint(sheets.UPLOAD_SECTION_TYPES))
+                constraint = f"{relation}_section_type_check"
+                match = re.fullmatch(
+                    rf"ALTER TABLE {relation} DROP CONSTRAINT IF EXISTS {constraint}, "
+                    rf"ADD CONSTRAINT {constraint} CHECK \(section_type IN \(([^)]+)\)\)",
+                    statement,
+                )
+                assert match is not None
+                values = re.findall(r"'([^']+)'", match[1])
+                self.assertEqual(values, [*previous, *sheets.UPLOAD_SECTION_TYPES])

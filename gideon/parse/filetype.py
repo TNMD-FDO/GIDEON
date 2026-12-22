@@ -1,4 +1,4 @@
-"""Identify an upload's format from its bytes and apply the upload allowlist."""
+"""Identify an upload's byte format, including workbooks and delimited text, and apply the allowlist."""
 
 import codecs
 import re
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Final
 
-from . import allowlist
+from . import allowlist, delimited, text
 from .limits import Limits, ReaderRefusal
 
 # exempt: the head bounds the search for marked text and structural signatures.
@@ -22,7 +22,11 @@ class Signature:
     marks: tuple[tuple[int, bytes], ...]
 
 
-# More specific container signatures precede their general signatures.
+ZIP_SIGNATURES: Final = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"PK00PK", b"PK\x06\x06", b"PK\x06\x08")
+
+# More specific container signatures precede their general signatures. Phone
+# reports precede workbooks within ZIPs. Marked text precedes the delimited rule;
+# weak signatures follow the text rules.
 STRONG_SIGNATURES: Final = (
     Signature("avi", ((0, b"RIFF"), (8, b"AVI "))),
     Signature("wav", ((0, b"RIFF"), (8, b"WAVE"))),
@@ -30,12 +34,7 @@ STRONG_SIGNATURES: Final = (
     Signature("aiff", ((0, b"FORM"), (8, b"AIFF"))),
     Signature("aiff", ((0, b"FORM"), (8, b"AIFC"))),
     Signature("pdf", ((0, b"%PDF-"),)),
-    Signature("zip", ((0, b"PK\x03\x04"),)),
-    Signature("zip", ((0, b"PK\x05\x06"),)),
-    Signature("zip", ((0, b"PK\x07\x08"),)),
-    Signature("zip", ((0, b"PK00PK"),)),
-    Signature("zip", ((0, b"PK\x06\x06"),)),
-    Signature("zip", ((0, b"PK\x06\x08"),)),
+    *(Signature("zip", ((0, mark),)) for mark in ZIP_SIGNATURES),
     Signature("7z", ((0, b"7z\xbc\xaf\x27\x1c"),)),
     Signature("rar", ((0, b"Rar!\x1a\x07"),)),
     Signature("gzip", ((0, b"\x1f\x8b\x08"),)),
@@ -193,7 +192,7 @@ def _signature_format(source: BinaryIO, rows: tuple[Signature, ...]) -> str | No
 
 
 def _zip_format(source: BinaryIO) -> str:
-    """Identify a phone report using the archive's member names alone."""
+    """Identify phone reports and workbooks using the archive's member names alone."""
     try:
         with zipfile.ZipFile(source) as archive:
             names = archive.namelist()
@@ -206,6 +205,8 @@ def _zip_format(source: BinaryIO) -> str:
         or any(name.startswith("files/") and name != "files/" for name in names)
     ):
         return "phone-report"
+    if "[Content_Types].xml" in names and "xl/workbook.xml" in names:
+        return "ooxml-sheet"
     return "zip"
 
 
@@ -274,7 +275,15 @@ def _text_format(source: BinaryIO, head: bytes) -> str | None:
         except UnicodeDecodeError:
             utf8 = False
     if utf8:
-        return _marked_text(head)
+        marked = _marked_text(head)
+        if marked != "text":
+            return marked
+        source.seek(0)
+        # Delimiters are tested over the decoded bytes, before any line-break
+        # normalization, exactly as the sheet reader reads its records.
+        if delimited.records(text.decode(source.read())) is not None:
+            return "delimited"
+        return "text"
     if other_text:
         return "windows-1252-text"
     return None

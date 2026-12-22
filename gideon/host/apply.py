@@ -221,6 +221,23 @@ def _render_stage(
     models_path: PathLike,
     root: Path,
 ) -> tuple[StageResult, _ApplyContext | None]:
+    def check(inputs: RenderInputs) -> report.Problem | None:
+        if not inputs.site.https_address:
+            return None
+        # Caddy keeps the old leaf until it is recreated, and an apply whose
+        # Caddyfile is unchanged does not recreate it, so verify would refuse.
+        apply_command = report.command("apply")
+        return tls.certificate_address_problem(
+            io,
+            inputs.site.https_address,
+            after_reissue=(
+                f"run {report.command('tls reload')} if https_address is already applied, "
+                f"then re-run {apply_command}"
+            ),
+            after_withdrawal=f"then re-run {apply_command}",
+            retry=f"then re-run {apply_command}",
+        )
+
     try:
         outcome = render_to_disk(
             io,
@@ -232,6 +249,7 @@ def _render_stage(
             root=root,
             diff=False,
             command="apply",
+            check=check,
         )
     except Exception as exc:  # noqa: BLE001  # command boundary must not traceback
         return (
@@ -243,6 +261,8 @@ def _render_stage(
             ),
             None,
         )
+    if outcome.problem is not None:
+        return StageResult("render", False, outcome.problem.problem, outcome.problem.fix), None
     if outcome.exit_code != 0 or outcome.rendered is None or outcome.inputs is None:
         return (
             StageResult("render", False, "render inputs were refused", RENDER_FIX),
@@ -1152,7 +1172,10 @@ def _verify_stage(
         return StageResult("verify", False, readers.problem, readers.fix)
 
     try:
-        probe = tls.probe_ingress(io, context.inputs.site.hostname, sleep=sleep)
+        probe = tls.probe_ingress(
+            io, context.inputs.site.hostname, sleep=sleep,
+            address=context.inputs.site.https_address or None,
+        )
     except Exception as exc:  # noqa: BLE001  # command boundary must not traceback
         return StageResult(
             "verify",

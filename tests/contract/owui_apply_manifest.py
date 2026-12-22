@@ -42,7 +42,10 @@ access lists.
 
 Environment: ``GIDEON_CONTRACT_REGISTRY`` (default ``127.0.0.1:5000``),
 ``GIDEON_CONTRACT_PORT`` (default ``18081``), and ``GIDEON_CONTRACT_LOCK_WAIT``
-(seconds, default 900). The caller needs Docker access.
+(seconds, default 900). For a hand run from the checkout root, use
+``sudo -H -u gh-runner env DOCKER_CONTEXT=gideon-runner python3 -B -m unittest tests/contract/owui_apply_manifest.py``
+for the runner's daemon, or ``sudo python3 -B -m unittest tests/contract/owui_apply_manifest.py``
+for the system daemon. The two daemons do not see each other's projects.
 The run takes the shared contract lock, clears both throwaway projects before
 startup, and holds the lock through teardown.
 """

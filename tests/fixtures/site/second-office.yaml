@@ -8,6 +8,7 @@ office:
   timezone: America/Denver
 
 hostname: gideon.exd.example.internal
+https_address: 198.51.100.10
 lan_cidrs: [198.51.100.0/24, 203.0.113.0/24]
 
 jurisdiction: {circuit: ca10, districts: [cod, utd, wyd], states: [colo, utah]}

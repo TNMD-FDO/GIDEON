@@ -19,7 +19,7 @@ from derivedstores_fake import (
     matters_record_result,
     opensearch_authinfo_result,
 )
-from forms_harness import assert_logs_fix, command_form
+from forms_harness import COMMAND_PREFIXES, assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_apply import (
     PSQL_CORPUS_QUERY,
@@ -29,6 +29,9 @@ from test_apply import (
     SYSTEMCTL_ENABLE_WEEKLY,
     SYSTEMCTL_LINK_DRILL_RETRY,
     SYSTEMCTL_LINK_WEEKLY,
+    address_check_argv,
+    address_origin_response,
+    healthy_address_commands,
     lock_stat,
     lock_table,
     timer_show,
@@ -45,6 +48,7 @@ from test_secrets import (
 )
 from test_servedpins import LOCK_NAME, MODELS_LOCK_TEXT
 from test_style import FakeTerminal, drawn_output, terminal_output
+from test_tls import ADDRESS
 
 from gideon.host import (
     backuplock,
@@ -57,6 +61,7 @@ from gideon.host import (
     rotate,
     secrets,
     servedpins,
+    tls,
     weights,
 )
 from gideon.host.apply import run_apply
@@ -88,7 +93,7 @@ from gideon.host.render.services.prometheus import PrometheusService
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import WORKER_SERVICE_NAME
 from gideon.host.secrets import SECRET_REGISTRY, SECRETS_DIR
-from gideon.host.site import SiteConfig, load_site
+from gideon.host.site import SiteConfig, load_site, load_site_text
 from gideon.host.stack import compose_argv, exec_argv, logs_fix
 from gideon.host.sysio import Command, Host, PathLike
 from gideon.host.tls import CA_PATH, CERT_PATH
@@ -766,6 +771,8 @@ def healthy_commands(
         PS: done(PS, stdout=running_rows(render_inputs=render_inputs)),
         **healthy_ingress(),
     }
+    if render_inputs.site.https_address:
+        commands.update(healthy_address_commands(render_inputs.site.https_address))
     for active in (SYSTEMCTL_ACTIVE_DRILL_RETRY, SYSTEMCTL_ACTIVE_WEEKLY):
         show = timer_show(active[-1])
         commands[show] = done(show, stdout="ActiveState=active\nUnitFileState=enabled\nInactiveEnterTimestamp=\n")
@@ -917,7 +924,10 @@ class RealStack(unittest.TestCase):
 
     def applied_host(self, site: Path = EXAMPLE) -> ApplyHost:
         host = self.new_host(site)
-        code, _out, err = run_apply_once(host)
+        config = load_site_text(host.files[SITE]).config
+        assert config is not None
+        with address_origin_response() if config.https_address else contextlib.nullcontext():
+            code, _out, err = run_apply_once(host)
         self.assertEqual((code, err), (0, ""))
         return host
 
@@ -1039,6 +1049,10 @@ class EngineRotation(RealStack):
         self.assertEqual(host.write_modes[path], 0o440)
         self.assertIn((path, 0, 4242), host.chown_calls)
         calls = argv_calls(host)[baseline_calls:]
+        self.assertEqual([
+            call for call in calls
+            if call[:2] == ("openssl", "s_client") or "-fingerprint" in call or "-checkip" in call
+        ], [HANDSHAKE, SERVED_FP, PLACED_FP])
         self.assertLess(calls.index(PULL), calls.index(PS))
         for link, enable, active in (
             (SYSTEMCTL_LINK_DRILL_RETRY, SYSTEMCTL_ENABLE_DRILL_RETRY, SYSTEMCTL_ACTIVE_DRILL_RETRY),
@@ -1234,8 +1248,8 @@ class GrafanaRotation(RealStack):
             "reset-admin-password", "--password-from-stdin",
         ))
 
-    def ready_host(self) -> ApplyHost:
-        host = self.applied_host()
+    def ready_host(self, site: Path = EXAMPLE) -> ApplyHost:
+        host = self.applied_host(site)
         host.commands[self.reset] = done(
             self.reset, stdout="New Password:\nAdmin password changed successfully ✔\n"
         )
@@ -1317,6 +1331,23 @@ class GrafanaRotation(RealStack):
                     if path != self.path:
                         self.assertEqual(text, before_files[path])
                 self.assert_isolated(host, before, out + err, value)
+
+    def test_seeded_reset_is_not_gated_by_the_address_certificate(self) -> None:
+        host = self.ready_host(SECOND)
+        config = load_site_text(host.files[SITE]).config
+        assert config is not None and config.https_address
+        check = address_check_argv(config.https_address)
+        host.commands[check] = done(check, stdout=f"IP {config.https_address} does NOT match certificate\n")
+        before = host.files[f"{RENDERED}/applied.yaml"]
+        old_value = host.files[self.path]
+        with patch.object(tls, "certificate_address_problem", wraps=tls.certificate_address_problem) as checked:
+            code, out, err = run_rotate(host, self.name)
+        self.assertEqual((code, err), (0, ""), out)
+        checked.assert_not_called()
+        self.assertNotIn(check, argv_calls(host))
+        self.assertNotEqual(host.files[self.path], old_value)
+        self.assertEqual(host.writes, [self.path])
+        self.assert_isolated(host, before, out + err, host.files[self.path].rstrip("\n"))
 
     def test_cli_failure_missing_success_and_timeout_stop_before_the_write(self) -> None:
         value = "fictitious-minted-grafana-password"
@@ -1555,6 +1586,9 @@ class RefusalClasses(RealStack):
             ("ldap_bind_password", ("/etc/gideon/secrets/ldap_bind_password", "apply", "grafana")),
             ("postgres_gideon_password", ("Postgres role", "gideon")),
             (UPLOAD_SECRET_NAME, ("Postgres role", UPLOAD_ROLE)),
+            ("postgres_gideon_ro_sibling_password", (
+                "Postgres role gideon_ro_sibling", "ALTER ROLE gideon_ro_sibling PASSWORD",
+            )),
             ("gideon_admin_password", ("gideon-admin", "frontend")),
             ("gideon_eval_password", ("gideon-eval", "frontend")),
         )
@@ -1586,6 +1620,52 @@ class RefusalClasses(RealStack):
 
 
 class Preconditions(RealStack):
+    def test_address_certificate_refuses_before_secret_write_lock_or_recreate(self) -> None:
+        for installed in (False, True):
+            with self.subTest(installed=installed), command_form(installed):
+                prefix = COMMAND_PREFIXES[installed]
+                host = self.applied_host(SECOND)
+                config = load_site_text(host.files[SITE]).config
+                assert config is not None and config.https_address
+                check = address_check_argv(config.https_address)
+                host.commands[check] = done(check, stdout=f"IP {config.https_address} does NOT match certificate\n")
+                before = dict(host.files)
+                host.calls.clear()
+                host.writes.clear()
+                host.lock_log.clear()
+                host.lock_records.clear()
+                name = "engine_api_key"
+                code, out, err = run_rotate(host, name)
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual(stages(out), ["preconditions"])
+                self.assertIn("preconditions: refuse — certificate does not match https_address", out)
+                self.assertNotIn(config.https_address, out)
+                self.assertEqual(
+                    out.strip().partition(" Fix: ")[2],
+                    "Install a certificate covering the hostname and https_address as described in "
+                    f"docs/runbooks/office-services-setup.md §4, run {prefix} tls reload, "
+                    f"then re-run {prefix} secrets rotate {name}. "
+                    f"Or remove https_address from /etc/gideon/site.yaml, run {prefix} apply, "
+                    f"then re-run {prefix} secrets rotate {name}.",
+                )
+                self.assertEqual((host.files, host.writes, host.locks), (before, [], {}))
+                self.assertEqual((host.lock_log, host.lock_records), ([], []))
+                self.assertEqual(argv_calls(host), [VERSION, SMI, SERVICE_GROUP, check])
+
+    def test_pending_address_change_refuses_before_the_certificate_check(self) -> None:
+        host = self.applied_host()
+        host.files[SITE] += f"\nhttps_address: {ADDRESS}\n"
+        before = dict(host.files)
+        host.calls.clear()
+        host.writes.clear()
+        host.lock_log.clear()
+        with patch.object(tls, "certificate_address_problem", wraps=tls.certificate_address_problem) as check:
+            code, out, err = run_rotate(host, "engine_api_key")
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("preconditions: refuse — apply has pending changes", out)
+        check.assert_not_called()
+        self.assertEqual((host.files, host.writes, host.lock_log), (before, [], []))
+
     def test_unfinished_reseed_refuses_nonseeded_rotation_under_the_engine_lock(self) -> None:
         host = self.applied_host()
         marker = derivedstores.OPENSEARCH_RESEED_DISCARD

@@ -18,7 +18,7 @@ GIDEON is a public-domain work of the United States government, so any office ma
 
 ## Status
 
-GIDEON is pre-release and runs at its first office, where staff can use the general-purpose assistant and can research Supreme Court and Sixth Circuit opinions in a second chat, whose citations and quotations code checks before they are shown. Case documents cannot be added yet, the collection holds no statutes, Sentencing Guidelines, or court rules, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.5.4`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
+GIDEON is pre-release and runs at its first office, where staff can use the general-purpose assistant and can research Supreme Court and Sixth Circuit opinions in a second chat, whose citations and quotations code checks before they are shown. Case documents cannot be added yet, the collection holds no statutes, Sentencing Guidelines, or court rules, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.5.5`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
 
 ## Install
 
@@ -26,7 +26,7 @@ GIDEON is pre-release and runs at its first office, where staff can use the gene
 
 - **Operating system.** Use Ubuntu Server 26.04 on `x86_64`, because provision prepares the server and refuses any other release or architecture.
 - **Packages.** Install `git` and `python3-yaml` with `sudo apt install -y git python3-yaml`. This is safe to run if they are already installed.
-- **Login.** Sign in with your own Linux account, one that can `sudo`, because that account will own `/opt/gideon`. Do not use root.
+- **Login.** Sign in with the office's Linux server administrator account, which can `sudo` and will own `/opt/gideon`. Do not use root.
 - **Hardware.** The reference profile `2x96v-256d` needs 2 × NVIDIA RTX PRO 6000 Blackwell (any edition) with 96 GB VRAM per GPU, plus 256 GB RAM and a 4000 GB data volume. Preflight checks whether installation will work and refuses a hardware shortfall. You can instead declare a server without a GPU at step 2. That server runs no language model, so its chats do not answer, and it serves for rehearsing installation, backup, and restore; preflight does not check these figures on it.
 - **One server.** GIDEON runs on this server as one Docker Compose project, and the chat page people open in a browser, Open WebUI, is one of its services. Open WebUI reaches GIDEON's other services by name over the project's internal network, where they publish no port, so it cannot run on another server. GIDEON uses one project on one server because an orchestrator such as Kubernetes would add a control plane and a networking model without adding anything GIDEON uses. The [frontend contract](docs/frontend-contract.md) lists what GIDEON takes from Open WebUI.
 - **Download.** Apply turns your settings and the release into a running system. Allow about 55 GB of model files at the first apply, including on a server without a GPU.
@@ -36,7 +36,7 @@ GIDEON is pre-release and runs at its first office, where staff can use the gene
 
 Step 1 creates your checkout, `/opt/gideon`, and the later steps run from it.
 
-1. Create the install home, clone a release into it as your own account, enter it, and verify the release tag:
+1. Create the install home, clone a release into it as the office's server administrator account, enter it, and verify the release tag:
 
    ```bash
    sudo install -d -o <account> -g <account> /opt/gideon
@@ -49,7 +49,7 @@ Step 1 creates your checkout, `/opt/gideon`, and the later steps run from it.
 
    If verification succeeds, take the signing key's fingerprint from the line that begins `Good "git" signature for gideon-release with ED25519 key`. The expected fingerprint is `SHA256:1YFQeEq2Jz/7kdmW4zkjXR3QBxvYQlqPUvnsYYD7rHw`. This copy comes from the same repository as the key, so confirm the fingerprint with TNMD outside the repository before trusting the clone, usually when arranging to receive the release images. The next command prints the name signed inside the tag, which must be the release you asked for, because a tag name can be moved to an older signed release. The last command must print a line that starts with `HEAD, ` and lists `tag: <tag>` on that same line. An arrow after `HEAD` means the clone landed on a branch. If verification fails, the fingerprint or the signed tag name differs, or the HEAD line fails the check, stop, install nothing from this clone, and tell TNMD. The [install runbook's first section](docs/runbooks/install-upgrade.md) describes the handover.
 
-   `<account>` is your Linux login, the one `id -un` prints, rather than root or a GitHub account. `<tag>` is a release tag. For example, the login might be `csa` and the tag `v0.3.0`. Tags are listed newest first in [`CHANGELOG.md`](CHANGELOG.md) and on the [repository's tags page](https://github.com/TNMD-FDO/GIDEON/tags).
+   `<account>` is the Linux name of the office's server administrator account, the one `id -un` prints when signed in to that account. Do not use root or a GitHub account. `<tag>` is a release tag. For example, the login might be `csa` and the tag `v0.3.0`. Tags are listed newest first in [`CHANGELOG.md`](CHANGELOG.md) and on the [repository's tags page](https://github.com/TNMD-FDO/GIDEON/tags).
 
    `upgrade` runs git as the directory's owner, so no root-owned file lands in the tree. The repository is public, so the clone and `upgrade`'s fetch need no GitHub account or credentials.
 

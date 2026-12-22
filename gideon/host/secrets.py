@@ -144,6 +144,10 @@ SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
     GeneratedSecret("gideon_eval_api_key", "minted", False, "evaluation identity", "remint"),
     GeneratedSecret("owui_extraction_key", "password", False, "gideon-api extraction hook", "rewrite"),
     GeneratedSecret("postgres_gideon_upload_password", "password", False, "upload database role", "role"),
+    GeneratedSecret(
+        "postgres_gideon_ro_sibling_password", "password", False,
+        "gideon-ci sibling corpus reader database role", "role",
+    ),
 )
 # exempt: EC P-256 is the tested transport key algorithm; genpkey writes PKCS#8 PEM.
 OPENSEARCH_KEY_ALGORITHM: Final = "EC"
@@ -570,10 +574,27 @@ def ensure_generated(host: Host, *, skip: Collection[str] = ()) -> EnsureResult:
     if service_gid is None:
         return EnsureResult(problem=f"{SERVICE_GROUP_PROBLEM}.", fix=_service_group_fix())
 
+    wrapped = report.session_wrapper_invoked()
+    if wrapped:
+        for secret in SECRET_REGISTRY:
+            if not secret.print_once or secret.name in skip:
+                continue
+            reading = read_secret(host, secret.name)
+            if reading.missing:
+                return EnsureResult(
+                    problem=reading.problem,
+                    fix=(f"The box administrator must run {report.command('apply', force_installed=True)} "
+                         f"to generate {secret_path(secret.name)} and store the value in the office password manager."),
+                )
+            if not reading.ok:
+                return EnsureResult(problem=reading.problem, fix=reading.fix)
+
     created: list[str] = []
     printed: dict[str, str] = {}
     for secret in SECRET_REGISTRY:
-        if secret.kind == "minted" or secret.name in skip:
+        # The pre-pass has read these files. A wrapped run must never mint one,
+        # even if it disappears between the pre-pass and the generation loop.
+        if secret.kind == "minted" or secret.name in skip or (wrapped and secret.print_once):
             continue
         path = secret_path(secret.name)
         if secret.kind == "certificate":

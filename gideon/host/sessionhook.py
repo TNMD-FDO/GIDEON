@@ -25,6 +25,10 @@ The open secrets support by-file proofs against services that store no user text
 * gideon_eval_password signs in as the evaluation identity.
 * gideon_eval_api_key authenticates a proof as the evaluation identity.
 
+The sibling mounts production's model-server keys and its corpus reader's
+password. The corpus mount and production's metrics and turn reader passwords
+are fenced.
+
 The hook judges the calls of root, the account owning the install home, and
 the development sessions' account; another project's account on a shared box
 passes at once. It judges visible text and paths. It starts no child and reads no file
@@ -80,14 +84,18 @@ OPEN_SECRETS: Final = frozenset({
 # render.ci maps the mount name to the production source basename.
 CI_SECRET_MOUNTS: Final = {
     **{name: name for name in _MODEL_SECRETS},
-    "postgres_corpus_password": "postgres_gideon_ro_metrics_password",
-    "postgres_turn_corpus_password": "postgres_gideon_ro_turn_password",
+    "postgres_corpus_password": "postgres_gideon_ro_sibling_password",
 }
-_CI_PRODUCTION_SECRETS = frozenset(CI_SECRET_MOUNTS.values()) - OPEN_SECRETS
+# A sibling converged by an older tree may still mount production's turn
+# reader password under its retired name, so that name stays fenced.
+_RETIRED_CI_SECRET_MOUNTS: Final = {"postgres_turn_corpus_password": "postgres_gideon_ro_turn_password"}
+_CI_MOUNT_SOURCES: Final = {**_RETIRED_CI_SECRET_MOUNTS, **CI_SECRET_MOUNTS}
+_CI_PRODUCTION_SECRETS = frozenset(_CI_MOUNT_SOURCES.values()) - OPEN_SECRETS
 FENCED_SECRETS: Final = frozenset({
     "postgres_superuser_password", "postgres_openwebui_password", "postgres_gideon_password",
     "postgres_gideon_audit_password", "postgres_gideon_eval_password",
     "postgres_gideon_worker_password", "postgres_gideon_keeper_password",
+    "postgres_gideon_ro_metrics_password", "postgres_gideon_ro_turn_password",
     *_CI_PRODUCTION_SECRETS, "webui_secret_key",
     "gideon_admin_password", "gideon_admin_api_key", "grafana_admin_password",
     "searxng_secret_key", "qdrant_api_key", "qdrant_read_only_api_key", "opensearch_password",
@@ -747,7 +755,7 @@ def _mount_fenced(path: str, project: str) -> bool:
         return True
     mount = path.removeprefix(CONTAINER_SECRETS_DIR + "/")
     if project == CI_PROJECT:
-        return CI_SECRET_MOUNTS.get(mount, mount).split("/", 1)[0] in _CI_PRODUCTION_SECRETS
+        return _CI_MOUNT_SOURCES.get(mount, mount).split("/", 1)[0] in _CI_PRODUCTION_SECRETS
     return mount not in OPEN_SECRETS
 
 

@@ -16,6 +16,7 @@ from gideon.host.steps import (
     Disposition,
     ProvisionContext,
     Step,
+    StepFailure,
     passwd_entry,
 )
 
@@ -259,6 +260,13 @@ class AgeRecipientStep(Step):
         # well so a direct caller cannot rotate the identity by accident.
         if context.host.exists(AGE_RECIPIENT_PATH):
             return None
+
+        if report.session_wrapper_invoked():
+            raise StepFailure(
+                f"{AGE_RECIPIENT_PATH} is missing; the office identity is printed once",
+                f"The box administrator must run {report.command(f'host provision --only {self.name}', force_installed=True)} "
+                "and store the identity in the office password manager.",
+            )
 
         result = context.host.run(["age-keygen"], check=True)
         public_key: str | None = None

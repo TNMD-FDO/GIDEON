@@ -749,6 +749,28 @@
       "answer_findings": [],
       "sentences": [{"figures": [], "failures": {}}],
       "tally": {}
+    },
+    {
+      "name": "a spreadsheet total absent from the cells fails",
+      "users": [],
+      "hits": [{"number": 1, "passage": "Invented item\tBoxes\tLanterns\n\nFictitious amber\t17\t125\n\nFictitious blue\t29\t350"}],
+      "line": "The fictitious inventory totals 475 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [32, 35], "run_start": 36, "tags": [1], "verdict": "unmatched"}], "failures": {"details": ["number"]}}
+      ],
+      "tally": {"read": 1, "unmatched_number": 1, "sentences_number": 1}
+    },
+    {
+      "name": "a spreadsheet cell value passes",
+      "users": [],
+      "hits": [{"number": 1, "passage": "Invented item\tBoxes\tLanterns\n\nFictitious amber\t17\t125\n\nFictitious blue\t29\t350"}],
+      "line": "The fictitious blue entry lists 350 [SRC:1].",
+      "answer_findings": [],
+      "sentences": [
+        {"figures": [{"type": "number", "span": [32, 35], "run_start": 36, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
+      ],
+      "tally": {"read": 1, "matched": 1}
     }
   ]
 }

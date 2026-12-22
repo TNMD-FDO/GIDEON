@@ -39,6 +39,20 @@ CASELAW_TASK: Final[str] = "gideon.worker.tasks.caselaw"
 CASELAW_QUEUE: Final[str] = "caselaw"
 UPLOAD_TASK: Final[str] = "gideon.worker.tasks.upload"
 UPLOAD_QUEUE: Final[str] = "upload"
+BIND_TASK: Final[str] = "gideon.worker.tasks.bind"
+UNBIND_TASK: Final[str] = "gideon.worker.tasks.unbind"
+BINDING_QUEUE: Final[str] = "binding"
+# exempt: bindings share the upload's priority, ahead of corpus jobs.
+BINDING_PRIORITY: Final[int] = 1
+BINDING_STATES: Final = ("pending", "indexed", "removing")
+BINDING_OPEN_ANSWERS: Final = ("pending", "indexed")
+BINDING_CLOSE_ANSWERS: Final = ("removing", "absent")
+BINDING_FAILURE_REASONS: Final = frozenset({
+    "invalid", "not-live", "space-mismatch", "missing-text", "text-mismatch",
+    "chunk-too-long", "embed", "store", "database", "count-mismatch", "local",
+})
+TENANT_PATTERN: Final[str] = r"(session:)?[A-Za-z0-9_-]{1,128}"
+BINDING_MIGRATION_STEM: Final[str] = "0065_matter_bindings"
 CASELAW_FAILURE_NAME: Final[str] = "caselaw-failed.json"
 AGREEMENT_TASK: Final[str] = "gideon.worker.tasks.agreement"
 AGREEMENT_QUEUE: Final[str] = "caselaw"
@@ -145,7 +159,7 @@ SECTION_TYPES: Final = (
 SECTION_TYPED_BY: Final = ("row", "flag", "element", "line", "markup", "none")
 ANCHOR_KINDS: Final = (
     "reporter_page", "pdf_page", "bates", "tr_page", "tr_line",
-    "uslm_id", "guideline_id",
+    "uslm_id", "guideline_id", "sheet_row",
 )
 CITE_TYPES: Final = (
     "statute", "guideline", "court_rule", "bare_section", "bare_rule",
@@ -218,6 +232,9 @@ OPENSEARCH_PASSWORD_FILE_ENV: Final[str] = "GIDEON_WORKER_OPENSEARCH_PASSWORD_FI
 QDRANT_URL_ENV: Final[str] = "GIDEON_WORKER_QDRANT_URL"
 QDRANT_KEY_FILE_ENV: Final[str] = "GIDEON_WORKER_QDRANT_KEY_FILE"
 EMBED_URL_ENV: Final[str] = "GIDEON_WORKER_EMBED_URL"
+EMBED_MODEL_ENV: Final[str] = "GIDEON_WORKER_EMBED_MODEL"
+EMBED_SPACE_ENV: Final[str] = "GIDEON_WORKER_EMBED_SPACE"
+EMBED_DIMENSIONS_ENV: Final[str] = "GIDEON_WORKER_EMBED_DIMENSIONS"
 EMBED_KEY_FILE_ENV: Final[str] = "GIDEON_WORKER_EMBED_KEY_FILE"
 PARSE_SOCKETS_ENV: Final[str] = "GIDEON_WORKER_PARSE_SOCKETS"
 PARSE_CLIENT_DIRECTORY_ENV: Final[str] = "GIDEON_WORKER_PARSE_CLIENT_DIRECTORY"

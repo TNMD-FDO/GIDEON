@@ -72,6 +72,7 @@ from gideon.host.render.command import (
     read_applied_manifest,
     recreate_judgment,
     recreate_services,
+    render_to_disk,
     run_render,
 )
 from gideon.host.render.compose import (
@@ -166,7 +167,7 @@ from gideon.host.render.services.open_webui import OWUI_COMMAND
 from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
 from gideon.host.render.worker import WORKER_JOB_NAME, WORKER_SERVICE_NAME
 from gideon.host.render.yamlout import dump_fragment
-from gideon.host.site import SiteConfig, load_site
+from gideon.host.site import SiteConfig, load_site, load_site_text
 from gideon.host.sysio import Command, PathLike, RealHost
 from tools.exportboundary import absent_from_export, is_excluded
 
@@ -1304,11 +1305,15 @@ class Engine(unittest.TestCase):
 
 
 class Caddyfile(unittest.TestCase):
-    def test_hostname_is_the_only_substitution(self) -> None:
+    def test_unset_address_serves_the_hostname_alone(self) -> None:
         base = inputs()
         off = replace(base, site=replace(base.site, web=replace(base.site.web, search="off")))
         text = CaddyfileArtifact().emit(off)
-        self.assertIn("https://gideon.example.org {", text)
+        self.assertEqual(
+            [line for line in text.splitlines() if line.startswith("https://")],
+            [f"https://{base.site.hostname} {{"],
+        )
+        self.assertNotIn("default_sni", text)
         self.assertNotIn("$", text)
         self.assertIn("auto_https disable_certs", text)
         self.assertIn("tls /etc/gideon/tls/cert.pem /run/secrets/tls_key", text)
@@ -1324,6 +1329,39 @@ class Caddyfile(unittest.TestCase):
         self.assertIn("flush_interval -1", text)
         self.assertNotIn("503", text)
         self.assertNotIn(":80\n", text)
+
+    def test_unset_address_keeps_the_committed_caddyfiles(self) -> None:
+        for name, no_gpu, build_box in (("example", False, True), ("no-gpu", True, False)):
+            with self.subTest(fixture=name):
+                base = inputs(no_gpu=no_gpu, build_box=build_box)
+                self.assertEqual(base.site.https_address, "")
+                text = CaddyfileArtifact().emit(base)
+                self.assertEqual(text.encode(), (FIXTURES / name / "caddy/Caddyfile").read_bytes())
+
+    def test_https_address_adds_one_origin_and_one_default_sni(self) -> None:
+        base = inputs(SECOND)
+        self.assertTrue(base.site.https_address)
+        hostname = base.site.hostname
+        site_line = f"https://{hostname} {{"
+        both_origins = f"https://{hostname}, https://{base.site.https_address} {{"
+        default_sni = f"\tdefault_sni {hostname}\n"
+        for search in ("on", "off"):
+            with self.subTest(search=search):
+                enabled = replace(base.site, web=replace(base.site.web, search=search))
+                set_text = CaddyfileArtifact().emit(replace(base, site=enabled))
+                unset_text = CaddyfileArtifact().emit(
+                    replace(base, site=replace(enabled, https_address=""))
+                )
+                self.assertEqual(
+                    [line for line in set_text.splitlines() if line.startswith("https://")],
+                    [both_origins],
+                )
+                self.assertEqual(set_text.count("default_sni"), 1)
+                self.assertIn(default_sni, set_text[:set_text.index("\n}\n")])
+                self.assertEqual(
+                    set_text.replace(default_sni, "", 1).replace(both_origins, site_line, 1),
+                    unset_text,
+                )
 
     def test_search_hop_follows_ingress_and_passes_only_successful_json(self) -> None:
         address = f"http://:{SEARCH_HOP_PORT} {{"
@@ -1356,7 +1394,7 @@ class Caddyfile(unittest.TestCase):
 \t}}
 }}
 """
-        for site_path in (EXAMPLE, SECOND):
+        for name, site_path in (("example", EXAMPLE), ("second-office", SECOND)):
             with self.subTest(site=site_path.name):
                 base = inputs(site_path)
                 enabled = replace(base.site, web=replace(base.site.web, search="on"))
@@ -1365,14 +1403,17 @@ class Caddyfile(unittest.TestCase):
                 self.assertEqual(text.count(f"\n{address}\n"), 1)
                 self.assertEqual(text.count(f"reverse_proxy {searxng_upstream_address()}"), 1)
                 main, _, hop_body = text.partition(f"\n{address}\n")
-                self.assertEqual(main, base.templates[TEMPLATE].replace("$hostname", base.site.hostname))
+                fixture = (FIXTURES / name / "caddy/Caddyfile").read_text()
+                self.assertEqual(main, fixture.partition(f"\n{address}\n")[0])
                 hop_lines = [line for line in hop_body.splitlines() if not line.lstrip().startswith("#")]
                 self.assertEqual("\n".join([address, *hop_lines]) + "\n", expected_hop)
 
     def test_search_off_renders_the_main_template_alone(self) -> None:
         base = inputs(SECOND)
         text = CaddyfileArtifact().emit(base)
-        self.assertEqual(text, base.templates[TEMPLATE].replace("$hostname", base.site.hostname))
+        enabled = replace(base.site, web=replace(base.site.web, search="on"))
+        with_search = CaddyfileArtifact().emit(replace(base, site=enabled))
+        self.assertEqual(text, with_search.partition(f"\nhttp://:{SEARCH_HOP_PORT} {{\n")[0])
         self.assertNotIn(f":{SEARCH_HOP_PORT}", text)
         self.assertNotIn(SEARXNG_SERVICE_NAME, text)
 
@@ -1392,8 +1433,12 @@ class Caddyfile(unittest.TestCase):
         fields = ("request>uri", "request>headers>Referer", "resp_headers>Location")
         for site_path in (EXAMPLE, SECOND):
             with self.subTest(site=site_path.name):
-                text = CaddyfileArtifact().emit(inputs(site_path))
-                self.assertIn(f"https://{site(site_path).hostname} {{", text)
+                base = inputs(site_path)
+                text = CaddyfileArtifact().emit(base)
+                origins = [f"https://{base.site.hostname}"]
+                if base.site.https_address:
+                    origins.append(f"https://{base.site.https_address}")
+                self.assertIn(f"{', '.join(origins)} {{", text)
                 self.assertNotIn("$", text)
                 block_start = text.index("\tlog {\n")
                 block_end = text.index("\t}\n\tredir /grafana", block_start) + len("\t}\n")
@@ -2579,6 +2624,56 @@ class RenderCommand(unittest.TestCase):
         self.assertIn("caddy/Caddyfile: unchanged", out)
         self.assertEqual(host.writes, [f"{RENDERED}/manifest.yaml"])
 
+    def test_render_check_receives_the_same_loaded_inputs_once_before_writing(self) -> None:
+        host = DirHost(checkout_files())
+        self.assertEqual(render(host)[0], 0)
+        host.writes.clear()
+        address = site(SECOND).https_address
+        self.assertTrue(address)
+        host.files[SITE] += f"\nhttps_address: {address}\n"
+        checked_text = host.files[SITE]
+
+        def check(candidate: RenderInputs) -> None:
+            self.assertEqual(host.writes, [])
+            self.assertEqual(candidate.site.https_address, address)
+            host.files[SITE] = checked_text.replace(address, "203.0.113.27")
+
+        checked = mock.Mock(side_effect=check)
+        with mock.patch("gideon.host.render.command.render_all", wraps=render_all) as renderer:
+            outcome = render_to_disk(
+                host, rendered_dir=RENDERED, site_path=SITE, lock_path=ROOT / "host.lock",
+                images_path=ROOT / "images.lock", models_path=ROOT / "models.lock",
+                root=ROOT, diff=False, command="apply", check=checked,
+            )
+        self.assertEqual(outcome.exit_code, 0)
+        self.assertIsNone(outcome.problem)
+        checked.assert_called_once_with(outcome.inputs)
+        renderer.assert_called_once_with(outcome.inputs)
+        self.assertIs(checked.call_args.args[0], renderer.call_args.args[0])
+        self.assertIn(f"https://{address} {{", host.files[f"{RENDERED}/caddy/Caddyfile"])
+        manifest = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
+        self.assertEqual(manifest["inputs"]["site_sha256"], hashlib.sha256(checked_text.encode()).hexdigest())
+
+    def test_render_check_problem_leaves_every_file_and_manifest_untouched(self) -> None:
+        host = DirHost(checkout_files())
+        self.assertEqual(render(host)[0], 0)
+        host.files[f"{RENDERED}/applied.yaml"] = host.files[f"{RENDERED}/manifest.yaml"]
+        host.files[SITE] += "\nweb:\n  search: off\n"
+        before = dict(host.files)
+        modes = dict(host.modes)
+        host.writes.clear()
+        problem = report.Problem("fictitious render refusal", "Correct the fictitious input.")
+        check = mock.Mock(return_value=problem)
+        outcome = render_to_disk(
+            host, rendered_dir=RENDERED, site_path=SITE, lock_path=ROOT / "host.lock",
+            images_path=ROOT / "images.lock", models_path=ROOT / "models.lock",
+            root=ROOT, diff=False, command="apply", check=check,
+        )
+        self.assertEqual(outcome.exit_code, 1)
+        self.assertIs(outcome.problem, problem)
+        check.assert_called_once_with(outcome.inputs)
+        self.assertEqual((host.files, host.modes, host.writes), (before, modes, []))
+
     def test_build_box_marker_reaches_render_inputs(self) -> None:
         files = checkout_files()
         files[os.fspath(nogpu.BUILD_BOX_PATH)] = "declared\n"
@@ -3008,6 +3103,50 @@ class RecreateRule(unittest.TestCase):
         self.assertEqual(judgment.files, ("caddy",))
         self.assertEqual(judgment.block, ())
         self.assertEqual(judgment.top_level, ())
+
+    def test_https_address_changes_two_files_and_recreates_only_the_web_front(self) -> None:
+        set_inputs = inputs(SECOND)
+        self.assertTrue(set_inputs.site.https_address)
+        site_text = "".join(
+            line for line in SECOND.read_text().splitlines(keepends=True)
+            if not line.startswith("https_address:")
+        )
+        unset_site = load_site_text(site_text).config
+        assert unset_site is not None
+        self.assertEqual(unset_site, replace(set_inputs.site, https_address=""))
+        unset_inputs = replace(set_inputs, site=unset_site)
+        before = render_all(unset_inputs)
+        after = render_all(set_inputs)
+        self.assertEqual(before.by_path.keys(), after.by_path.keys())
+        self.assertEqual(
+            {path for path, rendered in after.by_path.items() if rendered != before.by_path[path]},
+            {"caddy/Caddyfile", "compose.yaml"},
+        )
+        for rendered in (before, after):
+            document = yaml.safe_load(rendered.by_path["compose.yaml"].content)
+            self.assertEqual(
+                document["services"]["grafana"]["environment"]["GF_SERVER_ROOT_URL"],
+                f"https://{set_inputs.site.hostname}{GRAFANA_SUB_PATH}",
+            )
+
+        manifest = manifest_document(
+            before,
+            unset_inputs,
+            site_text=site_text,
+            lock_text=(ROOT / "host.lock").read_text(),
+            models_lock_text=(ROOT / "models.lock").read_text(),
+            egress_text=EGRESS.read_text(),
+        )
+        path = Path(f"{RENDERED}/applied.yaml")
+        applied = read_applied_manifest(DirHost({str(path): manifest}), path)
+        assert applied is not None
+        judgment = recreate_judgment(after, applied, service_names(set_inputs), compose_digests(set_inputs))
+        self.assertEqual(judgment.services, ("caddy", "open-webui"))
+        self.assertEqual(judgment.files, ("caddy",))
+        self.assertEqual(judgment.block, ("open-webui",))
+        self.assertEqual(judgment.top_level, ())
+        self.assertEqual(judgment.secrets, ())
+        self.assertEqual(judgment.networks, ())
 
     def test_service_without_a_record_entry_is_named(self) -> None:
         applied = self.applied()

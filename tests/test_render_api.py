@@ -30,6 +30,7 @@ from gideon.host.index import header
 from gideon.host.render import RenderInputs, render_all
 from gideon.host.render.api import (
     API_CHAT_HEADER,
+    API_CORPUS_DATABASE_ROLE_ENV,
     API_COURTS_CIRCUIT_ENV,
     API_COURTS_DISTRICTS_ENV,
     API_COURTS_FILE_ENV,
@@ -299,6 +300,7 @@ class ApiRender(unittest.TestCase):
             f"/run/secrets/{OPENSEARCH_TURN_SECRET_NAME}",
         )
         self.assertEqual(values[API_EXTRACTION_KEY_FILE_ENV], f"/run/secrets/{EXTRACTION_SECRET_NAME}")
+        self.assertEqual(values[API_CORPUS_DATABASE_ROLE_ENV], TURN_READER_ROLE)
         self.assertEqual(values[API_UPLOAD_PASSWORD_FILE_ENV], f"/run/secrets/{UPLOAD_SECRET_NAME}")
         self.assertEqual(values[API_UPLOAD_DATABASE_ROLE_ENV], UPLOAD_ROLE)
         self.assertEqual(values[API_UPLOAD_STORE_ROOT_ENV], str(CAS_ROOT))
@@ -313,6 +315,7 @@ class ApiRender(unittest.TestCase):
             settings = load_settings(environment)
 
         self.assertEqual(environment.reads, set(values))
+        self.assertEqual(settings.corpus_record.role, values[API_CORPUS_DATABASE_ROLE_ENV])
         self.assertEqual(settings.cas_root, CAS_ROOT)
         self.assertEqual(settings.upload_store_root, CAS_ROOT)
         self.assertEqual(settings.extraction_key, f"fictitious {EXTRACTION_SECRET_NAME}")

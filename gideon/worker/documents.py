@@ -61,6 +61,8 @@ DOCUMENT_WRITE_FAILURE_REASONS: Final = frozenset({
     "store", "database", "local", "citations", "chunker",
 })
 
+type JSONValue = None | bool | int | float | str | list[JSONValue] | Mapping[str, JSONValue]
+
 
 class DocumentFailure(Exception):
     """A document writer refusal carrying a reason and an optional error class."""
@@ -111,7 +113,7 @@ class NewAnchor:
     label: str
     char_start: int
     char_end: int
-    attrs: Mapping[str, str]
+    attrs: Mapping[str, JSONValue]
 
 
 class SectionSpan(Protocol):
@@ -155,7 +157,7 @@ class AnchorSpan(Protocol):
     def char_end(self) -> int: ...
 
     @property
-    def attrs(self) -> Mapping[str, str] | Iterable[tuple[str, str]]: ...
+    def attrs(self) -> Mapping[str, JSONValue] | Iterable[tuple[str, JSONValue]]: ...
 
 
 def section_id(doc_id: str, pipeline: str, start: int, end: int) -> str:
@@ -192,8 +194,11 @@ def anchor_rows(
     rows: list[NewAnchor] = []
     for item in spans:
         attrs = dict(item.attrs)
+        scheme = attrs["scheme"]
+        if not isinstance(scheme, str):
+            raise ValueError("anchor scheme must be a string")
         rows.append(NewAnchor(
-            anchor_id(doc_id, pipeline, item.kind, attrs["scheme"], item.char_start, item.char_end),
+            anchor_id(doc_id, pipeline, item.kind, scheme, item.char_start, item.char_end),
             doc_id, item.kind, item.label, item.char_start, item.char_end, attrs,
         ))
     return tuple(rows)

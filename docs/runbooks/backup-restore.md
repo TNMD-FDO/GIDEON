@@ -8,10 +8,11 @@ Each run is kept as an `audit_log` row of kind `backup_run`, `backup_push`, `bac
 
 | What | Where | When |
 |---|---|---|
-| The pgBackRest repository holds weekly full and nightly incremental backups and every archived WAL segment. | `/data/backup-staging/pgbackrest/` | The `postgres` service archives WAL continuously, sending each segment as it closes, at most every 5 minutes. |
+| The pgBackRest repository holds periodic full and nightly incremental backups and the retained archived WAL segments. | `/data/backup-staging/pgbackrest/` | The `postgres` service archives WAL continuously, sending each segment as it closes, at most every 5 minutes. |
 | Each run makes one backup set with `manifest.json`, `secrets.tar.age`, `files/<root>/` for every snapshotted root, and `data-bulk-cas.listing`, the names and sizes of the store objects the set pins. | `/data/backup-staging/sets/<label>/` | `backup run` runs nightly at 01:00 office time by `gideon-backup.timer`, or by hand. |
 | Every set whose `manifest.json` reads `version` 2 pins its objects in this one copy of the content-addressed store, which each run adds to and never rewrites. | `/data/backup-staging/data-bulk-cas/` | `backup run` adds objects in two passes, and its `prune` removes those no remaining set's listing names. |
 | The off-box copy consists of dated hard-linked snapshots of the whole staging directory. | `<backup.target.path>/<label>/` on the target | `backup push` runs right after the nightly run in the same unit. |
+| A protected copy is the target's own read-only point-in-time copy of the backup directory. It keeps snapshots beyond the backup login's power to delete. | One directory per copy under `backup.target.protected_path` on the target | The target takes its own daily copy, at 12:00 office time in the example in docs/runbooks/office-services-setup.md §3. The nightly push checks it. |
 | The drill uses the throwaway project `gideon-drill`, on loopback port 18090 with no Caddy. On a GPU host it also runs its own Qdrant, OpenSearch, and `gideon-api`, which reaches production's model servers through the drill's own relays under the engine lock. | `/data/drill/` | `backup drill` runs on `backup.drill_interval`, a Saturday at 04:00 office time by `gideon-backup-drill.timer`, or by hand. |
 | The drill retry checks whether the last drill was refused on the engine lock and queues the drill when neither the nightly evaluation nor a drill is running. | `gideon-backup-drill-retry.timer` | `backup drill --retry` checks every day at 04:00 office time on GPU hosts. It skips missed firings. |
 | The standing developer sibling `gideon-ci` uses loopback port 18100 and production's engine through its relay, with no Caddy. It is outside the backup set and is rebuilt from scratch by `down --wipe` then `up`. | `/data/ci/` | A developer or the runner's jobs start it with `sudo python3 -m tools.cistack up`, and `down` stops it. |
@@ -30,13 +31,19 @@ A drill runs at once whenever the server has drilled before and waits for a runn
 
 The six file roots in a set are `/etc/gideon`, the checkout the command ran from, `/data/registry`, `/data/bulk/openwebui`, and the two derived stores' own snapshot directories, `/data/fast/qdrant-snapshots` and `/data/fast/opensearch-snapshots`. The copy of `/etc/gideon` excludes `secrets/` and the frontend's rendered env file because both carry secrets.
 
-A run that takes a full Postgres backup, whether the weekly full, `--full`, or a labelled set, first asks each store through its own API for a snapshot of everything it holds into its directory, except OpenSearch's own dot-named indices. It keeps the newest snapshot per Qdrant collection and one OpenSearch repository snapshot, while the other nights carry the unchanged files by hard link. The stores' live data directories, `/data/fast/qdrant` and `/data/fast/opensearch`, are in no set, because a restore puts the indexes back from the snapshots. Losing one therefore costs hours rather than the days a re-embed takes.
+A run that takes a full Postgres backup, whether the scheduled full, `--full`, or a labelled set, first asks each store through its own API for a snapshot of everything it holds into its directory, except OpenSearch's own dot-named indices. It keeps the newest snapshot per Qdrant collection and one OpenSearch repository snapshot, while the other nights carry the unchanged files by hard link. The stores' live data directories, `/data/fast/qdrant` and `/data/fast/opensearch`, are in no set, because a restore puts the indexes back from the snapshots. Losing one therefore costs hours rather than the days a re-embed takes.
 
 The content-addressed store at `/data/bulk/cas` is another root: the run lists the live objects and copies what it listed into staging's one copy before the Postgres backup and again after its archive boundary, adding and never removing. It pins the two listings' sorted names and sizes in `data-bulk-cas.listing` beside `manifest.json`, whose `version` reads 2. A set whose manifest reads 1 holds its own copy under `files/data-bulk-cas/` and is read that way until it ages out.
 
 The secrets ride only as `secrets.tar.age`, sealed to two age recipients named in the set's `manifest.json`, so the office can open a set anywhere and the box can open its own sets. The office recipient, `/etc/gideon/backup_age_recipient`, has an identity kept in one place, the office password manager. The box's recipient uses an identity readable only by root at `/etc/gideon/backup_age_identity`, which is never in a set and opens the box's own sets on the box.
 
-Retention is `backup.local_days` (default 7) on the box and `backup.remote_days` (default 30) on the target. Nothing older is recoverable, and there is no monthly tier.
+The server retains the local file sets for `backup.local_days` (default 7 days), and the target retains the dated pushes in its live directory for `backup.remote_days` (default 30 days). GIDEON has no monthly tier.
+
+The Postgres repository reaches back further than the local file sets. Each push includes that whole repository, which keeps the newest full backup at least `backup.local_days` old, with every newer backup and the archived WAL needed to replay them. A nightly run takes a new full when more than seven days have passed since the last full finished, so fulls with the nightly runs on schedule fall about eight days apart. With the default local keep of seven days, a push can therefore reach back up to about 15 days.
+
+A deleted chat can remain recoverable from the target for the repository history a push carries (up to about 15 days at the defaults), plus the time that push lives in the target's live directory (about 30 days), plus the time the target's protected copies can retain it after pruning (about 7 days with the example keep, equal to the protection period). Together they give about 52 days after deletion. This assumes repository expiry runs nightly, the push's prune finishes, and the target removes its protected copies on schedule. Delayed runs, a changed full-backup schedule, or deferred pruning can lengthen that period.
+
+The nightly `backup_push` audit row records the oldest recoverable protected push, when one is found, in `protected.oldest_label` and `protected.oldest_age_days`. Read these fields for the age of the oldest push still present, and account for the repository history that push carries to determine how far back recovery can reach.
 
 ## 2. First-time setup on a box
 
@@ -44,8 +51,10 @@ Retention is `backup.local_days` (default 7) on the box and `backup.remote_days`
 
    The `age-identity` step then mints the box's own identity at `/etc/gideon/backup_age_identity` (mode 0400, root) and prints nothing. That identity stays on the box, and a later run never regenerates it while it exists.
 2. Configure the backup target per `office-services-setup.md` §3 with a plain SSH account, one path on one filesystem, and `rsync` and `sha256sum` on the target. The `preflight` command's `backup-ssh` check proves all three by writing a probe file and verifying it with `sha256sum -c`.
-3. `gideon apply` recreates the `postgres` service with WAL archiving on, which takes about a minute. The stores row reports `pgBackRest stanza gideon current; archiving verified`, and the two timers are enabled. Since `apply` owns the stanza, `backup run` refuses until it exists.
-4. `gideon backup run` takes a full backup on the first run. Then run `gideon backup push`, followed by `gideon backup drill`. Each prints one row per stage and exits 0 only when every stage passed.
+3. Configure the target's scheduled immutable copies of the backup directory and their retention, following the same section. Leave `backup.target.protected_path` unset until a copy includes the marker written by the first push. The preflight command's `backup-protected` row warns while that key is unset.
+4. `gideon apply` recreates the `postgres` service with WAL archiving on, which takes about a minute. The stores row reports `pgBackRest stanza gideon current; archiving verified`, and the two timers are enabled. Since `apply` owns the stanza, `backup run` refuses until it exists.
+5. `gideon backup run` takes a full backup on the first run. Then run `gideon backup push`, followed by `gideon backup drill`. Each prints one row per stage and exits 0 only when every stage passed.
+6. After the target takes its next copy, confirm that the copy holds the marker and add `backup.target.protected_path` as described in docs/runbooks/office-services-setup.md §3. Follow that section to check the protection using the backup login and the target's console.
 
 ## 3. Reading the rows
 
@@ -73,8 +82,21 @@ Each of the three commands prints one row per stage and exits 0 only when every 
   - `push` reports `transferred x of y bytes`. With a previous snapshot, a transfer above 90 % of the total fails the push, because snapshots must share one path on one filesystem so they can use hard links.
   - `check` re-hashes the newest set's manifest, `push.json`, the tarball, pgBackRest's info files and the set's backup manifest, plus 1 % of every root, on the target in `<label>.partial`. For the store, the sample is every hundredth object the set's listing names, in the snapshot's `data-bulk-cas/`. With `--verify-all`, it re-hashes every file. A failed check leaves the `.partial`, never a final name.
   - `finalize` renames the snapshot.
-  - `audit` writes the `backup_push` row.
+  - `protected` ensures an empty marker file stands in the target's live backup directory, then reads the protected copies when the site key is set. It calculates the newest complete snapshot's age from the UTC instant in its label to the push's start. The login attempts to create a probe and remove the marker from a copy holding that newest snapshot, preferring a copy that holds the marker. It confirms the copy and its marker, when present, are still readable after a failed attempt before counting it as a refusal. A successful create is followed by an attempt to remove the probe. A successful removal leaves the marker absent. Neither attempt modifies a snapshot's files.
+  - `audit` writes the `backup_push` row with the protected reading under `protected`.
   - `prune` removes due remote snapshots.
+
+  The protected reading passes in two states. With `unset`, the stage names the missing site key and says if the live marker could not be written. With `ok`, both attempts were confirmed refused and the newest protected snapshot is at most 36 hours old. Where available, the row gives the count of copies, the newest protected label and its age in hours, the oldest recoverable protected push and its age in days, and the result of each attempt.
+
+  The other states make the stage refuse. Use the target setup in [docs/runbooks/office-services-setup.md §3](office-services-setup.md) to correct the cause, then run the push again.
+
+  - `stale` means the newest protected snapshot is older than 36 hours even though both attempts were refused. The noon copy should normally contain the preceding night's push, about 24 hours old at the next push. A missed daily copy leaves it about 48 hours old, and a long first push past noon can give that reading once too. Check that the schedule runs and that the next copy contains a finished push.
+  - `no-copy` means no protected copy holds a complete dated snapshot yet. Check that the snapshot schedule is enabled and points at the live backup directory, then allow the target to take its first copy after a finished push.
+  - `unverified` means creation was refused but no copy holding the newest snapshot contains the marker for the removal attempt. Check that the push can write the marker in the live directory and that the target's next copy captures it.
+  - `unreadable` means the copies could not be listed or a failure could not be confirmed as a refusal, as when a selected copy disappears before the attempts. Check the SSH account's read access, the configured directory, and that the target exposes its copies.
+  - `writable` means the login succeeded at creating a probe or removing a copy's marker. Correct the target's protection and confirm its active immutable protection period in the target's console before relying on the copies.
+
+  A protection failure occurs after the push's snapshot is final. The audit and prune stages still run so the completed push is recorded and its retention can finish. The command exits 1, causing the scheduled unit to fail and page. The same reading runs with `--verify-all`. The audit row holds `protected.state`, `protected.marker_written`, `protected.copies`, `protected.newest_label`, `protected.newest_age_hours`, `protected.oldest_label`, `protected.oldest_age_days`, `protected.create`, and `protected.remove`. Fields without a reading are null. The attempt words are `refused`, `succeeded`, `not-attempted`, or `unknown`.
 
   The prune renames each due snapshot to `<name>.removing` before removing it, so a removal cut short is never read as a snapshot and is the first one the next night's prune finishes. Each removal prints `removed remote snapshot <name> in <s> s`. It starts no removal past a deadline inside the unit's six hours: the unit's start plus its `TimeoutStartSec`, less ten minutes. A hand run counts from its own start. A removal the deadline ends prints `left remote snapshot <name> at the deadline`. The closing row is `pruned N remote snapshot(s), M left[, deadline reached] (budget from <unit or this run>)`. A deadline stop is `ok`; a removal that fails otherwise fails the stage.
 
@@ -106,6 +128,8 @@ On the build box, a computer systems administrator restores real user data outsi
 
 `gideon restore --from staging` restores the newest local set, while `--from target` first fetches a snapshot from the target into a side directory. That copy is verified and re-owned before anything live is touched.
 
+If the target's live backup directory was emptied, have the target's administrator recover it from a protected copy using the target's own recovery tools. Recover the dated snapshot directories, with their `push.json` files, under the configured `backup.target.path`. The usual target restore can then select and verify a recovered snapshot from that directory.
+
 Without `--at`, `--from target` means the newest *complete* snapshot, chosen before the restore's own safety push. It is therefore older than the newest push whenever that push did not finish, as when a box died mid-push. Read the `select:` row before anything stops: it names the chosen snapshot's `archive_through` and then every newer unfinished snapshot as `N newer unfinished snapshot(s): <label>, ...`.
 
 To hold a bound, pass `--at`, which refuses a time past the newest complete snapshot's boundary rather than going back further. With `--at <ISO time>`, Postgres returns to that instant along the archive's kept history, following the timeline switches made by earlier restores; a naive time is office-local.
@@ -121,6 +145,8 @@ The frontend's uploads root is then also overlaid from every complete set in the
 While the `gideon-ci` sibling stands, run `sudo python3 -m tools.cistack down` first, because its relay holds production's Compose network and the restore's stop cannot remove the network while the relay is attached.
 
 The restore sequence starts with a `pre-restore-<ts>` set, which it also pushes for `--from target`, so a mistaken restore is itself recoverable within retention. It takes that set only when the whole stack is running; a partially running stack refuses.
+
+The safety push's prune keeps the selected target snapshot, including when its age exceeds `backup.remote_days`. If the push finishes with a failed protected reading, the pre-restore row reports that state and recovery goes on to fetch the selected snapshot. A failure of any of the push's other stages stops the restore before fetch.
 
 Restore verifies every inventoried file and runs pgBackRest's `verify` while the stack still serves, then stops the stack and, on the build box (TNMD-FDO's host declared to make the acceptance VM), the host registry.
 

@@ -38,7 +38,7 @@ from test_worker_lexical import (
 )
 
 from gideon.host import cas
-from gideon.host.index import header, sample
+from gideon.host.index import header, matterslayout, sample
 from gideon.worker import caselaw, chunker, dense, lexical, logs, settings, treatment
 
 WIDTH = 3
@@ -340,12 +340,13 @@ class RecordAdapter(unittest.TestCase):
         rows = (self.row, other)
         self.writer.rows = [(row.content_hash, row.header_hash, row.gen_id, uuid.UUID(row.point_id)) for row in rows]
         pairs = tuple((row.content_hash, row.header_hash) for row in rows)
-        self.assertEqual(self.record.ledger_rows("fictitious-space", pairs), rows)
+        self.assertEqual(self.record.ledger_rows("fictitious-space", "caselaw", pairs), rows)
         self.assertEqual(self.writer.statements[-1], (dense.LEDGER_ROWS_SQL, (
-            "fictitious-space", [self.row.content_hash, other.content_hash], [self.row.header_hash, other.header_hash],
+            "fictitious-space", "caselaw", [self.row.content_hash, other.content_hash], [self.row.header_hash, other.header_hash],
         )))
-        self.assertIn("SELECT content_hash, header_hash, gen_id, point_id FROM chunk_embeddings", dense.LEDGER_ROWS_SQL)
-        self.assertIn("embedding_space = %s AND (content_hash, header_hash) IN", dense.LEDGER_ROWS_SQL)
+        self.assertIn("SELECT e.content_hash, e.header_hash, e.gen_id, e.point_id FROM chunk_embeddings AS e", dense.LEDGER_ROWS_SQL)
+        self.assertIn("JOIN index_generations AS g ON g.gen_id = e.gen_id", dense.LEDGER_ROWS_SQL)
+        self.assertIn("e.embedding_space = %s AND g.collection = %s AND (e.content_hash, e.header_hash) IN", dense.LEDGER_ROWS_SQL)
         self.assertIn("FROM unnest(%s::text[], %s::text[])", dense.LEDGER_ROWS_SQL)
         self.record.progress(NAME, dense.DenseCounts(), (self.row,), (self.row,))
         self.assertEqual(self.writer.statements[-3], (dense.LEDGER_INSERT_SQL, (
@@ -360,6 +361,13 @@ class RecordAdapter(unittest.TestCase):
         self.assertIn("WHERE content_hash = %s AND header_hash = %s AND embedding_space =", dense.LEDGER_REHOME_SQL)
         self.assertEqual(self.writer.statements[-1][0], dense.PROGRESS_SQL)
         self.assertEqual(self.writer.commits, 2)
+
+    def test_matters_rehome_guards_the_current_home_collection_and_space(self) -> None:
+        self.assertEqual(dense.LEDGER_MATTERS_REHOME_SQL, dense.LEDGER_REHOME_SQL + (
+            " AND EXISTS (SELECT 1 FROM index_generations AS home WHERE home.gen_id = chunk_embeddings.gen_id "
+            f"AND home.collection = '{matterslayout.COLLECTION_NAME}' AND home.embedding_space = chunk_embeddings.embedding_space)"
+        ))
+        self.assertIn("(SELECT embedding_space FROM index_generations WHERE gen_id = %s)", dense.LEDGER_MATTERS_REHOME_SQL)
 
     def test_start_clears_all_dense_keys_and_keeps_the_lexical_counts(self) -> None:
         counts = dense.DenseCounts(dense_total=19, dense_scope=7, dense_limit=3)
@@ -433,7 +441,7 @@ class RecordAdapter(unittest.TestCase):
             "password": "fictitious-secret", "autocommit": False,
         })
         self.writer.rows = [astuple(self.row)]
-        self.assertEqual(self.record.ledger_rows("fictitious-space", ((self.row.content_hash, self.row.header_hash),)), (self.row,))
+        self.assertEqual(self.record.ledger_rows("fictitious-space", "caselaw", ((self.row.content_hash, self.row.header_hash),)), (self.row,))
         self.assertEqual(self.writer.commits, 2)
         counts = dense.DenseCounts(dense_total=19, dense_scope=7, dense_embedded=3)
         for write in (
@@ -669,6 +677,45 @@ class HttpAdapters(unittest.TestCase):
             with self.subTest(result=result), self.assertRaises(dense.DenseFailure) as raised:
                 self.store(answer(result)).set_payload(NAME, identifiers[:1], payload)
             self.assertEqual(raised.exception.reason, "store")
+
+    def test_filtered_count_and_delete_match_every_payload_term(self) -> None:
+        name = "matters__m1__fictitious-space"
+        terms = {"kb_id": "session:fictitious-chat", "doc_id": "a" * 64}
+        replies = iter((response({"count": 7}), response({"status": "completed"}), response({"count": 0})))
+        store = self.store(lambda request: next(replies))
+        self.assertEqual(store.count(name, terms), 7)
+        store.delete_matching(name, terms)
+        self.assertEqual(store.count(name, terms), 0)
+        expected_filter = {"must": [{"key": key, "match": {"value": value}} for key, value in terms.items()]}
+        self.assertEqual([(request.method, request.url.path, dict(request.url.params), json.loads(request.content))
+                          for request in self.requests], [
+            ("POST", f"/collections/{name}/points/count", {}, {"filter": expected_filter, "exact": True}),
+            ("POST", f"/collections/{name}/points/delete", {"wait": "true"}, {"filter": expected_filter}),
+            ("POST", f"/collections/{name}/points/count", {}, {"filter": expected_filter, "exact": True}),
+        ])
+
+    def test_filtered_count_and_delete_refuse_invalid_replies(self) -> None:
+        name = "matters__m1__fictitious-space"
+        terms = {"kb_id": "fictitious-tenant"}
+        count_results: tuple[object, ...] = (None, [], {}, {"count": None}, {"count": -1}, {"count": True}, {"count": 1.5}, {"count": "7"})
+        for result in count_results:
+            with self.subTest(count=result), self.assertRaises(dense.DenseFailure) as raised:
+                self.store(answer(result)).count(name, terms)
+            self.assertEqual((raised.exception.reason, raised.exception.error), ("store", "InvalidCount"))
+        for result in (True, None, {}, {"status": "acknowledged"}, {"status": "failed"}):
+            with self.subTest(delete=result), self.assertRaises(dense.DenseFailure) as raised:
+                self.store(answer(result)).delete_matching(name, terms)
+            self.assertEqual((raised.exception.reason, raised.exception.error), ("store", "IncompleteOperation"))
+        for method in ("count", "delete_matching"):
+            for respond in (
+                answer({"status": "error", "result": {}}, envelope=False),
+                answer({}, status=500),
+                lambda request: httpx.Response(200, text="FICTITIOUS_INVALID_REPLY"),
+            ):
+                with self.subTest(method=method), self.assertRaises(dense.DenseFailure) as raised:
+                    getattr(self.store(respond), method)(name, terms)
+                self.assertEqual(raised.exception.reason, "store")
+                self.assertNotIn("FICTITIOUS_INVALID_REPLY", str(raised.exception))
 
     def test_invalid_points_and_vectors_refuse(self) -> None:
         identifier = dense.point_id(chunk_for().chunk_id)
@@ -1055,10 +1102,11 @@ class FakeDenseRecord:
         self.key_reads.append((name, tuple(hashes)))
         return {content_hash: self.text_keys.get(content_hash, lexical.TextKeys(content_hash, False)) for content_hash in hashes}
 
-    def ledger_rows(self, space: str, pairs: Sequence[dense.EmbeddingKey]) -> tuple[dense.LedgerRow, ...]:
+    def ledger_rows(self, space: str, collection: str, pairs: Sequence[dense.EmbeddingKey]) -> tuple[dense.LedgerRow, ...]:
         self._main()
         self.events.append("ledger")
-        return tuple(self.ledger[space, *pair] for pair in pairs if (space, *pair) in self.ledger)
+        return tuple(row for pair in pairs if (row := self.ledger.get((space, *pair))) is not None
+                     and row.gen_id.partition("__")[0] == collection)
 
     def start(self, name: str, counts: dense.DenseCounts) -> None:
         self._main()
@@ -1212,6 +1260,23 @@ class Build(unittest.TestCase):
         self.assertEqual(self.record.ledger, {**planted, (bare_space, chunk.content_hash, header.BARE_HEADER_HASH): bare_row})
         self.assertEqual(self.record.commits[0][1:], ((bare_row,), ()))
 
+    def test_corpus_build_does_not_read_or_rehome_a_matters_home(self) -> None:
+        chunk = chunk_for()
+        space, content_hash, header_hash = bare_ledger_key(chunk.content_hash)
+        home = f"{matterslayout.COLLECTION_NAME}__m{matterslayout.LAYOUT_NUMBER}__{space}"
+        identifier = dense.point_id("f" * 64)
+        row = dense.LedgerRow(content_hash, header_hash, home, identifier)
+        self.store.collections[home] = {identifier: dense.Point(identifier, (0.7, 0.8, 0.9), {})}
+        self.record.ledger[space, content_hash, header_hash] = row
+        with patch.object(self.record, "ledger_rows", wraps=self.record.ledger_rows) as ledger_read:
+            counts = self.run_build()
+        ledger_read.assert_called_once_with(space, dense_inputs()["collection"], ((content_hash, header_hash),))
+        self.assertEqual((counts.dense_copied, counts.dense_embedded), (0, 1))
+        self.assertFalse(self.store.retrievals)
+        self.assertEqual(self.embedder.calls, [(TEXT[chunk.char_start:chunk.char_end],)])
+        self.assertEqual(self.record.ledger, {(space, content_hash, header_hash): row})
+        self.assertEqual(self.record.commits[0][2], ())
+
     def test_header_build_leaves_the_bare_home_and_point_unchanged(self) -> None:
         chunk = chunk_for()
         identifier = dense.point_id(chunk.chunk_id)
@@ -1243,7 +1308,8 @@ class Build(unittest.TestCase):
         self.assertEqual(self.record.limits, [None])
         self.assertEqual(self.record.chunk_reads, [document.doc_id for document in self.record.document_rows])
         self.assertEqual(self.record.key_reads, [(NAME, (chunk.content_hash,))])
-        ledger_read.assert_called_once_with(dense_inputs()["embedding_space"], ((chunk.content_hash, header.BARE_HEADER_HASH),))
+        ledger_read.assert_called_once_with(dense_inputs()["embedding_space"], dense_inputs()["collection"],
+                                          ((chunk.content_hash, header.BARE_HEADER_HASH),))
         self.assertEqual(self.record.opinion_reads, [chunk.doc_id])
         canonical_read.assert_called_once()
         self.assertEqual(self.embedder.calls, [(TEXT[chunk.char_start:chunk.char_end],)])

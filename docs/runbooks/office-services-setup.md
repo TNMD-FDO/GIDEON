@@ -1,10 +1,10 @@
 # Office-services setup for GIDEON
 
-An install depends on office services outside the box, which the five sections below describe, and `./preflight.sh` cannot pass until they are ready. An office's computer systems administrator (CSA) prepares them, recording each site value in `/etc/gideon/site.yaml` and placing each supplied secret as a file under `/etc/gideon/secrets/`.
+The first five of the six sections below describe office services GIDEON depends on, and `./preflight.sh` cannot pass until those services are ready. An office's computer systems administrator (CSA) prepares them, recording each site value in `/etc/gideon/site.yaml` and placing each supplied secret as a file under `/etc/gideon/secrets/`. The last section describes optional access from staff phones.
 
 The work comes after the first host provision run and before preflight, as described in [`docs/runbooks/install-upgrade.md`](install-upgrade.md) §1. Provision brings the box's host layer to its target state.
 
-Each section starts with the requirement and the preflight row that checks it, then gives the setup steps. A paragraph headed **TNMD example** shows how the office that first ran GIDEON met the requirement with its own equipment; substitute your own. No script performs these steps: the CSA does them, and preflight checks the result.
+Each of the first five sections starts with the requirement and the preflight row that checks it, then gives the setup steps. A paragraph headed **TNMD example** shows how the office that first ran GIDEON met the requirement with its own equipment; substitute your own. No script performs these steps: the CSA does them, and preflight checks the result.
 
 ## 1. Active Directory
 
@@ -60,7 +60,7 @@ To clear it, flush **every** caching resolver, then run `sudo resolvectl flush-c
 
 ## 3. Backup target
 
-The backup target holds GIDEON's off-box copy. Right after each nightly backup run, `backup push` copies the box's backup staging to the target over SSH as one dated snapshot, and preflight's `backup-ssh` row checks beforehand that the box can reach it there.
+The backup target holds GIDEON's off-box copy. Right after each nightly backup run, `backup push` copies the box's backup staging to the target over SSH as one dated snapshot. Preflight's `backup-ssh` row checks beforehand that the box can reach it there, and `backup-protected` checks the target's protected copies when their path is configured.
 
 Both need an SSH account named by `backup.target.user` (default `gideon-backup`) on `backup.target.host`, at port 22, since GIDEON has no backup-target port setting. Authorize the box's backup public key for that account.
 
@@ -72,13 +72,25 @@ Push sends no owner or group (`--no-owner --no-group`). Each set's manifest carr
 
 Supported targets include Synology DSM 7, QNAP, TrueNAS SCALE, and plain Linux over SSH. On plain Linux the account is an ordinary user with no special privilege. A NAS whose SSH service admits only administrators needs the account in that group, as the example below shows. A Windows file server is not supported.
 
-Choose a target with headroom for the retained snapshots. A quota is optional, and it can protect other data on the target's volume. If the target is a replicated pair, push to the primary. Pruning must really delete data, because a trash or recycle folder on the share would hoard every pruned snapshot. The path must also be available unattended after a reboot, since an encrypted volume awaiting manual unlock would fail the nightly push.
+Choose a target with headroom for the retained snapshots and for the data its protected copies keep after pruning. A quota is optional, and it can protect other data on the target's volume. If the target is a replicated pair, push to the primary. Pruning must remove snapshots from the live directory, because a trash or recycle folder on the share would hoard every pruned snapshot. The path must also be available unattended after a reboot, since an encrypted volume awaiting manual unlock would fail the nightly push.
 
-The server's login can also delete what it pushed, because pruning runs over that same login, so a compromised server could remove the copies on the target. A copy that login cannot delete, such as snapshots the target takes of the share on its own schedule, survives that case, and GIDEON recommends one without requiring it. Where the account belongs to an administrators group, as in the example below, choose snapshots that group cannot delete early.
+The server's login can also delete what it pushed, because pruning runs over that same login, so a compromised server could remove the copies in the live directory. Configure the target to make its own protected copies of the backup directory on a separate daily schedule. A protected copy is a read-only point-in-time copy of that directory which the server's login cannot write to or delete. Use immutable snapshots that cannot be deleted before their protection period ends, including by the backup account where it belongs to an administrators group.
+
+The optional `backup.target.protected_path` key names the absolute path on the target that exposes one directory per protected copy. Each copy must contain the contents of `backup.target.path` as they stood at the time of the copy, including the dated snapshot directories with their `push.json` files. The login must be able to read this path. Add the key only once a target copy holds the marker described below.
+
+Every nightly push makes sure an empty file named `.gideon-protected-marker` stands in the live backup directory, even before the protected path is configured. When the key is set, the push looks for the newest complete dated snapshot among the copies and checks its age against a 36-hour bound. In a copy holding that snapshot, the login attempts to create a probe file and remove the marker. Both attempts must be confirmed refused for the check to pass. A successful create is followed by an attempt to remove the probe. A successful removal leaves the marker absent. The snapshot's files are untouched. With the key set, preflight also ensures the marker stands in the live directory and checks the same permissions without judging age.
+
+This nightly reading tests the login's access through the configured path. It cannot read the target's immutable protection setting or determine whether the target's administrators can delete the copy early. In the target's own administration console, confirm that the newest copy carries an active immutable protection period and read its end date. Refer to docs/runbooks/backup-restore.md §3 for the reading's individual outcomes.
 
 Enable data checksums where the filesystem offers them and monitor the target's disk health, because the target must keep a sound backup copy.
 
 Under `backup.target.path`, each push has a directory named by its UTC time and hard-linked to the previous push. The same name with `.partial` appended marks a push in flight, and old pushes are pruned after `backup.remote_days`. Each completed directory holds `push.json`, the sets, and the pgBackRest repository as of that push.
+
+The repository in each push keeps the newest full backup at least `backup.local_days` old (default 7 days), with every newer backup and the WAL needed to replay them. A nightly run takes a full when more than seven days have passed since the last one finished, so fulls fall about eight days apart. With the defaults and the nightly runs on schedule, one push can therefore reach back up to about 15 days. A push remains in the live target directory for about 30 days with the default `backup.remote_days`, and the example protected copies below can hold it for about another 7 days after it is pruned.
+
+A deleted chat can thus remain recoverable from the target for about 52 days after deletion at those defaults and that example keep. This estimate assumes repository expiry runs nightly, the push's prune finishes, and the target removes its protected copies on schedule. Delayed runs, a changed full-backup schedule, and deferred pruning can lengthen the time. The nightly `backup_push` audit row records the oldest recoverable protected push, when one is found, in `protected.oldest_label` and `protected.oldest_age_days`. Read those fields for the age of the oldest push still held and account for the repository history it carries when assessing how far back recovery can reach.
+
+The files and databases in the pushed sets can contain readable client material. Until GIDEON seals the complete sets on the server before pushing, keep the backup directory and its protected copies out of any off-site or cloud copy of the target.
 
 After `host provision` prints the backup public key, run this on the box, substituting the account and host from `/etc/gideon/site.yaml`:
 
@@ -95,13 +107,27 @@ If the target does not permit password login, place the printed public-key line 
 
 If key authentication still fails on an OpenSSH target, check the target account's permissions: `chmod 755 ~; chmod 700 ~/.ssh; chmod 600 ~/.ssh/authorized_keys`. Once the key is placed, GIDEON never uses the account's password, so password login may be disabled for it.
 
-**TNMD example — Synology DSM 7 on a DS2422.** Choose one DSM volume. Its shared folder path starts with `/volumeN/`, where N is the volume number, such as `/volume3/gideon-backup`. Prefer a volume with headroom that is isolated from other duties; at TNMD those include office DNS, which the same units provide.
+Configure the target's daily copy schedule and immutable retention, as in the example below. Leave the protected path key absent until a push has written the marker and the target has taken a copy containing it. On a new installation this is the copy after the first push. After an upgrade to a release that knows the key, wait a day or more until a target copy actually holds the marker a push wrote. Then add `backup.target.protected_path` to `/etc/gideon/site.yaml` and follow the site-file edit procedure in docs/runbooks/install-upgrade.md §4, or the new-key procedure after an upgrade in docs/runbooks/install-upgrade.md §2. A rollback to a release that does not know the key requires removing its line first.
 
-In Control Panel → Shared Folder, create `gideon-backup` on that volume and turn **Recycle Bin** off, so that pruning really deletes. Keep encryption off unless policy requires it and unattended mounting is arranged, since the path must be available after a reboot with no one there to unlock it. On btrfs, enable data checksums when creating the folder. Compression is optional because much of the payload is already compressed.
+Run `gideon preflight` to check the configured path and the login's two write refusals. Confirm the newest copy's active protection period and end date in the target's console. The next nightly push checks the protected copies' permissions again and judges the newest protected snapshot's age. With the daily noon schedule below, it normally reads the preceding night's push, about 24 hours old.
+
+**TNMD example. Synology DSM 7.2 or later on a DS2422+.** Choose one Btrfs volume. Its shared folder path starts with `/volumeN/`, where N is the volume number, such as `/volume3/gideon-backup`. Prefer a volume with headroom that is isolated from other duties, which at TNMD include office DNS on the same units.
+
+The DS2422+ supports immutable snapshots and volume encryption. For at-rest protection, choose a volume created with volume encryption. DSM makes that choice at volume creation and cannot add or remove encryption afterwards. Arrange unattended mounting of an encrypted volume. In Control Panel → Shared Folder, create `gideon-backup` on the volume and turn **Recycle Bin** off, so pruning removes dated pushes from the live share. Leave shared-folder encryption off for this share because the snapshots of an encrypted shared folder cannot be browsed. Enable data checksums when creating the folder. Compression is optional because much of the payload is already compressed.
 
 Give the `gideon-backup` user Read/Write on this folder and everyone else No access. Create the user with a strong password for the initial key placement, and put it in `administrators`, because DSM's SSH service admits administrators. Deny the user access to all other shares and applications. A quota is optional.
 
 Enable the user home service so `~/.ssh` exists after first login, enable SSH on port 22, and enable the separate rsync service. Without the rsync service, DSM may answer `Permission denied, please try again.` to `rsync --server` even after SSH key authentication succeeds. If that permission wall appears, grant the account the rsync application privilege. Port 873, rsync's own, is not used and may remain firewalled.
+
+In Snapshot Replication, select the `gideon-backup` shared folder and configure its snapshots as follows.
+
+1. Schedule a daily snapshot at 12:00 in office time. This leaves the nightly push that starts after the 01:00 backup outside the snapshot's scheduled hour, because the backup unit has a six-hour window.
+2. Enable immutable snapshots and set their protection period. Synology recommends 7 to 14 days; this example uses 7. Set retention to keep all snapshots for the same 7 days, so the target keeps a copy for its full protection period and removes it afterwards.
+3. Enable **Make snapshot visible** so the SSH login can browse the copies. When adding `backup.target.protected_path`, use the share's path followed by `/#snapshot`, such as `/volume3/gideon-backup/#snapshot`.
+
+Confirm the newest copy's active protection period and end date in Snapshot Replication.
+
+On a ZFS target that exposes its own snapshots over SSH, the corresponding directory is the filesystem's `.zfs/snapshot`, which holds one directory per point-in-time copy. The protected-copy setup on other targets will be verified by the first office that brings each one, using the same directory shape, confirmed refusals, and the target's own immutable protection.
 
 ## 4. Certificates
 
@@ -130,9 +156,11 @@ openssl req -new -newkey rsa:3072 -nodes -keyout ~/gideon-tls.key \
   -addext "subjectAltName=DNS:<hostname>"
 ```
 
+If the office will set `https_address` ([§6](#6-opening-gideon-from-a-phones-home-screen)), the SAN also names the server's own IPv4 address: `subjectAltName=DNS:<hostname>,IP:<address>`.
+
 Submit the CSR to the office CA and bring back the issued certificate as `~/gideon-tls.pem`, and not the key. Ask for a lifetime of months, a year or more being usual, because GIDEON alerts when fewer than 14 days remain and a shorter certificate would page from the start.
 
-Before installing, check **all three** of these on the box. The subject and SAN must name `hostname`, the chain must verify against `/etc/gideon/ca.pem`, and the two public-key digests must be equal:
+Before installing, check **all three** of these on the box. The subject and SAN must name `hostname`, and the SAN also the address while `https_address` is set or about to be; the chain must verify against `/etc/gideon/ca.pem`, and the two public-key digests must be equal:
 
 ```bash
 openssl x509 -in ~/gideon-tls.pem -noout -subject -ext subjectAltName
@@ -150,7 +178,7 @@ shred -u ~/gideon-tls.key
 gideon host provision
 ```
 
-To renew, repeat this section's key, CSR, check, and install steps, then run `gideon tls reload`. The reload recreates Caddy, which every browser reaches first, and raises no banner of its own, so once users are on the box, first record a maintenance window with `gideon window set` ([`install-upgrade.md`](install-upgrade.md) §2).
+To renew, repeat this section's key, CSR, check, and install steps, then run `gideon tls reload`. While `https_address` is set, the renewed certificate keeps the address, since `tls reload` refuses one without it. The reload recreates Caddy, which every browser reaches first, and raises no banner of its own, so once users are on the box, first record a maintenance window with `gideon window set` ([`install-upgrade.md`](install-upgrade.md) §2).
 
 **TNMD example — an office CA on AD CS.** On a domain-joined Windows machine, export the root from its trust store with PowerShell, one command at a time:
 
@@ -184,3 +212,19 @@ Members of the admins group (`auth.ldap.admins_group`), and only they, sign in t
 The box's outbound HTTPS destinations are listed in `config/egress.yaml` in the release's checkout; allow them through the office firewall. Among them, the DCGM exporter image is published only on `nvcr.io` and cAdvisor comes from GHCR, and `registry mirror` needs both.
 
 With `web.search` on, SearXNG and the frontend's page loader reach search engines and result pages, directly or through `egress_proxy`. This is the runtime path by which user-authored text leaves the box, and it runs only after a user turns on search in General and confirms the reminder. Returned destinations vary, so no fixed allowlist names them, and `web.search: off` removes the feature and its service.
+
+## 6. Opening GIDEON from a phone's home screen
+
+Mobile device management (MDM) can distribute a Web Clip, an icon that opens a website from an iPhone's home screen. The MDM may also install a per-app VPN whose domain rule for Safari and home-screen web apps captures GIDEON's hostname. If that VPN cannot reach the server, an HTTPS URL using the server's IPv4 address can reach GIDEON over the device VPN instead. The device VPN's clients must be allowed to reach HTTPS under the site's network lists as described in [docs/runbooks/install-upgrade.md §1](install-upgrade.md).
+
+Once users are on the server, announce and record a maintenance window with `gideon window set` before starting the certificate work. See [docs/runbooks/install-upgrade.md §2](install-upgrade.md) for timing and command options. The certificate reload recreates Caddy, which every browser reaches, and raises no banner of its own. The subsequent apply brings the running services in line with the site file and recreates Caddy and Open WebUI, the frontend. One window can cover both interruptions.
+
+With `https_address` still unset, reissue the certificate with the server's IPv4 address in its SAN and install the certificate and key by [§4](#4-certificates). Run `gideon tls reload` to pick up the new certificate and verify the hostname first.
+
+Upgrade to a release whose `config/site.example.yaml` lists `https_address` before adding that key to `/etc/gideon/site.yaml`. Set it to the server's own IPv4 address, for example `https_address: 192.0.2.10`, then run `gideon apply` to converge the stack. The apply refuses if the certificate lacks the address.
+
+Distribute a managed Web Clip (`com.apple.webClip.managed`) through MDM with `URL` set to the address's HTTPS origin (for example, `https://192.0.2.10`), `FullScreen` set to true, a `Label` such as GIDEON, and an `Icon`. An optional on-demand rule on the device VPN can connect that VPN when the clip opens.
+
+People sign in once at each origin because the hostname and address have separate session cookies. Use the hostname for Grafana, since the links it generates use that hostname. If the server's address changes, reissue the certificate with the new address, update `https_address`, and distribute the Web Clip with its new URL. Keep the old address in the certificate until the switch so the reload can still verify the configured address.
+
+If a browser page suits the office's needs, distribute a Web Clip through MDM with the hostname URL and `TargetApplicationBundleIdentifier` set to Chrome's application bundle identifier. That clip opens the hostname in Chrome and the additional HTTPS origin is unnecessary.

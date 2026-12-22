@@ -14,11 +14,14 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
+import sys
 import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -61,9 +64,11 @@ from gideon.host.steps import (
     apt_install,
     openpgp_fingerprint,
     package_version,
+    runnerdaemon,
 )
 from gideon.host.steps import devwrappers as wrappers
 from gideon.host.steps.accounts import (
+    SSH_RELOAD_FIX,
     SSHD_RANGE_POLICY,
     SSHD_READ_FIX,
     CsaAccountsStep,
@@ -74,6 +79,7 @@ from gideon.host.steps.accounts import (
     ssh_range_precedence,
     ssh_range_rate_limit,
     ssh_range_shortfalls,
+    ssh_root_login_problem,
     sshd_config_test,
     sshd_effective,
 )
@@ -172,6 +178,7 @@ from gideon.host.steps.services import (
     MASK_SETUP_FAILURE_CODE,
     MASK_WRAPPER_PATH,
     MASK_WRAPPER_PATHS,
+    RUNNER_INSTANCES,
     SMOKE_WRAPPER_PATH,
     GhRunnerStep,
     KvmStep,
@@ -657,11 +664,41 @@ class ProxyStepTests(unittest.TestCase):
 
 class AccountStepTests(unittest.TestCase):
     SSHD = ("sshd", "-T")
+    SSHD_TEST = ("sshd", "-t")
+    SSH_ACTIVE = ("systemctl", "is-active", "ssh")
+    SSH_RELOAD = ("systemctl", "reload", "ssh")
+    CONFIG = "/etc/ssh/sshd_config"
+    INCLUDE = "Include /etc/ssh/sshd_config.d/*.conf\n"
     POLICY = "/etc/ssh/sshd_config.d/00-gideon-key-only.conf"
     RETIRED = "/etc/ssh/sshd_config.d/99-gideon-key-only.conf"
-    POLICY_TEXT = "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+    EARLIER_TEXT = "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+    POLICY_TEXT = EARLIER_TEXT + "PermitRootLogin no\n"
+    ALICE_KEYS = "/home/alice/.ssh/authorized_keys"
+    BOB_KEYS = "/home/bob/.ssh/authorized_keys"
+    ALICE_KEYGEN = ("ssh-keygen", "-l", "-f", ALICE_KEYS)
+    BOB_KEYGEN = ("ssh-keygen", "-l", "-f", BOB_KEYS)
+    ALICE_FINGERPRINT = "SHA256:fictitious-alice"
+    BOB_FINGERPRINT = "SHA256:fictitious-bob"
+    ACCOUNT_READS = {
+        ("getent", "group", "sudo"), ("getent", "passwd", "alice"),
+        ("getent", "passwd", "bob"), ALICE_KEYGEN, BOB_KEYGEN,
+    }
+    POLICY_STATES: tuple[tuple[str, dict[str, str], Disposition, str, Disposition], ...] = (
+        ("absent", {}, Disposition.CONVERGED, "outside GIDEON's drop-in", Disposition.DRIFT),
+        ("current", {POLICY: POLICY_TEXT}, Disposition.CONVERGED, "is current", Disposition.UNFIXABLE),
+        ("stale", {POLICY: EARLIER_TEXT}, Disposition.DRIFT, "stale", Disposition.DRIFT),
+        ("retired", {RETIRED: EARLIER_TEXT}, Disposition.DRIFT, "retired name", Disposition.DRIFT),
+        ("current beside retired", {POLICY: POLICY_TEXT, RETIRED: EARLIER_TEXT},
+         Disposition.DRIFT, "current beside its retired file", Disposition.UNFIXABLE),
+    )
 
-    def csa_host(self, *, password: str, keyboard: str, files: Mapping[str, str] | None = None) -> FakeHost:
+    def csa_host(
+        self, *, password: str = "no", keyboard: str = "no", root: str | None = "no",
+        files: Mapping[str, str] | None = None,
+    ) -> FakeHost:
+        effective = f"passwordauthentication {password}\nkbdinteractiveauthentication {keyboard}\n"
+        if root is not None:
+            effective += f"permitrootlogin {root}\n"
         commands = {
             ("getent", "group", "sudo"): completed(
                 ("getent", "group", "sudo"), "sudo:x:27:alice,bob\n"
@@ -674,34 +711,49 @@ class AccountStepTests(unittest.TestCase):
                 ("getent", "passwd", "bob"),
                 "bob:x:1002:27::/home/bob:/bin/bash\n",
             ),
-            self.SSHD: completed(
-                self.SSHD,
-                f"passwordauthentication {password}\nkbdinteractiveauthentication {keyboard}\n",
-            ),
+            self.ALICE_KEYGEN: completed(self.ALICE_KEYGEN, f"256 {self.ALICE_FINGERPRINT} alice (ED25519)\n"),
+            self.BOB_KEYGEN: completed(self.BOB_KEYGEN, f"256 {self.BOB_FINGERPRINT} bob (ED25519)\n"),
+            self.SSHD: completed(self.SSHD, effective),
+            self.SSHD_TEST: completed(self.SSHD_TEST),
+            self.SSH_ACTIVE: completed(self.SSH_ACTIVE, "active\n"),
+            self.SSH_RELOAD: completed(self.SSH_RELOAD),
         }
         keys = {
-            "/home/alice/.ssh/authorized_keys": "ssh-ed25519 AAAA\n",
-            "/home/bob/.ssh/authorized_keys": "ssh-ed25519 BBBB\n",
+            self.CONFIG: self.INCLUDE,
+            self.ALICE_KEYS: "ssh-ed25519 AAAA\n",
+            self.BOB_KEYS: "ssh-ed25519 BBBB\n",
         }
         keys.update(files or {})
         return FakeHost(commands=commands, files=keys)
 
-    def assert_csa_refusal(self, host: FakeHost, *details: str) -> None:
+    def assert_csa_reads(self, host: FakeHost, *, accounts_only: bool = False) -> None:
+        allowed = self.ACCOUNT_READS if accounts_only else self.ACCOUNT_READS | {self.SSHD}
+        assert_no_host_mutation(self, host, allowed)
+        if accounts_only:
+            self.assertFalse(any(
+                operation in {"read_text", "exists", "listdir", "stat"} and str(path).startswith("/etc/ssh")
+                for operation, path in host.calls
+            ))
+
+    def assert_csa_refusal(self, host: FakeHost, *details: str, accounts_only: bool = False) -> CheckResult:
         step = CsaAccountsStep()
+        before = dict(host.files)
         reading = step.check(context(host))
         self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
         for detail in details:
             self.assertIn(detail, reading.detail)
+        self.assertTrue(reading.fix)
+        self.assert_csa_reads(host, accounts_only=accounts_only)
+        self.assertEqual(host.files, before)
         host.calls.clear()
         with self.assertRaises(StepFailure) as raised:
             step.apply(context(host))
         self.assertEqual((raised.exception.detail, raised.exception.fix), (reading.detail, reading.fix))
-        assert_no_host_mutation(
-            self,
-            host,
-            {self.SSHD, ("getent", "group", "sudo"),
-             ("getent", "passwd", "alice"), ("getent", "passwd", "bob")},
-        )
+        self.assert_csa_reads(host, accounts_only=accounts_only)
+        self.assertEqual(host.files, before)
+        for sensitive in ("alice", "bob", self.ALICE_FINGERPRINT, self.BOB_FINGERPRINT):
+            self.assertNotIn(sensitive, reading.detail + reading.fix)
+        return reading
 
     def test_service_user_missing_drifts_and_useradd_applies(self) -> None:
         command = ("useradd", "--system", "--shell", "/usr/sbin/nologin", "gideon")
@@ -729,100 +781,342 @@ class AccountStepTests(unittest.TestCase):
         )
 
     def test_csa_accounts_need_two_keys_before_policy_apply(self) -> None:
-        host = FakeHost(
-            commands={
-                ("getent", "group", "sudo"): completed(
-                    ("getent", "group", "sudo"), "sudo:x:27:alice\n"
-                ),
-                ("getent", "passwd", "alice"): completed(
-                    ("getent", "passwd", "alice"),
-                    "alice:x:1001:27::/home/alice:/bin/bash\n",
-                ),
-            },
-            files={"/home/alice/.ssh/authorized_keys": "ssh-ed25519 AAAA\n"},
-        )
-        step = CsaAccountsStep()
-        result = step.check(context(host))
-        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        host = self.csa_host(files={self.POLICY: self.EARLIER_TEXT})
+        group = ("getent", "group", "sudo")
+        host.commands[group] = completed(group, "sudo:x:27:alice\n")
+        result = self.assert_csa_refusal(host, "only 1 sudo account(s)", accounts_only=True)
         self.assertIn("at least two CSA accounts", result.fix)
-        self.assertNotIn("write_text", {call[0] for call in host.calls})
-        self.assertNotIn(("run", (self.SSHD, False)), host.calls)
-        host.calls.clear()
-        with self.assertRaises(StepFailure) as raised:
-            step.apply(context(host))
-        self.assertEqual((raised.exception.detail, raised.exception.fix), (result.detail, result.fix))
-        assert_no_host_mutation(
-            self, host, {("getent", "group", "sudo"), ("getent", "passwd", "alice")}
+        self.assertIn(("run", (self.ALICE_KEYGEN, False)), host.calls)
+        self.assertNotIn(("run", (self.BOB_KEYGEN, False)), host.calls)
+
+    def test_accounts_count_only_successful_fingerprint_reads(self) -> None:
+        fingerprint_line = f"256 {self.BOB_FINGERPRINT} bob (ED25519)\n"
+        cases = (
+            ("no fingerprint", completed(self.BOB_KEYGEN, "fictitious tool output\n")),
+            ("failed tool", subprocess.CompletedProcess(self.BOB_KEYGEN, 1, fingerprint_line, "fictitious error")),
+            ("cannot start", OSError("fictitious missing tool")),
+            ("absent file", None),
         )
+        for label, reply in cases:
+            with self.subTest(label=label):
+                host = self.csa_host(files={self.POLICY: self.EARLIER_TEXT})
+                if reply is None:
+                    del host.files[self.BOB_KEYS]
+                elif isinstance(reply, subprocess.CompletedProcess):
+                    host.commands[self.BOB_KEYGEN] = reply
+
+                def run(
+                    argv: Command, *, check: bool = False, host: FakeHost = host,
+                    reply: subprocess.CompletedProcess[str] | OSError | None = reply,
+                ) -> subprocess.CompletedProcess[str]:
+                    if tuple(argv) == self.BOB_KEYGEN and isinstance(reply, OSError):
+                        raise reply
+                    return FakeHost.run(host, argv, check=check)
+
+                with patch.object(host, "run", side_effect=run) as called:
+                    reading = self.assert_csa_refusal(host, "only 1 sudo account(s)", accounts_only=True)
+                    self.assertEqual(
+                        any(tuple(call.args[0]) == self.BOB_KEYGEN for call in called.call_args_list),
+                        reply is not None,
+                    )
+                self.assertIn("ssh-keygen", reading.fix)
+                self.assertIn("openssh-client", reading.fix)
+                self.assertNotIn("fictitious tool output", reading.detail + reading.fix)
+                self.assertNotIn("fictitious error", reading.detail + reading.fix)
+                self.assertNotIn("fictitious missing tool", reading.detail + reading.fix)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is unavailable")
+    def test_accounts_use_openssh_public_key_parser(self) -> None:
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            key = home / "fictitious-key"
+            generated = subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fictitious-test-key", "-f", str(key)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(generated.returncode, 0)
+            public_key = key.with_suffix(".pub").read_text()
+            path = home / ".ssh" / "authorized_keys"
+            path.parent.mkdir()
+            keygen = ("ssh-keygen", "-l", "-f", str(path))
+            key_type, blob, _ = public_key.split(maxsplit=2)
+            for label, text, count in (
+                ("comments", "# fictitious comment\n", 0),
+                ("blank", "\n\n", 0),
+                ("commented-out", "# " + public_key, 0),
+                ("truncated", f"{key_type} {blob[:len(blob) // 2]}\n", 0),
+                ("plain", public_key, 1),
+                ("options", 'restrict,command="true" ' + public_key, 1),
+            ):
+                with self.subTest(label=label):
+                    path.write_text(text)
+                    host = self.csa_host()
+                    group = ("getent", "group", "sudo")
+                    passwd = ("getent", "passwd", "alice")
+                    host.commands[group] = completed(group, "sudo:x:27:alice\n")
+                    host.commands[passwd] = completed(passwd, f"alice:x:1001:27::{home}:/bin/bash\n")
+                    host.files[str(path)] = text
+
+                    def run(
+                        argv: Command, *, check: bool = False, host: FakeHost = host,
+                    ) -> subprocess.CompletedProcess[str]:
+                        if tuple(argv) == keygen:
+                            host.commands[keygen] = subprocess.run(argv, capture_output=True, text=True, check=False)
+                        return FakeHost.run(host, argv, check=check)
+
+                    with patch.object(host, "run", side_effect=run):
+                        reading = CsaAccountsStep().check(context(host))
+                    self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+                    self.assertIn(f"only {count} sudo account(s)", reading.detail)
+                    self.assertIn(("run", (keygen, False)), host.calls)
+                    assert_no_host_mutation(self, host, {group, passwd, keygen})
+                    for line in host.commands[keygen].stdout.splitlines():
+                        for field in line.split():
+                            if field.startswith("SHA256:"):
+                                self.assertNotIn(field, reading.detail + reading.fix)
 
     def test_two_csa_keys_allow_policy_to_converge(self) -> None:
-        host = self.csa_host(password="yes", keyboard="no", files={self.RETIRED: self.POLICY_TEXT})
-        reload_command = ("systemctl", "reload", "ssh")
-        host.commands[reload_command] = completed(reload_command)
+        host = self.csa_host(root="prohibit-password", files={self.RETIRED: self.EARLIER_TEXT})
         step = CsaAccountsStep()
         self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        host.calls.clear()
         step.apply(context(host))
         self.assertEqual(host.files[self.POLICY], self.POLICY_TEXT)
         self.assertNotIn(self.RETIRED, host.files)
-        mutations = [call for call in host.calls if call[0] in {"write_text", "unlink"} or call == ("run", (reload_command, True))]
+        mutations = [
+            call for call in host.calls if call[0] in {"write_text", "unlink"}
+            or (call[0] == "run" and isinstance(call[1], tuple) and call[1][0] not in self.ACCOUNT_READS | {self.SSHD})
+        ]
         self.assertEqual(
             mutations,
             [("write_text", (self.POLICY, self.POLICY_TEXT)),
-             ("unlink", self.RETIRED), ("run", (reload_command, True))],
+             ("run", (self.SSHD_TEST, False)), ("run", (self.SSH_ACTIVE, False)),
+             ("run", (self.SSH_RELOAD, False)), ("unlink", self.RETIRED)],
         )
         host.commands[self.SSHD] = completed(
-            self.SSHD, "passwordauthentication no\nkbdinteractiveauthentication no\n"
+            self.SSHD, "passwordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin no\n"
         )
         recheck = step.check(context(host))
         self.assertEqual(recheck.disposition, Disposition.CONVERGED, recheck)
 
     def test_login_rule_truth_table(self) -> None:
-        cases: tuple[tuple[str, str, str, dict[str, str], Disposition, str], ...] = (
-            ("default", "yes", "no", {}, Disposition.DRIFT, "installed default"),
-            ("outside policy", "no", "no", {}, Disposition.CONVERGED, "outside GIDEON's drop-in"),
-            ("own policy", "no", "no", {self.POLICY: self.POLICY_TEXT}, Disposition.CONVERGED, "is current"),
-            ("retired file", "no", "no", {self.RETIRED: self.POLICY_TEXT}, Disposition.DRIFT, "retired name"),
-            ("current beside retired", "no", "no", {self.POLICY: self.POLICY_TEXT, self.RETIRED: self.POLICY_TEXT}, Disposition.DRIFT, "current beside its retired file"),
-        )
-        for name, password, keyboard, files, disposition, detail in cases:
-            with self.subTest(name=name):
-                host = self.csa_host(password=password, keyboard=keyboard, files=files)
+        for state, password, keyboard, root in product(
+            self.POLICY_STATES, ("no", "yes"), ("no", "yes"), ("no", "prohibit-password", "without-password"),
+        ):
+            name, files, met, met_detail, unmet = state
+            with self.subTest(name=name, password=password, keyboard=keyboard, root=root):
+                shortfalls = [
+                    f"{keyword} {value}" for keyword, value in (
+                        ("PasswordAuthentication", password), ("KbdInteractiveAuthentication", keyboard),
+                        ("PermitRootLogin", root),
+                    ) if value != "no"
+                ]
+                if name == "absent" and not shortfalls:
+                    files = {self.CONFIG: self.INCLUDE + self.POLICY_TEXT}
+                host = self.csa_host(password=password, keyboard=keyboard, root=root, files=files)
+                disposition = unmet if shortfalls else met
                 reading = CsaAccountsStep().check(context(host))
                 self.assertEqual(reading.disposition, disposition)
-                self.assertIn(detail, reading.detail)
+                for fingerprint in (self.ALICE_FINGERPRINT, self.BOB_FINGERPRINT):
+                    self.assertNotIn(fingerprint, reading.detail + reading.fix)
+                self.assert_csa_reads(host)
+                if disposition is Disposition.UNFIXABLE:
+                    refusal = self.assert_csa_refusal(host, "SSH login rule", *shortfalls, "no for all three", f"a file ahead of {self.POLICY}")
+                    self.assertEqual(refusal.fix, BOX_WIDE_SHORTFALL_FIX)
+                else:
+                    self.assertIn("installed default" if shortfalls else met_detail, reading.detail)
+                    self.assertIn("key-only login", reading.detail)
+                    self.assertIn("no root login", reading.detail)
                 if disposition is Disposition.CONVERGED:
+                    before = dict(host.files)
                     host.calls.clear()
                     CsaAccountsStep().apply(context(host))
-                    assert_no_host_mutation(
-                        self,
-                        host,
-                        {self.SSHD, ("getent", "group", "sudo"),
-                         ("getent", "passwd", "alice"), ("getent", "passwd", "bob")},
-                    )
+                    self.assert_csa_reads(host)
+                    self.assertEqual(host.files, before)
 
     def test_default_login_rule_writes_the_new_policy(self) -> None:
-        host = self.csa_host(password="yes", keyboard="no")
-        reload_command = ("systemctl", "reload", "ssh")
-        host.commands[reload_command] = completed(reload_command)
+        for root in ("prohibit-password", "without-password"):
+            with self.subTest(root=root):
+                host = self.csa_host(root=root, files={self.CONFIG: self.INCLUDE + self.EARLIER_TEXT})
+                step = CsaAccountsStep()
+                self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+                host.calls.clear()
+                step.apply(context(host))
+                self.assertEqual(host.files[self.POLICY], self.POLICY_TEXT)
+                self.assertNotIn(("unlink", self.RETIRED), host.calls)
+                self.assertIn(("run", (self.SSH_RELOAD, False)), host.calls)
+
+    def test_earlier_policy_converges_and_second_apply_changes_nothing(self) -> None:
+        host = self.csa_host(root="without-password", files={self.POLICY: self.EARLIER_TEXT})
         step = CsaAccountsStep()
         self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
-        host.calls.clear()
         step.apply(context(host))
         self.assertEqual(host.files[self.POLICY], self.POLICY_TEXT)
-        self.assertNotIn(("unlink", self.RETIRED), host.calls)
-        self.assertIn(("run", (reload_command, True)), host.calls)
+        self.assertEqual(host.calls.count(("run", (self.SSH_RELOAD, False))), 1)
+        host.commands[self.SSHD] = completed(
+            self.SSHD, "passwordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin no\n"
+        )
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+        before = dict(host.files)
+        host.calls.clear()
+        step.apply(context(host))
+        self.assert_csa_reads(host)
+        self.assertEqual(host.files, before)
 
-    def test_moved_short_login_rule_refuses_before_mutation(self) -> None:
-        for password, keyboard, found in (
-            ("yes", "no", "PasswordAuthentication yes"),
-            ("no", "yes", "KbdInteractiveAuthentication yes"),
+    def test_moved_root_login_refuses_before_mutation(self) -> None:
+        for state, root in product(self.POLICY_STATES, ("yes", "forced-commands-only")):
+            name, files, _, _, _ = state
+            with self.subTest(name=name, root=root):
+                host = self.csa_host(password="yes", root=root, files=files)
+                reading = self.assert_csa_refusal(host, "SSH login rule", f"PermitRootLogin {root}", "PermitRootLogin no")
+                self.assertEqual(reading.fix, BOX_WIDE_SHORTFALL_FIX)
+                self.assertNotIn(("read_text", self.CONFIG), host.calls)
+
+    def test_missing_or_unrecognised_root_value_refuses(self) -> None:
+        for root in (None, "fictitious-value"):
+            with self.subTest(root=root):
+                host = self.csa_host(root=root)
+                reading = self.assert_csa_refusal(host, "sshd -T could not report the complete login rule")
+                self.assertEqual(reading.fix, SSHD_READ_FIX)
+                self.assertNotIn(("read_text", self.CONFIG), host.calls)
+
+    def test_match_root_value_refuses_before_drift(self) -> None:
+        criteria = "User fictitious-admin Address 198.51.100.7"
+        block = f"Match {criteria}\n  PermitRootLogin yes\n"
+        for path, text in (
+            (self.CONFIG, self.INCLUDE + block),
+            (str(SSHD_RANGE_POLICY.parent / "00-example.conf"), block),
+            (str(SSHD_RANGE_POLICY.parent / "50-example.conf"), block),
+            (str(SSHD_RANGE_POLICY), block),
         ):
-            with self.subTest(found=found):
-                host = self.csa_host(
-                    password=password, keyboard=keyboard,
-                    files={self.POLICY: self.POLICY_TEXT, self.RETIRED: self.POLICY_TEXT},
-                )
-                self.assert_csa_refusal(host, "SSH login rule", found, "no for both", self.POLICY)
+            for state, root in product(self.POLICY_STATES, ("no", "prohibit-password")):
+                name, files, _, _, _ = state
+                with self.subTest(path=path, name=name, root=root):
+                    host = self.csa_host(root=root, files={**files, path: text})
+                    reading = self.assert_csa_refusal(host, "SSH login rule", "PermitRootLogin yes", path)
+                    self.assertEqual(reading.fix, BOX_WIDE_SHORTFALL_FIX)
+                    for sensitive in (criteria, "fictitious-admin", "198.51.100.7"):
+                        self.assertNotIn(sensitive, reading.detail + reading.fix)
+
+    def test_unverifiable_include_refuses_before_drift(self) -> None:
+        host = self.csa_host(root="prohibit-password", files={
+            self.CONFIG: "Match User fictitious-admin Address 198.51.100.7\n" + self.INCLUDE,
+        })
+        reading = self.assert_csa_refusal(host, "SSH login rule", "first Include or Match", self.CONFIG)
+        self.assertEqual(reading.fix, BOX_WIDE_SHORTFALL_FIX)
+        self.assertNotIn("fictitious-admin", reading.detail + reading.fix)
+        self.assertNotIn("198.51.100.7", reading.detail + reading.fix)
+
+    def test_unreadable_configuration_refuses_before_drift(self) -> None:
+        path = str(SSHD_RANGE_POLICY.parent / "50-example.conf")
+        host = self.csa_host(root="prohibit-password", files={path: "# fictitious config\n"})
+        fake_read = host.read_text
+
+        def read(path_to_read: PathLike) -> str:
+            if str(path_to_read) == path:
+                raise PermissionError("fictitious-admin 198.51.100.7")
+            return fake_read(path_to_read)
+
+        with patch.object(host, "read_text", side_effect=read):
+            reading = self.assert_csa_refusal(host, "SSH login rule", "cannot read SSH configuration", path)
+        self.assertEqual(reading.fix, BOX_WIDE_SHORTFALL_FIX)
+        self.assertNotIn("fictitious-admin", reading.detail + reading.fix)
+        self.assertNotIn("198.51.100.7", reading.detail + reading.fix)
+
+    def test_failed_ssh_validation_or_reload_restores_previous_policy(self) -> None:
+        cases = (
+            (self.SSHD_TEST, 255, SSHD_READ_FIX),
+            (self.SSH_ACTIVE, 1, SSH_RELOAD_FIX),
+            (self.SSH_RELOAD, 1, SSH_RELOAD_FIX),
+        )
+        commands = (self.SSHD_TEST, self.SSH_ACTIVE, self.SSH_RELOAD)
+        for previous, (command, status, fix) in product((None, self.EARLIER_TEXT), cases):
+            with self.subTest(previous=previous, command=command):
+                files = {self.RETIRED: self.EARLIER_TEXT}
+                if previous is not None:
+                    files[self.POLICY] = previous
+                host = self.csa_host(root="prohibit-password", files=files)
+                host.commands[command] = subprocess.CompletedProcess(command, status, "", "fictitious error 198.51.100.7")
+                before = dict(host.files)
+                with self.assertRaises(StepFailure) as raised:
+                    CsaAccountsStep().apply(context(host))
+                self.assertEqual(raised.exception.fix, fix)
+                self.assertIn(" ".join(command), raised.exception.detail)
+                self.assertIn(f"exit status {status}", raised.exception.detail)
+                if command != self.SSH_ACTIVE:
+                    self.assertIn(self.POLICY, raised.exception.detail)
+                self.assertNotIn("fictitious error", raised.exception.detail + raised.exception.fix)
+                self.assertNotIn("198.51.100.7", raised.exception.detail + raised.exception.fix)
+                self.assertEqual(host.files, before)
+                rollback = ("unlink", self.POLICY) if previous is None else ("write_text", (self.POLICY, previous))
+                actions = [
+                    call for call in host.calls if call[0] in {"write_text", "unlink"}
+                    or (call[0] == "run" and isinstance(call[1], tuple) and call[1][0] in commands)
+                ]
+                self.assertEqual(actions, [
+                    ("write_text", (self.POLICY, self.POLICY_TEXT)),
+                    *(("run", (argv, False)) for argv in commands[:commands.index(command) + 1]),
+                    rollback,
+                ])
+
+    def test_inactive_ssh_converges_without_reload(self) -> None:
+        host = self.csa_host(root="prohibit-password", files={self.RETIRED: self.EARLIER_TEXT})
+        host.commands[self.SSH_ACTIVE] = subprocess.CompletedProcess(self.SSH_ACTIVE, 3, "inactive\n", "")
+        step = CsaAccountsStep()
+        step.apply(context(host))
+        self.assertEqual(host.files[self.POLICY], self.POLICY_TEXT)
+        self.assertNotIn(self.RETIRED, host.files)
+        write = host.calls.index(("write_text", (self.POLICY, self.POLICY_TEXT)))
+        test = host.calls.index(("run", (self.SSHD_TEST, False)))
+        active = host.calls.index(("run", (self.SSH_ACTIVE, False)))
+        unlink = host.calls.index(("unlink", self.RETIRED))
+        self.assertEqual([write, test, active, unlink], sorted([write, test, active, unlink]))
+        self.assertNotIn(("run", (self.SSH_RELOAD, False)), host.calls)
+        host.commands[self.SSHD] = completed(
+            self.SSHD, "passwordauthentication no\nkbdinteractiveauthentication no\npermitrootlogin no\n"
+        )
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_policy_write_failure_names_drop_in(self) -> None:
+        host = self.csa_host(root="prohibit-password", files={self.RETIRED: self.EARLIER_TEXT})
+        before = dict(host.files)
+        with (
+            patch.object(host, "write_text", side_effect=PermissionError("fictitious error")) as write,
+            self.assertRaises(StepFailure) as raised,
+        ):
+            CsaAccountsStep().apply(context(host))
+        write.assert_called_once_with(Path(self.POLICY), self.POLICY_TEXT)
+        self.assertIn(self.POLICY, raised.exception.detail)
+        self.assertIn(self.POLICY, raised.exception.fix)
+        self.assertEqual(host.files, before)
+        self.assert_csa_reads(host)
+
+    def test_policy_restore_failure_names_drop_in(self) -> None:
+        for previous in (None, self.EARLIER_TEXT):
+            with self.subTest(previous=previous):
+                files = {self.RETIRED: self.EARLIER_TEXT}
+                if previous is not None:
+                    files[self.POLICY] = previous
+                host = self.csa_host(root="prohibit-password", files=files)
+                host.commands[self.SSHD_TEST] = subprocess.CompletedProcess(self.SSHD_TEST, 255, "", "fictitious config error")
+
+                def write(path: PathLike, text: str, host: FakeHost = host, previous: str | None = previous) -> None:
+                    if text == previous:
+                        raise PermissionError("fictitious restore error")
+                    FakeHost.write_text(host, path, text)
+
+                with (
+                    patch.object(host, "write_text", side_effect=write),
+                    patch.object(host, "unlink", side_effect=PermissionError("fictitious unlink error")),
+                    self.assertRaises(StepFailure) as raised,
+                ):
+                    CsaAccountsStep().apply(context(host))
+                self.assertIn(self.POLICY, raised.exception.detail)
+                self.assertIn(self.POLICY, raised.exception.fix)
+                self.assertIn("restore", raised.exception.detail)
+                self.assertEqual(host.files[self.RETIRED], self.EARLIER_TEXT)
+                self.assertEqual(host.files[self.POLICY], self.POLICY_TEXT)
+                self.assertNotIn(("run", (self.SSH_RELOAD, False)), host.calls)
 
     def test_sshd_reader_failure_refuses_before_mutation(self) -> None:
         host = self.csa_host(password="yes", keyboard="no")
@@ -833,6 +1127,7 @@ class AccountStepTests(unittest.TestCase):
         reading = CsaAccountsStep().check(context(host))
         self.assertNotIn("fictitious sshd error", reading.detail + reading.fix)
         self.assertIn("sshd -t names the error", reading.fix)
+        self.assertIn("sudo systemctl start ssh", reading.fix)
 
 
 class SshRangeLimitsTests(unittest.TestCase):
@@ -975,12 +1270,14 @@ class SshRangeLimitsTests(unittest.TestCase):
             ("Include /etc/ssh/sshd_config.d/*.conf#suffix\n", "alone"),
             (self.INCLUDE + '"INCLUDE"=/etc/ssh/other.conf\n', "additional Include"),
         ):
-            with self.subTest(main=main):
-                problem = ssh_range_precedence(self.config_host(main=main))
-                self.assertIsInstance(problem, SshdConfigProblem)
-                assert problem is not None
-                self.assertEqual(problem.path, Path(self.CONFIG))
-                self.assertIn(reason, problem.reason)
+            for reader in (ssh_range_precedence, ssh_root_login_problem):
+                with self.subTest(main=main, reader=reader.__name__):
+                    problem = reader(self.config_host(main=main))
+                    self.assertIsInstance(problem, SshdConfigProblem)
+                    assert problem is not None
+                    self.assertEqual(problem.path, Path(self.CONFIG))
+                    self.assertIn(reason, problem.reason)
+                    self.assertNotIn("User root", problem.reason)
 
         for name, text, reason in (
             ("00-example.conf", "Match Address 198.51.100.32/27\nPermitRootLogin yes\n", "Match block"),
@@ -1051,10 +1348,75 @@ class SshRangeLimitsTests(unittest.TestCase):
                     self.assertEqual(problem.path, expected_path)
                     self.assertIn("AllowGroups", problem.reason)
 
+    def test_root_login_match_values(self) -> None:
+        criteria = "User fictitious-admin Address 198.51.100.7"
+        for directive, value, path in product(
+            ('PermitRootLogin {}', '  "pErMiTrOoTlOgIn" = "{}" # fictitious comment', 'PermitRootLogin={}'),
+            ("no", "yes", "forced-commands-only", "prohibit-password", "without-password"),
+            (Path(self.CONFIG), SSHD_RANGE_POLICY.parent / "00-example.conf", SSHD_RANGE_POLICY.parent / "50-example.conf"),
+        ):
+            with self.subTest(directive=directive, value=value, path=path):
+                block = f"Match {criteria}\n{directive.format(value)}\n"
+                host = self.config_host(
+                    main=self.INCLUDE + block if path == Path(self.CONFIG) else self.INCLUDE,
+                    drop_ins={} if path == Path(self.CONFIG) else {path.name: block},
+                )
+                problem = ssh_root_login_problem(host)
+                if value == "no":
+                    self.assertIsNone(problem)
+                else:
+                    assert problem is not None
+                    self.assertEqual(problem.path, path)
+                    self.assertIn(f"PermitRootLogin {value}", problem.reason)
+                    self.assertIn("Match block", problem.reason)
+                    for sensitive in (criteria, "fictitious-admin", "198.51.100.7", "fictitious comment"):
+                        self.assertNotIn(sensitive, problem.reason)
+
+    def test_root_login_reader_accepts_global_values_and_stock_include(self) -> None:
+        for include in (self.INCLUDE, ' "Include" = "/etc/ssh/sshd_config.d/*.conf" # drop-ins\n',
+                        "Include=/etc/ssh/sshd_config.d/*.conf\n"):
+            with self.subTest(include=include):
+                host = self.config_host(main=include + "PermitRootLogin yes\nMatch User fictitious-admin\n", drop_ins={
+                    "00-example.conf": "PermitRootLogin forced-commands-only\nMatch User fictitious-admin\n",
+                    "50-example.conf": "PermitRootLogin prohibit-password\n",
+                    ".00-example.conf": "Match all\nPermitRootLogin yes\n",
+                    "00-example.conf.old": "Match all\nPermitRootLogin yes\n",
+                })
+                self.assertIsNone(ssh_root_login_problem(host))
+
+    def test_root_login_reader_includes_ssh_only_drop_in(self) -> None:
+        policy = ssh_range_policy_text(self.RANGES)
+        assert policy is not None
+        host = self.config_host(drop_ins={SSHD_RANGE_POLICY.name: policy})
+        self.assertIsNone(ssh_root_login_problem(host))
+        self.assertIn(("read_text", str(SSHD_RANGE_POLICY)), host.calls)
+        host.files[str(SSHD_RANGE_POLICY)] = policy.replace("PermitRootLogin no", "PermitRootLogin yes")
+        problem = ssh_root_login_problem(host)
+        assert problem is not None
+        self.assertEqual(problem.path, SSHD_RANGE_POLICY)
+        self.assertIn("PermitRootLogin yes", problem.reason)
+        self.assertNotIn("Match Address", problem.reason)
+        for network in self.RANGES:
+            self.assertNotIn(network.split("/")[0], problem.reason)
+
+    def test_root_login_reader_refuses_include_in_drop_in(self) -> None:
+        for name, text in product(
+            ("00-example.conf", "50-example.conf", SSHD_RANGE_POLICY.name),
+            ("Include /etc/ssh/other.conf\n", 'Match User fictitious-admin Address 198.51.100.7\n"Include"=/etc/ssh/other.conf\n'),
+        ):
+            with self.subTest(name=name, text=text):
+                problem = ssh_root_login_problem(self.config_host(drop_ins={name: text}))
+                assert problem is not None
+                self.assertEqual(problem.path, SSHD_RANGE_POLICY.parent / name)
+                self.assertIn("Include", problem.reason)
+                self.assertNotIn("fictitious-admin", problem.reason)
+                self.assertNotIn("198.51.100.7", problem.reason)
+
     def test_file_readers_use_first_refusal_in_name_order(self) -> None:
         for reader, text in (
             (ssh_range_precedence, "Match User root\n"),
             (ssh_range_allowgroups, "Match User root\nAllowGroups example-group\n"),
+            (ssh_root_login_problem, "Match User root\nPermitRootLogin yes\n"),
         ):
             with self.subTest(reader=reader.__name__):
                 host = self.config_host(drop_ins={"00-b.conf": text, "00-A.conf": text})
@@ -1063,7 +1425,7 @@ class SshRangeLimitsTests(unittest.TestCase):
                 self.assertEqual(problem.path, SSHD_RANGE_POLICY.parent / "00-A.conf")
 
     def test_file_readers_refuse_unreadable_configuration(self) -> None:
-        for reader in (ssh_range_precedence, ssh_range_allowgroups):
+        for reader in (ssh_range_precedence, ssh_range_allowgroups, ssh_root_login_problem):
             with self.subTest(reader=reader.__name__, path=self.CONFIG):
                 problem = reader(FakeHost())
                 assert problem is not None
@@ -7185,6 +7547,42 @@ class AgeRecipientStepTests(unittest.TestCase):
         self.assertIsNone(AgeRecipientStep().apply(context(host)))
         self.assertNotIn(("run", (command, True)), host.calls)
 
+    def test_wrapper_refuses_to_generate_the_office_identity_before_the_key_tool(self) -> None:
+        command = ("age-keygen",)
+        output = f"# public key: {self.RECIPIENT}\n{self.IDENTITY}\n"
+        host = FakeHost(commands={command: completed(command, output)})
+        step = AgeRecipientStep()
+        ctx = context(host)
+        unchecked = step.check(ctx)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, {report.GIDEON_SESSION_WRAPPER: "1"}),
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(step.check(ctx), unchecked)
+            with self.assertRaises(StepFailure) as raised:
+                step.apply(ctx)
+            self.assertIn(str(AGE_RECIPIENT_PATH), raised.exception.detail)
+            self.assertIn(f"The box administrator must run gideon host provision --only {step.name}", raised.exception.fix)
+            self.assertIn("office password manager", raised.exception.fix)
+            self.assertNotIn(self.IDENTITY, raised.exception.detail + raised.exception.fix)
+            self.assertNotIn(("run", (command, True)), host.calls)
+            self.assertNotIn(os.fspath(AGE_RECIPIENT_PATH), host.files)
+            self.assertEqual(host.write_modes, [])
+        self.assertEqual(out.getvalue() + err.getvalue(), "")
+
+        with patch.dict(os.environ):
+            os.environ.pop(report.GIDEON_SESSION_WRAPPER, None)
+            announcement = step.apply(ctx)
+        self.assertIn(("run", (command, True)), host.calls)
+        self.assertIn(self.IDENTITY, announcement or "")
+        self.assertEqual(host.files[os.fspath(AGE_RECIPIENT_PATH)], self.RECIPIENT + "\n")
+        host.calls.clear()
+        with patch.dict(os.environ, {report.GIDEON_SESSION_WRAPPER: "1"}):
+            self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+            self.assertIsNone(step.apply(ctx))
+        self.assertNotIn(("run", (command, True)), host.calls)
+
 
 class AgeIdentityStepTests(unittest.TestCase):
     IDENTITY = "AGE-SECRET-KEY-1" + ("ACDEFGHJKLMNPQRSTUVWXYZ023456789" * 2)[:58]
@@ -7440,6 +7838,9 @@ def kvm_commands() -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
     return commands
 
 
+RUNNER_DOCKER_GID = 999
+RUNNER_PASSWD_QUERY = ("getent", "passwd", "gh-runner")
+RUNNER_GROUP_QUERY = ("getent", "group", "docker")
 RUNNER_UNIT = "actions.runner.TNMD-FDO.gideon.service"
 RUNNER_CHECKS_UNIT = "actions.runner.TNMD-FDO.gideon-checks.service"
 RUNNER_PGREP = ("pgrep", "-u", "gh-runner", "-f", r"^/opt/gh\-runner/bin/Runner\.Worker( |$)")
@@ -7478,6 +7879,100 @@ RUNNER_CHECKS_CONFIG_ARGV = (
 class RunnerFakeHost(FakeHost):
     """A FakeHost whose runner scripts leave the files the real ones do."""
 
+    def __init__(
+        self, *, files: Mapping[str, str], stats: Mapping[str, os.stat_result],
+        commands: Mapping[tuple[str, ...], subprocess.CompletedProcess[str]],
+        fresh_account: bool = False, docker_member: bool = False,
+    ) -> None:
+        # The daemon cases own the state model for user files and the user bus.
+        # Import here because that fake builds on the FakeHost in this module.
+        from test_runner_daemon import ACCOUNT, DaemonHost
+
+        super().__init__(files=files, stats=stats, commands=commands)
+        self.account = ACCOUNT
+        self.daemon = DaemonHost(fresh=fresh_account)
+        self.files.update(self.daemon.files)
+        self.stats.update(self.daemon.stats)
+        self.daemon.files = self.files
+        self.daemon.stats = self.stats
+        self.daemon.runs = self.runs
+        self.daemon.calls = self.calls
+        self.manager = f"user@{ACCOUNT.uid}.service"
+        self.pids = {RUNNER_UNIT: 501, RUNNER_CHECKS_UNIT: 502, self.manager: 503}
+        self.manager_pending = False
+        self.manager_delay = 0
+        self.manager_request_time = 0.0
+        self.manager_request_stall = False
+        self.manager_stall = False
+        self.manager_new_has_group = False
+        for pid in self.pids.values():
+            self.files[f"/proc/{pid}/status"] = f"Groups:\t{ACCOUNT.gid}\n"
+        self.passwd = f"gh-runner:x:{ACCOUNT.uid}:{ACCOUNT.gid}::{ACCOUNT.home}:{ACCOUNT.shell}\n"
+        self.commands[RUNNER_PASSWD_QUERY] = subprocess.CompletedProcess(
+            RUNNER_PASSWD_QUERY, 2 if fresh_account else 0, "" if fresh_account else self.passwd, "",
+        )
+        self.set_docker_membership(docker_member)
+        for command in (("gpasswd", "-d", "gh-runner", "docker"), ("systemctl", "--no-block", "restart", self.manager)):
+            self.commands[command] = completed(command)
+        useradd = ("useradd", "--system", "--create-home", "--home-dir", ACCOUNT.home, "--shell", ACCOUNT.shell, "gh-runner")
+        self.commands[useradd] = completed(useradd)
+        for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT):
+            for action in ("stop", "start"):
+                unit_command = ("systemctl", action, unit)
+                self.commands[unit_command] = completed(unit_command)
+
+    def set_docker_membership(self, member: bool) -> None:
+        self.commands[RUNNER_GROUP_QUERY] = completed(
+            RUNNER_GROUP_QUERY, f"docker:x:{RUNNER_DOCKER_GID}:{'gh-runner' if member else ''}\n"
+        )
+
+    def hold_docker_group(self, unit: str) -> None:
+        self.files[f"/proc/{self.pids[unit]}/status"] = f"Groups:\t{self.account.gid} {RUNNER_DOCKER_GID}\n"
+
+    def exists(self, path: PathLike) -> bool:
+        if os.fspath(path) in (f"/run/user/{self.account.uid}", "/var/lib/systemd/linger/gh-runner"):
+            return self.daemon.exists(path)
+        return super().exists(path)
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        return self.daemon.lstat(path)
+
+    def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
+        if os.fspath(path) == runnerdaemon.STORE_DIRECTORY:
+            self.daemon.mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+        else:
+            super().mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    def chown(self, path: PathLike, uid: int, gid: int) -> None:
+        if os.fspath(path) == runnerdaemon.STORE_DIRECTORY:
+            self.daemon.chown(path, uid, gid)
+        else:
+            super().chown(path, uid, gid)
+
+    def _show_process(self, unit: str) -> str:
+        if unit == self.manager:
+            if self.manager_pending and not self.manager_stall:
+                if self.manager_delay:
+                    self.manager_delay -= 1
+                else:
+                    self.manager_pending = False
+                    self.pids[unit] += 1000
+                    self.files[f"/proc/{self.pids[unit]}/status"] = f"Groups:\t{self.account.gid}\n"
+                    if self.manager_new_has_group:
+                        self.hold_docker_group(unit)
+                    self.daemon.pending = True
+            active = self.daemon.runtime
+        else:
+            active = self.commands[("systemctl", "is-active", unit)].returncode == 0
+        return f"ActiveState={'active' if active else 'inactive'}\nMainPID={self.pids[unit] if active else 0}\n"
+
+    def _set_service_active(self, unit: str, active: bool) -> None:
+        command = ("systemctl", "is-active", unit)
+        self.commands[command] = subprocess.CompletedProcess(command, 0 if active else 1, "", "")
+        if active:
+            self.pids[unit] += 1000
+            self.files[f"/proc/{self.pids[unit]}/status"] = f"Groups:\t{self.account.gid}\n"
+
     def run(
         self,
         argv: Command,
@@ -7489,16 +7984,48 @@ class RunnerFakeHost(FakeHost):
         timeout: float | None = None,
         passthrough: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        result = super().run(argv, check=check, input=input, cwd=cwd, env=env, timeout=timeout)
+        from test_runner_daemon import MANAGER, PACKAGES, USER
+
         command = tuple(argv)
+        daemon_command = (
+            command[:len(MANAGER)] == MANAGER
+            or (command[:len(USER)] == USER and command[len(USER)] != "./config.sh")
+            or (command[0] == "dpkg-query" and command[-1] in PACKAGES)
+            or (command[0] == "apt-get" and self.daemon.packages != PACKAGES)
+            or command[0] in ("loginctl", "usermod")
+        )
+        if daemon_command:
+            self.calls.append(("run", (command, check)))
+            return self.daemon.run(argv, check=check, input=input, cwd=cwd, env=env, timeout=timeout, passthrough=passthrough)
+        if command[:4] == ("systemctl", "show", "-p", "ActiveState,MainPID"):
+            self.daemon.timeouts.append((command, timeout))
+            self.commands[command] = completed(command, self._show_process(command[-1]))
+        result = super().run(argv, check=check, input=input, cwd=cwd, env=env, timeout=timeout)
         if result.returncode != 0:
             return result
         directory = os.fspath(cwd) if cwd is not None else ""
-        if command == ("./svc.sh", "install", "gh-runner"):
+        if command[0] == "useradd":
+            self.commands[RUNNER_PASSWD_QUERY] = completed(RUNNER_PASSWD_QUERY, self.passwd)
+        elif command == ("gpasswd", "-d", "gh-runner", "docker"):
+            self.set_docker_membership(False)
+        elif command == ("systemctl", "--no-block", "restart", self.manager):
+            self.daemon.timeouts.append((command, timeout))
+            if self.manager_request_stall:
+                assert timeout is not None
+                self.daemon.clock.sleep(timeout)
+                raise subprocess.TimeoutExpired(command, timeout)
+            self.daemon.clock.sleep(self.manager_request_time)
+            self.manager_pending = True
+        elif command[:2] in (("systemctl", "start"), ("systemctl", "stop")):
+            self._set_service_active(command[-1], command[1] == "start")
+        elif command == ("./svc.sh", "install", "gh-runner"):
             unit = RUNNER_UNIT if directory == "/opt/gh-runner" else RUNNER_CHECKS_UNIT
             self.files[f"{directory}/.service"] = unit + "\n"
         elif command == ("./svc.sh", "uninstall"):
             self.files.pop(f"{directory}/.service", None)
+        elif command in (("./svc.sh", "start"), ("./svc.sh", "stop")):
+            unit = RUNNER_UNIT if directory == "/opt/gh-runner" else RUNNER_CHECKS_UNIT
+            self._set_service_active(unit, command[1] == "start")
         elif command == RUNNER_REMOVE_ARGV:
             self.files.pop(f"{directory}/.runner", None)
             self.files.pop(f"{directory}/.runner_migrated", None)
@@ -7586,7 +8113,11 @@ class ServiceStepTests(unittest.TestCase):
         checks_service_enabled: bool = True,
         checks_service_active: bool = True,
         checks_busy: bool = False,
-    ) -> FakeHost:
+        fresh_account: bool = False,
+        docker_member: bool = False,
+    ) -> RunnerFakeHost:
+        from test_runner_daemon import ACCOUNT
+
         files: dict[str, str] = {}
         if token:
             files["/etc/gideon/secrets/gh_runner_token"] = "token\n"
@@ -7594,8 +8125,6 @@ class ServiceStepTests(unittest.TestCase):
         files[str(MASK_WRAPPER_PATH)] = mask_wrapper_text()
         files[str(SMOKE_WRAPPER_PATH)] = smoke_wrapper_text()
         commands: dict[tuple[str, ...], subprocess.CompletedProcess[str]] = {
-            ("getent", "passwd", "gh-runner"): completed(("getent", "passwd", "gh-runner"), "gh-runner:x:997:997::/home/gh-runner:/usr/sbin/nologin\n"),
-            ("getent", "group", "docker"): completed(("getent", "group", "docker"), "docker:x:999:gh-runner\n"),
             RUNNER_VENV_QUERY: completed(RUNNER_VENV_QUERY, "install ok installed 1\n"),
             ("cp", "./bin/runsvc.sh", "./runsvc.sh"): completed(
                 ("cp", "./bin/runsvc.sh", "./runsvc.sh")
@@ -7641,7 +8170,7 @@ class ServiceStepTests(unittest.TestCase):
                 )
             if has_service:
                 files[f"{directory}/.service"] = unit + "\n"
-            stats[directory] = directory_stat(0o755, 997, 997)
+            stats[directory] = directory_stat(0o755, ACCOUNT.uid, ACCOUNT.gid)
             commands[("sha256sum", image)] = completed(
                 ("sha256sum", image), HOST_LOCK.gh_runner.sha256 + "  " + image + "\n"
             )
@@ -7659,7 +8188,239 @@ class ServiceStepTests(unittest.TestCase):
                        RUNNER_REMOVE_ARGV, ("./svc.sh", "install", "gh-runner"),
                        ("./svc.sh", "start")):
             commands[script] = completed(script)
-        return RunnerFakeHost(files=files, stats=stats, commands=commands)
+        return RunnerFakeHost(files=files, stats=stats, commands=commands, fresh_account=fresh_account, docker_member=docker_member)
+
+    def test_runner_daemon_findings_join_the_step(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        host.daemon.info["Driver"] = "native"
+        result = GhRunnerStep().check(context(host))
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertIn("answer: docker.service docker info differs in Driver", result.detail)
+        self.assertIn("journalctl --user", result.fix)
+
+    def test_docker_group_membership_is_drift_and_removed_without_manager_restart(self) -> None:
+        host = self._runner_host(registered="off", service=True, docker_member=True)
+        step = GhRunnerStep()
+        result = step.check(context(host))
+        self.assertEqual(result.disposition, Disposition.DRIFT)
+        self.assertIn("gh-runner is in the docker group", result.detail)
+        self.assertIn("provision to remove gh-runner", result.fix)
+        step.apply(context(host))
+        commands = [command for command, _, _ in host.runs]
+        removal = ("gpasswd", "-d", "gh-runner", "docker")
+        self.assertEqual(commands.count(removal), 1)
+        self.assertNotIn(("systemctl", "--no-block", "restart", host.manager), commands)
+        for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT):
+            self.assertLess(commands.index(("systemctl", "stop", unit)), commands.index(removal))
+            self.assertLess(commands.index(removal), commands.index(("systemctl", "start", unit)))
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_stale_runner_process_without_membership_cycles_both_instances(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        host.hold_docker_group(RUNNER_CHECKS_UNIT)
+        step = GhRunnerStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        step.apply(context(host))
+        commands = [command for command, _, _ in host.runs]
+        self.assertNotIn(("systemctl", "--no-block", "restart", host.manager), commands)
+        self.assertFalse(any(command[0] in ("gpasswd", "./svc.sh") for command in commands))
+        stops = [("systemctl", "stop", unit) for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT)]
+        starts = [("systemctl", "start", unit) for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT)]
+        self.assertEqual([command for command in commands if command in (*stops, *starts)], stops + starts)
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_unit_running_without_its_marker_is_stopped_before_group_removal(self) -> None:
+        host = self._runner_host(registered="off", service=True, checks_service=False, docker_member=True)
+        host.hold_docker_group(RUNNER_CHECKS_UNIT)
+        step = GhRunnerStep()
+        result = step.check(context(host))
+        self.assertIn(f"{RUNNER_CHECKS_UNIT} main process holds the docker group", result.detail)
+        with contextlib.suppress(StepFailure):
+            step.apply(context(host))
+        commands = [command for command, _, _ in host.runs]
+        removal = ("gpasswd", "-d", "gh-runner", "docker")
+        self.assertLess(commands.index(("systemctl", "stop", RUNNER_CHECKS_UNIT)), commands.index(removal))
+        self.assertLess(commands.index(removal), commands.index(("systemctl", "start", RUNNER_CHECKS_UNIT)))
+
+    def test_docker_primary_group_refuses_before_mutation(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        wrong = host.passwd.replace(f":{host.account.uid}:{host.account.gid}:", f":{host.account.uid}:{RUNNER_DOCKER_GID}:")
+        host.commands[RUNNER_PASSWD_QUERY] = completed(RUNNER_PASSWD_QUERY, wrong)
+        step = GhRunnerStep()
+        result = step.check(context(host))
+        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+        self.assertIn("primary group", result.detail)
+        with self.assertRaises(StepFailure) as raised:
+            step.apply(context(host))
+        self.assertEqual(raised.exception.fix, result.fix)
+        self.assertTrue(all(command[0] == "getent" for command, _, _ in host.runs))
+
+    def test_each_unit_holding_the_group_is_drift_or_busy_pending_input(self) -> None:
+        for which in (RUNNER_UNIT, RUNNER_CHECKS_UNIT, "manager"):
+            for busy in (None, RUNNER_PGREP, RUNNER_CHECKS_PGREP):
+                with self.subTest(unit=which, busy=busy):
+                    host = self._runner_host(registered="off", service=True)
+                    unit = host.manager if which == "manager" else which
+                    host.hold_docker_group(unit)
+                    if busy is not None:
+                        host.commands[busy] = completed(busy)
+                    step = GhRunnerStep()
+                    result = step.check(context(host))
+                    expected = Disposition.PENDING_INPUT if busy else Disposition.DRIFT
+                    self.assertEqual(result.disposition, expected)
+                    self.assertIn(f"{unit} main process holds the docker group", result.detail)
+                    if busy:
+                        self.assertEqual(result.fix, _RUNNER_WAIT_FIX)
+                        with self.assertRaises(StepFailure) as raised:
+                            step.apply(context(host))
+                        self.assertEqual(raised.exception.fix, _RUNNER_WAIT_FIX)
+                        self.assertFalse(any(command[:2] in (("systemctl", "stop"), ("gpasswd", "-d")) or command[:3] == ("systemctl", "--no-block", "restart") for command, _, _ in host.runs))
+
+    def test_runner_service_marker_refuses_foreign_or_nonexact_unit(self) -> None:
+        for instance in RUNNER_INSTANCES:
+            for value in ("example.service\n", instance.unit + " \n", instance.unit + "\n\n"):
+                with self.subTest(instance=instance.name, value=value):
+                    host = self._runner_host(registered="off", service=True, docker_member=True)
+                    host.files[str(instance.service_file)] = value
+                    step = GhRunnerStep()
+                    result = step.check(context(host))
+                    self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                    self.assertIn(str(instance.service_file), result.detail)
+                    self.assertIn(instance.unit, result.fix)
+                    with self.assertRaises(StepFailure):
+                        step.apply(context(host))
+                    self.assertFalse(any(command[0] in ("systemctl", "gpasswd", "./svc.sh") for command, _, _ in host.runs))
+
+    def test_daemon_failure_refuses_before_group_removal_or_runner_writes(self) -> None:
+        host = self._runner_host(registered="off", service=True, docker_member=True)
+        host.daemon.info["Driver"] = "native"
+        host.files[RUNNER_SUDOERS] = "fictitious old rules\n"
+        host.hold_docker_group(host.manager)
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
+        self.assertIn("Driver", raised.exception.detail)
+        self.assertEqual(host.files[RUNNER_SUDOERS], "fictitious old rules\n")
+        self.assertFalse(any(command[0] in ("gpasswd", "./svc.sh") or command[:2] == ("systemctl", "stop") for command, _, _ in host.runs))
+
+    def test_cutover_stops_both_and_confirms_manager_and_daemon_before_starting(self) -> None:
+        from test_runner_daemon import INFO, MANAGER
+
+        host = self._runner_host(registered="off", service=True, docker_member=True)
+        for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT, host.manager):
+            host.hold_docker_group(unit)
+        host.files[RUNNER_SUDOERS] = "fictitious old rules\n"
+        host.manager_request_time = 4.0
+        host.manager_delay = 2
+        host.daemon.show_delay = 2
+        old_pid = host.pids[host.manager]
+        old_daemon = host.daemon.pid
+        GhRunnerStep().apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
+        commands = [command for command, _, _ in host.runs]
+        restart = ("systemctl", "--no-block", "restart", host.manager)
+        removal = ("gpasswd", "-d", "gh-runner", "docker")
+        stops = [("systemctl", "stop", unit) for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT)]
+        starts = [("systemctl", "start", unit) for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT)]
+        expected = [*stops, removal, restart, *starts]
+        self.assertEqual([command for command in commands if command in expected], expected)
+        self.assertLess(commands.index(INFO), commands.index(("visudo", "-c", "-f", RUNNER_SUDOERS_CANDIDATE)))
+        self.assertLess(commands.index(("mv", "-f", RUNNER_SUDOERS_CANDIDATE, RUNNER_SUDOERS)), commands.index(stops[0]))
+        new_pid = host.pids[host.manager]
+        self.assertNotEqual(new_pid, old_pid)
+        self.assertNotEqual(host.daemon.pid, old_daemon)
+        group_read = host.calls.index(("read_text", f"/proc/{new_pid}/status"))
+        daemon_read = host.calls.index(("run", (INFO, False)), group_read)
+        self.assertLess(daemon_read, host.calls.index(("run", (starts[0], False))))
+        self.assertFalse(any(command[0] == "./svc.sh" for command in commands))
+        deadline = next(bound for command, bound in host.daemon.timeouts if command == restart)
+        after = host.daemon.timeouts[host.daemon.timeouts.index((restart, deadline)) + 1:]
+        first_daemon_bound = next(bound for command, bound in after if command[:len(MANAGER)] == MANAGER)
+        assert deadline is not None and first_daemon_bound is not None
+        self.assertLess(first_daemon_bound, deadline - host.manager_request_time)
+        self.assertEqual(GhRunnerStep().check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_cutover_retry_after_group_removed_and_both_services_stopped(self) -> None:
+        from test_runner_daemon import INFO
+
+        host = self._runner_host(registered="off", service=True, service_active=False, checks_service_active=False)
+        host.hold_docker_group(host.manager)
+        old_pid = host.pids[host.manager]
+        host.manager_delay = 2
+        host.daemon.show_delay = 2
+        step = GhRunnerStep()
+        self.assertEqual(step.check(context(host)).disposition, Disposition.DRIFT)
+        step.apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
+        commands = [command for command, _, _ in host.runs]
+        self.assertFalse(any(command[0] in ("gpasswd", "./svc.sh") or command[:2] == ("systemctl", "stop") for command in commands))
+        restart = ("systemctl", "--no-block", "restart", host.manager)
+        self.assertIn(restart, commands)
+        new_pid = host.pids[host.manager]
+        self.assertNotEqual(old_pid, new_pid)
+        group_read = host.calls.index(("read_text", f"/proc/{new_pid}/status"))
+        daemon_read = host.calls.index(("run", (INFO, False)), group_read)
+        for unit in (RUNNER_UNIT, RUNNER_CHECKS_UNIT):
+            self.assertLess(daemon_read, host.calls.index(("run", (("systemctl", "start", unit), False))))
+        self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_cutover_old_manager_still_answering_starts_no_instance(self) -> None:
+        from test_runner_daemon import INFO
+
+        host = self._runner_host(registered="off", service=True, service_active=False, checks_service_active=False)
+        host.hold_docker_group(host.manager)
+        host.manager_stall = True
+        host.manager_request_time = 3.0
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
+        self.assertIn(host.manager, raised.exception.detail)
+        self.assertIn("deadline", raised.exception.detail)
+        commands = [command for command, _, _ in host.runs]
+        restart = ("systemctl", "--no-block", "restart", host.manager)
+        self.assertNotIn(INFO, commands[commands.index(restart) + 1:])
+        self.assertFalse(any(command[:2] == ("systemctl", "start") or command[0] == "./svc.sh" for command in commands))
+        self.assertEqual(host.daemon.clock.now, runnerdaemon.START_TIMEOUT)
+
+    def test_cutover_manager_restart_request_deadline_starts_nothing(self) -> None:
+        host = self._runner_host(registered="off", service=True, service_active=False, checks_service_active=False)
+        host.hold_docker_group(host.manager)
+        host.manager_request_stall = True
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
+        self.assertIn(host.manager, raised.exception.detail)
+        self.assertIn("deadline", raised.exception.detail)
+        self.assertFalse(any(command[:2] == ("systemctl", "start") for command, _, _ in host.runs))
+        self.assertEqual(host.daemon.clock.now, runnerdaemon.START_TIMEOUT)
+
+    def test_cutover_new_manager_still_holding_group_starts_nothing(self) -> None:
+        host = self._runner_host(registered="off", service=True, service_active=False, checks_service_active=False)
+        host.hold_docker_group(host.manager)
+        host.manager_new_has_group = True
+        with self.assertRaises(StepFailure) as raised:
+            GhRunnerStep().apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
+        self.assertIn("new main process still holds the docker group", raised.exception.detail)
+        self.assertFalse(any(command[:2] == ("systemctl", "start") for command, _, _ in host.runs))
+
+    def test_fresh_account_and_converged_runner_never_restart(self) -> None:
+        from test_runner_daemon import START
+
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                host = self._runner_host(
+                    registered=False if fresh else "off", service=not fresh,
+                    checks_registered=False if fresh else "off", checks_service=not fresh,
+                    token=fresh, fresh_account=fresh,
+                )
+                step = GhRunnerStep()
+                step.apply(context(host), clock=host.daemon.clock, sleep=host.daemon.clock.sleep)
+                commands = [command for command, _, _ in host.runs]
+                self.assertEqual(commands.count(START), int(fresh))
+                self.assertFalse(any("restart" in command for command in commands))
+                self.assertFalse(any(command[0] in ("usermod", "gpasswd") and "docker" in command for command in commands))
+                self.assertFalse(any(command[:2] in (("systemctl", "stop"), ("./svc.sh", "stop")) for command in commands))
+                self.assertEqual(sum(command[0] == "useradd" for command in commands), int(fresh))
+                self.assertEqual(step.check(context(host)).disposition, Disposition.CONVERGED)
+
+    def test_runner_store_is_outside_the_purged_disk_layout(self) -> None:
+        store_root = Path(runnerdaemon.STORE_DIRECTORY).relative_to(DATA_MOUNT).parts[0]
+        self.assertNotIn(store_root, data_directories())
 
     def test_gh_runner_without_token_is_pending_input(self) -> None:
         result = GhRunnerStep().check(context(self._runner_host()))
@@ -7961,6 +8722,48 @@ class ServiceStepTests(unittest.TestCase):
                 self.assertIn(str(wrapper_path), result.detail)
                 self.assertIn(str(wrapper_path), result.fix)
 
+    def test_runner_unreadable_sibling_source_prevents_wrapper_and_sudoers_writes(self) -> None:
+        host = self._runner_host(registered="off", service=True)
+        for path in (str(MASK_WRAPPER_PATH), str(SMOKE_WRAPPER_PATH), RUNNER_SUDOERS):
+            del host.files[path]
+            del host.stats[path]
+        ctx = context(host)
+        step = GhRunnerStep()
+        source = ROOT / "gideon/host/siblingtree.py"
+        original_read = Path.read_text
+
+        def unreadable(path: Path, *, encoding: str | None = None) -> str:
+            if path == source:
+                raise PermissionError("fictitious unreadable sibling wrapper source")
+            return original_read(path, encoding=encoding)
+
+        with patch.object(Path, "read_text", autospec=True, side_effect=unreadable):
+            result = step.check(ctx)
+            self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+            self.assertIn(str(source), result.detail)
+            self.assertEqual(result.fix, "Restore the sibling wrapper source in the release checkout, then re-run provision.")
+            with self.assertRaises(StepFailure) as refused:
+                step.apply(ctx)
+        self.assertEqual(refused.exception.detail, result.detail)
+        self.assertEqual(refused.exception.fix, result.fix)
+        self.assertEqual(host.write_modes, [])
+        self.assertFalse(any(path in host.files for path in (
+            str(MASK_WRAPPER_PATH), str(SMOKE_WRAPPER_PATH), RUNNER_SUDOERS, RUNNER_SUDOERS_CANDIDATE,
+        )))
+
+    def test_runner_services_import_reads_no_file(self) -> None:
+        program = (
+            "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
+            "with patch.object(Path, 'read_text', side_effect=AssertionError('unexpected file read')) as read:\n"
+            "    import gideon.host.steps.services\n"
+            "    read.assert_not_called()\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", program], cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_runner_mask_wrapper_constants_match_the_mask(self) -> None:
         from tools.mask import MASK_PATHS, SETUP_FAILURE_CODE
 
@@ -8130,10 +8933,8 @@ class ServiceStepTests(unittest.TestCase):
     def test_registered_runner_without_a_service_drifts(self) -> None:
         result = GhRunnerStep().check(context(self._runner_host(registered="off")))
         self.assertEqual(result.disposition, Disposition.DRIFT)
-        self.assertEqual(
-            result.detail,
-            "gideon: the GitHub runner service is not installed; gideon-checks: converged",
-        )
+        self.assertIn("gideon: the GitHub runner service is not installed; gideon-checks: converged", result.detail)
+        self.assertIn("answer: rootless Docker answers with the expected settings", result.detail)
 
     def test_registered_runner_with_active_but_disabled_service_drifts(self) -> None:
         result = GhRunnerStep().check(
@@ -8749,8 +9550,10 @@ class DevWrappersStepTests(unittest.TestCase):
 
     def test_install_and_order(self) -> None:
         self.assertEqual({spec.grammar for spec in wrappers.WRAPPERS},
-                         {"tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down"})
-        self.assertEqual(len(wrappers.WRAPPERS), 7)
+                         {"tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "status",
+                          "apply", "render-diff", "host-provision", "upgrade",
+                          "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start"})
+        self.assertEqual(len(wrappers.WRAPPERS), 18)
         host = DevWrapperHost()
         self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
         announcement = self.apply(host)

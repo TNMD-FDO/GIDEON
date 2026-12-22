@@ -12,6 +12,7 @@ Reader = Callable[[Path, Path, Limits], None]
 # Values name a module and callable separated by a colon. A request names a key.
 READERS: Final[Mapping[str, str]] = MappingProxyType({
     "text": "gideon.parse.text:read_path",
+    "sheet": "gideon.parse.sheet:read_path",
     "filetype": "gideon.parse.filetype:read_path",
 })
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
+import test_backup_push
 from derivedstores_fake import (
     empty_store_secrets,
     level_store_result,
@@ -33,6 +34,7 @@ from gideon.host import (
     cas,
     derivedstores,
     nogpu,
+    protectedcopy,
     report,
     restore,
     secrets,
@@ -1589,10 +1591,10 @@ class RestoreContracts(RenderedRestoreCase):
                     *args: object,
                     _calls: list[tuple[str, object]] = calls,
                     **kwargs: object,
-                ) -> int:
+                ) -> restore.backup.PushOutcome:
                     del args
                     _calls.append(("push", kwargs))
-                    return 0
+                    return restore.backup.PushOutcome(True, protectedcopy.ProtectedVerdict("unset", True))
 
                 with (
                     patch.object(
@@ -1602,7 +1604,7 @@ class RestoreContracts(RenderedRestoreCase):
                     ),
                     patch.object(
                         restore.backup,
-                        "run_backup_push",
+                        "run_backup_push_outcome",
                         side_effect=record_push,
                     ),
                     contextlib.redirect_stdout(io.StringIO()),
@@ -1666,19 +1668,19 @@ class RestoreContracts(RenderedRestoreCase):
                     _fake: FakeHost = fake,
                     _outer_records: list[str] = outer_records,
                     **kwargs: object,
-                ) -> int:
+                ) -> restore.backup.PushOutcome:
                     del args, kwargs
                     outcome = backuplock.take(_fake, command="backup push", now=NOW)
                     self.assertEqual(outcome.state, backuplock.State.NESTED)
                     self.assertEqual(
                         _fake.locks[backuplock.BACKUP_LOCK.path], _outer_records[0]
                     )
-                    return 0
+                    return restore.backup.PushOutcome(True, protectedcopy.ProtectedVerdict("unset", True))
 
                 with (
                     patch.object(fake, "take_lock", side_effect=observe_lock),
                     patch.object(restore.backup, "run_backup_run", side_effect=nested_run),
-                    patch.object(restore.backup, "run_backup_push", side_effect=nested_push),
+                    patch.object(restore.backup, "run_backup_push_outcome", side_effect=nested_push),
                     contextlib.redirect_stdout(io.StringIO()),
                 ):
                     code = restore.run_restore(
@@ -1719,7 +1721,7 @@ class RestoreContracts(RenderedRestoreCase):
                     ),
                     patch.object(
                         restore.backup,
-                        "run_backup_push",
+                        "run_backup_push_outcome",
                         side_effect=AssertionError("fresh stack must not push a set"),
                     ),
                     contextlib.redirect_stdout(out),
@@ -1766,7 +1768,7 @@ class RestoreContracts(RenderedRestoreCase):
                     ),
                     patch.object(
                         restore.backup,
-                        "run_backup_push",
+                        "run_backup_push_outcome",
                         side_effect=AssertionError("incomplete staging must not push a set"),
                     ),
                     contextlib.redirect_stdout(out),
@@ -1812,7 +1814,7 @@ class RestoreContracts(RenderedRestoreCase):
         out = io.StringIO()
         with (
             patch.object(restore.backup, "run_backup_run", return_value=0),
-            patch.object(restore.backup, "run_backup_push", return_value=1),
+            patch.object(restore.backup, "run_backup_push_outcome", return_value=restore.backup.PushOutcome(False, None)),
             contextlib.redirect_stdout(out),
         ):
             code = restore.run_restore(
@@ -1823,8 +1825,67 @@ class RestoreContracts(RenderedRestoreCase):
 
         self.assertEqual(code, 1)
         self.assertIn("pre-restore push failed", out.getvalue())
+        self.assertNotIn("fetch:", out.getvalue())
         self.assertFalse(any(call[0][-1] == "down" for call in fake.calls))
         self.assertNotIn(backuplock.BACKUP_LOCK.path, fake.locks)
+
+    def test_completed_pre_restore_push_allows_fetch_beside_failed_protection(self) -> None:
+        states: tuple[protectedcopy.State, ...] = ("stale", "no-copy", "unreadable")
+        for state in states:
+            with self.subTest(state=state):
+                fake = make_host(
+                    running=True, source="target", remote_listing=f"{REMOTE_SNAPSHOT}\t1\n",
+                )
+                outcome = restore.backup.PushOutcome(True, protectedcopy.ProtectedVerdict(state, True))
+                with (
+                    patch.object(restore.backup, "run_backup_run", return_value=0),
+                    patch.object(restore.backup, "run_backup_push_outcome", return_value=outcome),
+                ):
+                    code, output, error = self.run_restore(fake)
+                self.assertEqual(code, 0, error + output)
+                self.assertIn(f"and pushed it (protected copy {state})", self._row(output, "pre-restore"))
+                self.assertTrue(self._row(output, "fetch").startswith("fetch: ok"))
+
+    def test_pre_restore_push_keeps_selected_snapshot_beyond_remote_retention(self) -> None:
+        selected_at = NOW - timedelta(days=35)
+        older_at = selected_at - timedelta(days=1)
+        selected = backupset.nightly_label(selected_at)
+        older = backupset.nightly_label(older_at)
+        listing = f"{selected}\t1\n{older}\t1\n"
+        boundary = selected_at - timedelta(hours=1)
+        fake = make_host(
+            running=True, source="target", remote_listing=listing,
+            remote_records={
+                selected: backupset.PushRecord(selected, selected_at, LOCAL_SET, boundary),
+                older: backupset.PushRecord(older, older_at, LOCAL_SET, older_at - timedelta(hours=1)),
+            },
+            manifest_value=manifest(finished=boundary),
+        )
+        nested = test_backup_push.host(remote_listing=listing)
+        config = site.load_site(SITE_PATH, host=nested).config
+        assert config is not None
+        self.assertEqual(config.backup.remote_days, 30)
+        push_outcome = restore.backup.run_backup_push_outcome
+
+        def push_selected(args: object, **kwargs: Any) -> restore.backup.PushOutcome:
+            self.assertEqual(kwargs["keep_labels"], frozenset({selected}))
+            kwargs.update(host=nested, clock=nested.clock, environ=nested.environ)
+            outcome = push_outcome(args, **kwargs)
+            fake.remote_listing = nested.remote_listing
+            return outcome
+
+        with (
+            patch.object(restore.backup, "run_backup_run", return_value=0),
+            patch.object(restore.backup, "run_backup_push_outcome", side_effect=push_selected),
+        ):
+            code, output, error = self.run_restore(fake)
+        self.assertEqual(code, 0, error + output)
+        self.assertIn(f"{selected}\t1\n", fake.remote_listing)
+        self.assertNotIn(older, fake.remote_listing)
+        self.assertEqual(len(test_backup_push.removal_scripts(nested)), 1)
+        fetch = next(call[0] for call in fake.calls if call[0][0] == "rsync")
+        self.assertIn(f"/{selected}/", fetch[-2])
+        self.assertTrue(self._row(output, "fetch").startswith("fetch: ok"))
 
     def test_partly_running_fresh_stack_skips_pre_restore(self) -> None:
         fake = make_host(
@@ -1843,7 +1904,7 @@ class RestoreContracts(RenderedRestoreCase):
             ),
             patch.object(
                 restore.backup,
-                "run_backup_push",
+                "run_backup_push_outcome",
                 side_effect=AssertionError("fresh stack must not push a set"),
             ),
             contextlib.redirect_stdout(out),
@@ -2010,6 +2071,7 @@ class RestoreContracts(RenderedRestoreCase):
                 "20260902T140000Z.partial\t1\n20260901T120000Z.partial\t0\n"
             ),
             "complete": f"{REMOTE_SNAPSHOT}\t1\n",
+            "non-label": f"#snapshot\t1\n{REMOTE_SNAPSHOT}\t1\n",
             "removing": f"{REMOTE_SNAPSHOT}\t1\n" + removing_listing,
         }
         listings["mixed"] = listings["unfinished"] + removing_listing
@@ -2041,6 +2103,7 @@ class RestoreContracts(RenderedRestoreCase):
                         "20260902T130000Z, 20260902T140000Z.partial"
                     )
                 self.assertTrue(row.endswith(expected), row)
+                self.assertNotIn("#snapshot", row)
                 for removing_name in removing_names:
                     self.assertNotIn(removing_name, row)
 
@@ -2060,16 +2123,16 @@ class RestoreContracts(RenderedRestoreCase):
                 if call[0][0] == "ssh" and "for directory in */" in call[0][-1]
             )
 
-        def push(*args: object, **kwargs: object) -> int:
+        def push(*args: object, **kwargs: object) -> restore.backup.PushOutcome:
             del args, kwargs
             listings_at_push.append(listings())
             fake.remote_listing += "20260902T121000Z\t1\n"
-            return 0
+            return restore.backup.PushOutcome(True, protectedcopy.ProtectedVerdict("unset", True))
 
         out = io.StringIO()
         with (
             patch.object(restore.backup, "run_backup_run", return_value=0),
-            patch.object(restore.backup, "run_backup_push", side_effect=push),
+            patch.object(restore.backup, "run_backup_push_outcome", side_effect=push),
             contextlib.redirect_stdout(out),
         ):
             code = restore.run_restore(

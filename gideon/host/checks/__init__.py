@@ -1,9 +1,11 @@
 """Contracts shared by the host preflight checks."""
 
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from enum import Enum
 from subprocess import CompletedProcess
+from types import MappingProxyType
 
 from gideon.host import nogpu
 from gideon.host.corpus.lockfile import Lockfile
@@ -83,6 +85,12 @@ class PreflightContext:
     no_gpu: bool = False
     build_box: bool = False
     lockfile: Lockfile | None = None
+    earlier_reports: Mapping[str, CheckReport] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        """Freeze a snapshot of the reports available to the check."""
+
+        object.__setattr__(self, "earlier_reports", MappingProxyType(dict(self.earlier_reports)))
 
 
 class PreflightCheck:
@@ -119,7 +127,12 @@ def _registered_checks() -> tuple[PreflightCheck, ...]:
         NtpCheck,
         PortsCheck,
     )
-    from gideon.host.checks.services import BackupSshCheck, LdapCheck, SmtpCheck
+    from gideon.host.checks.services import (
+        BackupProtectedCheck,
+        BackupSshCheck,
+        LdapCheck,
+        SmtpCheck,
+    )
 
     return (
         EgressCheck(),
@@ -129,6 +142,7 @@ def _registered_checks() -> tuple[PreflightCheck, ...]:
         DockerNetworksCheck(),
         LdapCheck(),
         BackupSshCheck(),
+        BackupProtectedCheck(),
         SmtpCheck(),
         DataVolumeCheck(),
         HostMemoryCheck(),

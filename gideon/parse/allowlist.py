@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
-ALLOWLIST_VERSION: Final = 1
+ALLOWLIST_VERSION: Final = 2
 
 
 @dataclass(frozen=True)
@@ -18,7 +18,10 @@ class AcceptedType:
 Verdict = AcceptedType | str
 
 ACCEPTED_TYPES: Final[Mapping[str, AcceptedType]] = MappingProxyType(
-    {"text": AcceptedType("text", "text", "plain text files")}
+    {
+        "text": AcceptedType("text", "text", "plain text files"),
+        "sheet": AcceptedType("sheet", "sheet", "Excel (.xlsx) and CSV spreadsheets"),
+    }
 )
 
 REFUSAL_REASONS: Final = frozenset(
@@ -31,6 +34,8 @@ FORMAT_VERDICTS: Final[Mapping[str, Verdict]] = MappingProxyType(
     {
         # Plain UTF-8 text includes ASCII.
         "text": ACCEPTED_TYPES["text"],
+        "delimited": ACCEPTED_TYPES["sheet"],
+        "ooxml-sheet": ACCEPTED_TYPES["sheet"],
         "empty": "empty",
         "zeros": "zeros",
         "avi": "media",

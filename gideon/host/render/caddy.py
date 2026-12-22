@@ -28,7 +28,16 @@ class CaddyfileArtifact(Artifact):
     template_paths = (_TEMPLATE_PATH, _HOP_TEMPLATE_PATH)
 
     def emit(self, inputs: RenderInputs) -> str:
-        main = substitute_template(inputs, _TEMPLATE_PATH, {"hostname": inputs.site.hostname})
+        site = inputs.site
+        main = substitute_template(
+            inputs,
+            _TEMPLATE_PATH,
+            {
+                "hostname": site.hostname,
+                "default_sni": f"\tdefault_sni {site.hostname}\n" if site.https_address else "",
+                "https_address": f", https://{site.https_address}" if site.https_address else "",
+            },
+        )
         if not search_enabled(inputs):
             return main
         return f"{main}\n{render_search_hop(inputs, searxng_upstream_address())}"

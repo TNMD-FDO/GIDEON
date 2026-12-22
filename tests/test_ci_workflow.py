@@ -1,4 +1,4 @@
-"""Check CI runner routing, label equality, concurrency, job limits, guards, gate flags, and crash reporting."""
+"""Check CI runner routing, labels, Docker context, concurrency, job limits, guards, gate flags, and crash reporting."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 
+from gideon.host.steps import runnerdaemon
 from gideon.host.steps.services import RUNNER_INSTANCES
 
 WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
+_CONTEXT_JOBS = {"mirror-images", "frontend-contract", "search-sentinel"}
+_DOCKER_ENV_ASSIGNMENT = re.compile(r"\b(DOCKER_CONTEXT|DOCKER_HOST)\s*=")
 _PRIVATE_PUSH = re.compile(
     r"github\.event_name\s*==\s*'push'\s*&&\s*github\.event\.repository\.private"
 )
@@ -126,7 +129,27 @@ def workflow_findings(workflow: dict[str, Any]) -> list[str]:
     checks = jobs["checks"]
     if "concurrency" in workflow:
         findings.append("workflow: concurrency")
+    for variable in ("DOCKER_CONTEXT", "DOCKER_HOST"):
+        if variable in (workflow.get("env") or {}):
+            findings.append(f"workflow: {variable}")
+    for name in sorted(_CONTEXT_JOBS - jobs.keys()):
+        findings.append(f"{name}: DOCKER_CONTEXT")
     for name, job in jobs.items():
+        env = job.get("env") or {}
+        if name in _CONTEXT_JOBS:
+            if env.get("DOCKER_CONTEXT") != runnerdaemon.CONTEXT_NAME:
+                findings.append(f"{name}: DOCKER_CONTEXT")
+        elif "DOCKER_CONTEXT" in env:
+            findings.append(f"{name}: DOCKER_CONTEXT")
+        if "DOCKER_HOST" in env:
+            findings.append(f"{name}: DOCKER_HOST")
+        for index, step in enumerate(job.get("steps", [])):
+            # A run command can also set a variable for its Docker child or
+            # write an assignment to the job's environment file.
+            assigned = _DOCKER_ENV_ASSIGNMENT.findall(step.get("run", ""))
+            for variable in ("DOCKER_CONTEXT", "DOCKER_HOST"):
+                if variable in (step.get("env") or {}) or variable in assigned:
+                    findings.append(f"{name}: step {index} {variable}")
         if "concurrency" in job:
             findings.append(f"{name}: concurrency")
         runner = job["runs-on"]
@@ -246,6 +269,73 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_checked_in_workflow_follows_runner_contract(self) -> None:
         self.assertEqual(workflow_findings(self.workflow), [])
+
+    def test_seeded_context_jobs_require_the_provisioned_job_context(self) -> None:
+        for name in sorted(_CONTEXT_JOBS):
+            for case in ("missing job", "missing context", "wrong context"):
+                with self.subTest(job=name, case=case):
+                    seed = copy.deepcopy(self.workflow)
+                    if case == "missing job":
+                        del seed["jobs"][name]
+                    elif case == "missing context":
+                        del seed["jobs"][name]["env"]["DOCKER_CONTEXT"]
+                    else:
+                        seed["jobs"][name]["env"]["DOCKER_CONTEXT"] = "example-other-context"
+                    self.assertIn(f"{name}: DOCKER_CONTEXT", self.seeded_findings(seed))
+
+    def test_seeded_other_jobs_cannot_choose_a_context(self) -> None:
+        for name in ("checks", "smoke", "example-job"):
+            with self.subTest(job=name):
+                seed = copy.deepcopy(self.workflow)
+                if name == "example-job":
+                    seed["jobs"][name] = {"runs-on": "ubuntu-latest"}
+                seed["jobs"][name].setdefault("env", {})["DOCKER_CONTEXT"] = runnerdaemon.CONTEXT_NAME
+                self.assertIn(f"{name}: DOCKER_CONTEXT", self.seeded_findings(seed))
+
+    def test_seeded_context_must_be_at_job_level(self) -> None:
+        for name in self.workflow["jobs"]:
+            with self.subTest(job=name):
+                seed = copy.deepcopy(self.workflow)
+                seed["jobs"][name]["steps"][0]["env"] = {"DOCKER_CONTEXT": runnerdaemon.CONTEXT_NAME}
+                self.assertIn(f"{name}: step 0 DOCKER_CONTEXT", self.seeded_findings(seed))
+                if name in _CONTEXT_JOBS:
+                    del seed["jobs"][name]["env"]["DOCKER_CONTEXT"]
+                    findings = self.seeded_findings(seed)
+                    self.assertIn(f"{name}: DOCKER_CONTEXT", findings)
+                    self.assertIn(f"{name}: step 0 DOCKER_CONTEXT", findings)
+
+    def test_seeded_docker_host_is_rejected_at_job_and_step_level(self) -> None:
+        for name in self.workflow["jobs"]:
+            with self.subTest(job=name):
+                seed = copy.deepcopy(self.workflow)
+                job = seed["jobs"][name]
+                job.setdefault("env", {})["DOCKER_HOST"] = "unix:///example/docker.sock"
+                job["steps"][0]["env"] = {"DOCKER_HOST": "unix:///example/docker.sock"}
+                findings = self.seeded_findings(seed)
+                self.assertIn(f"{name}: DOCKER_HOST", findings)
+                self.assertIn(f"{name}: step 0 DOCKER_HOST", findings)
+
+    def test_seeded_step_commands_cannot_override_the_daemon(self) -> None:
+        for variable, command in (
+            ("DOCKER_CONTEXT", "DOCKER_CONTEXT=example-other-context docker info"),
+            ("DOCKER_HOST", "echo 'DOCKER_HOST=unix:///example/docker.sock' >> \"$GITHUB_ENV\""),
+        ):
+            with self.subTest(variable=variable):
+                seed = copy.deepcopy(self.workflow)
+                steps = seed["jobs"]["mirror-images"]["steps"]
+                index = next(i for i, step in enumerate(steps) if "run" in step)
+                steps[index]["run"] = command
+                self.assertIn(f"mirror-images: step {index} {variable}", self.seeded_findings(seed))
+
+    def test_seeded_workflow_environment_cannot_choose_a_daemon(self) -> None:
+        for variable, value in (
+            ("DOCKER_CONTEXT", runnerdaemon.CONTEXT_NAME),
+            ("DOCKER_HOST", "unix:///example/docker.sock"),
+        ):
+            with self.subTest(variable=variable):
+                seed = copy.deepcopy(self.workflow)
+                seed["env"] = {variable: value}
+                self.assertIn(f"workflow: {variable}", self.seeded_findings(seed))
 
     def test_seeded_workflow_concurrency_is_rejected(self) -> None:
         seed = copy.deepcopy(self.workflow)

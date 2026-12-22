@@ -173,8 +173,12 @@ class BackupPushProgress(unittest.TestCase):
     def test_plain_rows_match_the_stage_list_with_each_start_before_its_row(self) -> None:
         out = io.StringIO()
         starts: list[tuple[str, int]] = []
+        fake = test_backup_push.host(
+            protected_path=test_backup_push.PROTECTED_PATH,
+            protected_replies={"listing": (0, f"copy\tfictitious\t1\nsnapshot\tfictitious\t{test_backup_push.PUSH_LABEL}\t1\n")},
+        )
         with report.observe_stages(lambda name: starts.append((name, len(out.getvalue().splitlines())))):
-            self.assertEqual(self.run_push(test_backup_push.host(), stdout=out), 0, self.stderr.getvalue())
+            self.assertEqual(self.run_push(fake, stdout=out), 0, self.stderr.getvalue())
         rows = [read_row(line) for line in out.getvalue().splitlines()]
         self.assertTrue(all(row.kind == "stage" for row in rows), rows)
         self.assertEqual(tuple(row.name for row in rows), backup.PUSH_STAGES)

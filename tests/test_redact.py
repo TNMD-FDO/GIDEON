@@ -45,9 +45,10 @@ class RedactContracts(unittest.TestCase):
             raise AssertionError(render_errors(result.errors))
         cls.site = result.config
 
-    def test_marked_registry_is_exactly_the_nineteen_office_value_paths(self) -> None:
+    def test_marked_registry_is_exactly_the_twenty_office_value_paths(self) -> None:
         expected = {
             "hostname",
+            "https_address",
             "lan_cidrs",
             "https_only_cidrs",
             "ssh_only_cidrs",
@@ -80,6 +81,7 @@ class RedactContracts(unittest.TestCase):
                             "string list",
                             "non-empty string list",
                             "CIDR",
+                            "IPv4 address or empty",
                             "CIDR list",
                             "IPv4 CIDR list or empty",
                         },
@@ -194,6 +196,32 @@ class RedactContracts(unittest.TestCase):
         ):
             with self.subTest(key=key):
                 expected = f"range <{key}[{index}]>\naddress <address in {key}[{index}]>:22\n"
+                redacted = redact(transcript, site)
+                self.assertEqual(redacted, expected)
+                self.assertEqual(redact(redacted, site), expected)
+
+    def test_https_address_redacts_whole_inside_and_outside_office_ranges(self) -> None:
+        address = self.site.https_address
+        outside = replace(self.site, lan_cidrs=self.site.lan_cidrs[1:])
+        transcript = (
+            f"address {address}\n"
+            f"url https://{address}:443/health\n"
+            "already <https_address>\n"
+        )
+        expected = (
+            "address <https_address>\n"
+            "url https://<https_address>:443/health\n"
+            "already <https_address>\n"
+        )
+        for site, inside in ((self.site, True), (outside, False)):
+            with self.subTest(inside=inside):
+                self.assertEqual(
+                    any(
+                        ipaddress.IPv4Address(address) in ipaddress.IPv4Network(cidr)
+                        for cidr in (*site.lan_cidrs, *site.https_only_cidrs, *site.ssh_only_cidrs)
+                    ),
+                    inside,
+                )
                 redacted = redact(transcript, site)
                 self.assertEqual(redacted, expected)
                 self.assertEqual(redact(redacted, site), expected)

@@ -89,6 +89,15 @@ _LISTED_CLUSTERS_SQL: Final = """SELECT row_to_json(cluster) FROM (
       )
     ORDER BY t.cluster_id
 ) AS cluster;"""
+_CLUSTER_STATES_SQL: Final = """SELECT row_to_json(cluster) FROM (
+    SELECT t.cluster_id, t.state
+    FROM public.cluster_treatment AS t
+    WHERE t.gen_id = :'v_name'
+      AND t.cluster_id IN (
+          SELECT value::bigint FROM jsonb_array_elements_text(:'v_ids'::jsonb) AS ids(value)
+      )
+    ORDER BY t.cluster_id
+) AS cluster;"""
 _TURN_SQL: Final = """WITH matching AS (
     SELECT outcome, gate_report IS NULL AS report_is_null,
         CASE WHEN jsonb_typeof(gate_report -> 'citations') = 'object'
@@ -310,6 +319,31 @@ def read_listed_clusters(name: str, cluster_ids: set[int], context: RunContext) 
         batch_size=pool_coordinates.BATCH_SIZE,
     )
     return rows if isinstance(rows, Problem) else frozenset(rows.values())
+
+
+def _cluster_state_row(row: dict[str, object]) -> tuple[str, str] | None:
+    if row.keys() != {"cluster_id", "state"}:
+        return None
+    cluster_id, state = row["cluster_id"], row["state"]
+    if not _is_cluster_id(cluster_id) or not isinstance(state, str) or state not in ("negative", "caution"):
+        return None
+    return str(cluster_id), state
+
+
+def read_cluster_states(name: str, cluster_ids: set[int], context: RunContext) -> dict[int, str] | Problem:
+    """Read requested clusters' flagged states on the turns stack."""
+
+    directory = context.turns_dir
+    if re.fullmatch(GENERATION_PATTERN, name) is None:
+        return Problem("cluster state read has an invalid generation name", record.reader_logs_fix(directory))
+    if not all(_is_cluster_id(cluster_id) for cluster_id in cluster_ids):
+        return Problem("cluster state read has an invalid cluster id", record.reader_logs_fix(directory))
+    rows = record.read_keyed_rows(
+        context.host, directory, {str(cluster_id) for cluster_id in cluster_ids}, label="cluster state",
+        statement=_CLUSTER_STATES_SQL, parse=_cluster_state_row, header=bind("v_name", name),
+        batch_size=pool_coordinates.BATCH_SIZE,
+    )
+    return rows if isinstance(rows, Problem) else {int(cluster_id): state for cluster_id, state in rows.items()}
 
 
 def _displayed_hit_rows(rows: object) -> tuple[report_readings.DisplayedHit, ...] | None:

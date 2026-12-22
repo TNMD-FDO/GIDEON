@@ -41,4 +41,26 @@ TYPE_CASES = (
         "phone-report", "case-file",
     ),
     TypeCase("fictitious-unknown.txt", b"\xff\x00fictitious", "unrecognised", "unlisted"),
+    TypeCase(
+        "fictitious-sheet.txt", b'Invented,Count\n\n"FICTITIOUS_SHEET_CELL_SENTINEL\nnote",007\n, \n',
+        "delimited", ACCEPTED_TYPES["sheet"],
+    ),
+    TypeCase("fictitious-prose.csv", b"An invented note.\nAnother sentence here.\n", "text", ACCEPTED_TYPES["text"]),
+    TypeCase("fictitious-markup.csv", b"<listing>,invented\n</listing>,words\n", "xml", "unlisted"),
+)
+
+# These packages exercise the format verdict from member names alone.
+WORKBOOK_TYPE_CASES = (
+    TypeCase(
+        "fictitious-workbook.txt", zip_bytes({"[Content_Types].xml": "", "xl/workbook.xml": ""}),
+        "ooxml-sheet", ACCEPTED_TYPES["sheet"],
+    ),
+    TypeCase(
+        "fictitious-binary.xlsx", zip_bytes({"[Content_Types].xml": "", "xl/workbook.bin": ""}),
+        "zip", "unlisted",
+    ),
+    TypeCase(
+        "fictitious-other.xlsx", zip_bytes({"[Content_Types].xml": "", "invented/workbook.xml": ""}),
+        "zip", "unlisted",
+    ),
 )

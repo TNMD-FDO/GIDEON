@@ -1,4 +1,4 @@
-"""Install fixed session wrappers and the root-owned release copy they run."""
+"""Install fixed session wrappers that run the installed release or its root-owned copy."""
 
 import contextlib
 import shlex
@@ -11,7 +11,7 @@ from os import stat_result
 from pathlib import Path
 from typing import Final, Literal, cast
 
-from gideon.host import releasetag, report, siblingtree
+from gideon.host import boxstate, releasetag, report, siblingtree
 from gideon.host.steps import (
     CheckResult,
     Disposition,
@@ -20,7 +20,7 @@ from gideon.host.steps import (
     StepFailure,
     owned_file_check,
 )
-from gideon.host.steps.command import INSTALL_HOME
+from gideon.host.steps.command import INSTALL_HOME, home_refusals
 from gideon.host.sysio import Host, LstatHost
 
 SNAPSHOT_HOME: Final = Path("/usr/local/lib/gideon-dev")
@@ -39,8 +39,14 @@ class WrapperSpec:
     name: str
     purpose: str
     command: tuple[str, ...]
-    grammar: Literal["tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down"]
+    grammar: Literal[
+        "tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "status",
+        "apply", "render-diff", "host-provision", "upgrade",
+        "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
+    ]
     passes_stdin: bool
+    tree: Literal["copy", "install-home"] = "copy"
+    requires_session_guard: bool = False
 
 
 WRAPPERS: Final = (
@@ -51,7 +57,35 @@ WRAPPERS: Final = (
     WrapperSpec("gideon-dev-ci-up", "converge the CI sibling", (), "ci-up", False),
     WrapperSpec("gideon-dev-ci-smoke", "smoke the CI sibling", (), "ci-smoke", False),
     WrapperSpec("gideon-dev-ci-down", "tear down the CI sibling", (), "ci-down", False),
+    WrapperSpec("gideon-dev-status", "read the installed release's box status", ("status",), "status", False,
+                tree="install-home"),
+    WrapperSpec("gideon-dev-apply", "converge the installed release", ("apply",), "apply", False,
+                tree="install-home", requires_session_guard=True),
+    WrapperSpec("gideon-dev-render-diff", "show changes to the rendered configuration", ("render", "--diff"),
+                "render-diff", False, tree="install-home"),
+    WrapperSpec("gideon-dev-host-provision", "provision the host", ("host", "provision"), "host-provision", False,
+                tree="install-home", requires_session_guard=True),
+    WrapperSpec("gideon-dev-upgrade", "upgrade to a signed release tag", ("upgrade",), "upgrade", False,
+                tree="install-home", requires_session_guard=True),
+    WrapperSpec("gideon-dev-journal-starts", "read recent supported command starts", (), "journal-starts", False),
+    WrapperSpec("gideon-dev-nightly-rows", "read the nightly suite rows and verdict counts", (), "nightly-rows", False),
+    WrapperSpec("gideon-dev-containers", "read the state of a Compose project's containers", (), "containers", False),
+    WrapperSpec("gideon-dev-log-counts", "count production service lines by stream", (), "log-counts", False),
+    WrapperSpec("gideon-dev-nightly-stop", "stop the nightly timer until a bounded return time", (), "nightly-stop", False),
+    WrapperSpec("gideon-dev-nightly-start", "start the nightly timer and clear its return", (), "nightly-start", False),
 )
+_PROGRAMS: Final = {
+    "ci-up": (siblingtree, "up"),
+    "ci-smoke": (siblingtree, "smoke"),
+    "ci-down": (siblingtree, "down"),
+    "journal-starts": (boxstate, "journal-starts"),
+    "nightly-rows": (boxstate, "nightly-rows"),
+    "containers": (boxstate, "containers"),
+    "log-counts": (boxstate, "log-counts"),
+    "nightly-stop": (boxstate, "nightly-stop"),
+    "nightly-start": (boxstate, "nightly-start"),
+}
+_NO_WORDS: Final = ('[ "$#" -eq 0 ]', "")
 _GRAMMARS: Final = {
     "tables-read": ('''\
 check_arguments() {
@@ -68,6 +102,56 @@ check_arguments() {
 }
 check_arguments "$@"''', " [--set NAME=VALUE ...]"),
     "window-show": ('[ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --note ]; }', " [--note]"),
+    "status": _NO_WORDS,
+    "apply": _NO_WORDS,
+    "render-diff": _NO_WORDS,
+    "host-provision": ('''\
+check_arguments() {
+    only=no; dry_run=no; list=no
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --only)
+                [ "$only" = no ] && [ "$#" -ge 2 ] || return 1
+                case "$2" in ''|-*|*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1 ;; esac
+                only=yes
+                shift ;;
+            --dry-run) [ "$dry_run" = no ] || return 1; dry_run=yes ;;
+            --list) [ "$list" = no ] || return 1; list=yes ;;
+            *) return 1 ;;
+        esac
+        shift
+    done
+    return 0
+}
+check_arguments "$@"''', " [--only STEP] [--dry-run] [--list]"),
+    "upgrade": ('''\
+check_arguments() {
+    [ "$#" -eq 1 ] || return 1
+    case "$1" in v*) ;; *) return 1 ;; esac
+    tag=${1#v}
+    core=${tag%%-*}
+    case "$core" in *.*.*) ;; *) return 1 ;; esac
+    major=${core%%.*}
+    rest=${core#*.}
+    minor=${rest%%.*}
+    patch=${rest#*.}
+    for part in "$major" "$minor" "$patch"; do
+        case "$part" in ''|*[!0123456789]*|0[0123456789]*) return 1 ;; esac
+    done
+    [ "$tag" != "$core" ] || return 0
+    prerelease=${tag#*-}
+    while :; do
+        identifier=${prerelease%%.*}
+        case "$identifier" in
+            ''|*[!0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-]*) return 1 ;;
+            *[!0123456789]*) ;;
+            0[0123456789]*) return 1 ;;
+        esac
+        [ "$identifier" != "$prerelease" ] || return 0
+        prerelease=${prerelease#*.}
+    done
+}
+check_arguments "$@"''', " TAG"),
     "logs": ('''\
 check_arguments() {
     [ "$#" -gt 0 ] || return 1
@@ -108,6 +192,41 @@ def _scheduled_check() -> str:
     if not patterns:
         return "scheduled=no"
     return f'case "$1" in {"|".join(patterns)}) ;; *) scheduled=no ;; esac'
+
+
+def _boxstate_facts(verb: str) -> boxstate.Facts:
+    """Build only the release facts used by the bound box-state verb."""
+
+    if verb == "nightly-rows":
+        from gideon.host.render.systemd import NIGHTLY_SERVICE_UNIT
+
+        return {"nightly_service": NIGHTLY_SERVICE_UNIT}
+    if verb in {"nightly-stop", "nightly-start"}:
+        from gideon.host.render.systemd import NightlyTimerArtifact
+
+        return {"nightly_timer": Path(NightlyTimerArtifact.relative_path).name}
+    if verb == "containers":
+        from gideon.host.render.ci import CI_PROJECT
+        from gideon.host.render.compose import PROJECT_NAME
+
+        return {"production_project": PROJECT_NAME, "ci_project": CI_PROJECT}
+    if verb == "log-counts":
+        from gideon.host.logs import source_names
+        from gideon.host.render.compose import container_name
+
+        services, _ = source_names()
+        return {"service_containers": {name: container_name(name) for name in services}}
+    if verb != "journal-starts":
+        raise ValueError("no facts defined for the box-state verb")
+    wrapper_runs: dict[str, tuple[str, ...]] = {}
+    for spec in WRAPPERS:
+        if spec.command:
+            wrapper_runs[spec.name] = ("-m", "gideon", *spec.command)
+        elif spec.grammar in _PROGRAMS:
+            module, command = _PROGRAMS[spec.grammar]
+            if module is siblingtree:
+                wrapper_runs[spec.name] = ("-m", "tools.cistack", command)
+    return {"wrapper_runs": wrapper_runs}
 
 
 def locks_text(spec: WrapperSpec, *, paths: tuple[str, ...] = LOCK_PATHS) -> str:
@@ -152,42 +271,72 @@ for document in documents:
 def wrapper_text(
     spec: WrapperSpec, *, copy: Path = SNAPSHOT_HOME / "current", id_tool: Path = Path("/usr/bin/id"),
     env_tool: Path = Path("/usr/bin/env"), python: Path = Path("/usr/bin/python3"),
+    grep_tool: Path = Path("/usr/bin/grep"),
 ) -> str:
     """Build the standalone text for one fixed wrapper."""
 
     if spec.grammar == "locks":
         return locks_text(spec)
-    if spec.grammar in {"ci-up", "ci-smoke", "ci-down"}:
-        source = Path(siblingtree.__file__)
+    if spec.grammar in _PROGRAMS:
+        module, verb = _PROGRAMS[spec.grammar]
+        source = module.__file__
         try:
-            program = source.read_text(encoding="utf-8")
+            if source is None:
+                raise OSError("missing program source")
+            program = Path(source).read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
+            kind = "sibling" if module is siblingtree else "box-state"
             raise StepFailure(
-                f"cannot read the release's sibling wrapper source {source}",
-                "Restore the sibling wrapper source in the release checkout, then re-run provision.",
+                f"cannot read the release's {kind} wrapper source {source or module.__name__}",
+                f"Restore the {kind} wrapper source in the release checkout, then re-run provision.",
             ) from exc
-        verb = spec.grammar.removeprefix("ci-")
-        return f"#!/usr/bin/python3 -I\n{_HEADER}{program.rstrip()}\nraise SystemExit(main({verb!r}, sys.argv[1:]))\n"
+        facts = f", {_boxstate_facts(verb)!r}" if module is boxstate else ""
+        return f"#!/usr/bin/python3 -I\n{_HEADER}{program.rstrip()}\nraise SystemExit(main({verb!r}, sys.argv[1:]{facts}))\n"
 
     def refuse(problem: str, fix: str) -> str:
         return f"{{ printf '%s\\n' {shlex.quote(f'{spec.name}: {problem} Fix: {fix}')} >&2; exit 2; }}"
 
-    missing = refuse(f"the release copy at {copy} is unavailable.", _WRAPPER_FIX)
+    invocation = ""
+    if spec.tree == "install-home":
+        tree = INSTALL_HOME
+        missing_refusal, enter_refusal = home_refusals(tree)
+        missing = refuse(*missing_refusal)
+        enter = refuse(*enter_refusal)
+        invocation = f"{report.GIDEON_SESSION_WRAPPER}=1 "
+    else:
+        tree = copy
+        missing = refuse(f"the release copy at {copy} is unavailable.", _WRAPPER_FIX)
+        enter = missing
     root = refuse("caller is not root.", f"Run sudo {WRAPPER_HOME / spec.name}.")
     grammar, usage = _GRAMMARS[spec.grammar]
     if spec.grammar == "logs":
         grammar = grammar.replace("@SCHEDULED@", _scheduled_check())
     arguments = refuse("arguments are outside the permitted grammar.", f"Run sudo {WRAPPER_HOME / spec.name}{usage}.")
+    guard = ""
+    if spec.requires_session_guard:
+        guard_path = shlex.quote(str(tree / "gideon/host/report.py"))
+        guard_refusal = refuse(
+            "cannot confirm the print-once secret guard in the installed release.",
+            f"The box administrator must run {report.command(shlex.join(spec.command), force_installed=True)}{usage} directly.",
+        )
+        guard = (
+            f"[ -f {guard_path} ] && [ -r {guard_path} ] && "
+            f"{shlex.quote(str(grep_tool))} -F -q -- {shlex.quote(report.GIDEON_SESSION_WRAPPER)} "
+            f"{guard_path} 2>/dev/null || {guard_refusal}\n"
+        )
     input_redirect = "" if spec.passes_stdin else " </dev/null"
+    # The variables repeat -B and -s for the fresh interpreters a run starts, as upgrade's children are.
     return (
         "#!/bin/sh\n"
         f"{_HEADER}"
         f"export PATH={shlex.quote(_PATH)}\n"
         f'if ! uid=$({shlex.quote(str(id_tool))} -u) || [ "$uid" != 0 ]; then {root}; fi\n'
         f"{grammar} || {arguments}\n"
-        f"[ -f {shlex.quote(str(copy / 'gideon/__main__.py'))} ] || {missing}\n"
-        f"cd {shlex.quote(str(copy))} || {missing}\n"
+        f"[ -f {shlex.quote(str(tree / 'gideon/__main__.py'))} ] || {missing}\n"
+        f"cd {shlex.quote(str(tree))} || {enter}\n"
+        f"{guard}"
         f"exec {shlex.quote(str(env_tool))} -i PATH={_PATH} HOME=/root LANG=C.UTF-8 "
+        f"PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 {invocation}"
         f'{shlex.quote(str(python))} -B -s -m gideon {shlex.join(spec.command)} "$@"{input_redirect}\n'
     )
 
@@ -364,7 +513,7 @@ def _export(host: LstatHost, state: _State) -> None:
 
 class DevWrappersStep(Step):
     name = "dev-wrappers"
-    summary = "install fixed session wrappers and a root-owned copy of the installed release"
+    summary = "install fixed session wrappers that run the installed release or its root-owned copy"
     build_box_only = True
     requires = ("session-hook",)
 

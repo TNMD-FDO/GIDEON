@@ -6,9 +6,11 @@ frontend's image policy, the loaded engines, and the absence of plugins and
 rule-list fetches, with controls for the engine and plugin checks. Nine ordered managed
 turns exercise search through the hop and a direct failure control with fresh
 sentinels. The contract counts matches in the Caddy, frontend, both SearXNG,
-Postgres, and stub logs and the frontend audit file. Run from the checkout with
-``sudo python3 -B tests/contract/search_sentinel.py``. The contract redirects
-the product secret directory into the temporary stack.
+Postgres, and stub logs and the frontend audit file. For a hand run from the checkout, use
+``sudo -H -u gh-runner env DOCKER_CONTEXT=gideon-runner python3 -B tests/contract/search_sentinel.py``
+for the runner's daemon, or ``sudo python3 -B tests/contract/search_sentinel.py``
+for the system daemon. The two daemons do not see each other's projects.
+The contract redirects the product secret directory into the temporary stack.
 The run takes the shared contract lock (bounded by ``GIDEON_CONTRACT_LOCK_WAIT``),
 clears both throwaway projects before startup, and holds the lock through teardown.
 """

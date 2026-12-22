@@ -29,6 +29,7 @@ from gideon.host import (
     derivedstores,
     drill,
     pgbackrest,
+    protectedcopy,
     report,
     restore,
 )
@@ -90,6 +91,8 @@ class BackupForms(test_restore.RenderedRestoreCase):
             ("push tools", backup._push_tools_fix, "Run sudo python3 -m gideon host provision --only host-tools, then retry."),
             ("push stage", backup._push_stage_fix, "Run sudo python3 -m gideon backup push, then retry."),
             ("push check", backup._push_check_fix, "Re-run sudo python3 -m gideon backup push --verify-all; if it fails again, the target's copy is corrupt — check the target's disk per docs/runbooks/office-services-setup.md §3."),
+            ("protected push", lambda: protectedcopy.protected_fix("backup push"), "Check the target's protected copies and their schedule per docs/runbooks/office-services-setup.md §3, then re-run sudo python3 -m gideon backup push."),
+            ("protected preflight", lambda: protectedcopy.protected_fix("preflight"), "Check the target's protected copies and their schedule per docs/runbooks/office-services-setup.md §3, then re-run sudo python3 -m gideon preflight."),
             ("drill root", drill._root_fix, _ROOT_SENTENCE.format(prefix=root_prefix, path="backup drill")),
             ("drill apply", drill._apply_fix, "Run sudo python3 -m gideon apply, then retry."),
             ("drill tools", drill._tools_fix, "Run sudo python3 -m gideon host provision --only host-tools, then retry."),

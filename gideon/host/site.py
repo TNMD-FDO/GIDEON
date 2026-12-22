@@ -7,6 +7,7 @@ so allowed values are written exactly once.
 
 import difflib
 import ipaddress
+import posixpath
 import re
 import zoneinfo
 from collections.abc import Iterable, Mapping
@@ -27,6 +28,7 @@ Kind = Literal[
     "string list",
     "non-empty string list",
     "CIDR",
+    "IPv4 address or empty",
     "CIDR list",
     "IPv4 CIDR list or empty",
     "timezone",
@@ -97,8 +99,8 @@ _RETENTION_VALUES: Final = (*_SHORT_RETENTION_INTERVALS, *_KEPT_TURN_INTERVALS)
 _DRILL_INTERVAL_VALUES: Final = ("1w", "2w", "1m", "3m", "6m", "1y")
 _PROMPT_LOGGING_VALUES: Final = ("metadata_only",)
 _WEB_SEARCH_VALUES: Final = ("on", "off")
-# E77 starting value: the most addresses the list may cover, one /24 of VPN pool.
-SSH_ONLY_MAX_ADDRESSES: Final = 256
+# E77 starting value: the most addresses the list may cover, two /24s of VPN pool.
+SSH_ONLY_MAX_ADDRESSES: Final = 512
 # The default engines are bing, wikipedia, and mojeek.
 # Each allowed name is the ``name:`` of a default engine in the pinned SearXNG
 # image. ``brave`` is the keyless engine, distinct from ``braveapi``.
@@ -163,6 +165,16 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         kind="non-empty string",
         required=True,
         description="Caddy, WEBUI_URL, and certificate subject.",
+        office_value=True,
+    ),
+    _field(
+        "https_address",
+        kind="IPv4 address or empty",
+        default="",
+        description=(
+            "The server's own IPv4 address as a second HTTPS origin, for clients "
+            "whose VPN rule captures the hostname's domain."
+        ),
         office_value=True,
     ),
     _field(
@@ -289,6 +301,11 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
         default="gideon-backup",
         description="SSH account name on the backup target.",
         office_value=True,
+    ),
+    _field(
+        "backup.target.protected_path",
+        kind="non-empty string",
+        description="Absolute path to the backup target's own read-only point-in-time copies.",
     ),
     _field(
         "backup.local_days",
@@ -530,6 +547,7 @@ class BackupTarget:
     host: str
     path: str
     user: str = field(default_factory=lambda: _default_string("backup.target.user"))
+    protected_path: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,6 +621,7 @@ class SiteConfig:
     ssh_only_cidrs: list[str] = field(
         default_factory=lambda: _default_strings("ssh_only_cidrs")
     )
+    https_address: str = field(default_factory=lambda: _default_string("https_address"))
 
     @classmethod
     def from_mapping(cls, document: Mapping[str, object]) -> "SiteConfig":
@@ -644,6 +663,9 @@ class SiteConfig:
                 timezone=office["timezone"],
             ),
             hostname=cast(str, document["hostname"]),
+            https_address=cast(
+                str, document.get("https_address", _default("https_address"))
+            ),
             lan_cidrs=_strings(document["lan_cidrs"]),
             https_only_cidrs=_strings(
                 document.get("https_only_cidrs", _default("https_only_cidrs"))
@@ -665,6 +687,7 @@ class SiteConfig:
                     host=target["host"],
                     path=target["path"],
                     user=target.get("user", _default("backup.target.user")),
+                    protected_path=target.get("protected_path"),
                 ),
                 local_days=backup.get("local_days", _default("backup.local_days")),
                 remote_days=backup.get("remote_days", _default("backup.remote_days")),
@@ -815,18 +838,20 @@ _EXAMPLE_LINES: Final[dict[str, int]] = {
     "office.short_name": 15,
     "office.timezone": 16,
     "hostname": 18,
-    "lan_cidrs": 19,
-    "https_only_cidrs": 20,
-    "ssh_only_cidrs": 21,
-    "jurisdiction.circuit": 27,
-    "jurisdiction.districts": 27,
-    "jurisdiction.states": 27,
-    "auth.ldap.host": 31,
-    "backup.target.host": 42,
-    "backup.target.path": 43,
-    "alerts.smtp.host": 51,
-    "alerts.smtp.from": 52,
-    "alerts.recipients": 55,
+    "https_address": 19,
+    "lan_cidrs": 20,
+    "https_only_cidrs": 21,
+    "ssh_only_cidrs": 22,
+    "jurisdiction.circuit": 28,
+    "jurisdiction.districts": 28,
+    "jurisdiction.states": 28,
+    "auth.ldap.host": 32,
+    "backup.target.host": 43,
+    "backup.target.path": 44,
+    "backup.target.protected_path": 46,
+    "alerts.smtp.host": 53,
+    "alerts.smtp.from": 54,
+    "alerts.recipients": 57,
 }
 
 
@@ -916,6 +941,32 @@ def _invalid_value_error(spec: FieldSpec, value: object, detail: str) -> SiteErr
     )
 
 
+def _ipv4_address_problem(value: object) -> str | None:
+    """Why a value is not one usable IPv4 address, or None; never the value."""
+
+    if not isinstance(value, str):
+        return "expected a string"
+    if not value:
+        return None
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        try:
+            ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            return "expected an IPv4 address in canonical dotted form, never a name"
+        return "expected one address, not a range with a prefix length"
+    if not isinstance(address, ipaddress.IPv4Address):
+        return "expected an IPv4 address, not an IPv6 address"
+    if value != str(address):
+        return "expected the address in canonical dotted form"
+    if address.is_loopback:
+        return "a loopback address cannot be reached from another device"
+    if address.is_unspecified:
+        return "the unspecified address names no server"
+    return None
+
+
 def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
     kind = spec.kind
 
@@ -925,6 +976,20 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
         return _invalid_value_error(spec, value, "expected a string")
 
     if kind == "non-empty string":
+        if spec.path == "backup.target.protected_path":
+            if not isinstance(value, str) or not value:
+                return SiteError(
+                    spec.path,
+                    f"Invalid value for '{spec.path}': expected a non-empty string.",
+                    _GENERAL_FIX,
+                )
+            if not posixpath.isabs(value) or any(character in value for character in "\n\r\0"):
+                return SiteError(
+                    spec.path,
+                    f"Invalid value for '{spec.path}': expected an absolute path without newlines or NUL.",
+                    _GENERAL_FIX,
+                )
+            return None
         if isinstance(value, str) and value:
             if spec.path in GROUP_PATHS and "=" in value:
                 try:
@@ -1033,6 +1098,20 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
             return None
         return _invalid_value_error(
             spec, value, "expected a non-empty list of non-empty strings"
+        )
+
+    if kind == "IPv4 address or empty":
+        detail = _ipv4_address_problem(value)
+        if detail is None:
+            return None
+        return SiteError(
+            key_path=spec.path,
+            problem=f"Invalid value for '{spec.path}': {detail}.",
+            fix=(
+                f"Set {spec.path} in /etc/gideon/site.yaml to the server's own address "
+                "in dotted IPv4 form, such as 192.0.2.10, or remove the line to leave "
+                "it unset."
+            ),
         )
 
     if kind == "CIDR":
@@ -1158,6 +1237,23 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
         if error is not None:
             errors.append(error)
 
+    protected_present, protected_path = _lookup(document, "backup.target.protected_path")
+    _, target_path = _lookup(document, "backup.target.path")
+    if (
+        protected_present
+        and isinstance(protected_path, str)
+        and isinstance(target_path, str)
+        and _validate_leaf(_spec("backup.target.protected_path"), protected_path) is None
+        and posixpath.normpath(protected_path) == posixpath.normpath(target_path)
+    ):
+        errors.append(
+            SiteError(
+                key_path="backup.target.protected_path",
+                problem="backup.target.protected_path must differ from backup.target.path.",
+                fix=_GENERAL_FIX,
+            )
+        )
+
     search_present, search = _lookup(document, "web.search")
     if not search_present:
         search = _default("web.search")
@@ -1246,7 +1342,7 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
                         f"ssh_only_cidrs[{index}] brings the total above "
                         f"{SSH_ONLY_MAX_ADDRESSES} distinct addresses."
                     ),
-                    fix="Name the VPN pool alone in ssh_only_cidrs in /etc/gideon/site.yaml.",
+                    fix="Name the office's VPN pools alone in ssh_only_cidrs in /etc/gideon/site.yaml.",
                 )
             )
             break

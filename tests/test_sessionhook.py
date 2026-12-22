@@ -21,11 +21,16 @@ from test_render_ci import mapping
 
 from gideon.host import agentsession, backupset, keptturns, secrets, sessionhook, stores
 from gideon.host.render import ARTIFACTS, ci, compose, drill, parse
-from gideon.host.render.api import EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME
+from gideon.host.render.api import (
+    EXTRACTION_SECRET_NAME,
+    TURN_READER_SECRET_NAME,
+    UPLOAD_SECRET_NAME,
+)
 from gideon.host.render.command import _RENDERED_DIR
 from gideon.host.render.services import all_service_names
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import PostgresService
+from gideon.host.render.worker import METRICS_SECRET_NAME
 from gideon.host.steps import command as command_step
 from gideon.host.steps import devwrappers, services, site_dirs
 from gideon.improvement import candidatesfile, packet, review
@@ -298,12 +303,19 @@ class DecisionTests(unittest.TestCase):
             command(f"docker exec {drill_postgres} stat {mount}"),
             command(f"docker exec {ci_worker} stat {mount}/{ci.CI_CORPUS_SECRET_NAME}"),
             command(f"docker exec {ci_worker} stat {mount}/{{fictitious,{ci.CI_CORPUS_SECRET_NAME}}}"),
-            command(f"docker exec {ci_worker} stat {mount}/{ci.METRICS_SECRET_NAME}"),
+            command(f"docker exec {ci_worker} stat {mount}/{ci.SIBLING_READER_SECRET_NAME}"),
             command(f"docker exec {ci_postgres} stat {mount}/*"),
             *(command(f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{name}", str(directory.parent / "rendered"))
               for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME)),
             command(
-                f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{ci.CI_API_CORPUS_SECRET_NAME}",
+                f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{ci.CI_CORPUS_SECRET_NAME}",
+                ci.CI_ROOT,
+            ),
+            # A name equal to a fenced production file stays fenced, the sibling's own copy included.
+            command(f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{TURN_READER_SECRET_NAME}", ci.CI_ROOT),
+            # The retired name an older tree's sibling mounts production's turn reader under.
+            command(
+                f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/postgres_turn_corpus_password",
                 ci.CI_ROOT,
             ),
         ], allowed=[
@@ -642,6 +654,10 @@ class OwnerTests(unittest.TestCase):
         keeper = next(spec for spec in stores.ROLE_SPECS if spec.name == keptturns.KEEPER_ROLE)
         self.assertIn(keeper.secret_name, sessionhook.FENCED_SECRETS)
         self.assertLessEqual({EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME}, sessionhook.FENCED_SECRETS)
+        self.assertLessEqual(
+            {METRICS_SECRET_NAME, TURN_READER_SECRET_NAME, ci.SIBLING_READER_SECRET_NAME},
+            sessionhook.FENCED_SECRETS,
+        )
 
     def test_kept_turns_table_name_matches_its_owner(self) -> None:
         self.assertEqual(sessionhook.KEPT_TURNS_TABLE, keptturns.KEPT_TURNS_TABLE)
@@ -655,7 +671,7 @@ class OwnerTests(unittest.TestCase):
         names = mapping(sibling["secrets"]).keys() | {entry.name for entry in secrets.SECRET_REGISTRY}
         source_files = {name: PurePosixPath(ci._ci_secret_file(name)) for name in names}
         self.assertEqual(sessionhook.CI_SECRET_MOUNTS, {
-            name: path.name for name, path in source_files.items() if path.parent == secrets.SECRETS_DIR
+            name: path.name for name, path in source_files.items() if path.parent == secrets.PRODUCTION_SECRETS_DIR
         })
 
     def test_rendered_secret_files_and_consumers(self) -> None:

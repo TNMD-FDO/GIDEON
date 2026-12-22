@@ -1,10 +1,10 @@
 # Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 release: "fixture"
 inputs:
-  site_sha256: "ffa82b3c041885718f3eada311581804d8cb8fe28b88c26202952414955ba3d0"
+  site_sha256: "98118f176ad2618bd128d25f69d5564bdee87a30adef82864f0ea65601373df5"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
   models_lock_sha256: "11ef57b5fb7508db42e16c623fa9c4879692f0ec63efaad0b0ecc5f4991aed13"
-  egress_sha256: "e91bf57f42008e743f30e7a822c2518e79630a19cf8c66bf3419b3b9265acf4a"
+  egress_sha256: "38e0120a7478c8e36af86a77a86a1f789efa4c1ebe9d505c3447b04f088f742b"
   hardware_profile: "2x96v-256d"
   images_lock_version: 1
   source_digests:
@@ -17,7 +17,7 @@ inputs:
   build_box: false
 files:
   compose.yaml:
-    sha256: "29fffb4e500f04e34368181702d008bdc7d1a0fdf0244af9bdd9ab503200fca0"
+    sha256: "9e7e70c375cb13bbb3ad2e0605233485526fe02e1d601d9afd9dbb03a5c34c0f"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -121,7 +121,7 @@ files:
     owners:
       - "postgres"
   "caddy/Caddyfile":
-    sha256: "37d26ee12282032e59967feb62b850c49e225e6860ae8d71b0349e13b75e687d"
+    sha256: "3750748a29fba97184eb79f34d29dae873de02d868add261f61b47a4c8254c1b"
     mode: "0644"
     owners:
       - "caddy"
@@ -297,14 +297,14 @@ services:
   postgres: "b29e1ed62a66c8086ef3b186a10dfa9824725b07467f28c3a5de87403dc570de"
   qdrant: "4391b6a4c17e525269c221e563f99a39ac542bcf4a6a7355475d5a661fb2ea2a"
   opensearch: "1fc19743fed0e2b426dd61178edd024f732d84e5948eb0db826c76b5aec762b0"
-  open-webui: "ff010bc258d0978c6564eeb723ccdaf6f6fefe9f54d4f635aebabcea4383c400"
+  open-webui: "102c51052234b5916095e347f76d5c992f8d69a2beb33a8c9f4164eaad479952"
   gideon-generator: "8cdb38ca9883e9689053bb4962d060c856c461d02048d210167c53f8eb4a79b0"
   gideon-embed: "3ca04e74cdc5328c840b2cbe2dd6b8814dcf6927710d535818fe56a2b433f102"
   gideon-rerank-2: "58e3c6ac0c1ff0b3d360b6f8c4baaa44ff75a8aefd91915661789d36ecd374c7"
   gideon-api: "a48b335333ba378753d4a6b1001cb1ad2a69673f8ed4db39af6e6982541ef0f1"
-  gideon-worker: "2ef0c95214410085b1256e0df642b2bb2749ac2b6848bcfab8a1685bc0a45e19"
-  gideon-parse-1: "d8eca483168cc0d696b101777be91684714eb41b6c1ec9bb6a99df2e02a053b8"
-  gideon-parse-2: "4debc75e07422c25d2a44ee5ada604b6b46fba610919f0fa8df89240fcaec89c"
+  gideon-worker: "d23d518d314b8cf5fd77be89190de36b6b15d60de4355207612b02ab14169076"
+  gideon-parse-1: "0229e9a08e8e974b108af53bc2ba02bf0e3d84ae10cb40a3b3b271604094ce7c"
+  gideon-parse-2: "52e14ba67af5be0177ef3599001239009c78b01c1542a1e1179d9da2bd00ab84"
   gideon-egress: "eaa0cce20818c30032a33977c8606d993f8afaf73850ff2743240643c26e3c49"
   dcgm-exporter: "6fab2abeeebd3394106602a966f1abef6b9280497f7d815ebeda9669516839fe"
   postgres-exporter: "ed2d253635d10015df6b18d171a889e550979f48e523d327dfbd2a2609374b22"

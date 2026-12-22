@@ -18,14 +18,17 @@ from gideon.host.images import (
 from gideon.host.images import (
     render_errors as render_image_errors,
 )
+from gideon.host.report import Problem
 from gideon.host.site import SiteConfig, load_site
 from gideon.host.sysio import Host, PathLike, RealHost
 from tools.imagebuild.build import (
     BuildPlan,
     build,
+    build_file_digests,
     build_plan,
     check,
     prune,
+    read_build_files,
     record,
 )
 from tools.pinwatch.fetch import Fetcher, FetchError, UrllibFetcher
@@ -157,6 +160,11 @@ def main(
     dockerfile = _dockerfile(io, checkout / pin.build / "Dockerfile")
     if dockerfile is None:
         return 1
+    build_files = read_build_files(io, checkout, pin)
+    if isinstance(build_files, Problem):
+        print(_refusal(build_files.problem, build_files.fix), file=sys.stderr)
+        return 1
+    file_digests = build_file_digests(build_files)
     proxy = ProxyEnvironment()
     if site is not None and site.egress_proxy:
         proxy = proxy_environment(site, io)
@@ -167,7 +175,7 @@ def main(
     http = fetcher or UrllibFetcher(proxies=_proxies(proxy.variables))
     plan: BuildPlan
     try:
-        plan = build_plan(pin, target, checkout, proxy.variables)
+        plan = build_plan(pin, target, checkout, file_digests, proxy.variables)
     except ValueError as exc:
         print(_refusal(exc, "Add a smoke command for this built image"), file=sys.stderr)
         return 1
@@ -181,7 +189,7 @@ def main(
         ))
         return 0
     if options.check:
-        report = check(io, target, pin, plan.environment)
+        report = check(io, target, pin, file_digests, plan.environment)
         if report.refusal:
             print(_refusal(report.problem, report.fix), file=sys.stderr)
             return 1
@@ -211,7 +219,7 @@ def main(
             "pruned",
             f"{pruned.reclaimed} reclaimed from {pruned.pruned} of {pruned.named} records",
         ))
-    inputs_digest = compute_inputs_digest(pin.base_digest, pin.build_args, dockerfile)
+    inputs_digest = compute_inputs_digest(pin.base_digest, pin.build_args, dockerfile, build_files)
     recorded = record(io, checkout, pin, built.digest, inputs_digest)
     if not recorded.ok:
         return _print_result(pin.name, recorded)

@@ -121,6 +121,7 @@ class WithContractLock(unittest.TestCase):
         self.stream = io.StringIO()
         self.enterContext(patch.dict(os.environ, {STACKGUARD.WAIT_VARIABLE: "0"}))
         os.environ.pop(STACKGUARD.PROJECT_VARIABLE, None)
+        os.environ.pop("DOCKER_CONTEXT", None)
 
     def take(self, runner: FakeDocker, **kwargs: Any) -> Any:
         handle = STACKGUARD.guard(runner=runner, lock_path=self.lock_path, stream=self.stream, **kwargs)
@@ -168,29 +169,42 @@ class ClearProjects(WithContractLock):
         listings = listing_commands(name)
         down = down_command(name)
         container = (0, "example-container\n", "")
-        for stage, replies, fix, expected in (
+        for stage, replies, action, expected in (
             ("listing", [(listings[0], [(9, "example-id\n", "example listing failure")])],
-             "use sudo", listings[:1]),
+             "Restore access to", listings[:1]),
             ("down", [(listings[0], [container]), (down, [(8, "", "example down failure")])],
-             STACKGUARD.HAND_COMMAND, [*listings, down]),
+             "Resolve the problem with", [*listings, down]),
             ("remainder", [(listings[0], [container, container]),
                            (down, [(0, "", "example remainder report")])],
-             STACKGUARD.HAND_COMMAND, [*listings, down, *listings]),
+             "Resolve the problem with", [*listings, down, *listings]),
         ):
-            with self.subTest(stage=stage):
-                runner = FakeDocker()
-                for argv, results in replies:
-                    runner.reply(argv, *results)
-                with self.assertRaises(STACKGUARD.StackGuardRefusal) as refusal:
-                    self.take(runner)
-                message = str(refusal.exception)
-                self.assertIn(name, message)
-                self.assertIn(f"example {stage}", message)
-                self.assertIn("Fix:", message)
-                self.assertIn(fix, message)
-                self.assertNotIn("docker compose down", message)
-                self.assertEqual([argv for argv, _ in runner.calls], expected)
-                self.take(FakeDocker()).release()
+            for context in (None, "", "example-context", "another-context"):
+                with self.subTest(stage=stage, context=context), patch.dict(os.environ):
+                    if context is None:
+                        os.environ.pop("DOCKER_CONTEXT", None)
+                    else:
+                        os.environ["DOCKER_CONTEXT"] = context
+                    runner = FakeDocker()
+                    for argv, results in replies:
+                        runner.reply(argv, *results)
+                    with self.assertRaises(STACKGUARD.StackGuardRefusal) as refusal:
+                        self.take(runner)
+                    message = str(refusal.exception)
+                    self.assertIn(name, message)
+                    self.assertIn(f"example {stage}", message)
+                    self.assertIn(f"Fix: {action}", message)
+                    if context:
+                        self.assertIn(f"Docker daemon for context {context!r}", message)
+                        self.assertIn(f"DOCKER_CONTEXT={context} {STACKGUARD.HAND_COMMAND}", message)
+                        self.assertIn("as the same account", message)
+                        self.assertNotIn("sudo", message)
+                    else:
+                        self.assertIn("system Docker daemon", message)
+                        self.assertIn(f"sudo {STACKGUARD.HAND_COMMAND}", message)
+                    self.assertIn("from the checkout root", message)
+                    self.assertNotIn("docker compose down", message)
+                    self.assertEqual([argv for argv, _ in runner.calls], expected)
+                    self.take(FakeDocker()).release()
 
 
 class LockAcquisition(WithContractLock):
@@ -368,7 +382,8 @@ class HandEntry(WithContractLock):
             self.assertEqual(STACKGUARD.main(runner=runner, lock_path=self.lock_path), 1)
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(len(stderr.getvalue().splitlines()), 1)
-        for text in (name, "example Docker access error example detail", "Fix:", "sudo"):
+        for text in (name, "example Docker access error example detail", "Fix:",
+                     "system Docker daemon", f"sudo {STACKGUARD.HAND_COMMAND}"):
             self.assertIn(text, stderr.getvalue())
         self.take(FakeDocker())
 

@@ -83,7 +83,7 @@ class ReporterPages(unittest.TestCase):
     def test_vocabulary_and_real_paginated_body_tiles_after_first_marker(self) -> None:
         self.assertEqual(anchors.ANCHOR_KINDS, (
             "reporter_page", "pdf_page", "bates", "tr_page", "tr_line",
-            "uslm_id", "guideline_id",
+            "uslm_id", "guideline_id", "sheet_row",
         ))
         parsed, segmented = self.parsed_sections(
             "xml_harvard", "<opinion><p>Before<page-number>*8</page-number>After"

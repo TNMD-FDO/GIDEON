@@ -426,10 +426,11 @@ class PsycopgGenerations:
 
 
 def _bulk_lines(
-    action: Literal["create", "update"], item: tuple[str, ServingDocument | TextKeys],
+    action: Literal["create", "update", "index"],
+    item: tuple[str, ServingDocument | TextKeys | Mapping[str, object]],
 ) -> bytes:
     identifier, document = item
-    body = asdict(document)
+    body = dict(document) if isinstance(document, Mapping) else asdict(document)
     if action == "update":
         body = {"doc": body}
     return (
@@ -520,7 +521,7 @@ class HttpxStore:
         return present
 
     def _send_bulk(
-        self, name: str, action: Literal["create", "update"], documents: Sequence[tuple[str, bytes]],
+        self, name: str, action: Literal["create", "update", "index"], documents: Sequence[tuple[str, bytes]],
     ) -> tuple[int, int]:
         indexed = present = 0
         pending = list(documents)
@@ -528,6 +529,7 @@ class HttpxStore:
             payload = b"".join(lines for _, lines in pending)
             value = self._json(self._request(
                 "POST", f"/{name}/_bulk", content=payload,
+                params={"refresh": "wait_for"} if action == "index" else None,
                 headers={"Content-Type": "application/x-ndjson"},
             ))
             items = value.get("items")
@@ -546,6 +548,7 @@ class HttpxStore:
                 elif "error" not in reply and (
                     action == "create" and status == 201
                     or action == "update" and status == 200 and reply.get("result") in ("updated", "noop")
+                    or action == "index" and status in (200, 201)
                 ):
                     indexed += 1
                 elif action == "create" and status == 409:
@@ -565,7 +568,8 @@ class HttpxStore:
         raise AssertionError("bounded bulk loop ended without an outcome")
 
     def _bulk(
-        self, name: str, action: Literal["create", "update"], documents: Sequence[tuple[str, ServingDocument | TextKeys]],
+        self, name: str, action: Literal["create", "update", "index"],
+        documents: Sequence[tuple[str, ServingDocument | TextKeys | Mapping[str, object]]],
     ) -> tuple[int, int]:
         indexed = present = size = 0
         batch: list[tuple[str, bytes]] = []
@@ -591,6 +595,38 @@ class HttpxStore:
     def bulk_update(self, name: str, updates: Sequence[tuple[str, TextKeys]]) -> int:
         leveled, _present = self._bulk(name, "update", updates)
         return leveled
+
+    def bulk_index(self, name: str, documents: Sequence[tuple[str, Mapping[str, object]]]) -> int:
+        """Write plain field mappings by id and wait for each batch's refresh."""
+
+        indexed, _present = self._bulk(name, "index", documents)
+        return indexed
+
+    @staticmethod
+    def _filter_query(terms: Mapping[str, str]) -> dict[str, Any]:
+        return {"query": {"bool": {"filter": [{"term": {key: value}} for key, value in terms.items()]}}}
+
+    def count(self, name: str, terms: Mapping[str, str]) -> int:
+        """Read the count of documents matching every field term."""
+
+        value = self._json(self._request("POST", f"/{name}/_count", json=self._filter_query(terms)))
+        count = value.get("count")
+        if type(count) is not int or count < 0:
+            raise LexicalFailure("store", error="InvalidCount")
+        self._check_shards(value)
+        return count
+
+    def delete_matching(self, name: str, terms: Mapping[str, str]) -> None:
+        """Delete matching documents, every acknowledged write visible first, and refresh before returning."""
+
+        # The delete searches refreshed segments, and it skips its own refresh when it deletes
+        # nothing, so a write whose refresh never ran would survive it and a later count alike.
+        self._check_shards(self._json(self._request("POST", f"/{name}/_refresh")))
+        value = self._json(self._request(
+            "POST", f"/{name}/_delete_by_query", params={"refresh": "true"}, json=self._filter_query(terms),
+        ))
+        if value.get("failures") != [] or value.get("timed_out") is not False:
+            raise LexicalFailure("store", error="IncompleteDelete")
 
     def refresh(self, name: str) -> None:
         value = self._json(self._request("PUT", f"/{name}/_settings", json=FINISH_SETTINGS))
@@ -742,7 +778,14 @@ def _log(job: int, name: str, counts: BuildCounts, *, reason: str | None = None)
     )
 
 
-def canonical_text(document: Document, store_root: Path, host: BytesHost) -> str:
+class CanonicalDocument(Protocol):
+    """A document whose canonical text object is recorded."""
+
+    @property
+    def canonical_text_sha256(self) -> str: ...
+
+
+def canonical_text(document: CanonicalDocument, store_root: Path, host: BytesHost) -> str:
     """Read and decode one verified canonical object, with safe failure reasons."""
 
     path = gideon.host.cas.object_path(document.canonical_text_sha256, store_root)

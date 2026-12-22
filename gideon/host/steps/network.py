@@ -22,13 +22,13 @@ from gideon.host.steps import (
 )
 from gideon.host.steps.accounts import (
     SSHD_RANGE_POLICY,
-    SSHD_READ_FIX,
+    check_and_reload_ssh,
+    reload_ssh,
     ssh_range_allowgroups,
     ssh_range_policy_text,
     ssh_range_precedence,
     ssh_range_rate_limit,
     ssh_range_shortfalls,
-    sshd_config_test,
     sshd_effective,
 )
 from gideon.host.sysio import Host
@@ -104,7 +104,6 @@ _UFW_FIX = (
     "site.https_only_cidrs, and site.ssh_only_cidrs, then re-run provision."
 )
 _SSH_POLICY_FIX = f"Run provision, which converges {SSHD_RANGE_POLICY} from site.ssh_only_cidrs."
-_SSH_RELOAD_FIX = "Repair the ssh service so it can reload, then re-run provision."
 # sshd reads a keyword in any case, optionally quoted, and separated by spaces, tabs, or "=".
 _MATCH_ADDRESS = re.compile(r'^\s*"?match"?[\s=]+"?address"?[\s=]+(\S+)', re.IGNORECASE)
 _INCOMING_POLICY = re.compile(r"Default:\s*(\w+)\s*\(incoming\)")
@@ -584,35 +583,6 @@ def _set_ssh_policy(host: Host, text: str | None) -> None:
         raise StepFailure(f"cannot converge {SSHD_RANGE_POLICY}", _SSH_POLICY_FIX) from None
 
 
-def _reload_ssh(host: Host) -> bool:
-    """Reload a running sshd; one confirmed inactive reads the files when it starts."""
-
-    try:
-        state = host.run(["systemctl", "is-active", "ssh"])
-    except OSError:
-        raise StepFailure("systemctl is-active ssh could not run", _SSH_RELOAD_FIX) from None
-    reading = state.stdout.strip()
-    if reading == "inactive":
-        return False
-    if state.returncode != 0 or reading != "active":
-        # A failed query cannot show that the daemon is not running its old settings.
-        raise StepFailure(
-            f"systemctl is-active ssh read {reading or 'nothing'} (exit status {state.returncode})",
-            _SSH_RELOAD_FIX,
-        )
-    status = _command_status(host, ["systemctl", "reload", "ssh"])
-    if status != 0:
-        raise StepFailure(f"systemctl reload ssh failed for {SSHD_RANGE_POLICY} (exit status {status})", _SSH_RELOAD_FIX)
-    return True
-
-
-def _test_and_reload_ssh(host: Host) -> bool:
-    status = sshd_config_test(host)
-    if status != 0:
-        raise StepFailure(f"sshd -t refused {SSHD_RANGE_POLICY} (exit status {status})", SSHD_READ_FIX)
-    return _reload_ssh(host)
-
-
 def _converge_ssh_policy(
     context: ProvisionContext, setting: BoxWideSetting, previous: str | None, wanted: str | None,
 ) -> None:
@@ -623,7 +593,7 @@ def _converge_ssh_policy(
     baseline = _ssh_baseline(context, setting, previous) if wanted is not None else {}
     _set_ssh_policy(context.host, wanted)
     try:
-        reloaded = _test_and_reload_ssh(context.host)
+        reloaded = check_and_reload_ssh(context.host, SSHD_RANGE_POLICY)
     except StepFailure:
         _set_ssh_policy(context.host, previous)
         raise
@@ -646,7 +616,7 @@ def _converge_ssh_policy(
     except StepFailure:
         _set_ssh_policy(context.host, previous)
         if reloaded:
-            _reload_ssh(context.host)
+            reload_ssh(context.host, SSHD_RANGE_POLICY)
         raise
 
 
@@ -658,7 +628,7 @@ def _open_ssh_ranges(
     if opening and policy_current:
         # An interrupted run may have written the wanted file without reloading
         # sshd. Bring the daemon to that file before opening any missing allow.
-        _test_and_reload_ssh(context.host)
+        check_and_reload_ssh(context.host, SSHD_RANGE_POLICY)
         refusal = _ssh_effective_refusal(context, setting)
         if refusal is not None:
             raise StepFailure(refusal.detail, refusal.fix)

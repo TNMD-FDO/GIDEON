@@ -6,6 +6,7 @@ from typing import Final
 from gideon.host import weights
 from gideon.host.cas import ROOT as CAS_ROOT
 from gideon.host.images import RegistryTarget, reference
+from gideon.host.index import header
 from gideon.host.render import RenderInputs
 from gideon.host.render.api import (
     API_IMAGE_NAME,
@@ -44,7 +45,10 @@ from gideon.host.render.worker import (
     DATABASE_NAME_ENV,
     DATABASE_PORT_ENV,
     DATABASE_ROLE_ENV,
+    EMBED_DIMENSIONS_ENV,
     EMBED_KEY_FILE_ENV,
+    EMBED_MODEL_ENV,
+    EMBED_SPACE_ENV,
     EMBED_URL_ENV,
     OPENSEARCH_PASSWORD_FILE_ENV,
     OPENSEARCH_URL_ENV,
@@ -93,6 +97,7 @@ class WorkerService(ServiceDefinition):
         "gideon/worker", "gideon/parse", "gideon/host/cas.py", "gideon/host/sysio.py",
         "gideon/host/report.py", "gideon/casecite", "gideon/extraction",
         "gideon/host/index/sample.py", "gideon/host/index/header.py",
+        "gideon/host/index/matterslayout.py",
     )
 
     def block(
@@ -103,6 +108,15 @@ class WorkerService(ServiceDefinition):
                 "Render input checkout is empty; the worker needs the release "
                 "checkout's absolute path. Re-run render with a checkout."
             )
+        space = inputs.profile.embedding_space
+        embed = inputs.profile.model(EMBED.role)
+        embed_environment = {}
+        if space is not None and embed is not None:
+            embed_environment = {
+                EMBED_MODEL_ENV: embed.serve.served_name,
+                EMBED_SPACE_ENV: header.embedding_space(space.id, header.RELEASE_HEADER),
+                EMBED_DIMENSIONS_ENV: str(space.dimensions),
+            }
         return {
             "image": reference(target, image_pin(inputs, API_IMAGE_NAME)),
             "restart": "unless-stopped",
@@ -142,6 +156,7 @@ class WorkerService(ServiceDefinition):
                 QDRANT_KEY_FILE_ENV: f"/run/secrets/{QDRANT_SECRET_NAME}",
                 EMBED_URL_ENV: f"http://{EMBED.service_name}:{EMBED.port}",
                 EMBED_KEY_FILE_ENV: f"/run/secrets/{EMBED_SECRET_NAME}",
+                **embed_environment,
                 PARSE_SOCKETS_ENV: ",".join(str(path / PARSE_SOCKET_NAME) for path in parse_spool_paths()),
                 PARSE_CLIENT_DIRECTORY_ENV: str(PARSE_CLIENT_DIRECTORY),
                 "HTTPS_PROXY": egress_proxy_url(),

@@ -5,9 +5,11 @@ import os
 import re
 import shlex
 import stat
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from subprocess import TimeoutExpired
 from urllib.parse import urlsplit
 
 from gideon.host.lock import HostLock
@@ -16,6 +18,7 @@ from gideon.host.steps import (
     LIBVIRT_BRIDGE_CIDR,
     CheckResult,
     Disposition,
+    PasswdEntry,
     ProvisionContext,
     Step,
     StepFailure,
@@ -24,8 +27,10 @@ from gideon.host.steps import (
     owned_file_check,
     package_installed,
     passwd_entry,
+    runnerdaemon,
     wget_argv,
 )
+from gideon.host.sysio import CompletedText
 
 _IMAGE_DIR = Path("/var/lib/libvirt/images")
 _LIBVIRT_NETWORK = "default"
@@ -62,6 +67,11 @@ class RunnerInstance:
     @property
     def service_file(self) -> Path:
         return self.directory / ".service"
+
+    @property
+    def unit(self) -> str:
+        organization = _RUNNER_URL.rsplit("/", 1)[-1]
+        return f"actions.runner.{organization}.{self.name}.service"
 
 
 RUNNER_INSTANCES = (
@@ -123,7 +133,9 @@ _RUNNER_CREATE_FIX = "Create the gh-runner system user, then re-run provision."
 _RUNNER_USER_FIX = (
     "Repair gh-runner as a system user with a home directory, then re-run provision."
 )
-_RUNNER_GROUP_FIX = "Add gh-runner to the docker group, then re-run provision."
+_RUNNER_GROUP_FIX = "Re-run provision to remove gh-runner from the docker group and refresh its services."
+_RUNNER_PRIMARY_GROUP_FIX = "Give gh-runner its own primary group, then re-run provision."
+_RUNNER_GROUP_READ_FIX = "Repair access to the system account and process group records, then re-run provision."
 _RUNNER_PACKAGE_FIX = "Run apt-get install -y python3-venv, then re-run provision."
 _RUNNER_DOWNLOAD_FIX = "Download the lock-pinned GitHub runner, then re-run provision."
 _RUNNER_CHECKSUM_FIX = (
@@ -235,38 +247,29 @@ exec unshare --mount --net -- sh -c "$inner" mask \
 
 
 def smoke_wrapper_text(checkout: Path = SMOKE_CHECKOUT) -> str:
-    """The fixed smoke command run from the box runner's checkout."""
+    """Bind the sibling program to the box runner's checkout."""
 
-    argument_refusal = (
-        "gideon-ci-smoke: takes no argument. Fix: run "
-        f"{SMOKE_WRAPPER_PATH} without arguments."
-    )
-    checkout_refusal = (
-        f"gideon-ci-smoke: {checkout} holds no CI smoke checkout. "
-        "Fix: a push to main checks it out there; by hand run "
-        "sudo python3 -B -m tools.cistack smoke from any checkout."
-    )
-    enter_refusal = (
-        f"gideon-ci-smoke: cannot enter {checkout}. "
-        f"Fix: repair access to {checkout}, then re-run."
-    )
+    source = Path(__file__).resolve().parent.parent / "siblingtree.py"
+    try:
+        program = source.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure(
+            f"cannot read the release's sibling wrapper source {source}",
+            "Restore the sibling wrapper source in the release checkout, then re-run provision.",
+        ) from exc
     return (
-        "#!/bin/sh\n"
+        "#!/usr/bin/python3 -I\n"
         "# Owned by gideon host provision, which rewrites it at every run: an edit does not survive.\n"
-        '[ "$#" -eq 0 ] || '
-        f"{{ echo {shlex.quote(argument_refusal)} >&2; exit 2; }}\n"
-        f"[ -f {shlex.quote(str(checkout / 'tools/cistack/__main__.py'))} ] || "
-        f"{{ echo {shlex.quote(checkout_refusal)} >&2; exit 2; }}\n"
-        f"cd {shlex.quote(str(checkout))} 2>/dev/null || "
-        f"{{ echo {shlex.quote(enter_refusal)} >&2; exit 2; }}\n"
-        "exec python3 -B -m tools.cistack smoke\n"
+        f"{program.rstrip()}\n"
+        f'raise SystemExit(main("smoke", sys.argv[1:], push_checkout=Path({str(checkout)!r})))\n'
     )
 
 
-_RUNNER_WRAPPERS = (
-    (MASK_WRAPPER_PATH, mask_wrapper_text(), _MASK_WRAPPER_FIX),
-    (SMOKE_WRAPPER_PATH, smoke_wrapper_text(), _SMOKE_WRAPPER_FIX),
-)
+def _runner_wrappers() -> tuple[tuple[Path, str, str], ...]:
+    return (
+        (MASK_WRAPPER_PATH, mask_wrapper_text(), _MASK_WRAPPER_FIX),
+        (SMOKE_WRAPPER_PATH, smoke_wrapper_text(), _SMOKE_WRAPPER_FIX),
+    )
 
 
 def _runner_settings_fix(instance: RunnerInstance) -> str:
@@ -483,16 +486,222 @@ class RegistryStep(Step):
         context.host.run(["systemctl", "enable", "--now", "gideon-registry"], check=True)
 
 
-def _runner_in_docker_group(context: ProvisionContext) -> bool:
-    result = context.host.run(["getent", "group", "docker"])
+def _docker_group(context: ProvisionContext) -> tuple[int, list[str]] | None:
+    try:
+        result = context.host.run(["getent", "group", "docker"])
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure("cannot read docker group with getent", _RUNNER_GROUP_READ_FIX) from exc
+    if result.returncode == 2:
+        return None
     if result.returncode != 0:
+        raise StepFailure(f"cannot read docker group (getent exited {result.returncode})", _RUNNER_GROUP_READ_FIX)
+    try:
+        name, _, gid, members = result.stdout.rstrip("\n").split(":")
+        if name != "docker" or not gid.isdecimal():
+            raise ValueError
+        return int(gid), members.split(",")
+    except ValueError as exc:
+        raise StepFailure("cannot read docker group record", _RUNNER_GROUP_READ_FIX) from exc
+
+
+def _runner_in_docker_group(context: ProvisionContext) -> bool:
+    group = _docker_group(context)
+    return group is not None and _RUNNER_USER in group[1]
+
+
+def _runner_docker_group_id(context: ProvisionContext) -> int | None:
+    group = _docker_group(context)
+    return group[0] if group is not None else None
+
+
+def _runner_account_group(context: ProvisionContext, account: PasswdEntry) -> int | None:
+    if not 0 < account.uid < 1000 or not account.home:
+        raise StepFailure("gh-runner is not a system user with a home", _RUNNER_USER_FIX)
+    docker_gid = _runner_docker_group_id(context)
+    if account.gid == docker_gid:
+        raise StepFailure("gh-runner has the docker group as its primary group", _RUNNER_PRIMARY_GROUP_FIX)
+    return docker_gid
+
+
+def _runner_service_installed(context: ProvisionContext, instance: RunnerInstance) -> bool:
+    try:
+        unit = context.host.read_text(instance.service_file)
+    except FileNotFoundError:
         return False
-    return any(
-        len(fields) >= 4
-        and fields[0] == "docker"
-        and _RUNNER_USER in fields[3].split(",")
-        for fields in (line.split(":") for line in result.stdout.splitlines())
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure(f"cannot read {instance.service_file}", _RUNNER_SERVICE_FIX) from exc
+    if unit not in (instance.unit, instance.unit + "\n"):
+        raise StepFailure(
+            f"{instance.service_file} must name exactly {instance.unit}",
+            f"Repair {instance.service_file} to name {instance.unit}, then re-run provision.",
+        )
+    return True
+
+
+@dataclass(frozen=True)
+class _UnitProcess:
+    state: str
+    pid: int
+
+    @property
+    def stopped(self) -> bool:
+        return self.state in ("inactive", "failed") and self.pid == 0
+
+
+def _runner_command(
+    context: ProvisionContext, argv: list[str], fix: str, *, timeout: float | None = None,
+) -> CompletedText:
+    try:
+        result = context.host.run(argv, timeout=timeout)
+    except TimeoutExpired as exc:
+        raise StepFailure(f"{' '.join(argv)} exceeded its deadline", fix) from exc
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure(f"{' '.join(argv)} could not run", fix) from exc
+    if result.returncode != 0:
+        raise StepFailure(f"{' '.join(argv)} exited {result.returncode}", fix)
+    return result
+
+
+def _unit_process(context: ProvisionContext, unit: str, *, timeout: float | None = None) -> _UnitProcess:
+    result = _runner_command(
+        context, ["systemctl", "show", "-p", "ActiveState,MainPID", unit],
+        _RUNNER_GROUP_READ_FIX, timeout=timeout,
     )
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    try:
+        pid = int(fields["MainPID"])
+        state = fields["ActiveState"]
+        if pid < 0 or not state or (state == "active" and not pid):
+            raise ValueError
+    except (KeyError, ValueError) as exc:
+        raise StepFailure(f"cannot read {unit} main process", _RUNNER_GROUP_READ_FIX) from exc
+    return _UnitProcess(state, pid)
+
+
+def _process_holds_group(context: ProvisionContext, unit: str, pid: int, docker_gid: int) -> bool:
+    if not pid:
+        return False
+    path = f"/proc/{pid}/status"
+    try:
+        contents = context.host.read_text(path)
+        groups = next(line.split()[1:] for line in contents.splitlines() if line.startswith("Groups:"))
+        if any(not group.isdecimal() for group in groups):
+            raise ValueError
+        return docker_gid in {int(group) for group in groups}
+    except (OSError, UnicodeError, StopIteration, ValueError) as exc:
+        raise StepFailure(f"cannot read {unit} main process groups in {path}", _RUNNER_GROUP_READ_FIX) from exc
+
+
+def _user_manager(account: PasswdEntry) -> str:
+    return f"user@{account.uid}.service"
+
+
+def _runner_group_holders(
+    context: ProvisionContext, account: PasswdEntry, docker_gid: int | None,
+) -> list[tuple[str, str]]:
+    """The account's membership and every runner unit still holding the group.
+
+    Both instances' computed units are read whatever their markers say, since
+    a unit can run with its marker missing.
+    """
+    if docker_gid is None:
+        return []
+    holders = []
+    if _runner_in_docker_group(context):
+        holders.append(("account", "gh-runner is in the docker group"))
+    for unit in [instance.unit for instance in RUNNER_INSTANCES] + [_user_manager(account)]:
+        process = _unit_process(context, unit)
+        if _process_holds_group(context, unit, process.pid, docker_gid):
+            holders.append((unit, f"{unit} main process holds the docker group"))
+    return holders
+
+
+def _runner_group_findings(
+    context: ProvisionContext, holders: Sequence[tuple[str, str]],
+) -> list[tuple[str, CheckResult]]:
+    if not holders:
+        return []
+    for instance in RUNNER_INSTANCES:
+        busy = _runner_busy(context, instance)
+        if isinstance(busy, CheckResult):
+            return [
+                (name, CheckResult(busy.disposition, f"{detail}; {busy.detail}", busy.fix))
+                for name, detail in holders
+            ]
+        if busy:
+            return [
+                (name, CheckResult(Disposition.PENDING_INPUT, f"{detail}; a job is running on {instance.name}", _RUNNER_WAIT_FIX))
+                for name, detail in holders
+            ]
+    return [(name, CheckResult(Disposition.DRIFT, detail, _RUNNER_GROUP_FIX)) for name, detail in holders]
+
+
+def _restart_runner_manager(
+    context: ProvisionContext, account: PasswdEntry, docker_gid: int, process: _UnitProcess, *,
+    clock: Callable[[], float], sleep: Callable[[float], None],
+) -> None:
+    unit = _user_manager(account)
+    fix = f"Repair {unit}, then re-run provision."
+    previous_daemon = runnerdaemon.daemon_main_pid(context, account)
+    deadline = clock() + runnerdaemon.START_TIMEOUT
+
+    def remaining() -> float:
+        budget = deadline - clock()
+        if budget <= 0:
+            raise StepFailure(f"{unit} did not become ready before its deadline", fix)
+        return budget
+
+    _runner_command(context, ["systemctl", "--no-block", "restart", unit], fix, timeout=remaining())
+    while True:
+        current = _unit_process(context, unit, timeout=remaining())
+        budget = remaining()
+        if current.state == "active" and current.pid != process.pid:
+            if _process_holds_group(context, unit, current.pid, docker_gid):
+                raise StepFailure(f"{unit} new main process still holds the docker group", _RUNNER_GROUP_FIX)
+            remaining()
+            runnerdaemon.wait_for_daemon(context, account, previous_daemon, deadline=deadline, clock=clock, sleep=sleep)
+            return
+        sleep(min(runnerdaemon.POLL_INTERVAL, budget))
+
+
+def _runner_cutover(
+    context: ProvisionContext, account: PasswdEntry, *,
+    clock: Callable[[], float], sleep: Callable[[float], None],
+) -> None:
+    docker_gid = _runner_account_group(context, account)
+    installed = [instance for instance in RUNNER_INSTANCES if _runner_service_installed(context, instance)]
+    if docker_gid is None or not _runner_group_holders(context, account, docker_gid):
+        return
+    for instance in RUNNER_INSTANCES:
+        _refuse_when_busy(context, instance)
+    # Both computed units are stopped whatever their markers say, since a unit
+    # can run with its marker missing and would keep the group.
+    stopped: list[RunnerInstance] = []
+    for instance in RUNNER_INSTANCES:
+        if not _unit_process(context, instance.unit).stopped:
+            _refuse_when_busy(context, instance)
+            _runner_command(context, ["systemctl", "stop", instance.unit], _RUNNER_SERVICE_FIX)
+            stopped.append(instance)
+        if not _unit_process(context, instance.unit).stopped:
+            raise StepFailure(f"{instance.unit} did not stop", _RUNNER_SERVICE_FIX)
+    for instance in RUNNER_INSTANCES:
+        _refuse_when_busy(context, instance)
+    if _runner_in_docker_group(context):
+        _runner_command(context, ["gpasswd", "-d", _RUNNER_USER, "docker"], _RUNNER_GROUP_FIX)
+        if _runner_in_docker_group(context):
+            raise StepFailure("gh-runner is still in the docker group", _RUNNER_GROUP_FIX)
+    manager = _user_manager(account)
+    process = _unit_process(context, manager)
+    if _process_holds_group(context, manager, process.pid, docker_gid):
+        _restart_runner_manager(context, account, docker_gid, process, clock=clock, sleep=sleep)
+    for instance in [*installed, *(item for item in stopped if item not in installed)]:
+        if _unit_process(context, instance.unit).state != "active":
+            _runner_command(context, ["systemctl", "start", instance.unit], _RUNNER_SERVICE_FIX)
+        current = _unit_process(context, instance.unit)
+        if current.state != "active":
+            raise StepFailure(f"{instance.unit} did not start", _RUNNER_SERVICE_FIX)
+        if _process_holds_group(context, instance.unit, current.pid, docker_gid):
+            raise StepFailure(f"{instance.unit} main process still holds the docker group", _RUNNER_GROUP_FIX)
 
 
 def _runner_ready(context: ProvisionContext, instance: RunnerInstance, uid: int, gid: int) -> CheckResult | None:
@@ -693,12 +902,14 @@ class GhRunnerStep(Step):
     """Converge two organization runner instances under one user and sudoers file.
 
     A job on one instance never holds the other's release or registration.
-    Both share the gh-runner account and its sudoers rules for the
-    provision-owned gideon-ci-smoke and gideon-mask wrappers.
+    The shared gh-runner account drives its own rootless daemon and holds no
+    container group. Its sudoers rules admit the provision-owned gideon-ci-smoke
+    and gideon-mask wrappers. The smoke wrapper copies the runner checkout's
+    named inputs as data and runs the installed release's code over the copy.
     """
 
     name = "gh-runner"
-    summary = "install and register the pinned GitHub Actions runner instances"
+    summary = "install the pinned GitHub Actions runners with their own daemon and no container group"
     build_box_only = True
     requires = ("docker-engine", "disk-layout")
 
@@ -811,22 +1022,22 @@ class GhRunnerStep(Step):
                 _RUNNER_REREGISTER_FIX,
             )
 
-        if not context.host.exists(instance.service_file):
+        try:
+            installed = _runner_service_installed(context, instance)
+        except StepFailure as exc:
+            return CheckResult(Disposition.UNFIXABLE, exc.detail, exc.fix)
+        if not installed:
             return CheckResult(
                 Disposition.DRIFT,
                 "the GitHub runner service is not installed",
                 _RUNNER_SERVICE_FIX,
             )
-        try:
-            unit = context.host.read_text(instance.service_file).strip()
-        except (OSError, UnicodeError) as exc:
-            return CheckResult(
-                Disposition.UNFIXABLE,
-                f"cannot read {instance.service_file}: {exc}",
-                _RUNNER_SERVICE_FIX,
-            )
-        enabled = context.host.run(["systemctl", "is-enabled", unit])
-        active = context.host.run(["systemctl", "is-active", unit])
+        enabled = context.host.run(["systemctl", "is-enabled", instance.unit])
+        if enabled.returncode in (126, 127):
+            return CheckResult(Disposition.UNFIXABLE, f"cannot run systemctl for {instance.unit}", _RUNNER_SERVICE_FIX)
+        active = context.host.run(["systemctl", "is-active", instance.unit])
+        if active.returncode in (126, 127):
+            return CheckResult(Disposition.UNFIXABLE, f"cannot run systemctl for {instance.unit}", _RUNNER_SERVICE_FIX)
         if enabled.returncode != 0 or active.returncode != 0:
             return CheckResult(
                 Disposition.DRIFT,
@@ -840,23 +1051,31 @@ class GhRunnerStep(Step):
         )
 
     def check(self, context: ProvisionContext) -> CheckResult:
+        try:
+            wrappers = _runner_wrappers()
+        except StepFailure as exc:
+            return CheckResult(Disposition.UNFIXABLE, exc.detail, exc.fix)
         account = passwd_entry(context, _RUNNER_USER)
         if account is None:
             return CheckResult(Disposition.DRIFT, "gh-runner does not exist", _RUNNER_CREATE_FIX)
-        uid, gid, home = account.uid, account.gid, account.home
-        if uid >= 1000 or not home:
-            return CheckResult(Disposition.UNFIXABLE, "gh-runner is not a system user with a home", _RUNNER_USER_FIX)
-        if not _runner_in_docker_group(context):
-            return CheckResult(Disposition.DRIFT, "gh-runner is not in the docker group", _RUNNER_GROUP_FIX)
+        try:
+            docker_gid = _runner_account_group(context, account)
+            for instance in RUNNER_INSTANCES:
+                _runner_service_installed(context, instance)
+            holders = _runner_group_holders(context, account, docker_gid)
+        except StepFailure as exc:
+            return CheckResult(Disposition.UNFIXABLE, exc.detail, exc.fix)
+        findings = _runner_group_findings(context, holders)
+        findings.extend(runnerdaemon.check(context, account, lambda: _runner_busy(context, RUNNER_INSTANCES[0])))
         if not package_installed(context, _RUNNER_PACKAGE):
-            return CheckResult(Disposition.DRIFT, f"{_RUNNER_PACKAGE} is not installed", _RUNNER_PACKAGE_FIX)
+            findings.append((_RUNNER_PACKAGE, CheckResult(Disposition.DRIFT, f"{_RUNNER_PACKAGE} is not installed", _RUNNER_PACKAGE_FIX)))
 
         token = _runner_token(context)
-        findings = [
-            (instance.name, self._check_instance(context, instance, uid, gid, token))
+        findings.extend(
+            (instance.name, self._check_instance(context, instance, account.uid, account.gid, token))
             for instance in RUNNER_INSTANCES
-        ]
-        for path, expected, fix in _RUNNER_WRAPPERS:
+        )
+        for path, expected, fix in wrappers:
             wrapper = owned_file_check(context.host, path, expected, WRAPPER_MODE, fix, kind="wrapper")
             if wrapper is not None:
                 findings.append((path.name, wrapper))
@@ -877,7 +1096,10 @@ class GhRunnerStep(Step):
                     return CheckResult(disposition, detail, finding.fix)
         raise AssertionError("unexpected runner finding")
 
-    def apply(self, context: ProvisionContext) -> str | None:
+    def apply(
+        self, context: ProvisionContext, *, clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> str | None:
         account = passwd_entry(context, _RUNNER_USER)
         if account is None:
             context.host.run(
@@ -893,12 +1115,18 @@ class GhRunnerStep(Step):
                 ],
                 check=True,
             )
-        if not _runner_in_docker_group(context):
-            context.host.run(["usermod", "-aG", "docker", _RUNNER_USER], check=True)
+            account = passwd_entry(context, _RUNNER_USER)
+        if account is None:
+            raise StepFailure("cannot read gh-runner account after creation", _RUNNER_CREATE_FIX)
+        _runner_account_group(context, account)
+        for instance in RUNNER_INSTANCES:
+            _runner_service_installed(context, instance)
+        runnerdaemon.converge(context, account, lambda: _runner_busy(context, RUNNER_INSTANCES[0]), clock=clock, sleep=sleep)
         if not package_installed(context, _RUNNER_PACKAGE):
             apt_install(context, [_RUNNER_PACKAGE])
         self._ensure_wrappers(context)
         self._ensure_sudoers(context)
+        _runner_cutover(context, account, clock=clock, sleep=sleep)
         token = _runner_token(context)
         failures: list[tuple[str, StepFailure]] = []
         registered_any = False
@@ -906,7 +1134,7 @@ class GhRunnerStep(Step):
         replaced_any = False
         for instance in RUNNER_INSTANCES:
             try:
-                if account is not None and self._check_instance(
+                if self._check_instance(
                     context, instance, account.uid, account.gid, token
                 ).disposition is Disposition.CONVERGED:
                     continue
@@ -946,7 +1174,7 @@ class GhRunnerStep(Step):
             if not checksum_matches(context, str(archive), context.lock.gh_runner.sha256):
                 raise StepFailure(f"{archive} has a checksum mismatch after download", _RUNNER_CHECKSUM_FIX)
 
-        service_installed = context.host.exists(instance.service_file)
+        service_installed = _runner_service_installed(context, instance)
         registered = context.host.exists(instance.settings_file)
         reregister = False
         if registered:
@@ -991,15 +1219,16 @@ class GhRunnerStep(Step):
         if not service_installed:
             context.host.run(["./svc.sh", "install", _RUNNER_USER], cwd=instance.directory, check=True)
         # svc.sh start never enables the unit; a unit someone disabled is enabled here.
-        unit = context.host.read_text(instance.service_file).strip()
-        context.host.run(["systemctl", "enable", unit], check=True)
+        if not _runner_service_installed(context, instance):
+            raise StepFailure(f"{instance.service_file} is missing", _RUNNER_SERVICE_FIX)
+        context.host.run(["systemctl", "enable", instance.unit], check=True)
         context.host.run(["./svc.sh", "start"], cwd=instance.directory, check=True)
         return replaced, registered_now
 
     def _ensure_wrappers(self, context: ProvisionContext) -> None:
         """Write the fixed wrappers before promoting the rules that admit them."""
 
-        for path, expected, fix in _RUNNER_WRAPPERS:
+        for path, expected, fix in _runner_wrappers():
             if owned_file_check(context.host, path, expected, WRAPPER_MODE, fix, kind="wrapper") is None:
                 continue
             context.host.mkdir(path.parent, mode=0o755, parents=True, exist_ok=True)

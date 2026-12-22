@@ -1,6 +1,7 @@
 """Environment and secret-file settings for the queue worker."""
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,10 +27,19 @@ OPENSEARCH_PASSWORD_FILE_ENV: Final = "GIDEON_WORKER_OPENSEARCH_PASSWORD_FILE"
 QDRANT_URL_ENV: Final = "GIDEON_WORKER_QDRANT_URL"
 QDRANT_KEY_FILE_ENV: Final = "GIDEON_WORKER_QDRANT_KEY_FILE"
 EMBED_URL_ENV: Final = "GIDEON_WORKER_EMBED_URL"
+EMBED_MODEL_ENV: Final = "GIDEON_WORKER_EMBED_MODEL"
+EMBED_SPACE_ENV: Final = "GIDEON_WORKER_EMBED_SPACE"
+EMBED_DIMENSIONS_ENV: Final = "GIDEON_WORKER_EMBED_DIMENSIONS"
 EMBED_KEY_FILE_ENV: Final = "GIDEON_WORKER_EMBED_KEY_FILE"
 PARSE_SOCKETS_ENV: Final = "GIDEON_WORKER_PARSE_SOCKETS"
 PARSE_CLIENT_DIRECTORY_ENV: Final = "GIDEON_WORKER_PARSE_CLIENT_DIRECTORY"
 UPLOAD_STORE_ROOT_ENV: Final = "GIDEON_WORKER_UPLOAD_STORE_ROOT"
+
+# Held equal to the dense client's bounds and the profile's space grammar by test.
+SERVED_MODEL_PATTERN: Final = r"[A-Za-z0-9._-]{1,64}"
+EMBEDDING_SPACE_ID: Final = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+# exempt: the bound caps the embedder's configured vector width.
+DIMENSIONS_MAX: Final = 65_536
 
 
 class WorkerSettingsError(ValueError):
@@ -61,6 +71,9 @@ class Settings:
     upload_store_root: Path = gideon.host.cas.ROOT
     parse_sockets: tuple[Path, ...] = ()
     parse_client_directory: Path | None = None
+    embed_model: str | None = None
+    embed_space: str | None = None
+    embed_dimensions: int | None = None
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -88,6 +101,31 @@ def _positive_integer(environ: Mapping[str, str], name: str) -> int:
             "Fix: rerun sudo python3 -m gideon apply."
         )
     return number
+
+
+def _embed_identity(environ: Mapping[str, str]) -> tuple[str | None, str | None, int | None]:
+    if not any(name in environ for name in (EMBED_MODEL_ENV, EMBED_SPACE_ENV, EMBED_DIMENSIONS_ENV)):
+        return None, None, None
+
+    model = environ.get(EMBED_MODEL_ENV, "")
+    if re.fullmatch(SERVED_MODEL_PATTERN, model) is None:
+        raise WorkerSettingsError(
+            f"Environment variable {EMBED_MODEL_ENV} must name a served model. "
+            "Fix: rerun sudo python3 -m gideon apply."
+        )
+    space = environ.get(EMBED_SPACE_ENV, "")
+    if EMBEDDING_SPACE_ID.fullmatch(space) is None:
+        raise WorkerSettingsError(
+            f"Environment variable {EMBED_SPACE_ENV} must name an embedding space. "
+            "Fix: rerun sudo python3 -m gideon apply."
+        )
+    dimensions = _positive_integer(environ, EMBED_DIMENSIONS_ENV)
+    if dimensions > DIMENSIONS_MAX:
+        raise WorkerSettingsError(
+            f"Environment variable {EMBED_DIMENSIONS_ENV} exceeds the vector width limit. "
+            "Fix: rerun sudo python3 -m gideon apply."
+        )
+    return model, space, dimensions
 
 
 def read_password(path: Path) -> str:
@@ -169,6 +207,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     embed_url = _http_url(values, EMBED_URL_ENV)
     embed_key_file = Path(_required(values, EMBED_KEY_FILE_ENV))
     read_password(embed_key_file)
+    embed_model, embed_space, embed_dimensions = _embed_identity(values)
     upload_store_root = _absolute_path(
         _required(values, UPLOAD_STORE_ROOT_ENV), UPLOAD_STORE_ROOT_ENV
     )
@@ -206,6 +245,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         upload_store_root=upload_store_root,
         parse_sockets=parse_sockets,
         parse_client_directory=parse_client_directory,
+        embed_model=embed_model,
+        embed_space=embed_space,
+        embed_dimensions=embed_dimensions,
     )
 
 

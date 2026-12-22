@@ -8,15 +8,26 @@ import shlex
 import subprocess
 import unittest
 from collections.abc import Collection, Mapping
+from datetime import timedelta
 from fractions import Fraction
 from pathlib import Path
 from typing import ClassVar, Self, cast
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+import test_backup_push
 import test_models_lock
+from test_protectedcopy import listing
 
-from gideon.host import cotenants, gpus, nogpu, prometheus, worker
+from gideon.host import (
+    backupset,
+    cotenants,
+    gpus,
+    nogpu,
+    prometheus,
+    protectedcopy,
+    worker,
+)
 from gideon.host.checks import (
     CHECKS,
     MEBIBYTE,
@@ -64,7 +75,12 @@ from gideon.host.checks.network import (
     PortsCheck,
     network_inspect_argv,
 )
-from gideon.host.checks.services import BackupSshCheck, LdapCheck, SmtpCheck
+from gideon.host.checks.services import (
+    BackupProtectedCheck,
+    BackupSshCheck,
+    LdapCheck,
+    SmtpCheck,
+)
 from gideon.host.corpus.lockfile import (
     SCHEMA_VERSION,
     Lockfile,
@@ -90,7 +106,7 @@ from gideon.host.render.worker import PIPELINE_VERSION
 from gideon.host.site import SiteConfig, load_site, render_errors
 from gideon.host.sshtarget import BACKUP_PROBE_SHA256
 from gideon.host.steps.nvidia import _LOADED_VERSION
-from gideon.host.sysio import Command, PathLike
+from gideon.host.sysio import Command, Host, PathLike
 from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -298,7 +314,7 @@ def completed(
 
 
 def context(
-    host: FakeHost,
+    host: Host,
     site=None,
     lock=None,
     models=None,
@@ -368,6 +384,7 @@ class Registry(unittest.TestCase):
                 "docker-networks",
                 "ldap",
                 "backup-ssh",
+                "backup-protected",
                 "smtp",
                 "data-volume",
                 "host-memory",
@@ -1901,6 +1918,67 @@ class BackupSsh(unittest.TestCase):
             "Install rsync and coreutils sha256sum on the backup target per "
             "docs/runbooks/office-services-setup.md §3, then re-run preflight.",
         )
+
+
+class BackupProtected(unittest.TestCase):
+    def _configured(self, host: Host) -> PreflightContext:
+        original = make_site()
+        target = dataclasses.replace(original.backup.target, protected_path="/fictitious/protected")
+        configured = dataclasses.replace(original, backup=dataclasses.replace(original.backup, target=target))
+        return context(host, site=configured)
+
+    def test_unset_warns_without_connecting(self) -> None:
+        host = FakeHost()
+        row = BackupProtectedCheck().run(context(host))
+        self.assertEqual(row.severity, Severity.WARN)
+        self.assertIn("backup.target.protected_path is unset", row.detail)
+        self.assertEqual(host.calls, [])
+        self.assertEqual(row.fix, protectedcopy.protected_fix("preflight"))
+
+    def test_refused_backup_ssh_warns_without_another_connection(self) -> None:
+        host = FakeHost(commands={SSH_CONNECT: completed(SSH_CONNECT, "", 255)})
+        configured = self._configured(host)
+        refused = BackupSshCheck().run(configured)
+        self.assertEqual(refused.severity, Severity.REFUSE)
+        before = list(host.calls)
+        row = BackupProtectedCheck().run(dataclasses.replace(
+            configured, earlier_reports={"backup-ssh": refused},
+        ))
+        self.assertEqual(row.severity, Severity.WARN)
+        self.assertIn("backup-ssh refused", row.detail)
+        self.assertEqual(host.calls, before)
+
+    def test_readings_set_the_severity_without_judging_age(self) -> None:
+        now = test_backup_push.NOW
+        stale_age = protectedcopy.PROTECTED_MAX_AGE_HOURS + 1
+        stale = backupset.nightly_label(now - timedelta(hours=stale_age))
+        cases = (
+            ("ok", Severity.PASS, listing(), (0, "refused\trefused\n"), "refused both attempts"),
+            ("stale", Severity.PASS, listing(label=stale), (0, "refused\trefused\n"), "refused both attempts"),
+            ("no-copy", Severity.WARN, "", (0, ""), "no protected copy"),
+            ("unverified", Severity.WARN, listing(marker=False), (0, "refused\tnot-attempted\n"), "holds the marker"),
+            ("unreadable", Severity.REFUSE, listing(), (1, ""), "could not be confirmed"),
+            ("writable", Severity.REFUSE, listing(), (0, "succeeded\tsucceeded\n"), "writable by the backup login"),
+        )
+        for state, severity, text, attempts, sentence in cases:
+            with self.subTest(state=state):
+                host = test_backup_push.host(protected_replies={
+                    "listing": (0, text), "attempts": attempts,
+                })
+                configured = self._configured(host)
+                with mock.patch.object(services, "datetime") as clock:
+                    clock.now.return_value = now
+                    row = BackupProtectedCheck().run(configured)
+                self.assertEqual(row.severity, severity)
+                self.assertIn(sentence, row.detail)
+                self.assertEqual(len(host.calls), 2 if state == "no-copy" else 3)
+                self.assertEqual(row.fix, "" if severity is Severity.PASS else protectedcopy.protected_fix("preflight"))
+                if state == "stale":
+                    self.assertIn(f"{stale_age:.1f} h old", row.detail)
+                for value in (configured.site.backup.target.path, configured.site.backup.target.host,
+                              configured.site.backup.target.protected_path):
+                    assert value is not None
+                    self.assertNotIn(value, row.detail)
 
 
 class Smtp(unittest.TestCase):

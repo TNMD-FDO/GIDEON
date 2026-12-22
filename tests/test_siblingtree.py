@@ -1,4 +1,4 @@
-"""Exercise the sibling wrappers over throwaway worktrees and signed tags."""
+"""Exercise the sibling wrappers over throwaway worktrees, pushes and signed tags."""
 
 import ast
 import fcntl
@@ -14,7 +14,7 @@ import subprocess
 import sys
 import unittest
 from collections.abc import Callable
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 from gideon.evaluation import command as evaluation
 from gideon.evaluation import evalset, reference
-from gideon.host import courts, releasetag, siblingtree, stores, sysio
+from gideon.host import courts, releasetag, report, siblingtree, stores, sysio
 from gideon.host.render import ARTIFACTS, ci, command
 from gideon.host.render.services import declared_sources
 from gideon.host.render.systemd import NIGHTLY_SET_SLICES
@@ -176,11 +176,12 @@ class _SiblingFixture(unittest.TestCase):
     def refused(
         self, *words: str, problem: str, code: int = 2, git_calls: int | None = None,
         verb: str = "up", **overrides: Any,
-    ) -> None:
+    ) -> str:
         status, error = self.invoke(*words, verb=verb, **overrides)
         self.assertEqual(status, code, error)
         self.assertEqual(len(error.splitlines()), 1)
-        self.assertTrue(error.startswith(f"gideon-dev-ci-{verb}: "), error)
+        wrapper = "gideon-ci-smoke" if overrides.get("push_checkout") is not None else f"gideon-dev-ci-{verb}"
+        self.assertTrue(error.startswith(f"{wrapper}: "), error)
         self.assertIn(problem, error)
         self.assertIn(" Fix: ", error)
         self.assertTrue(all(argv[0] == "/usr/bin/git" for argv, _ in self.calls))
@@ -190,6 +191,7 @@ class _SiblingFixture(unittest.TestCase):
         if self.state.exists():
             self.assertLessEqual(set(self.state.iterdir()), {self.state / siblingtree.LOCK_PATH.name})
         self.calls.clear()
+        return error
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
@@ -226,6 +228,12 @@ class WorktreeTests(_SiblingFixture):
                      str(self.primary), str(self.worktree / "deeper"), str(unregistered)):
             with self.subTest(path=path):
                 self.refused("--worktree", path, problem="path" if path != str(unregistered) else "registered")
+
+    def test_reserved_push_slug_refuses_before_git(self) -> None:
+        reserved = self.worktree.with_name(siblingtree.PUSH_TREE_NAME)
+        self.git(self.primary, "-c", f"safe.directory={self.primary}", "worktree", "move",
+                 str(self.worktree), str(reserved))
+        self.refused("--worktree", str(reserved), problem="reserved", git_calls=0)
 
     def test_link_on_path_or_in_place_of_worktree_refuses(self) -> None:
         alias = self.base / "alias"
@@ -571,6 +579,149 @@ class WorktreeTests(_SiblingFixture):
                              git_calls=0 if verb == "down" else 1)
         self.assertEqual(self.invoke(verb="down"), (0, ""))
         self.assertTrue(path.is_file())
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class PushTests(_SiblingFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.checkout = self.base / "runner" / "checkout"
+        shutil.copytree(self.worktree, self.checkout, ignore=shutil.ignore_patterns(".git"))
+        (self.checkout / "unlisted").write_text("fictitious unlisted text")
+        if os.getuid() == 0:
+            for path in (self.checkout, *self.checkout.rglob("*")):
+                os.chown(path, self.caller.uid, self.caller.gid)
+
+    def test_push_copies_only_named_inputs_and_runs_the_installed_child(self) -> None:
+        self.assertFalse((self.checkout / ".git").exists())
+        self.assertEqual(self.invoke(verb="smoke", push_checkout=self.checkout, after_check=self.assert_locked), (0, ""))
+        argv, _ = self.child_call()
+        copy = Path(argv[-1])
+        self.assertEqual(argv, ["/usr/bin/python3", "-B", "-s", "-m", "tools.cistack", "smoke", "--checkout", str(copy)])
+        self.assertEqual(copy.parent, self.state / siblingtree.TREES_HOME.name / siblingtree.PUSH_TREE_NAME)
+        self.assertRegex(copy.name, r"^[0-9a-f]{64}$")
+        expected_files = {Path(name) for name in siblingtree.FILES} | {Path(name) / "example.txt" for name in siblingtree.TREES}
+        expected_directories = {parent for path in expected_files for parent in path.parents if parent != Path(".")}
+        self.assertEqual({path.relative_to(copy) for path in copy.rglob("*")}, expected_files | expected_directories)
+        for name in expected_files:
+            self.assertEqual((copy / name).read_bytes(), (self.checkout / name).read_bytes())
+        self.assertFalse((copy / "unlisted").exists())
+        self.assertFalse(any(argv[0] == "/usr/bin/git" for argv, _ in self.calls))
+
+    def test_link_on_checkout_path_refuses(self) -> None:
+        alias = self.base / "runner-alias"
+        alias.symlink_to(self.checkout.parent, target_is_directory=True)
+        error = self.refused(verb="smoke", push_checkout=alias / self.checkout.name,
+                             problem="without following links", git_calls=0)
+        self.assertIn(siblingtree._PUSH_FIX, error)
+
+    def test_link_as_listed_file_refuses(self) -> None:
+        listed = self.checkout / siblingtree.FILES[0]
+        listed.unlink()
+        listed.symlink_to(self.release_entry)
+        self.refused(verb="smoke", push_checkout=self.checkout, problem=listed.name, git_calls=0)
+
+    def test_foreign_entry_and_final_directory_refuse(self) -> None:
+        real_fstat = os.fstat
+        listed = self.checkout / siblingtree.FILES[0]
+        for path, problem in ((listed, listed.name), (self.checkout, "ownership")):
+            inode = path.stat().st_ino
+
+            def foreign(fd: int, inode: int = inode) -> os.stat_result:
+                details = real_fstat(fd)
+                if details.st_ino != inode:
+                    return details
+                fields = list(details)
+                fields[4] = max(self.caller.uid, self.root.uid) + 100
+                return os.stat_result(fields)
+
+            with self.subTest(path=path), patch.object(siblingtree.os, "fstat", side_effect=foreign):
+                self.refused(verb="smoke", push_checkout=self.checkout, problem=problem, git_calls=0)
+
+    def test_root_owned_final_directory_refuses(self) -> None:
+        root = siblingtree.Caller(0, 0, "root", self.base)
+        real_fstat = os.fstat
+        inode = self.checkout.stat().st_ino
+
+        def owned_by_root(fd: int) -> os.stat_result:
+            details = real_fstat(fd)
+            if details.st_ino != inode:
+                return details
+            fields = list(details)
+            fields[4] = root.uid
+            return os.stat_result(fields)
+
+        with patch.object(siblingtree.os, "fstat", side_effect=owned_by_root):
+            error = self.refused(verb="smoke", push_checkout=self.checkout, problem="runner checkout is not owned",
+                                 root=root, geteuid=lambda: root.uid, git_calls=0)
+        self.assertIn(siblingtree._PUSH_FIX, error)
+
+    def test_swap_after_check_uses_the_checked_descriptor(self) -> None:
+        target = self.base / "replacement"
+        shutil.copytree(self.checkout, target)
+        listed = siblingtree.FILES[0]
+        (target / listed).write_text("fictitious replacement text")
+        if os.getuid() == 0:
+            for path in (target, *target.rglob("*")):
+                os.chown(path, self.caller.uid, self.caller.gid)
+        checked = (self.checkout / listed).read_bytes()
+        replacement_inodes = {path.stat().st_ino for path in (target, *target.rglob("*"))}
+        real_open = os.open
+
+        def opened(*args: Any, **kwargs: Any) -> int:
+            fd = real_open(*args, **kwargs)
+            if os.fstat(fd).st_ino in replacement_inodes:
+                os.close(fd)
+                self.fail("opened a replacement entry")
+            return fd
+
+        def swap() -> None:
+            self.assert_locked()
+            self.checkout.rename(self.checkout.with_name("checked"))
+            target.rename(self.checkout)
+
+        with patch.object(siblingtree.os, "open", side_effect=opened):
+            self.assertEqual(self.invoke(verb="smoke", push_checkout=self.checkout, after_check=swap), (0, ""))
+        argv, _ = self.child_call()
+        self.assertEqual((Path(argv[-1]) / listed).read_bytes(), checked)
+        self.assertFalse(any(argv[0] == "/usr/bin/git" for argv, _ in self.calls))
+
+    def test_arguments_and_wrong_verbs_refuse_before_the_caller_is_read(self) -> None:
+        for verb, words in (("smoke", ("example",)), ("smoke", ("",)),
+                            ("smoke", ("--worktree", str(self.worktree))), ("up", ()), ("down", ())):
+            with self.subTest(verb=verb, words=words), patch.object(siblingtree, "_caller") as caller:
+                error = self.refused(*words, verb=verb, push_checkout=self.checkout, problem="grammar", git_calls=0)
+                self.assertIn(f"{siblingtree.WRAPPER_HOME / 'gideon-ci-smoke'} without arguments", error)
+                caller.assert_not_called()
+
+    def test_missing_release_copy_refuses(self) -> None:
+        self.release_entry.unlink()
+        self.refused(verb="smoke", push_checkout=self.checkout, problem="dev-wrappers", git_calls=0)
+
+    def test_root_and_unresolvable_sudo_accounts_refuse(self) -> None:
+        self.refused(verb="smoke", push_checkout=self.checkout, problem="sudo account",
+                     environ={"SUDO_UID": "0"}, git_calls=0)
+
+        def unknown(uid: int) -> pwd.struct_passwd:
+            raise KeyError(uid)
+
+        self.refused(verb="smoke", push_checkout=self.checkout, problem="sudo account", getpwuid=unknown,
+                     git_calls=0)
+
+    def test_held_lock_skips_push_with_stage_rows_and_refuses_worktree(self) -> None:
+        stdout = io.StringIO()
+        with siblingtree._state_lock(state_home=self.state, root=self.root, walk_root=self.base), redirect_stdout(stdout):
+            self.assert_locked()
+            self.assertEqual(self.invoke(verb="smoke", push_checkout=self.checkout), (0, ""))
+            self.assertEqual(self.calls, [])
+            self.assertEqual(set(self.state.iterdir()), {self.state / siblingtree.LOCK_PATH.name})
+            self.refused("--worktree", str(self.worktree), verb="smoke", problem="Wait for it to finish",
+                         code=1, git_calls=1)
+        rows = (
+            report.StageResult("preconditions", True, f"{self.checkout} checked; the release copy present", ""),
+            report.StageResult("skipped", True, siblingtree._SKIP_DETAIL, ""),
+        )
+        self.assertEqual(stdout.getvalue(), "\n".join(report.stage_line(row) for row in rows) + "\n")
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "git and ssh-keygen are required")

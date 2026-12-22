@@ -23,8 +23,8 @@ from gideon.evaluation import judgments, record
 from gideon.host import cas, weights
 from gideon.host.corpus.sources import source_by_name
 from gideon.host.images import parse_registry, reference
-from gideon.host.index import sample
-from gideon.host.models import GIGABYTE
+from gideon.host.index import header, sample
+from gideon.host.models import EMBEDDING_SPACE_ID, GIGABYTE
 from gideon.host.render import parse, render_all, worker
 from gideon.host.render.api import (
     API_IMAGE_NAME,
@@ -62,6 +62,7 @@ from gideon.host.stores import ROLE_SPECS
 from gideon.worker import (
     agreement,
     anchors,
+    binding,
     caselaw,
     citations,
     dense,
@@ -82,6 +83,14 @@ from gideon.worker.pipeline import PIPELINE_VERSION, PIPELINES
 
 
 class WorkerIdentity(unittest.TestCase):
+    def test_binding_identity_matches_the_worker(self) -> None:
+        for name in (
+            "BIND_TASK", "UNBIND_TASK", "BINDING_QUEUE", "BINDING_PRIORITY",
+            "BINDING_STATES", "BINDING_FAILURE_REASONS", "TENANT_PATTERN",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(getattr(worker, name), getattr(binding, name))
+
     def test_upload_identity_matches_the_worker(self) -> None:
         self.assertEqual((worker.UPLOAD_TASK, worker.UPLOAD_QUEUE), (upload.UPLOAD_TASK, upload.UPLOAD_QUEUE))
         self.assertEqual(worker.UPLOAD_STORE_ROOT_ENV, settings.UPLOAD_STORE_ROOT_ENV)
@@ -115,6 +124,11 @@ class WorkerIdentity(unittest.TestCase):
         for name in ("QDRANT_URL_ENV", "QDRANT_KEY_FILE_ENV", "EMBED_URL_ENV", "EMBED_KEY_FILE_ENV"):
             with self.subTest(name=name):
                 self.assertEqual(getattr(worker, name), getattr(settings, name))
+
+    def test_embed_identity_grammars_match_the_dense_client_and_profile(self) -> None:
+        self.assertEqual(settings.SERVED_MODEL_PATTERN, dense.SERVED_MODEL_PATTERN)
+        self.assertEqual(settings.DIMENSIONS_MAX, dense.DIMENSIONS_MAX)
+        self.assertEqual(settings.EMBEDDING_SPACE_ID, EMBEDDING_SPACE_ID)
 
     def test_overruled_identity_matches_the_worker(self) -> None:
         for name in (
@@ -294,6 +308,9 @@ class WorkerIdentity(unittest.TestCase):
                 worker.QDRANT_URL_ENV,
                 worker.QDRANT_KEY_FILE_ENV,
                 worker.EMBED_URL_ENV,
+                worker.EMBED_MODEL_ENV,
+                worker.EMBED_SPACE_ENV,
+                worker.EMBED_DIMENSIONS_ENV,
                 worker.EMBED_KEY_FILE_ENV,
                 worker.PARSE_SOCKETS_ENV,
                 worker.PARSE_CLIENT_DIRECTORY_ENV,
@@ -316,6 +333,9 @@ class WorkerIdentity(unittest.TestCase):
                 settings.QDRANT_URL_ENV,
                 settings.QDRANT_KEY_FILE_ENV,
                 settings.EMBED_URL_ENV,
+                settings.EMBED_MODEL_ENV,
+                settings.EMBED_SPACE_ENV,
+                settings.EMBED_DIMENSIONS_ENV,
                 settings.EMBED_KEY_FILE_ENV,
                 settings.PARSE_SOCKETS_ENV,
                 settings.PARSE_CLIENT_DIRECTORY_ENV,
@@ -414,6 +434,7 @@ class WorkerBlock(unittest.TestCase):
                 "gideon/worker", "gideon/parse", "gideon/host/cas.py", "gideon/host/sysio.py",
                 "gideon/host/report.py", "gideon/casecite", "gideon/extraction",
                 "gideon/host/index/sample.py", "gideon/host/index/header.py",
+                "gideon/host/index/matterslayout.py",
             ),
             "Fix: declare the worker package and its store dependencies.",
         )
@@ -452,6 +473,9 @@ class WorkerBlock(unittest.TestCase):
                     and INTERNAL_NETWORK_NAME in candidate.get("networks", ())
                 )
                 self.assertIn("prometheus", internal_peers)
+                space = rendered_inputs.profile.embedding_space
+                embed = rendered_inputs.profile.model(EMBED.role)
+                assert space is not None and embed is not None
                 self.assertEqual(
                     block,
                     {
@@ -499,6 +523,9 @@ class WorkerBlock(unittest.TestCase):
                             worker.QDRANT_KEY_FILE_ENV: f"/run/secrets/{QDRANT_SECRET_NAME}",
                             worker.EMBED_URL_ENV: f"http://{EMBED.service_name}:{EMBED.port}",
                             worker.EMBED_KEY_FILE_ENV: f"/run/secrets/{EMBED_SECRET_NAME}",
+                            worker.EMBED_MODEL_ENV: embed.serve.served_name,
+                            worker.EMBED_SPACE_ENV: header.embedding_space(space.id, header.RELEASE_HEADER),
+                            worker.EMBED_DIMENSIONS_ENV: str(space.dimensions),
                             worker.PARSE_SOCKETS_ENV: ",".join(
                                 str(path / parse.PARSE_SOCKET_NAME) for path in parse.parse_spool_paths()
                             ),
@@ -536,6 +563,21 @@ class WorkerBlock(unittest.TestCase):
                         absent, block,
                         f"Fix: remove {absent} from the worker's Compose block.",
                     )
+
+    def test_embed_identity_absent_without_space_or_model(self) -> None:
+        base = inputs(no_gpu=True)
+        target = parse_registry(base.site.registry)
+        assert target is not None
+        for profile in (
+            replace(base.profile, embedding_space=None),
+            replace(base.profile, models=tuple(model for model in base.profile.models if model.role != EMBED.role)),
+        ):
+            with self.subTest(profile=profile):
+                block = WorkerService().block(replace(base, profile=profile), target)
+                environment = block["environment"]
+                assert isinstance(environment, Mapping)
+                for name in (worker.EMBED_MODEL_ENV, worker.EMBED_SPACE_ENV, worker.EMBED_DIMENSIONS_ENV):
+                    self.assertNotIn(name, environment)
 
     def test_worker_source_change_recreates_only_the_worker(self) -> None:
         files = {**declared_source_files(), **artifact_source_files()}

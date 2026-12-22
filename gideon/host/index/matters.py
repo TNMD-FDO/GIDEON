@@ -1,29 +1,32 @@
-"""Release layout, deterministic identity, and convergence of the matters generation."""
+"""Deterministic identity and convergence of the matters generation."""
 
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Literal
 
 from gideon.host import derivedstores, models, report
 from gideon.host.corpus.snapshots import retry_fix
 from gideon.host.index import aliases, build, record
 from gideon.host.index.generations import valid_generation_name
-from gideon.host.render import worker
+from gideon.host.index.matterslayout import (
+    COLLECTION_NAME,
+    INDEX_BODY,
+    LAYOUT_NUMBER,
+    PAYLOAD_INDEXES,
+    collection_body,
+)
 from gideon.host.render.opensearch import OPENSEARCH_PASSWORD_SECRET_NAME
 from gideon.host.render.qdrant import QDRANT_SECRET_NAME
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
 
-# exempt: the layout number is an identity, moved with the store bodies.
-LAYOUT_NUMBER: Final = 1
-
 
 def generation_name(space_id: str) -> str:
     """Name the release's matters generation in the profile's embedding space."""
 
-    name = f"{worker.UPLOAD_COLLECTION_NAMES[0]}__m{LAYOUT_NUMBER}__{space_id}"
+    name = f"{COLLECTION_NAME}__m{LAYOUT_NUMBER}__{space_id}"
     if not valid_generation_name(name):
         raise ValueError(
             "Invalid matters generation name. Fix: use a lowercase embedding space id "
@@ -35,63 +38,8 @@ def generation_name(space_id: str) -> str:
 def inputs_hash(space_id: str) -> str:
     """Hash the collection, layout number, and embedding space in canonical lines."""
 
-    text = "\n".join((worker.UPLOAD_COLLECTION_NAMES[0], str(LAYOUT_NUMBER), space_id, ""))
+    text = "\n".join((COLLECTION_NAME, str(LAYOUT_NUMBER), space_id, ""))
     return hashlib.sha256(text.encode()).hexdigest()
-
-
-# The worker's citation analyzer is shared by contract with the host layout.
-_CITATION_FORMS: Final = (
-    ("§§", "sections"), ("§", "section"),
-    ("U.S.C.", "usc"), ("C.F.R.", "cfr"), ("U.S.S.G.", "ussg"),
-    ("Fed. R. Crim. P.", "fedrcrimp"), ("Fed. R. Civ. P.", "fedrcivp"),
-    ("Fed. R. App. P.", "fedrappp"), ("Fed. R. Evid.", "fedrevid"),
-)
-INDEX_BODY: Final[dict[str, Any]] = {
-    "settings": {
-        "number_of_shards": 1,
-        "refresh_interval": "1s",
-        "translog.durability": "request",
-        "analysis": {
-            "char_filter": {"citation_forms": {
-                "type": "mapping",
-                "mappings": [rf"{form} => \u0020{token}\u0020" for form, token in _CITATION_FORMS],
-            }},
-            "analyzer": {"citation": {
-                "type": "custom", "char_filter": ["citation_forms"],
-                "tokenizer": "standard", "filter": ["lowercase"],
-            }},
-        },
-    },
-    "mappings": {
-        "dynamic": "strict", "_meta": {"layout_number": LAYOUT_NUMBER},
-        "properties": {
-            "text": {"type": "text", "analyzer": "citation"},
-            **{key: {"type": "keyword"} for key in (
-                "kb_id", "chunk_id", "doc_id", "content_hash",
-                "doc_type", "profile", "section_type", "dupe_cluster",
-            )},
-            **{key: {"type": "integer"} for key in ("ordinal", "char_start", "char_end", "token_count")},
-            "boilerplate": {"type": "boolean"},
-        },
-    },
-}
-
-
-def collection_body(dimensions: int) -> dict[str, Any]:
-    """Create the vector configuration with the profile's vector width."""
-
-    # E78 starting value: per-tenant graphs and an int8 copy in memory.
-    return {
-        "vectors": {"size": dimensions, "distance": "Cosine", "datatype": "float16", "on_disk": True},
-        "hnsw_config": {"m": 0, "payload_m": 16, "ef_construct": 100},
-        "quantization_config": {"scalar": {"type": "int8", "always_ram": True}},
-    }
-
-
-PAYLOAD_INDEXES: Final[dict[str, str | dict[str, str | bool]]] = {
-    "kb_id": {"type": "keyword", "is_tenant": True},
-    **dict.fromkeys(("doc_id", "doc_type", "profile", "section_type", "dupe_cluster"), "keyword"),
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +226,7 @@ def ensure_generation(
     except ValueError:
         return refuse(Problem("invalid matters generation name", "Restore a valid embedding space id in models.lock."))
 
-    collection = worker.UPLOAD_COLLECTION_NAMES[0]
+    collection = COLLECTION_NAME
     digest = inputs_hash(space.id)
     rows = record.read_generations(host, rendered_dir, command_path=command_path)
     if isinstance(rows, Problem):

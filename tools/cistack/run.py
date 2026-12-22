@@ -61,10 +61,13 @@ from gideon.host.render.ci import (
     RECORD_RELAY_SERVICE_NAME,
     RELAY_SERVICE_NAME,
     RERANK_RELAY_SERVICE_NAME,
+    SIBLING_READER_ROLE,
+    SIBLING_READER_SECRET_NAME,
     ci_compose_document,
     ci_env_file,
     ci_instruction,
     ci_manifest,
+    ci_production_secret_files,
     ci_relays,
 )
 from gideon.host.render.command import load_render_inputs
@@ -96,6 +99,7 @@ from gideon.host.report import (
     command_detail,
     print_stage,
 )
+from gideon.host.steps.command import INSTALL_HOME
 from gideon.host.sysio import Host, LockingHost, PathLike
 
 CI_SERVICES: Final[tuple[str, ...]] = (
@@ -110,6 +114,11 @@ CI_SERVICES: Final[tuple[str, ...]] = (
 _ROOT_FIX: Final = "Run sudo python3 -m tools.cistack <up|smoke|down|status>, then retry."
 _UP_COMMAND: Final = "sudo python3 -m tools.cistack up"
 _UP_FIX: Final = f"Run {_UP_COMMAND}, then retry."
+# gideon.worker.corpuscheck's exit codes, restated since the host imports no
+# worker module; a test holds the two equal.
+_CORPUS_SIGN_IN_REFUSED: Final = 2
+_CORPUS_HOST_UNREACHABLE: Final = 3
+_CORPUS_TABLE_REFUSED: Final = 4
 _DOWN_ROOT_FIX: Final = "Run sudo python3 -m tools.cistack down, then retry."
 _SMOKE_ROOT_FIX: Final = "Run sudo python3 -B -m tools.cistack smoke, then retry."
 _SMOKE_FAILED_FIX: Final = "Read the eval run rows above, the gate's first, then retry."
@@ -437,6 +446,25 @@ def _secrets_stage(
             None,
         )
     inputs = loaded[0]
+    for path in ci_production_secret_files(inputs):
+        try:
+            if stat.S_ISREG(io.stat(path).st_mode):
+                continue
+        except FileNotFoundError:
+            problem = f"Production secret file is missing: {path}."
+        except OSError as error:
+            problem = f"Production secret file could not be inspected: {path} ({type(error).__name__})."
+        else:
+            problem = f"Production secret is not a regular file: {path}."
+        if path.name == SIBLING_READER_SECRET_NAME:
+            fix = (
+                f"Run {command('upgrade <tag>')} on production to install the release carrying {SIBLING_READER_ROLE}, "
+                f"or run {command('apply')} from {INSTALL_HOME} if that release is installed. "
+                f"Then run {_UP_COMMAND} again."
+            )
+        else:
+            fix = f"Run {command('apply')} from {INSTALL_HOME} on production, then run {_UP_COMMAND} again."
+        return StageResult("secrets", False, problem, fix), None
     detail = (
         f"created generated secrets: {', '.join(ensured.created)}"
         if ensured.created
@@ -663,6 +691,38 @@ def _verify_stage(
     )
     if not ready:
         return StageResult("verify", False, detail, apply.service_fix(ci_stack.project_dir, service, expected))
+    worker_fix = (
+        f"Check the sibling worker's settings and checkout. Run {stack.logs_fix(ci_stack.project_dir, WORKER_SERVICE_NAME)}, "
+        f"then run {_UP_COMMAND} again."
+    )
+    try:
+        corpus = io.run(stack.exec_argv(
+            ci_stack.project_dir, WORKER_SERVICE_NAME, "python", "-m", "gideon.worker.corpuscheck",
+        ))
+    except (OSError, subprocess.SubprocessError) as error:
+        return StageResult("verify", False, f"worker corpus check could not run ({type(error).__name__})", worker_fix)
+    if corpus.returncode == _CORPUS_SIGN_IN_REFUSED:
+        return StageResult(
+            "verify", False, "production corpus sign-in refused",
+            f"If production's release predates {SIBLING_READER_ROLE}, run {command('upgrade <tag>')} on production "
+            f"to install the release carrying the role. If that release is installed but the role is missing, "
+            f"run {command('apply')} from {INSTALL_HOME}. If the role exists, bring its password "
+            f"and file back together using the hand procedure printed by {command(f'secrets rotate {SIBLING_READER_SECRET_NAME}')} "
+            f"from {INSTALL_HOME} on production. Then run sudo python3 -m tools.cistack down and {_UP_COMMAND}.",
+        )
+    if corpus.returncode == _CORPUS_HOST_UNREACHABLE:
+        return StageResult(
+            "verify", False, "production corpus host unreachable",
+            f"Run {stack.logs_fix(ci_stack.project_dir, RECORD_RELAY_SERVICE_NAME)}, then run {_UP_COMMAND} again.",
+        )
+    if corpus.returncode == _CORPUS_TABLE_REFUSED:
+        return StageResult(
+            "verify", False, "production corpus table read refused",
+            f"Run {command('upgrade <tag>')} on production to install the release carrying the sibling reader's grants, "
+            f"or run {command('apply')} from {INSTALL_HOME} if that release is installed. Then run {_UP_COMMAND} again.",
+        )
+    if corpus.returncode != 0:
+        return StageResult("verify", False, f"worker corpus check exited {corpus.returncode}", worker_fix)
     rows = record.read_generations(io, ci_stack.project_dir, command_path="apply")
     if isinstance(rows, Problem):
         return StageResult("verify", False, rows.problem, rows.fix.replace(command("apply"), _UP_COMMAND))
@@ -730,7 +790,7 @@ def _verify_stage(
             fix,
         )
     detail = "CI services are running and healthy; frontend and gideon-api are ready" + listing.success_clause()
-    detail += f"; {readers.clause}"
+    detail += f"; production corpus reader verified; {readers.clause}"
     return StageResult("verify", True, detail, "")
 
 

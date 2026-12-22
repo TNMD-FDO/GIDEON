@@ -1,5 +1,6 @@
 """Operator-facing report and refusal text shared by the host commands."""
 
+import os
 import re
 import shlex
 import subprocess
@@ -12,6 +13,8 @@ from typing import Literal
 
 GIDEON_INSTALLED_COMMAND = "GIDEON_INSTALLED_COMMAND"
 GIDEON_PASSTHROUGH_CHILD = "GIDEON_PASSTHROUGH_CHILD"
+# Names how a run was invoked and configures nothing.
+GIDEON_SESSION_WRAPPER = "GIDEON_SESSION_WRAPPER"
 _INSTALLED_COMMAND = "gideon"
 _PLAIN_COMMAND = "python3 -m gideon"
 _SUDO_COMMAND = f"sudo {_PLAIN_COMMAND}"
@@ -84,14 +87,21 @@ def installed_form() -> bool:
     return _installed_form
 
 
-def command(path: str = "", *, sudo: bool = True) -> str:
+def session_wrapper_invoked() -> bool:
+    """Whether a session wrapper started this run."""
+
+    return GIDEON_SESSION_WRAPPER in os.environ
+
+
+def command(path: str = "", *, sudo: bool = True, force_installed: bool = False) -> str:
     """Render a command path as the run's command form.
 
     ``sudo=False`` is reserved for ``root_fix``, whose sentence explains how
-    to gain root. The installed form always omits ``sudo``.
+    to gain root. The installed form always omits ``sudo``. A fix that requires
+    the box administrator's own run uses ``force_installed``.
     """
 
-    if _installed_form:
+    if force_installed or _installed_form:
         prefix = _INSTALLED_COMMAND
     else:
         prefix = _SUDO_COMMAND if sudo else _PLAIN_COMMAND

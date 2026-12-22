@@ -6,8 +6,8 @@ from pathlib import Path
 from .limits import Limits, ReaderRefusal
 
 
-def read_text(data: bytes) -> str:
-    """Decode and normalize the original bytes, preserving text offsets thereafter."""
+def decode(data: bytes) -> str:
+    """Decode UTF-8 with or without a byte-order mark, refusing invalid bytes or a NUL."""
 
     try:
         text = data.decode("utf-8-sig")
@@ -15,8 +15,14 @@ def read_text(data: bytes) -> str:
         raise ReaderRefusal("undecodable") from None
     if "\x00" in text:
         raise ReaderRefusal("undecodable")
+    return text
+
+
+def read_text(data: bytes) -> str:
+    """Decode and normalize the original bytes, preserving text offsets thereafter."""
+
     text = unicodedata.normalize(
-        "NFC", text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n"),
+        "NFC", decode(data).replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n"),
     )
     if not text.strip():
         raise ReaderRefusal("empty")

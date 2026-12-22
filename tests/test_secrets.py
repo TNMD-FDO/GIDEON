@@ -214,6 +214,7 @@ class Registry(unittest.TestCase):
                 OPENSEARCH_TURN_SECRET_NAME,
                 EXTRACTION_SECRET_NAME,
                 UPLOAD_SECRET_NAME,
+                "postgres_gideon_ro_sibling_password",
             ],
         )
         self.assertEqual(MINTED_KIND, ["gideon_admin_api_key", "gideon_eval_api_key"])
@@ -308,6 +309,7 @@ class Registry(unittest.TestCase):
                 OPENSEARCH_TURN_SECRET_NAME: "rewrite",
                 EXTRACTION_SECRET_NAME: "rewrite",
                 UPLOAD_SECRET_NAME: "role",
+                "postgres_gideon_ro_sibling_password": "role",
                 "gideon_admin_api_key": "remint",
                 "gideon_eval_api_key": "remint",
             },
@@ -406,6 +408,66 @@ class Reader(unittest.TestCase):
 
 
 class Ensure(unittest.TestCase):
+    def test_wrapper_refuses_each_missing_print_once_password_before_any_mint(self) -> None:
+        print_once = [secret.name for secret in SECRET_REGISTRY if secret.print_once]
+        ordinary = next(secret.name for secret in SECRET_REGISTRY if secret.kind == "password" and not secret.print_once)
+        self.assertLess(PASSWORD_KIND.index(ordinary), PASSWORD_KIND.index(print_once[0]))
+        value = "fictitious-minted-password"
+        for missing in print_once:
+            with self.subTest(missing=missing):
+                files = {str(secret_path(name)): "fictitious-standing-password\n"
+                         for name in PASSWORD_KIND if name not in {ordinary, missing}}
+                seed_pair(files)
+                host = FakeHost(files)
+                with (
+                    patch.dict(os.environ, {report.GIDEON_SESSION_WRAPPER: "1"}),
+                    patch.object(secrets_module, "mint_password", return_value=value) as mint,
+                ):
+                    result = ensure_generated(host)
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.created, ())
+                    self.assertEqual(result.printed, {})
+                    self.assertIn(str(secret_path(missing)), result.problem or "")
+                    self.assertIn(str(secret_path(missing)), result.fix)
+                    self.assertIn("The box administrator must run gideon apply", result.fix)
+                    self.assertIn("office password manager", result.fix)
+                    self.assertNotIn(value, repr(result))
+                    self.assertEqual(host.files, files)
+                    self.assertEqual(host.writes, [])
+                    self.assertEqual(host.chowns, [])
+                    mint.assert_not_called()
+
+                with patch.dict(os.environ), patch.object(secrets_module, "mint_password", return_value=value):
+                    os.environ.pop(report.GIDEON_SESSION_WRAPPER, None)
+                    direct = ensure_generated(host)
+                self.assertTrue(direct.ok, direct.problem)
+                self.assertEqual(direct.created, (ordinary, missing))
+                self.assertEqual(direct.printed, {missing: value})
+
+    def test_wrapper_reads_every_print_once_file_before_minting_an_ordinary_password(self) -> None:
+        print_once = [str(secret_path(secret.name)) for secret in SECRET_REGISTRY if secret.print_once]
+        ordinary = next(secret.name for secret in SECRET_REGISTRY if secret.kind == "password" and not secret.print_once)
+        files = {str(secret_path(name)): f"fictitious-standing-{name}\n" for name in PASSWORD_KIND if name != ordinary}
+        seed_pair(files)
+        host = FakeHost(files)
+        value = "fictitious-ordinary-password"
+
+        def mint() -> str:
+            self.assertEqual(host.reads, print_once)
+            self.assertEqual(host.writes, [])
+            return value
+
+        with (
+            patch.dict(os.environ, {report.GIDEON_SESSION_WRAPPER: "1"}),
+            patch.object(secrets_module, "mint_password", side_effect=mint) as minted,
+        ):
+            result = ensure_generated(host)
+        self.assertTrue(result.ok, result.problem)
+        self.assertEqual(result.created, (ordinary,))
+        self.assertEqual(result.printed, {})
+        self.assertEqual(host.files, {**files, str(secret_path(ordinary)): value + "\n"})
+        minted.assert_called_once_with()
+
     def test_missing_password_uses_the_shared_minter_once(self) -> None:
         name = "grafana_admin_password"
         path = str(secret_path(name))
@@ -460,9 +522,10 @@ class Ensure(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            result.created[-6:], (
+            result.created[-7:], (
                 *PAIR_NAMES, "opensearch_metrics_password", OPENSEARCH_TURN_SECRET_NAME,
                 EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME,
+                "postgres_gideon_ro_sibling_password",
             ),
         )
         self.assertEqual(host.files[f"{SECRETS_DIR}/webui_secret_key"], "keep-me\n")

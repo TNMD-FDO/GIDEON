@@ -1,17 +1,24 @@
 """Run the sibling's fixed commands through a checked sudo account.
 
-Up and smoke take exactly --worktree PATH or --tag TAG. Down takes no words
-or --wipe. The effective account must be root and SUDO_UID must resolve to a
-non-root caller. The primary is the repository prefix of a worktree path or
-the caller's working directory for a tag. The primary must be the caller's
-own. Paths are absolute and already normal and are walked through real
-directories writable only by root or the caller (including the caller's
-private group). A worktree is one slug directly under its primary's
+The session wrappers for up and smoke take exactly --worktree PATH or --tag
+TAG. Down takes no words or --wipe. The effective account must be root and
+SUDO_UID must resolve to a non-root caller. The primary is the repository
+prefix of a worktree path or the caller's working directory for a tag. The
+primary must be the caller's own. Paths are absolute and already normal and
+are walked through real directories writable only by root or the caller
+(including the caller's private group). A worktree is one slug directly under its primary's
 worktrees directory and must be registered there. Root holds it open and reads
 only the named inputs through no-follow descriptors, refusing foreign owners,
 special files, missing entries and either copy ceiling. Bytecode caches are
 skipped. The copy is published by slug and digest of its paths and copied
 bytes, and the installed release's tools.cistack runs against it.
+
+The runner's gideon-ci-smoke wrapper binds the runner's checkout in its own
+root-owned text and takes no words, so no argument, variable or working
+directory chooses the path. The checkout is walked as a worktree is, its final
+directory must be the caller's, and its named inputs are copied under the
+reserved name gh-runner.push, which no worktree may take; no Git runs. A held
+lock skips the push's smoke with two stage rows and exit 0, nothing staged.
 
 Root never runs Git in a caller-owned repository. The caller's Git reads the
 registration and streams the one release tag ref into a bundle opened by root,
@@ -66,6 +73,7 @@ WRAPPER_HOME: Final = Path("/usr/local/sbin")
 RELEASE_COPY: Final = Path("/usr/local/lib/gideon-dev/current")
 STATE_HOME: Final = Path("/var/lib/gideon-dev")
 TREES_HOME: Final = STATE_HOME / "trees"
+PUSH_TREE_NAME: Final = "gh-runner.push"
 TAGS_HOME: Final = STATE_HOME / "tags"
 STAGING_HOME: Final = STATE_HOME / "staging"
 LOCK_PATH: Final = STATE_HOME / "lock"
@@ -92,6 +100,7 @@ _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _TREE_FIX: Final = "Restore the named inputs as real files and directories owned by the calling account."
 _PATH_FIX: Final = "Use a registered worktree of the calling account or run the tag form from its repository."
+_PUSH_FIX: Final = "Push to main so the runner checks its tree out again as its own account."
 _RELEASE_FIX: Final = "Run sudo python3 -m gideon host provision --only dev-wrappers from the checkout."
 _STATE_FIX: Final = "Repair the state home's ownership and modes as root."
 _DOCKER_FIX: Final = "Repair access to the sibling's Docker daemon, then retry."
@@ -99,6 +108,9 @@ _TAG_FIX: Final = "Use a release tag signed by a key in the installed release's 
 _TAG_TREE_FIX: Final = "Use a signed release tag with a complete tree of regular files."
 _TAG_COPY_FIX: Final = "Inspect the tag copy as root and remove the invalid copy before retrying."
 _CISTACK_ENTRY: Final = Path("tools/cistack/__main__.py")
+_SKIP_DETAIL: Final = (
+    "another sibling wrapper holds the lock; the sibling untouched, nothing evaluated, nothing recorded"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +139,10 @@ class Refusal(Exception):
         self.code = code
 
 
+class LockHeld(Refusal):
+    """Another sibling wrapper holds the lock."""
+
+
 def _caller(
     *, root: Caller, geteuid: Callable[[], int], environ: Mapping[str, str],
     getpwuid: Callable[[int], pwd.struct_passwd], fix: str,
@@ -148,11 +164,11 @@ def _caller(
     return Caller(account.pw_uid, account.pw_gid, account.pw_name, Path(account.pw_dir))
 
 
-def _normal_path(word: str) -> Path:
+def _normal_path(word: str, *, fix: str = _PATH_FIX) -> Path:
     path = Path(word)
     if (path.anchor != "/" or str(path) != word or os.path.normpath(word) != word
             or any(character in word for character in "\r\n\0")):
-        raise Refusal("path must be absolute and already normal.", _PATH_FIX)
+        raise Refusal("path must be absolute and already normal.", fix)
     return path
 
 
@@ -184,24 +200,27 @@ def _private_writer(
 
 
 @contextmanager
-def _walk(path: Path, *, start: Path, owners: tuple[int, ...], closed: Callable[[os.stat_result], bool]) -> Iterator[int]:
+def _walk(
+    path: Path, *, start: Path, owners: tuple[int, ...], closed: Callable[[os.stat_result], bool],
+    fix: str = _PATH_FIX,
+) -> Iterator[int]:
     """Open every component from start and keep the final directory pinned."""
 
     try:
         parts = path.relative_to(start).parts
         fd = os.open(start, _DIRECTORY_FLAGS)
     except (OSError, ValueError) as exc:
-        raise Refusal(f"cannot open directory {str(path)!r}.", _PATH_FIX) from exc
+        raise Refusal(f"cannot open directory {str(path)!r}.", fix) from exc
     try:
         for part in (*parts, None):
             info = os.fstat(fd)
             if info.st_uid not in owners or not closed(info):
-                raise Refusal(f"unsafe ownership or permissions on the path to {str(path)!r}.", _PATH_FIX)
+                raise Refusal(f"unsafe ownership or permissions on the path to {str(path)!r}.", fix)
             if part is not None:
                 try:
                     child = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
                 except OSError as exc:
-                    raise Refusal(f"cannot open directory {str(path)!r} without following links.", _PATH_FIX) from exc
+                    raise Refusal(f"cannot open directory {str(path)!r} without following links.", fix) from exc
                 os.close(fd)
                 fd = child
         yield fd
@@ -266,6 +285,8 @@ def _worktree(
     git: Path, closed: Callable[[os.stat_result], bool], run: Callable[..., subprocess.CompletedProcess[str]],
 ) -> Iterator[tuple[str, int]]:
     slug = path.name
+    if slug == PUSH_TREE_NAME:
+        raise Refusal("worktree slug is reserved for the push smoke.", _PATH_FIX)
     primary = path.parent.parent.parent
     if path.parent != primary / _WORKTREES or not SLUG_RE.fullmatch(slug) or slug in {".", ".."}:
         raise Refusal("path is outside the primary's worktrees or has an invalid slug.", _PATH_FIX)
@@ -283,6 +304,18 @@ def _worktree(
         if f"worktree {path}" not in registered:
             raise Refusal("worktree is not registered in the primary.", _PATH_FIX)
         yield slug, fd
+
+
+@contextmanager
+def _push_checkout(
+    path: Path, *, caller: Caller, root: Caller, walk_root: Path,
+    closed: Callable[[os.stat_result], bool],
+) -> Iterator[int]:
+    path = _normal_path(str(path), fix=_PUSH_FIX)
+    with _walk(path, start=walk_root, owners=(root.uid, caller.uid), closed=closed, fix=_PUSH_FIX) as fd:
+        if os.fstat(fd).st_uid != caller.uid:
+            raise Refusal("runner checkout is not owned by the calling account.", _PUSH_FIX)
+        yield fd
 
 
 def _owned_entry(info: os.stat_result, relative: Path, uid: int, *, directory: bool) -> None:
@@ -346,7 +379,7 @@ def _state_lock(*, state_home: Path, root: Caller, walk_root: Path) -> Iterator[
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise Refusal("another sibling wrapper holds the lock.", "Wait for it to finish, then retry.", 1) from exc
+            raise LockHeld("another sibling wrapper holds the lock.", "Wait for it to finish, then retry.", 1) from exc
         yield
     finally:
         # Leave the file in place so every contender locks the same inode.
@@ -789,7 +822,7 @@ def _prune(
 
 
 def main(
-    verb: str, words: Sequence[str], *, release_copy: Path = RELEASE_COPY,
+    verb: str, words: Sequence[str], *, push_checkout: Path | None = None, release_copy: Path = RELEASE_COPY,
     state_home: Path = STATE_HOME, walk_root: Path = Path("/"),
     compose: Path = CI_COMPOSE, git: Path = Path("/usr/bin/git"), python: Path = Path("/usr/bin/python3"),
     docker: Path = Path("/usr/bin/docker"),
@@ -808,8 +841,13 @@ def main(
     wrapper = f"gideon-dev-ci-{verb}" if bound else "siblingtree"
     usage = " [--wipe]" if verb == "down" else " (--worktree PATH | --tag TAG)"
     fix = f"Run sudo {WRAPPER_HOME / (wrapper if bound else 'gideon-dev-ci-up')}{usage}."
+    if push_checkout is not None:
+        wrapper = "gideon-ci-smoke"
+        fix = f"Run sudo {WRAPPER_HOME / wrapper} without arguments."
     try:
-        if verb == "down":
+        if push_checkout is not None:
+            valid = verb == "smoke" and not words
+        elif verb == "down":
             valid = tuple(words) in ((), ("--wipe",))
         else:
             valid = (bound and len(words) == 2
@@ -824,7 +862,11 @@ def main(
             primary_fd = None
             if verb != "down":
                 closed = _private_writer(caller, getgrgid=getgrgid, getpwall=getpwall)
-                if words[0] == "--worktree":
+                if push_checkout is not None:
+                    checked = (PUSH_TREE_NAME, stack.enter_context(_push_checkout(
+                        push_checkout, caller=caller, root=root, walk_root=walk_root, closed=closed,
+                    )))
+                elif words[0] == "--worktree":
                     checked = stack.enter_context(_worktree(
                         _normal_path(words[1]), caller=caller, root=root,
                         walk_root=walk_root, git=git, closed=closed, run=run,
@@ -838,7 +880,14 @@ def main(
                         primary, caller=caller, root=root, walk_root=walk_root, closed=closed,
                     ))
             stack.enter_context(_interrupts())
-            stack.enter_context(_state_lock(state_home=state_home, root=root, walk_root=walk_root))
+            try:
+                stack.enter_context(_state_lock(state_home=state_home, root=root, walk_root=walk_root))
+            except LockHeld:
+                if push_checkout is None:
+                    raise
+                print(f"preconditions: ok — {push_checkout} checked; the release copy present")
+                print(f"skipped: ok — {_SKIP_DETAIL}")
+                return 0
             child_words = words
             checkout = release_copy
             source = None

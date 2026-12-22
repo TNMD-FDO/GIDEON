@@ -3,10 +3,12 @@
 import codecs
 import hashlib
 import io
+import json
 import logging
 import re
 import tempfile
 import unittest
+import zipfile
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
@@ -16,13 +18,14 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from unittest.mock import Mock, patch
 
+import openpyxl
 from parse_type_cases import TYPE_CASES
 from test_parse_service import TEST_LIMITS, running_server
 
 from gideon.host import cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
-from gideon.parse import allowlist
+from gideon.parse import allowlist, limits, table
 from gideon.parse.client import ParseFailure
 from gideon.parse.limits import BOUND_REASONS, REASON_CODES
 from gideon.parse.protocol import Usage
@@ -72,6 +75,9 @@ class FakeRecord(upload.PsycopgUploadRecord):
 
 
 class UploadIdentity(unittest.TestCase):
+    def test_output_builders_cover_the_accepted_reader_keys(self) -> None:
+        self.assertEqual(set(upload.OUTPUT_BUILDERS), {entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values()})
+
     def test_job_identity_matches_the_migration(self) -> None:
         sql = (ROOT / "migrations/0060_upload_documents.sql").read_text()
         defer = re.search(r"ROW\('([^']+)', '([^']+)', (\d+), v_doc_id, NULL,", sql)
@@ -153,12 +159,33 @@ class UploadJob(unittest.TestCase):
     def assert_failed(self, record: FakeRecord, doc_id: str, sha256: str | None, reason: str) -> None:
         self.assertEqual(record.transactions[-1], ((upload.FINISH_FAILED_SQL, (doc_id, JOB_ID, reason, sha256)),))
 
+    def assert_delimited_anchors(
+        self, text: str, anchors: list[tuple[object, ...]], expected_rows: tuple[tuple[int, str], ...],
+    ) -> None:
+        for row, (number, row_text) in zip(anchors, expected_rows, strict=True):
+            self.assertEqual(row[3:5], ("sheet_row", str(number)))
+            start, end = row[5:7]
+            assert isinstance(start, int) and isinstance(end, int)
+            self.assertEqual(text[start:end], row_text)
+            self.assertEqual(start, text.index(row_text))
+            payload = row[7]
+            assert isinstance(payload, str)
+            attrs = json.loads(payload)
+            self.assertEqual(set(attrs), {"scheme", "cells"})
+            self.assertEqual(attrs["scheme"], "1")
+            for column, (cell, value) in enumerate(zip(attrs["cells"], row_text.split("\t"), strict=True), 1):
+                self.assertEqual(cell["column"], column)
+                self.assertEqual(cell["type"], "text")
+                self.assertEqual(text[cell["start"]:cell["end"]], value)
+
     def test_ready_uses_the_shared_writer_with_one_section_and_no_anchors_or_citations(self) -> None:
         record = FakeRecord()
         self.assertFalse(self.staging.exists())
         with self.assertLogs(upload.__name__, level="INFO") as output:
             self.run_job(record)
-        self.assertIn(f"state=ready type={allowlist.ACCEPTED_TYPES['text'].key}", "\n".join(output.output))
+        log = "\n".join(output.output)
+        self.assertIn(f"state=ready type={allowlist.ACCEPTED_TYPES['text'].key}", log)
+        self.assertIn("anchors=0 sheets=0 rows=0 formulas_without_cache=0 sheets_not_read=0 drawings_not_read=0", log)
         self.assertTrue(self.staging.is_dir())
         canonical = hashlib.sha256(CANONICAL.encode()).hexdigest()
         self.assertEqual(cas.get(RealHost(), self.sha256, root=self.root), ORIGINAL)
@@ -226,13 +253,18 @@ class UploadJob(unittest.TestCase):
             "filetype": accepted.key.encode("ascii"), accepted.reader_key: CANONICAL.encode(),
         }
         record = FakeRecord()
+        build = Mock(wraps=upload.OUTPUT_BUILDERS[allowlist.ACCEPTED_TYPES["text"].reader_key])
         with (
             patch.object(allowlist, "ACCEPTED_TYPES", {accepted.key: accepted}),
+            patch.object(upload, "OUTPUT_BUILDERS", {accepted.reader_key: build}),
             self.assertLogs(upload.__name__, level="INFO") as output,
         ):
             self.run_job(record)
         self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
         self.assertEqual([call.args[2] for call in self.parse_call.call_args_list], ["filetype", accepted.reader_key])
+        build.assert_called_once_with(
+            self.parse_call.call_args.args[4], pipeline.PIPELINES[pipeline.PIPELINE_VERSION], len,
+        )
         self.assertIn(f"state=ready type={accepted.key}", "\n".join(output.output))
 
     def test_invalid_type_check_output_ends_the_attempt_as_interrupted(self) -> None:
@@ -344,7 +376,7 @@ class UploadJob(unittest.TestCase):
         records: list[FakeRecord] = []
         with running_server() as spool:
             for case in TYPE_CASES:
-                with self.subTest(name=case.name):
+                with self.subTest(name=case.name), self.assertLogs(upload.__name__, level="INFO") as logged:
                     source = self.root.parent / case.name
                     source.write_bytes(case.data)
                     sha256, doc_id = self.store(source.read_bytes())
@@ -361,19 +393,45 @@ class UploadJob(unittest.TestCase):
                     self.assertEqual(list((spool / "scratch").iterdir()), [])
                     self.assertEqual(list(self.staging.iterdir()), [])
                     if isinstance(case.verdict, allowlist.AcceptedType):
-                        self.assertEqual(record.transactions[-1][0], (
-                            upload.FINISH_READY_SQL, (doc_id, JOB_ID, sha256, sha256, NOW),
+                        expected_rows = (
+                            (1, "Invented\tCount"), (3, "FICTITIOUS_SHEET_CELL_SENTINEL\nnote\t007"),
+                        ) if case.format_key == "delimited" else ()
+                        expected_text = (
+                            "\n\n".join(row for _, row in expected_rows) if expected_rows else case.data.decode("utf-8")
+                        )
+                        canonical = hashlib.sha256(expected_text.encode()).hexdigest()
+                        finished = record.transactions[-1]
+                        self.assertEqual(finished[0], (
+                            upload.FINISH_READY_SQL, (doc_id, JOB_ID, sha256, canonical, NOW),
                         ))
                         self.assertEqual(cas.get(RealHost(), sha256, root=self.root), case.data)
+                        self.assertEqual(cas.get(RealHost(), canonical, root=self.root), expected_text.encode())
+                        section_rows = [params for statement, params in finished if statement == documents.SECTION_SQL]
+                        anchor_rows = [params for statement, params in finished if statement == documents.ANCHOR_SQL]
+                        self.assertEqual(len(anchor_rows), len(expected_rows))
+                        if expected_rows:
+                            self.assert_delimited_anchors(expected_text, anchor_rows, expected_rows)
+                        else:
+                            self.assertEqual(len(section_rows), 1)
+                            self.assertEqual(section_rows[0][4:], ("unknown", "none", 0, len(expected_text), None, None, None))
+                        log = "\n".join(logged.output)
+                        self.assertIn(f"state=ready type={case.verdict.key}", log)
+                        self.assertIn(
+                            f"anchors={len(expected_rows)} sheets={int(bool(expected_rows))} rows={len(expected_rows)} "
+                            "formulas_without_cache=0 sheets_not_read=0 drawings_not_read=0", log,
+                        )
+                        self.assertNotIn("FICTITIOUS_SHEET_CELL_SENTINEL", log)
+                        self.assertNotIn("FICTITIOUS_SHEET_CELL_SENTINEL", repr(finished))
+                        self.assertNotIn(case.name, log)
                     else:
                         self.assert_failed(record, doc_id, sha256, case.verdict)
-        finished = [
+        finished_ids = [
             parameters[0]
             for record in records for transaction in record.transactions
             for statement, parameters in transaction
             if statement in {upload.FINISH_READY_SQL, upload.FINISH_FAILED_SQL}
         ]
-        self.assertCountEqual(finished, [
+        self.assertCountEqual(finished_ids, [
             upload.document_id(hashlib.sha256(case.data).hexdigest()) for case in TYPE_CASES
         ])
         accepted = [case.verdict for case in TYPE_CASES if isinstance(case.verdict, allowlist.AcceptedType)]
@@ -384,6 +442,45 @@ class UploadJob(unittest.TestCase):
         expected_counts.update((entry.reader_key, "success") for entry in accepted)
         counts = self.measures.snapshot().counts
         self.assertEqual({key: count for key, count in counts.items() if count}, dict(expected_counts))
+
+    def test_real_server_refused_sheet_wire_ends_attempt_as_interrupted(self) -> None:
+        case = next(case for case in TYPE_CASES if case.format_key == "delimited")
+        assert isinstance(case.verdict, allowlist.AcceptedType)
+        accepted = case.verdict
+        sha256, doc_id = self.store(case.data)
+        record = FakeRecord()
+
+        def corrupt_wire(
+            sockets: tuple[Path, ...], client_directory: Path, reader: str,
+            source: BinaryIO, destination: Path, *, deadline: float, clock: Callable[[], float],
+        ) -> Usage:
+            usage = parsing.parse_file(
+                sockets, client_directory, reader, source, destination,
+                deadline=deadline, clock=clock, measures=self.measures,
+            )
+            if reader == accepted.reader_key:
+                # A successful parse whose output has lost the closing line's terminator.
+                destination.write_bytes(destination.read_bytes()[:-1])
+            return usage
+
+        with running_server() as spool, self.assertLogs(upload.__name__, level="INFO") as logged:
+            upload.ingest(
+                self.root, (spool / "spool" / "parse.sock",), spool / "private",
+                doc_id, sha256, JOB_ID, record, parse_call=corrupt_wire,
+                counter_loader=self.counter, clock=lambda: NOW,
+            )
+            self.assertEqual(list((spool / "scratch").iterdir()), [])
+        self.assert_failed(record, doc_id, sha256, "interrupted")
+        self.assertEqual(len(record.transactions), 3)
+        self.assertTrue(record.closed)
+        self.assertEqual(list(self.staging.iterdir()), [])
+        self.assertEqual({path for path in self.root.rglob("*") if path.is_file()}, {
+            cas.object_path(self.sha256, self.root), cas.object_path(sha256, self.root),
+        })
+        self.assertEqual({key: count for key, count in self.measures.snapshot().counts.items() if count}, {
+            ("filetype", "success"): 1, (accepted.reader_key, "success"): 1,
+        })
+        self.assertNotIn("FICTITIOUS_SHEET_CELL_SENTINEL", "\n".join(logged.output))
 
     def test_real_server_written_bound_leaves_only_the_original(self) -> None:
         record = FakeRecord()
@@ -483,6 +580,104 @@ class UploadJob(unittest.TestCase):
             self.assertNotIn(MARKER, surface)
             self.assertNotIn(name_marker, surface)
 
+    def test_workbook_content_is_absent_from_both_services_on_success_and_refusal(self) -> None:
+        sheet_marker = "FICTITIOUS_SHEET_NAME_SENTINEL"
+        cell_marker = "FICTITIOUS_CELL_VALUE_SENTINEL"
+        formula_marker = "FICTITIOUS_FORMULA_SENTINEL"
+        workbook = openpyxl.Workbook()
+        workbook.active.title = sheet_marker
+        workbook.active.append([cell_marker, f'="{formula_marker}"'])
+        second = workbook.create_sheet("Invented second sheet")
+        second.append(["Invented second value"])
+        original = io.BytesIO()
+        workbook.save(original)
+        workbook.close()
+        corrupt = io.BytesIO()
+        with zipfile.ZipFile(original) as archive, zipfile.ZipFile(corrupt, "w") as damaged:
+            for member in archive.infolist():
+                data = archive.read(member)
+                if member.filename == "xl/worksheets/sheet2.xml":
+                    # Refuse the second sheet after the marked first sheet has been read.
+                    changed = data.replace(b"<worksheet", b"<!DOCTYPE worksheet><worksheet", 1)
+                    self.assertNotEqual(changed, data)
+                    data = changed
+                damaged.writestr(member, data)
+        sha256, doc_id = self.store(original.getvalue())
+        refused_sha256, refused_doc_id = self.store(corrupt.getvalue())
+        ready, refused = FakeRecord(), FakeRecord()
+        failures: list[ParseFailure] = []
+
+        def observe_parse(
+            sockets: tuple[Path, ...], client_directory: Path, reader: str,
+            source: BinaryIO, destination: Path, *, deadline: float, clock: Callable[[], float],
+        ) -> Usage:
+            try:
+                return parsing.parse_file(
+                    sockets, client_directory, reader, source, destination,
+                    deadline=deadline, clock=clock, measures=self.measures,
+                )
+            except ParseFailure as failure:
+                failures.append(failure)
+                raise
+
+        worker_output = io.StringIO()
+        server_logs: list[str] = []
+        root_logger = logging.getLogger()
+        handlers, level = root_logger.handlers[:], root_logger.level
+        try:
+            logs.install_handler(worker_output)
+            with running_server(logs=server_logs) as spool:
+                for identifier, digest, record in (
+                    (doc_id, sha256, ready), (refused_doc_id, refused_sha256, refused),
+                ):
+                    upload.ingest(
+                        self.root, (spool / "spool" / "parse.sock",), spool / "private",
+                        identifier, digest, JOB_ID, record, parse_call=observe_parse,
+                        counter_loader=self.counter, clock=lambda: NOW,
+                    )
+                    self.assertTrue(record.closed)
+                    self.assertEqual(list((spool / "scratch").iterdir()), [])
+                    self.assertEqual(list(self.staging.iterdir()), [])
+        finally:
+            root_logger.handlers[:] = handlers
+            root_logger.setLevel(level)
+
+        canonical_text = f"{sheet_marker}\n\n{cell_marker}\n\nInvented second sheet\n\nInvented second value"
+        canonical = hashlib.sha256(canonical_text.encode()).hexdigest()
+        self.assertEqual(ready.transactions[-1][0], (
+            upload.FINISH_READY_SQL, (doc_id, JOB_ID, sha256, canonical, NOW),
+        ))
+        self.assertEqual(cas.get(RealHost(), canonical, root=self.root), canonical_text.encode())
+        anchor_rows = [params for statement, params in ready.transactions[-1] if statement == documents.ANCHOR_SQL]
+        self.assertEqual(len(anchor_rows), 2)
+        self.assertEqual([row[3] for row in anchor_rows], ["sheet_row", "sheet_row"])
+        attrs = [json.loads(row[7]) for row in anchor_rows if isinstance(row[7], str)]
+        self.assertEqual(len(attrs), len(anchor_rows))
+        name_start, name_end = attrs[0]["name"]
+        self.assertEqual(canonical_text[name_start:name_end], sheet_marker)
+        cell, = attrs[0]["cells"]
+        self.assertEqual(canonical_text[cell["start"]:cell["end"]], cell_marker)
+
+        self.assert_failed(refused, refused_doc_id, refused_sha256, "unparseable")
+        self.assertEqual(len(refused.transactions), 3)
+        self.assertEqual([failure.reason for failure in failures], ["reader"])
+        worker_log = worker_output.getvalue()
+        server_log = "\n".join(server_logs)
+        accepted = allowlist.ACCEPTED_TYPES["sheet"]
+        self.assertIn(f"doc_id={doc_id} state=ready type={accepted.key}", worker_log)
+        self.assertIn("formulas_without_cache=1", worker_log)
+        self.assertIn(f"doc_id={refused_doc_id} state=failed requested_reason=unparseable", worker_log)
+        self.assertEqual(server_log.count("reader=filetype reason=success"), 2)
+        self.assertIn(f"reader={accepted.reader_key} reason=success", server_log)
+        self.assertIn(f"reader={accepted.reader_key} reason=reader", server_log)
+        for surface in (
+            worker_log, server_log,
+            *(surface for failure in failures for surface in (failure.reason, str(failure), repr(failure))),
+            repr(ready.transactions), repr(refused.transactions), json.dumps(attrs),
+        ):
+            for mark in (sheet_marker, cell_marker, formula_marker):
+                self.assertNotIn(mark, surface)
+
     def test_non_running_attempts_never_read_or_write_the_store(self) -> None:
         for state in ("skip", "closed"):
             with self.subTest(state=state), patch.object(cas, "get") as get, patch.object(documents, "put") as put:
@@ -569,7 +764,57 @@ class UploadJob(unittest.TestCase):
         record = FakeRecord()
         self.run_job(record)
         self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
-        self.counter.assert_not_called()
+        self.counter.assert_called_once_with(pipeline.PIPELINES[pipeline.PIPELINE_VERSION].tokenizer, upload.MODELS_ROOT)
+
+    def test_sheet_wire_refusals_end_the_attempt_and_remove_the_output(self) -> None:
+        accepted = allowlist.ACCEPTED_TYPES["sheet"]
+        self.parse_outputs["filetype"] = accepted.key.encode("ascii")
+        wire = io.BytesIO()
+        writer = table.TableWriter(wire, limits.SHEET_OUTPUT_BYTES)
+        for item in (table.Header(), table.Sheet(1, None, "visible", True),
+                     table.Row(1, False, (table.Cell(1, MARKER, "text"),)),
+                     table.SheetEnd(), table.Closing(1, 1, 1, 0, 0, 0)):
+            writer.write(item)
+        valid = wire.getvalue()
+        for data, ceiling in ((valid[:-1], limits.SHEET_OUTPUT_BYTES), (valid, len(valid) - 1)):
+            with self.subTest(ceiling=ceiling), patch.object(limits, "SHEET_OUTPUT_BYTES", ceiling):
+                record = FakeRecord()
+                self.parse_outputs[accepted.reader_key] = data
+                with self.assertLogs(upload.__name__, level="INFO") as logged:
+                    self.run_job(record)
+                self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
+                self.assertEqual(len(record.transactions), 3)
+                self.assertNotIn(MARKER, "\n".join(logged.output))
+                self.assertEqual([path for path in self.root.rglob("*") if path.is_file()],
+                                 [cas.object_path(self.sha256, self.root)])
+
+    def test_sheet_ready_log_reports_wire_counts_without_values(self) -> None:
+        accepted = allowlist.ACCEPTED_TYPES["sheet"]
+        name = "FICTITIOUS_SHEET_NAME_SENTINEL"
+        wire = io.BytesIO()
+        writer = table.TableWriter(wire, limits.SHEET_OUTPUT_BYTES)
+        for item in (
+            table.Header(), table.Sheet(1, name, "visible", True),
+            table.Row(1, False, (table.Cell(1, MARKER, "text"),)),
+            table.SheetEnd(formulas_without_cache=2, drawings_not_read=3),
+            table.Sheet(2, "Fictitious chart", "visible", False), table.SheetEnd(),
+            table.Closing(2, 1, 1, 2, 1, 3),
+        ):
+            writer.write(item)
+        self.parse_outputs = {"filetype": accepted.key.encode("ascii"), accepted.reader_key: wire.getvalue()}
+        record = FakeRecord()
+        with self.assertLogs(upload.__name__, level="INFO") as logged:
+            self.run_job(record)
+        self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
+        row, = [params for statement, params in record.transactions[-1] if statement == documents.ANCHOR_SQL]
+        start = len(name) + len("\n\n")
+        self.assertEqual(row[3:7], ("sheet_row", "1", start, start + len(MARKER)))
+        log = "\n".join(logged.output)
+        self.assertIn("anchors=1 sheets=2 rows=1 formulas_without_cache=2 sheets_not_read=1 drawings_not_read=3", log)
+        self.assertNotIn(MARKER, log)
+        self.assertNotIn(name, log)
+        self.assertNotIn(MARKER, repr(record.transactions))
+        self.assertNotIn(name, repr(record.transactions))
 
     def test_missing_or_corrupt_original_does_not_record_an_unverified_hash(self) -> None:
         for missing in (True, False):
@@ -596,6 +841,7 @@ class UploadJob(unittest.TestCase):
             (documents, "put", documents.DocumentFailure("store")),
             (documents, "chunk_rows", documents.DocumentFailure("chunker")),
             (documents, "section_rows", OSError(MARKER)),
+            (documents, "anchor_rows", OSError(MARKER)),
         )
         for module, name, failure in failures:
             with self.subTest(name=name), patch.object(module, name, side_effect=failure):

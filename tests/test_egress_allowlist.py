@@ -20,7 +20,7 @@ class CommittedArtifact(unittest.TestCase):
 
         self.assertTrue(result.ok, render_errors(result.errors))
         assert result.allowlist is not None
-        self.assertEqual(result.allowlist.version, 8)
+        self.assertEqual(result.allowlist.version, 9)
         self.assertEqual(
             [group.name for group in result.allowlist.groups],
             ["host-provisioning", "install-upgrade", "corpus", "image-build", "archive"],
@@ -94,7 +94,7 @@ class CommittedArtifact(unittest.TestCase):
         self.assertEqual(entries["security.ubuntu.com"].expect, ())
 
     def test_image_build_group_holds_the_build_hosts(self) -> None:
-        """The hosts used for packages and the OpenSearch plugin zip."""
+        """The hosts used for packages, the OpenSearch plugin zip, and PyTorch's CPU wheels."""
 
         result = load_egress_allowlist(ARTIFACT)
         assert result.allowlist is not None
@@ -109,6 +109,8 @@ class CommittedArtifact(unittest.TestCase):
                 "files.pythonhosted.org",
                 "github.com",
                 "release-assets.githubusercontent.com",
+                "download.pytorch.org",
+                "download-r2.pytorch.org",
             ],
         )
         for entry in group.hosts:

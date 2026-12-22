@@ -620,6 +620,7 @@ def _pre_restore_stage(
     io: LockingHost,
     *,
     source: str,
+    selection: _Selection,
     rendered_dir: PathLike,
     site_path: PathLike,
     root: PathLike | None,
@@ -711,15 +712,22 @@ def _pre_restore_stage(
             ),
             pre_label,
         )
+    detail = f"created {pre_label}"
     if source == "target":
-        pushed = backup.run_backup_push(
+        # The nested prune must not remove the snapshot the fetch reads.
+        kept = (
+            frozenset({selection.snapshot.label})
+            if selection.snapshot is not None else frozenset[str]()
+        )
+        pushed = backup.run_backup_push_outcome(
             argparse.Namespace(verify_all=False),
             host=io,
             rendered_dir=rendered_dir,
             site_path=site_path,
             now=now,
+            keep_labels=kept,
         )
-        if pushed != 0:
+        if not pushed.stages_ok:
             return (
                 StageResult(
                     "pre-restore",
@@ -729,9 +737,9 @@ def _pre_restore_stage(
                 ),
                 pre_label,
             )
-    detail = f"created {pre_label}"
-    if source == "target":
         detail += " and pushed it"
+        if not pushed.ok and pushed.protected is not None:
+            detail += f" (protected copy {pushed.protected.state})"
     return StageResult("pre-restore", True, detail, ""), pre_label
 
 
@@ -1713,6 +1721,7 @@ def _restore_body(
     pre_result, pre_restore_label = _pre_restore_stage(
         io,
         source=source,
+        selection=selection,
         rendered_dir=rendered_dir,
         site_path=site_path,
         root=root,

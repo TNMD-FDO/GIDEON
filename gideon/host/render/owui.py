@@ -441,21 +441,26 @@ def owui_environment(
     """
 
     if webui_url is None:
-        webui_url = f"https://{inputs.site.hostname}"
+        urls = [f"https://{inputs.site.hostname}"]
+        if inputs.site.https_address:
+            urls.append(f"https://{inputs.site.https_address}")
+    else:
+        urls = [webui_url]
     ldap = inputs.site.auth.ldap
     connected = engine and not inputs.no_gpu
     searching = engine and search and search_enabled(inputs)
     environment: dict[str, str] = {
         "WEBUI_NAME": "GIDEON",
-        "WEBUI_URL": webui_url,
+        "WEBUI_URL": urls[0],
         # The image defaults to *. The pinned backend splits this setting on
         # semicolons, validates HTTP origins as scheme://host with an optional
         # port, and passes them to CORS and the socket server.
-        # Deriving the sole origin from WEBUI_URL keeps both settings in sync
-        # for each deployment. Foreign origins fail preflight and socket
+        # WEBUI_URL supplies the first origin and the URL for the search
+        # descriptor, notification links, and OAuth. The directory sign-in
+        # depends on neither origin. Foreign origins fail preflight and socket
         # checks and cannot read credentialed responses. Simple cross-origin
         # requests still reach the frontend.
-        "CORS_ALLOW_ORIGIN": webui_origin(webui_url),
+        "CORS_ALLOW_ORIGIN": ";".join(webui_origin(url) for url in urls),
         "ENABLE_PERSISTENT_CONFIG": "false",
         "ENABLE_SIGNUP": "false",
         "ENABLE_LOGIN_FORM": "true",

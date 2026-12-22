@@ -1,0 +1,8 @@
+# A build input that images.lock names and hashes.
+# Regenerate this file whole. Never edit individual lines.
+# Installs from PyTorch's CPU index.
+--index-url https://download.pytorch.org/whl/cpu
+--only-binary=:all:
+--require-hashes
+torch==2.16.0+cpu --hash=sha256:829879eec072385f61e5bd371a2e55fd8e6e23068e58eb6562ea5c933a3fd47e
+torchvision==0.29.2+cpu --hash=sha256:87631236a47be98ab21301e8cb4fc1cbb9325fe0aa7a022e18d2f894087b68c3

@@ -8,7 +8,7 @@ unconverged provision step warns with the caller's fix instead of refusing.
 
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
 
@@ -137,6 +137,9 @@ def _run_preflight_checks(
         except Exception as exc:  # noqa: BLE001  # pragma: no cover - CLI boundary
             report = _exception_report(check.name, exc)
         reports.append((check.name, report))
+        context = replace(
+            context, earlier_reports={**context.earlier_reports, check.name: report},
+        )
     return reports
 
 

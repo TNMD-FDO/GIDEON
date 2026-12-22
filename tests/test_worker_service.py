@@ -10,6 +10,7 @@ import unittest
 from collections.abc import Iterator, Mapping
 from contextlib import redirect_stderr
 from http.server import HTTPServer
+from itertools import combinations
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -17,7 +18,7 @@ import procrastinate
 from procrastinate.testing import InMemoryConnector
 
 from gideon.worker import app as worker_app
-from gideon.worker import health, logs, settings, tasks
+from gideon.worker import dense, health, logs, settings, tasks
 from gideon.worker.__main__ import (
     SCHEMA_PROBE,
     install_stop_handlers,
@@ -142,6 +143,41 @@ class WorkerSettings(unittest.TestCase):
             settings.PARSE_SOCKETS_ENV: "/fictitious/second.sock,/fictitious/first.sock",
             settings.PARSE_CLIENT_DIRECTORY_ENV: "/fictitious/client",
         }
+        self.embed_environment = {
+            settings.EMBED_MODEL_ENV: "Fictitious-embed.v1",
+            settings.EMBED_SPACE_ENV: "fictitious-embedding-space",
+            settings.EMBED_DIMENSIONS_ENV: "123",
+        }
+
+    def test_embed_identity_is_optional_as_a_set(self) -> None:
+        loaded = settings.load_settings(self.environ)
+        self.assertEqual((loaded.embed_model, loaded.embed_space, loaded.embed_dimensions), (None, None, None))
+        for dimensions in (1, int(self.embed_environment[settings.EMBED_DIMENSIONS_ENV]), dense.DIMENSIONS_MAX):
+            with self.subTest(dimensions=dimensions):
+                loaded = settings.load_settings({
+                    **self.environ, **self.embed_environment, settings.EMBED_DIMENSIONS_ENV: str(dimensions),
+                })
+                self.assertEqual(loaded.embed_model, self.embed_environment[settings.EMBED_MODEL_ENV])
+                self.assertEqual(loaded.embed_space, self.embed_environment[settings.EMBED_SPACE_ENV])
+                self.assertEqual(loaded.embed_dimensions, dimensions)
+
+    def test_embed_identity_refuses_every_partial_set(self) -> None:
+        for count in (1, 2):
+            for present in combinations(self.embed_environment, count):
+                missing = next(name for name in self.embed_environment if name not in present)
+                with self.subTest(present=present), self.assertRaisesRegex(settings.WorkerSettingsError, missing):
+                    settings.load_settings({**self.environ, **{name: self.embed_environment[name] for name in present}})
+
+    def test_embed_identity_refuses_invalid_values_by_name(self) -> None:
+        for name, invalid in (
+            (settings.EMBED_MODEL_ENV, ("", " ", "fictitious/model", " fictitious", "x" * 65)),
+            (settings.EMBED_SPACE_ENV, ("", " ", "Uppercase", "fictitious--space", "fictitious_space", "space-", "space\n")),
+            (settings.EMBED_DIMENSIONS_ENV, ("", " ", "bad", "0", "-1", "1.5", str(dense.DIMENSIONS_MAX + 1))),
+        ):
+            for value in invalid:
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(settings.WorkerSettingsError, name) as raised:
+                    settings.load_settings({**self.environ, **self.embed_environment, name: value})
+                self.assertIn("Fix:", str(raised.exception))
 
     def test_each_missing_or_empty_variable_names_itself(self) -> None:
         for name in self.environ:

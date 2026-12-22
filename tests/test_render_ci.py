@@ -33,6 +33,7 @@ from gideon.host.models import (
 from gideon.host.render import RenderInputs, parse, worker
 from gideon.host.render.api import (
     API_CORPUS_DATABASE_HOST_ENV,
+    API_CORPUS_DATABASE_ROLE_ENV,
     API_CORPUS_PASSWORD_FILE_ENV,
     API_COURTS_CIRCUIT_ENV,
     API_COURTS_DISTRICTS_ENV,
@@ -55,11 +56,11 @@ from gideon.host.render.api import (
     API_SERVICE_NAME,
     API_UPLOAD_STORE_ROOT_ENV,
     EXTRACTION_SECRET_NAME,
+    TURN_READER_ROLE,
     TURN_READER_SECRET_NAME,
     UPLOAD_SECRET_NAME,
 )
 from gideon.host.render.ci import (
-    CI_API_CORPUS_SECRET_NAME,
     CI_BASE_URL,
     CI_CAS_ROOT,
     CI_CASELAW_CAS_ROOT,
@@ -85,10 +86,13 @@ from gideon.host.render.ci import (
     RECORD_RELAY_SERVICE_NAME,
     RELAY_SERVICE_NAME,
     RERANK_RELAY_SERVICE_NAME,
+    SIBLING_READER_ROLE,
+    SIBLING_READER_SECRET_NAME,
     ci_compose_document,
     ci_env_file,
     ci_instruction,
     ci_manifest,
+    ci_production_secret_files,
     ci_relays,
     ci_service_names,
 )
@@ -158,9 +162,16 @@ from gideon.host.render.services.postgres import (
 )
 from gideon.host.render.services.qdrant import QdrantService
 from gideon.host.render.services.worker import WorkerService
-from gideon.host.render.worker import METRICS_SECRET_NAME, WORKER_SERVICE_NAME
-from gideon.host.secrets import current_directory, ensure_generated, select_directory
+from gideon.host.render.worker import WORKER_SERVICE_NAME
+from gideon.host.secrets import (
+    PRODUCTION_SECRETS_DIR,
+    SECRET_REGISTRY,
+    current_directory,
+    ensure_generated,
+    select_directory,
+)
 from gideon.host.site import load_site
+from gideon.host.stores import ROLE_SPECS, RoleSpec
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -444,7 +455,7 @@ class Compose(unittest.TestCase):
             worker.CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
             worker.CORPUS_DATABASE_PORT_ENV: str(worker.WORKER_DATABASE_PORT),
             worker.CORPUS_DATABASE_NAME_ENV: worker.WORKER_DATABASE_NAME,
-            worker.CORPUS_DATABASE_ROLE_ENV: worker.METRICS_ROLE,
+            worker.CORPUS_DATABASE_ROLE_ENV: SIBLING_READER_ROLE,
             worker.CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_CORPUS_SECRET_NAME}",
             worker.EMBED_URL_ENV: f"http://{EMBED_RELAY_SERVICE_NAME}:{EMBED.port}",
         })
@@ -652,6 +663,11 @@ class Compose(unittest.TestCase):
 
         secrets = mapping(document["secrets"])
         self.assertEqual(
+            mapping(api["environment"])["GIDEON_API_PASSWORD_FILE"],
+            f"/run/secrets/{TURN_READER_SECRET_NAME}",
+        )
+        self.assertEqual(mapping(api["environment"])["GIDEON_API_DB_ROLE"], TURN_READER_ROLE)
+        self.assertEqual(
             secrets[TURN_READER_SECRET_NAME],
             {"file": f"{CI_SECRETS_DIR}/{TURN_READER_SECRET_NAME}"},
         )
@@ -665,10 +681,10 @@ class Compose(unittest.TestCase):
             self.assertTrue(
                 path.startswith(f"{CI_ROOT}/")
                 or path in {
-                    f"/etc/gideon/secrets/{name}"
+                    str(PRODUCTION_SECRETS_DIR / name)
                     for name in (
                         ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME,
-                        METRICS_SECRET_NAME, TURN_READER_SECRET_NAME,
+                        SIBLING_READER_SECRET_NAME,
                     )
                 }
             )
@@ -775,7 +791,8 @@ class Compose(unittest.TestCase):
                 API_UPLOAD_STORE_ROOT_ENV: CI_CAS_ROOT,
                 API_ENGINE_URL_ENV: f"http://{RELAY_SERVICE_NAME}:{ENGINE_PORT}/v1",
                 API_CORPUS_DATABASE_HOST_ENV: RECORD_RELAY_SERVICE_NAME,
-                API_CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_API_CORPUS_SECRET_NAME}",
+                API_CORPUS_DATABASE_ROLE_ENV: SIBLING_READER_ROLE,
+                API_CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_CORPUS_SECRET_NAME}",
                 API_EMBED_URL_ENV: f"http://{EMBED_RELAY_SERVICE_NAME}:{EMBED.port}",
                 API_RERANK_URL_ENV: f"http://{RERANK_RELAY_SERVICE_NAME}:{RERANK.port}",
                 API_RERANK_KEY_FILE_ENV: f"/run/secrets/{RERANK_SECRET_NAME}",
@@ -785,7 +802,7 @@ class Compose(unittest.TestCase):
         assert isinstance(original_secrets, list)
         self.assertIn(OPENSEARCH_TURN_SECRET_NAME, original_secrets)
         self.assertIn(RERANK_SECRET_NAME, original_secrets)
-        self.assertEqual(api["secrets"], [*original_secrets, CI_API_CORPUS_SECRET_NAME])
+        self.assertEqual(api["secrets"], [*original_secrets, CI_CORPUS_SECRET_NAME])
         self.assertEqual(
             relay["environment"],
             {
@@ -875,42 +892,50 @@ class Compose(unittest.TestCase):
         self.assertEqual(CI_SECRET_NAMES, owui_secret_names(inputs(), directory=False))
         self.assertIn(QDRANT_SECRET_NAME, CI_SECRET_NAMES)
 
+    def test_sibling_reader_matches_the_role_and_secret_registries(self) -> None:
+        self.assertIn(RoleSpec(SIBLING_READER_ROLE, SIBLING_READER_SECRET_NAME), ROLE_SPECS)
+        self.assertIn(SIBLING_READER_SECRET_NAME, {secret.name for secret in SECRET_REGISTRY})
+
     def test_top_level_secrets_follow_the_blocks_mounted_names(self) -> None:
-        """The shared keys keep production's path even with the sibling's directory selected."""
+        """The mounted production files are the model-server keys and the sibling reader's password."""
 
-        shared = {
-            ENGINE_SECRET_NAME: ENGINE_SECRET_NAME,
-            EMBED_SECRET_NAME: EMBED_SECRET_NAME,
-            RERANK_SECRET_NAME: RERANK_SECRET_NAME,
-            CI_CORPUS_SECRET_NAME: METRICS_SECRET_NAME,
-            CI_API_CORPUS_SECRET_NAME: TURN_READER_SECRET_NAME,
-        }
         original = current_directory()
-        for selected in (original, Path(CI_SECRETS_DIR)):
-            with self.subTest(selected=str(selected)):
-                try:
-                    select_directory(selected)
-                    document = ci_compose_document(inputs())
-                finally:
-                    select_directory(original)
-                names = mounted_secret_names(mapping(document["services"]))
-                self.assertEqual(
-                    document["secrets"],
-                    {
-                        name: {
-                            "file": (
-                                f"/etc/gideon/secrets/{shared[name]}"
-                                if name in shared
-                                else f"{CI_SECRETS_DIR}/{name}"
-                            )
-                        }
-                        for name in names
-                    },
-                )
-                self.assertLessEqual(set(shared), set(names))
-                self.assertIn(OPENSEARCH_TURN_SECRET_NAME, names)
+        gpu = inputs()
+        for render_inputs in (gpu, trial_inputs(), replace(gpu, no_gpu=True)):
+            shared = {
+                ENGINE_SECRET_NAME: ENGINE_SECRET_NAME,
+                EMBED_SECRET_NAME: EMBED_SECRET_NAME,
+                CI_CORPUS_SECRET_NAME: SIBLING_READER_SECRET_NAME,
+            }
+            if not render_inputs.no_gpu and render_inputs.profile.model(RERANK.role) is not None:
+                shared[RERANK_SECRET_NAME] = RERANK_SECRET_NAME
+            for selected in (original, Path(CI_SECRETS_DIR)):
+                with self.subTest(profile=render_inputs.profile.name, no_gpu=render_inputs.no_gpu, selected=str(selected)):
+                    try:
+                        select_directory(selected)
+                        document = ci_compose_document(render_inputs)
+                        production_files = ci_production_secret_files(render_inputs)
+                    finally:
+                        select_directory(original)
+                    names = mounted_secret_names(mapping(document["services"]))
+                    self.assertEqual(
+                        document["secrets"],
+                        {
+                            name: {
+                                "file": (
+                                    str(PRODUCTION_SECRETS_DIR / shared[name])
+                                    if name in shared
+                                    else f"{CI_SECRETS_DIR}/{name}"
+                                )
+                            }
+                            for name in names
+                        },
+                    )
+                    self.assertLessEqual(set(shared), set(names))
+                    self.assertCountEqual(production_files, [PRODUCTION_SECRETS_DIR / name for name in shared.values()])
+                    self.assertIn(OPENSEARCH_TURN_SECRET_NAME, names)
 
-    def test_sibling_mints_its_own_metrics_and_turn_reader_passwords(self) -> None:
+    def test_sibling_mints_its_own_reader_passwords(self) -> None:
         original = current_directory()
         try:
             select_directory(Path(CI_SECRETS_DIR))
@@ -919,6 +944,7 @@ class Compose(unittest.TestCase):
             self.assertTrue(result.ok, result.problem)
             for local in (
                 OPENSEARCH_METRICS_SECRET_NAME, OPENSEARCH_TURN_SECRET_NAME, TURN_READER_SECRET_NAME,
+                worker.METRICS_SECRET_NAME, SIBLING_READER_SECRET_NAME,
             ):
                 self.assertIn(local, result.created)
                 self.assertIn(f"{CI_SECRETS_DIR}/{local}", host.files)
@@ -927,7 +953,6 @@ class Compose(unittest.TestCase):
                 self.assertNotIn(shared, result.created)
                 self.assertNotIn(f"{CI_SECRETS_DIR}/{shared}", host.files)
             self.assertNotIn(CI_CORPUS_SECRET_NAME, result.created)
-            self.assertNotIn(CI_API_CORPUS_SECRET_NAME, result.created)
         finally:
             select_directory(original)
 

@@ -416,7 +416,7 @@ class TurnRead(unittest.TestCase):
 
 
 class BatchedReportReads(unittest.TestCase):
-    """Displayed chunks and listed clusters cross the metrics reader seam in batches."""
+    """Displayed chunks and treatment facts cross the metrics reader seam in batches."""
 
     def setUp(self) -> None:
         self.host = FakeHost()
@@ -433,6 +433,7 @@ class BatchedReportReads(unittest.TestCase):
         self.chunk = {"chunk_id": self.chunk_id, "section_type": "dissent", "opinion": self.opinion_row, "siblings": []}
         self.sibling = answer_gates.CaseSibling(92, ("813 Fict. 73",), "Fictitious sibling caption", "published", 1000)
         self.cluster = {"cluster_id": 91}
+        self.cluster_state = {"cluster_id": 91, "state": "negative"}
 
     def assert_batches(self, sql: str, ids: list[str]) -> None:
         size = pool_coordinates.BATCH_SIZE
@@ -551,10 +552,36 @@ class BatchedReportReads(unittest.TestCase):
         self.assertEqual(result.fix, record.reader_logs_fix(directory))
         self.assertNotIn(SENTINEL, repr(result))
 
+    def test_cluster_states_scope_the_query_and_project_only_id_and_state(self) -> None:
+        ids = set(range(1, pool_coordinates.BATCH_SIZE + 3))
+        rows = (self.cluster_state, {"cluster_id": max(ids), "state": "caution"})
+        with patch.object(self.host, "run", return_value=completed(*rows)) as run:
+            result = answer_record.read_cluster_states(self.name, ids, self.context)
+        self.assertEqual(result, {row["cluster_id"]: row["state"] for row in rows})
+        run.assert_called_once()
+        argv = run.call_args.args[0]
+        self.assertEqual(argv, record.reader_argv(SIBLING))
+        self.assertEqual(argv[argv.index("-U") + 1], record.METRICS_ROLE)
+        header, sql = run.call_args.kwargs["input"].split("\n", 1)
+        self.assertEqual(read_psql_set(header, "v_name"), self.name)
+        self.assert_batches(sql, sorted(map(str, ids)))
+        self.assertIn("SELECT t.cluster_id, t.state\n", sql)
+        self.assertIn("FROM public.cluster_treatment AS t", sql)
+        self.assertIn("t.gen_id = :'v_name'", sql)
+        self.assertIn("t.cluster_id IN (", sql)
+        self.assertNotIn("signals", sql)
+        self.assertNotIn(self.name, sql)
+        self.assertNotIn(self.name, repr(argv))
+
     def test_empty_reads_skip_the_record_and_invalid_bindings_refuse_before_psql(self) -> None:
         with patch.object(self.host, "run") as run:
             self.assertEqual(answer_record.read_displayed_chunks((), self.context), {})
             self.assertEqual(answer_record.read_listed_clusters(self.name, set(), self.context), frozenset())
+            self.assertEqual(answer_record.read_cluster_states(self.name, set(), self.context), {})
+            self.assert_problem(
+                answer_record.read_cluster_states(SENTINEL, {91}, self.context),
+                "cluster state read has an invalid generation name", SIBLING,
+            )
             self.assert_problem(
                 answer_record.read_listed_clusters(SENTINEL, {91}, self.context),
                 "listed cluster read has an invalid generation name", SIBLING,
@@ -565,9 +592,14 @@ class BatchedReportReads(unittest.TestCase):
                         answer_record.read_listed_clusters(self.name, {cluster}, self.context),
                         "listed cluster read has an invalid cluster id", SIBLING,
                     )
+                    self.assert_problem(
+                        answer_record.read_cluster_states(self.name, {cluster}, self.context),
+                        "cluster state read has an invalid cluster id", SIBLING,
+                    )
         run.assert_not_called()
 
     def test_malformed_duplicate_unrequested_and_failed_reads_are_content_free(self) -> None:
+        invalid_states: tuple[object, ...] = ("none", SENTINEL, None, [], True)
         invalid_opinion_fields = {
             "cluster_id": (True, 0, 2**63, "91"),
             "court": (SENTINEL,),
@@ -596,6 +628,15 @@ class BatchedReportReads(unittest.TestCase):
                 lambda: answer_record.read_listed_clusters(self.name, {91}, self.context),
                 "listed cluster", SIBLING, self.cluster,
                 ({"cluster_id": value} for value in (92, 0, -1, 2**63, True, 91.0, "91", None)),
+            ),
+            (
+                lambda: answer_record.read_cluster_states(self.name, {91}, self.context),
+                "cluster state", SIBLING, self.cluster_state,
+                (
+                    self.cluster, {"state": "negative"},
+                    *({**self.cluster_state, "cluster_id": value} for value in (92, 0, -1, 2**63, True, 91.0, "91", None)),
+                    *({**self.cluster_state, "state": value} for value in invalid_states),
+                ),
             ),
         ):
             outputs = [*(completed(bad) for bad in invalid), completed(row, row), completed({**row, "extra": SENTINEL})]

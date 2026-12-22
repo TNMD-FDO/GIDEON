@@ -1,6 +1,6 @@
 {
 	auto_https disable_certs
-	metrics
+$default_sni	metrics
 	# HTTP/1.1 and HTTP/2 alone on the web front: the firewall and Compose
 	# admit TCP 443 alone, so an HTTP/3 advertisement would send every new
 	# client to a blocked UDP port first. The other listeners keep defaults.
@@ -44,7 +44,7 @@
 	}
 }
 
-https://$hostname {
+https://$hostname$https_address {
 	tls /etc/gideon/tls/cert.pem /run/secrets/tls_key
 	header Strict-Transport-Security "max-age=31536000"
 	request_body {

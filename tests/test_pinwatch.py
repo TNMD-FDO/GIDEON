@@ -1485,6 +1485,14 @@ class PinContracts(unittest.TestCase):
                 for argument, value in image.build_args.items():
                     if argument in image.watch:
                         self.assertEqual(current[f"images.{image.name}.build_args.{argument}"], value)
+        parse = next(image for image in image_lock.images if image.name == "gideon-parse")
+        assert isinstance(parse, BuiltImagePin)
+        argument, = parse.watch
+        watched = next(pin for pin in pins if pin.id == f"images.{parse.name}.build_args.{argument}")
+        self.assertIsInstance(watched, PypiProjectPin)
+        assert isinstance(watched, PypiProjectPin)
+        self.assertEqual(watched.image.watch[watched.argument], parse.watch[argument])
+        self.assertEqual(watched.current(), parse.build_args[argument])
         self.assertEqual(current["host.registry_image"], host_lock.registry_image)
         self.assertIn(host_lock.gh_runner.version, current["host.gh_runner"])
         self.assertEqual(current["host.driver.branch"], host_lock.driver.branch)
@@ -1729,9 +1737,9 @@ class PatchContracts(unittest.TestCase):
         dockerfile = b"FROM fictitious-base\n"
         self.assertNotEqual(
             compute_inputs_digest(
-                patched_image.base_digest, patched_image.build_args, dockerfile
+                patched_image.base_digest, patched_image.build_args, dockerfile, {}
             ),
-            compute_inputs_digest(image.base_digest, image.build_args, dockerfile),
+            compute_inputs_digest(image.base_digest, image.build_args, dockerfile, {}),
         )
 
     def test_pypi_two_segment_and_digit_values_are_quoted(self) -> None:

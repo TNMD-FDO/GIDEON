@@ -10,8 +10,11 @@ descriptor, so a held lock is a live run and a free one means any project
 still standing is a dead run's. Holding the lock, the guard takes down both
 projects by the names their compose files declare and says which it cleared.
 
-Run by hand from a checkout's root, ``sudo python3 -B
-tests/contract/stackguard.py`` takes the same lock and runs the same clear.
+Run by hand from a checkout's root as the account owning the Docker context,
+with ``DOCKER_CONTEXT`` set to that context and ``python3 -B
+tests/contract/stackguard.py``, or use ``sudo python3 -B
+tests/contract/stackguard.py`` for the system daemon. Both forms take the same
+lock and clear the projects on the selected daemon.
 """
 
 import fcntl
@@ -38,7 +41,7 @@ DEFAULT_WAIT = 900
 POLL_INTERVAL = 5
 WAIT_VARIABLE = "GIDEON_CONTRACT_LOCK_WAIT"
 PROJECT_VARIABLE = "COMPOSE_PROJECT_NAME"
-HAND_COMMAND = "sudo python3 -B tests/contract/stackguard.py"
+HAND_COMMAND = "python3 -B tests/contract/stackguard.py"
 
 # A flock belongs to its open file description, so a second take in the
 # holding process would wait on itself; the held paths answer it at once.
@@ -295,6 +298,16 @@ def _checked_run(
     return result
 
 
+def _docker_fix(action: str) -> str:
+    context = os.environ.get("DOCKER_CONTEXT")
+    if context:
+        return (
+            f"{action} the Docker daemon for context {context!r}, then run "
+            f"DOCKER_CONTEXT={shlex.quote(context)} {HAND_COMMAND} from the checkout root as the same account."
+        )
+    return f"{action} the system Docker daemon, then run sudo {HAND_COMMAND} from the checkout root."
+
+
 def _list_resources(name: str, runner: Runner) -> list[str]:
     label = f"label=com.docker.compose.project={name}"
     listings = (
@@ -303,7 +316,7 @@ def _list_resources(name: str, runner: Runner) -> list[str]:
         ("volumes", ["docker", "volume", "ls", "-q", "--filter", label]),
     )
     found = []
-    fix = "Restore Docker access and use sudo for a hand run."
+    fix = _docker_fix("Restore access to")
     for kind, argv in listings:
         problem = f"Cannot list Docker {kind} for Compose project {name}"
         result = _checked_run(runner, argv, problem, fix)
@@ -314,7 +327,7 @@ def _list_resources(name: str, runner: Runner) -> list[str]:
 
 def _clear_projects(names: tuple[str, ...], handle: LockHandle, runner: Runner) -> list[str]:
     cleared = []
-    fix = f"Resolve the Docker problem, then run {HAND_COMMAND} from the checkout root."
+    fix = _docker_fix("Resolve the problem with")
     for name in names:
         if not _list_resources(name, runner):
             continue

@@ -30,6 +30,9 @@ def _leaf_schema(spec: FieldSpec) -> dict[str, Any]:
         schema["type"] = "string"
         if kind == "non-empty string":
             schema["minLength"] = 1
+    elif kind == "IPv4 address or empty":
+        schema["type"] = "string"
+        schema["anyOf"] = [{"const": ""}, {"format": "ipv4"}]
     elif kind == "int":
         schema["type"] = "integer"
     elif kind == "enum":

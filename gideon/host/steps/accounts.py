@@ -31,11 +31,18 @@ SSHD_POLICY = Path("/etc/ssh/sshd_config.d/00-gideon-key-only.conf")
 # This block must be the first Match block sshd reads.
 SSHD_RANGE_POLICY = Path("/etc/ssh/sshd_config.d/00-gideon-ssh-only.conf")
 _SSHD_POLICY_RETIRED = Path("/etc/ssh/sshd_config.d/99-gideon-key-only.conf")
-_SSHD_POLICY_TEXT = "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+_SSHD_POLICY_TEXT = "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n"
+_SSHD_ROOT_VALUES = frozenset({"no", "yes", "prohibit-password", "without-password", "forced-commands-only"})
 _SSHD_CONFIG = Path("/etc/ssh/sshd_config")
 _SSHD_INCLUDE = str(SSHD_RANGE_POLICY.parent / "*.conf")
 _SSHD_EFFECTIVE = ("sshd", "-T")
-SSHD_READ_FIX = "Repair the sshd configuration (sshd -t names the error), then re-run provision."
+# Under socket activation /run/sshd, which sshd needs even for its checks, is
+# absent from boot until the first connection starts the service.
+SSHD_READ_FIX = (
+    "Repair the sshd configuration (sshd -t names the error; if it names /run/sshd, "
+    "run sudo systemctl start ssh), then re-run provision."
+)
+SSH_RELOAD_FIX = "Repair the ssh service so it can reload, then re-run provision."
 _SSHD_DIRECTIVE = re.compile(
     r'^\s*(?:"([a-z]+)"|([a-z]+))(?=[\s=]|$)\s*=?\s*(.*)$', re.IGNORECASE
 )
@@ -113,7 +120,7 @@ def ssh_range_shortfalls(settings: Mapping[str, list[str]]) -> list[tuple[str, s
 
 @dataclass(frozen=True, slots=True)
 class SshdConfigProblem:
-    """A file or directory preventing the SSH range limits from holding."""
+    """A file or directory preventing an SSH policy from holding."""
 
     path: Path
     reason: str
@@ -126,7 +133,9 @@ def _sshd_directives(text: str) -> Iterator[tuple[str, str]]:
             yield (match[1] or match[2]).lower(), match[3].strip()
 
 
-def _sshd_config_files(host: Host) -> Iterator[tuple[Path, str] | SshdConfigProblem]:
+def _sshd_config_files(
+    host: Host, *, include_range_policy: bool = False
+) -> Iterator[tuple[Path, str] | SshdConfigProblem]:
     path = _SSHD_CONFIG
     try:
         yield path, host.read_text(path)
@@ -136,7 +145,7 @@ def _sshd_config_files(host: Host) -> Iterator[tuple[Path, str] | SshdConfigProb
             if name.startswith(".") or not name.endswith(".conf"):
                 continue
             path = SSHD_RANGE_POLICY.parent / name
-            if path != SSHD_RANGE_POLICY:
+            if include_range_policy or path != SSHD_RANGE_POLICY:
                 yield path, host.read_text(path)
     except (OSError, UnicodeError):
         yield SshdConfigProblem(path, "cannot read SSH configuration")
@@ -151,6 +160,25 @@ def _directory_include(keyword: str, arguments: str) -> bool:
     }
 
 
+def _sshd_include_problem(
+    path: Path, directives: Sequence[tuple[str, str]]
+) -> SshdConfigProblem | None:
+    if path == _SSHD_CONFIG:
+        controls = [
+            (keyword, arguments) for keyword, arguments in directives
+            if keyword in {"include", "match"}
+        ]
+        if not controls or not _directory_include(*controls[0]):
+            return SshdConfigProblem(
+                path, f"the first Include or Match must include {_SSHD_INCLUDE} alone"
+            )
+        if any(keyword == "include" for keyword, _ in controls[1:]):
+            return SshdConfigProblem(path, "an additional Include stands in the main configuration")
+    elif any(keyword == "include" for keyword, _ in directives):
+        return SshdConfigProblem(path, "an Include stands in a drop-in")
+    return None
+
+
 def ssh_range_precedence(host: Host) -> SshdConfigProblem | None:
     """Check that the range policy will be the first Match block sshd reads."""
 
@@ -158,25 +186,14 @@ def ssh_range_precedence(host: Host) -> SshdConfigProblem | None:
         if isinstance(entry, SshdConfigProblem):
             return entry
         path, text = entry
-        directives = _sshd_directives(text)
-        if path == _SSHD_CONFIG:
-            controls = [
-                (keyword, arguments) for keyword, arguments in directives
-                if keyword in {"include", "match"}
-            ]
-            if not controls or not _directory_include(*controls[0]):
-                return SshdConfigProblem(
-                    path, f"the first Include or Match must include {_SSHD_INCLUDE} alone"
-                )
-            if any(keyword == "include" for keyword, _ in controls[1:]):
-                return SshdConfigProblem(path, "an additional Include stands in the main configuration")
-        else:
-            earlier = os.fsencode(path.name) < os.fsencode(SSHD_RANGE_POLICY.name)
-            for keyword, _ in directives:
-                if keyword == "include":
-                    return SshdConfigProblem(path, "an Include stands in a drop-in")
-                if keyword == "match" and earlier:
-                    return SshdConfigProblem(path, f"a Match block sorts ahead of {SSHD_RANGE_POLICY.name}")
+        directives = list(_sshd_directives(text))
+        if path != _SSHD_CONFIG and os.fsencode(path.name) < os.fsencode(SSHD_RANGE_POLICY.name):
+            first_control = next((keyword for keyword, _ in directives if keyword in {"include", "match"}), None)
+            if first_control == "match":
+                return SshdConfigProblem(path, f"a Match block sorts ahead of {SSHD_RANGE_POLICY.name}")
+        problem = _sshd_include_problem(path, directives)
+        if problem is not None:
+            return problem
     return None
 
 
@@ -193,6 +210,32 @@ def ssh_range_allowgroups(host: Host) -> SshdConfigProblem | None:
                 matched = True
             elif keyword == "allowgroups" and matched:
                 return SshdConfigProblem(path, "AllowGroups stands under a Match block")
+    return None
+
+
+def ssh_root_login_problem(host: Host) -> SshdConfigProblem | None:
+    """Check the Include layout and root login restrictions in every Match block."""
+
+    for entry in _sshd_config_files(host, include_range_policy=True):
+        if isinstance(entry, SshdConfigProblem):
+            return entry
+        path, text = entry
+        directives = list(_sshd_directives(text))
+        problem = _sshd_include_problem(path, directives)
+        if problem is not None:
+            return problem
+        matched = False
+        for keyword, arguments in directives:
+            if keyword == "match":
+                matched = True
+            elif keyword == "permitrootlogin" and matched:
+                words = re.split(r"\s+#", arguments, maxsplit=1)[0].split()
+                value = words[0] if words else ""
+                if len(value) >= 2 and value[0] in {'"', "'"} and value[-1] == value[0]:
+                    value = value[1:-1]
+                if value != "no":
+                    found = value if value in _SSHD_ROOT_VALUES else "an unrecognised value"
+                    return SshdConfigProblem(path, f"PermitRootLogin {found} stands under a Match block")
     return None
 
 
@@ -243,10 +286,43 @@ def sshd_config_test(host: Host) -> int:
     return _sshd_run(host, ("sshd", "-t")).returncode
 
 
+def reload_ssh(host: Host, drop_in: Path) -> bool:
+    """Reload a running sshd; one confirmed inactive reads the files when it starts."""
+
+    # Ubuntu's unit is ssh; the sshd alias only resolves while enabled.
+    try:
+        state = host.run(["systemctl", "is-active", "ssh"])
+    except OSError:
+        raise StepFailure("systemctl is-active ssh could not run", SSH_RELOAD_FIX) from None
+    reading = state.stdout.strip()
+    if reading == "inactive":
+        return False
+    if state.returncode != 0 or reading != "active":
+        # A failed query cannot show that the daemon is not running its old settings.
+        raise StepFailure(
+            f"systemctl is-active ssh read {reading or 'nothing'} (exit status {state.returncode})",
+            SSH_RELOAD_FIX,
+        )
+    status = _sshd_run(host, ["systemctl", "reload", "ssh"]).returncode
+    if status != 0:
+        raise StepFailure(f"systemctl reload ssh failed for {drop_in} (exit status {status})", SSH_RELOAD_FIX)
+    return True
+
+
+def check_and_reload_ssh(host: Host, drop_in: Path) -> bool:
+    """Run sshd -t, then reload a running sshd."""
+
+    status = sshd_config_test(host)
+    if status != 0:
+        raise StepFailure(f"sshd -t refused {drop_in} (exit status {status})", SSHD_READ_FIX)
+    return reload_ssh(host, drop_in)
+
+
 @dataclass(frozen=True, slots=True)
 class _SshLoginRule:
     password: str
     keyboard: str
+    root: str
 
 
 def _ssh_login_rule(context: ProvisionContext) -> _SshLoginRule | CheckResult:
@@ -255,13 +331,14 @@ def _ssh_login_rule(context: ProvisionContext) -> _SshLoginRule | CheckResult:
         return values
     password = values.get("passwordauthentication", [""])[-1]
     keyboard = values.get("kbdinteractiveauthentication", [""])[-1]
-    if password not in {"yes", "no"} or keyboard not in {"yes", "no"}:
+    root = values.get("permitrootlogin", [""])[-1]
+    if password not in {"yes", "no"} or keyboard not in {"yes", "no"} or root not in _SSHD_ROOT_VALUES:
         return CheckResult(
             Disposition.UNFIXABLE,
             "sshd -T could not report the complete login rule",
             SSHD_READ_FIX,
         )
-    return _SshLoginRule(password, keyboard)
+    return _SshLoginRule(password, keyboard, root)
 
 
 def _command_failed(result: subprocess.CompletedProcess[str]) -> bool:
@@ -324,10 +401,10 @@ class ServiceUserStep(Step):
 
 
 class CsaAccountsStep(Step):
-    """Check CSA access and converge the SSH key-only policy."""
+    """Check CSA access and converge key-only SSH login with root login refused."""
 
     name = "csa-accounts"
-    summary = "verify two CSA sudo accounts and enforce SSH key-only login"
+    summary = "verify two CSA sudo accounts and enforce SSH key-only login and no root login"
     settings = (BoxWideSetting("SSH login rule"),)
 
     def _csa_accounts(self, context: ProvisionContext) -> tuple[bool, str]:
@@ -348,24 +425,46 @@ class CsaAccountsStep(Step):
             if record is None:
                 continue
             home, _, _ = record
+            path = Path(home) / ".ssh" / "authorized_keys"
             try:
-                keys = context.host.read_text(Path(home) / ".ssh" / "authorized_keys")
+                context.host.read_text(path)
+                keys = context.host.run(["ssh-keygen", "-l", "-f", str(path)])
             except (OSError, UnicodeError):
                 continue
-            if keys.strip():
+            if keys.returncode == 0 and any(
+                re.match(r"^\d+\s+SHA256:\S+", line) for line in keys.stdout.splitlines()
+            ):
                 valid += 1
         if valid < 2:
-            return False, f"only {valid} sudo account(s) have readable authorized_keys"
-        return True, f"{valid} sudo accounts have readable authorized_keys"
+            return False, f"only {valid} sudo account(s) have readable authorized_keys with a key ssh-keygen parses"
+        return True, f"{valid} sudo accounts have readable authorized_keys with a key ssh-keygen parses"
 
     def check(self, context: ProvisionContext) -> CheckResult:
         accounts_ok, detail = self._csa_accounts(context)
         if not accounts_ok:
-            return CheckResult(Disposition.UNFIXABLE, detail, _CSA_FIX)
+            return CheckResult(
+                Disposition.UNFIXABLE, detail,
+                _CSA_FIX + " A key counts only when ssh-keygen, from openssh-client, can read it.",
+            )
 
         rule = _ssh_login_rule(context)
         if isinstance(rule, CheckResult):
             return rule
+        if rule.root in {"yes", "forced-commands-only"}:
+            return CheckResult(
+                Disposition.UNFIXABLE,
+                box_wide_shortfall(self.settings[0], f"PermitRootLogin {rule.root}", "PermitRootLogin no"),
+                BOX_WIDE_SHORTFALL_FIX,
+            )
+        problem = ssh_root_login_problem(context.host)
+        if problem is not None:
+            return CheckResult(
+                Disposition.UNFIXABLE,
+                box_wide_shortfall(
+                    self.settings[0], problem.reason, "PermitRootLogin no for every source", source=str(problem.path)
+                ),
+                BOX_WIDE_SHORTFALL_FIX,
+            )
         present = context.host.exists(SSHD_POLICY)
         retired = context.host.exists(_SSHD_POLICY_RETIRED)
         current = None
@@ -378,17 +477,24 @@ class CsaAccountsStep(Step):
                     f"cannot read {SSHD_POLICY}: {exc}",
                     f"Correct access to {SSHD_POLICY}, then re-run provision.",
                 )
-        if rule.password == "no" and rule.keyboard == "no":
+        found = " and ".join(
+            f"{keyword} {value}" for keyword, value in (
+                ("PasswordAuthentication", rule.password),
+                ("KbdInteractiveAuthentication", rule.keyboard),
+                ("PermitRootLogin", rule.root),
+            ) if value != "no"
+        )
+        if not found:
             if current == _SSHD_POLICY_TEXT and not retired:
                 return CheckResult(
                     Disposition.CONVERGED,
-                    f"{SSHD_POLICY} is current and key-only login is in effect; {detail}",
+                    f"{SSHD_POLICY} is current and key-only login and no root login are in effect; {detail}",
                     "",
                 )
             if not present and not retired:
                 return CheckResult(
                     Disposition.CONVERGED,
-                    f"key-only login is in effect, set outside GIDEON's drop-in; {detail}",
+                    f"key-only login and no root login are in effect, set outside GIDEON's drop-in; {detail}",
                     "",
                 )
             if not present:
@@ -399,26 +505,20 @@ class CsaAccountsStep(Step):
                 state = "current beside its retired file"
             return CheckResult(
                 Disposition.DRIFT,
-                f"GIDEON's drop-in is {state}; key-only login is in effect; {detail}",
+                f"GIDEON's drop-in is {state}; key-only login and no root login are in effect; {detail}",
                 f"Run provision, which writes {SSHD_POLICY}.",
             )
         if current == _SSHD_POLICY_TEXT:
-            found = " and ".join(
-                name for name, value in (
-                    ("PasswordAuthentication yes", rule.password),
-                    ("KbdInteractiveAuthentication yes", rule.keyboard),
-                ) if value == "yes"
-            )
             return CheckResult(
                 Disposition.UNFIXABLE,
                 box_wide_shortfall(
-                    self.settings[0], found, "no for both", source=f"a file ahead of {SSHD_POLICY}"
+                    self.settings[0], found, "no for all three", source=f"a file ahead of {SSHD_POLICY}"
                 ),
                 BOX_WIDE_SHORTFALL_FIX,
             )
         return CheckResult(
             Disposition.DRIFT,
-            f"password login is allowed, the installed default; GIDEON sets key-only login; {detail}",
+            f"{found}, the installed default; GIDEON sets key-only login and no root login; {detail}",
             f"Run provision, which writes {SSHD_POLICY} and reloads ssh.",
         )
 
@@ -428,8 +528,34 @@ class CsaAccountsStep(Step):
             raise StepFailure(reading.detail, reading.fix)
         if reading.disposition is Disposition.CONVERGED:
             return
-        context.host.write_text(SSHD_POLICY, _SSHD_POLICY_TEXT)
-        if context.host.exists(_SSHD_POLICY_RETIRED):
-            context.host.unlink(_SSHD_POLICY_RETIRED, missing_ok=True)
-        # Ubuntu's unit is ssh; the sshd alias only resolves while enabled.
-        context.host.run(["systemctl", "reload", "ssh"], check=True)
+        host = context.host
+        try:
+            previous = host.read_text(SSHD_POLICY) if host.exists(SSHD_POLICY) else None
+        except (OSError, UnicodeError) as exc:
+            raise StepFailure(
+                f"cannot read {SSHD_POLICY}: {exc}",
+                f"Correct access to {SSHD_POLICY}, then re-run provision.",
+            ) from exc
+        try:
+            host.write_text(SSHD_POLICY, _SSHD_POLICY_TEXT)
+        except (OSError, UnicodeError):
+            raise StepFailure(
+                f"cannot write {SSHD_POLICY}",
+                f"Correct access to {SSHD_POLICY}, then re-run provision.",
+            ) from None
+        try:
+            check_and_reload_ssh(host, SSHD_POLICY)
+        except StepFailure:
+            try:
+                if previous is None:
+                    host.unlink(SSHD_POLICY, missing_ok=True)
+                else:
+                    host.write_text(SSHD_POLICY, previous)
+            except (OSError, UnicodeError):
+                raise StepFailure(
+                    f"cannot restore {SSHD_POLICY}",
+                    f"Restore {SSHD_POLICY} to its previous text or absence, then re-run provision.",
+                ) from None
+            raise
+        if host.exists(_SSHD_POLICY_RETIRED):
+            host.unlink(_SSHD_POLICY_RETIRED, missing_ok=True)

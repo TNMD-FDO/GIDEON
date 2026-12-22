@@ -1,6 +1,7 @@
 """Contracts for the box-side built-image tool over fake Host/Fetcher seams."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -9,8 +10,10 @@ import stat
 import subprocess
 import sys
 import unittest
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch as mock_patch
 
 from forms_harness import COMMAND_PREFIXES
@@ -23,17 +26,22 @@ from gideon.host.images import (
     load_image_lock,
     load_image_lock_text,
 )
-from gideon.host.sysio import Command, PathLike
+from gideon.host.sysio import Command, PathLike, RealHost
 from tools.imagebuild.build import (
+    _PARSE_REQUIREMENTS_DIR,
     SMOKE,
     BuildPlan,
     CacheRecord,
     Smoke,
+    _smoke_argv,
     build,
+    build_file_digests,
     build_plan,
+    check,
     owned_records,
     parse_usage,
     prune_filter,
+    read_build_files,
 )
 from tools.imagebuild.cli import main
 from tools.pinwatch.fetch import FetchError, Response
@@ -66,6 +74,14 @@ LOCK_TEXT = (
     f"    inputs_digest: {INPUTS_DIGEST}\n"
     f"    digest: {BUILT_DIGEST}\n"
 )
+BUILD_FILE = "example-pins.txt"
+BUILD_FILE_PATH = f"/repo/images/postgres/{BUILD_FILE}"
+BUILD_FILE_TEXT = "fictitious package pins\r\nUTF-8 text: caf\u00e9\r\n"
+LOCK_WITH_FILE = LOCK_TEXT.replace(
+    "    inputs_digest:",
+    f"    build_files:\n      {BUILD_FILE}:\n        resolved_with: PGBACKREST_VERSION\n    inputs_digest:",
+)
+TARGET = RegistryTarget("http", "127.0.0.1:5000", "")
 
 
 MIRRORED_LOCK_TEXT = (
@@ -196,7 +212,10 @@ class FakeHost:
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
         del encoding
-        return self.files[os.fspath(path)]
+        key = os.fspath(path)
+        if key not in self.files:
+            raise FileNotFoundError(key)
+        return self.files[key]
 
     def write_text(
         self,
@@ -267,17 +286,47 @@ def files(*, lock_text: str = LOCK_TEXT) -> dict[str, str]:
     }
 
 
+def fictitious_pin(lock_text: str = LOCK_WITH_FILE) -> BuiltImagePin:
+    result = load_image_lock_text(lock_text)
+    assert result.ok and result.lock is not None, result.errors
+    pin = result.lock.images[0]
+    assert isinstance(pin, BuiltImagePin)
+    return pin
+
+
+def committed_parse_pin() -> BuiltImagePin:
+    result = load_image_lock(ROOT / "images.lock")
+    assert result.ok and result.lock is not None, result.errors
+    pin = next(pin for pin in result.lock.images if pin.name == "gideon-parse")
+    assert isinstance(pin, BuiltImagePin)
+    return pin
+
+
+def postgres_labels(file_digest: str | None = None) -> dict[str, str]:
+    labels = {
+        "org.opencontainers.image.base.name": "docker.io/library/example:18",
+        "org.opencontainers.image.base.digest": BASE_DIGEST,
+        "gideon.build-arg.PGBACKREST_VERSION": VERSION,
+    }
+    if file_digest is not None:
+        labels[f"gideon.build-file.{BUILD_FILE}"] = file_digest
+    return labels
+
+
 def build_commands(
     *,
     target: str = "127.0.0.1:5000",
     digest: str = PUSHED_DIGEST,
     smoke: subprocess.CompletedProcess[str] | None = None,
+    file_digest: str | None = None,
 ) -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
     repository = f"{target}/postgres"
     tag = f"{repository}:18-gideon"
     smoke_argv = ("docker", "run", "--rm", "--entrypoint", "pgbackrest", tag, "version")
     return {
-        ("docker", "build", "--builder", "default", "--provenance=false", "--sbom=false", "--build-arg", f"BASE={repository}@{BASE_DIGEST}", "--build-arg", f"PGBACKREST_VERSION={VERSION}", "--label", "org.opencontainers.image.base.name=docker.io/library/example:18", "--label", f"org.opencontainers.image.base.digest={BASE_DIGEST}", "--label", f"gideon.build-arg.PGBACKREST_VERSION={VERSION}", "--tag", tag, "/repo/images/postgres"): done(("docker", "build")),
+        ("docker", "build", "--builder", "default", "--provenance=false", "--sbom=false", "--build-arg", f"BASE={repository}@{BASE_DIGEST}", "--build-arg", f"PGBACKREST_VERSION={VERSION}",
+         *(item for name, value in postgres_labels(file_digest).items() for item in ("--label", f"{name}={value}")),
+         "--tag", tag, "/repo/images/postgres"): done(("docker", "build")),
         smoke_argv: smoke or done(smoke_argv, stdout=f"pgBackRest {VERSION.split('-', 1)[0]}\n"),
         ("docker", "push", tag): done(("docker", "push", tag)),
         ("docker", "image", "inspect", "--format", "{{json .RepoDigests}}", tag): done(("docker", "image", "inspect"), stdout=json.dumps([f"{repository}@{digest}"])),
@@ -309,6 +358,54 @@ def run_tool(
     return code, output.getvalue(), errors.getvalue()
 
 
+class BuildFiles(unittest.TestCase):
+    def test_real_host_preserves_utf8_bytes_and_crlf(self) -> None:
+        pin = fictitious_pin()
+        contents = BUILD_FILE_TEXT.encode("utf-8")
+        with TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            build_directory = checkout / pin.build
+            build_directory.mkdir(parents=True)
+            (build_directory / BUILD_FILE).write_bytes(contents)
+            loaded = read_build_files(RealHost(), checkout, pin)
+        self.assertEqual(loaded, {BUILD_FILE: contents})
+        assert isinstance(loaded, dict)
+        self.assertEqual(build_file_digests(loaded), {BUILD_FILE: hashlib.sha256(contents).hexdigest()})
+
+    def assert_file_refusal(self, answer: dict[str, bytes] | report.Problem, path: Path, problem: str) -> None:
+        self.assertIsInstance(answer, report.Problem)
+        assert isinstance(answer, report.Problem)
+        self.assertIn(problem, answer.problem)
+        self.assertIn(str(path), answer.problem)
+        self.assertIn(str(path), answer.fix)
+
+    def test_missing_unreadable_and_non_utf8_build_files_refuse(self) -> None:
+        pin = fictitious_pin()
+        host = RealHost()
+        with TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            path = checkout / pin.build / BUILD_FILE
+            path.parent.mkdir(parents=True)
+            self.assert_file_refusal(read_build_files(host, checkout, pin), path, "missing")
+            path.write_text(BUILD_FILE_TEXT, encoding="utf-8")
+            with mock_patch.object(host, "read_bytes", side_effect=PermissionError("fictitious read refusal")):
+                self.assert_file_refusal(read_build_files(host, checkout, pin), path, "unreadable")
+            path.write_bytes(b"\xff")
+            answer = read_build_files(host, checkout, pin)
+            self.assert_file_refusal(answer, path, "unreadable")
+            assert isinstance(answer, report.Problem)
+            self.assertIn("UTF-8", answer.fix)
+
+    def test_pin_with_no_build_files_reads_nothing(self) -> None:
+        host = RealHost()
+        with (
+            mock_patch.object(host, "read_bytes", side_effect=AssertionError("unexpected byte read")),
+            mock_patch.object(host, "read_text", side_effect=AssertionError("unexpected text read")),
+            mock_patch.object(host, "exists", side_effect=AssertionError("unexpected file probe")),
+        ):
+            self.assertEqual(read_build_files(host, REPO, fictitious_pin(LOCK_TEXT)), {})
+
+
 class BuildPlans(unittest.TestCase):
     def test_every_committed_built_pin_has_a_smoke_with_declared_version_args(self) -> None:
         result = load_image_lock(ROOT / "images.lock")
@@ -336,7 +433,7 @@ class BuildPlans(unittest.TestCase):
         assert result.lock is not None
         pin = result.lock.images[0]
         assert isinstance(pin, BuiltImagePin)
-        plan = build_plan(pin, RegistryTarget("http", "127.0.0.1:5000", ""), REPO)
+        plan = build_plan(pin, RegistryTarget("http", "127.0.0.1:5000", ""), REPO, {})
         self.assertIsInstance(plan, BuildPlan)
         self.assertEqual(plan.context, REPO / "images/postgres")
         self.assertEqual(
@@ -348,12 +445,33 @@ class BuildPlans(unittest.TestCase):
         self.assertEqual(plan.prune_argv, PRUNE_ARGV[:-1])
         self.assertEqual(plan.owner, "pulled from 127.0.0.1:5000/")
 
+    def test_build_plan_labels_each_build_file_and_refuses_a_missing_digest(self) -> None:
+        pin = fictitious_pin()
+        digest = hashlib.sha256(BUILD_FILE_TEXT.encode("utf-8")).hexdigest()
+        plan = build_plan(pin, TARGET, REPO, {BUILD_FILE: digest})
+        self.assertEqual(plan.labels, postgres_labels(digest))
+        self.assertEqual(plan.build_argv, next(iter(build_commands(file_digest=digest))))
+        with self.assertRaises(ValueError) as caught:
+            build_plan(pin, TARGET, REPO, {})
+        self.assertIn(BUILD_FILE, str(caught.exception))
+        self.assertIn("digest", str(caught.exception))
+
+    def test_only_parse_smoke_runs_without_network(self) -> None:
+        self.assertEqual({name for name, smoke in SMOKE.items() if smoke.no_network}, {"gideon-parse"})
+        image = "registry.example/fictitious:1000.0.0"
+        for name, smoke in SMOKE.items():
+            with self.subTest(image=name):
+                network = ("--network", "none") if name == "gideon-parse" else ()
+                self.assertEqual(_smoke_argv(image, smoke), (
+                    "docker", "run", "--rm", *network, "--entrypoint", smoke.argv[0], image, *smoke.argv[1:],
+                ))
+
     def test_cache_owner_follows_destination_registry_prefix(self) -> None:
         result = load_image_lock_text(LOCK_TEXT)
         assert result.lock is not None
         pin = result.lock.images[0]
         assert isinstance(pin, BuiltImagePin)
-        plan = build_plan(pin, RegistryTarget("https", "registry.example", "fictitious/"), REPO)
+        plan = build_plan(pin, RegistryTarget("https", "registry.example", "fictitious/"), REPO, {})
         self.assertEqual(plan.owner, "pulled from registry.example/fictitious/")
         records = parse_usage(USAGE_TEXT.replace("127.0.0.1:5000/", "registry.example/fictitious/"))
         self.assertEqual(owned_records(records, plan.owner), OWNED_IDS)
@@ -447,71 +565,217 @@ class BuildPlans(unittest.TestCase):
             smoke.argv[2],
         )
 
-    def test_parse_smoke_imports_stdlib_and_reports_interpreter_and_ids(self) -> None:
-        smoke = SMOKE["gideon-parse"]
-        self.assertEqual(smoke.argv[:2], ("python", "-c"))
-        self.assertEqual(smoke.version_args, ())
-        script = smoke.argv[2]
-        for module in (
-            "ctypes", "fcntl", "resource", "select", "selectors", "signal",
-            "socket", "subprocess", "tempfile", "threading",
-        ):
-            self.assertIn(f"import {module}\n", script)
-        for uid, gid in ((10001, 10001), (0, 10001), (10001, 0), (10002, 10001), (10001, 10002)):
-            with self.subTest(uid=uid, gid=gid):
-                output = io.StringIO()
-                with (
-                    mock_patch("os.getuid", return_value=uid),
-                    mock_patch("os.getgid", return_value=gid),
-                    contextlib.redirect_stdout(output),
-                ):
-                    if (uid, gid) == (10001, 10001):
-                        exec(script, {})
-                    else:
-                        with self.assertRaises(SystemExit) as caught:
-                            exec(script, {})
-                        self.assertIn("uid and gid must be 10001", str(caught.exception))
-                self.assertIn(sys.version, output.getvalue())
-                self.assertIn(f"uid={uid} gid={gid}", output.getvalue())
-
-    def test_parse_build_has_only_base_inputs_and_judges_smoke_exit_status(self) -> None:
-        result = load_image_lock(ROOT / "images.lock")
-        assert result.lock is not None
-        pin = next(pin for pin in result.lock.images if pin.name == "gideon-parse")
-        assert isinstance(pin, BuiltImagePin)
-        self.assertEqual(dict(pin.build_args), {})
-        self.assertEqual(dict(pin.watch), {})
-        plan = build_plan(pin, RegistryTarget("http", "127.0.0.1:5000", ""), REPO)
-        self.assertEqual(plan.build_argv.count("--build-arg"), 1)
+    def test_parse_build_labels_inputs_and_judges_smoke_exit_status_and_version(self) -> None:
+        pin = committed_parse_pin()
+        file_digests = {
+            name: hashlib.sha256((ROOT / pin.build / name).read_bytes()).hexdigest()
+            for name in pin.build_files
+        }
+        plan = build_plan(pin, TARGET, REPO, file_digests)
+        self.assertEqual(plan.build_argv.count("--build-arg"), 1 + len(pin.build_args))
         self.assertIn(f"BASE={plan.repository}@{pin.base_digest}", plan.build_argv)
+        for name, value in pin.build_args.items():
+            self.assertIn(f"{name}={value}", plan.build_argv)
         self.assertEqual(plan.labels, {
             "org.opencontainers.image.base.name": pin.base,
             "org.opencontainers.image.base.digest": pin.base_digest,
+            **{f"gideon.build-arg.{name}": value for name, value in pin.build_args.items()},
+            **{f"gideon.build-file.{name}": digest for name, digest in file_digests.items()},
         })
-        smoke_argv = ("docker", "run", "--rm", "--entrypoint", "python", plan.tag, *plan.smoke.argv[1:])
+        for name, value in plan.labels.items():
+            self.assertIn(f"{name}={value}", plan.build_argv)
+        self.assertEqual(plan.smoke.version_args, tuple(pin.build_args))
+        smoke_argv = ("docker", "run", "--rm", "--network", "none", "--entrypoint", "python", plan.tag, *plan.smoke.argv[1:])
         push_argv = ("docker", "push", plan.tag)
         inspect_argv = ("docker", "image", "inspect", "--format", "{{json .RepoDigests}}", plan.tag)
-        for rc in (0, 1, 127):
-            with self.subTest(returncode=rc):
+        version_output = "\n".join(pin.build_args.values())
+        for rc, output in ((0, version_output), (1, version_output), (127, version_output), (0, "fictitious interpreter only")):
+            with self.subTest(returncode=rc, output=output):
                 host = FakeHost({
                     plan.build_argv: done(plan.build_argv),
                     smoke_argv: done(
-                        smoke_argv, rc, stdout="fictitious interpreter and identity output",
+                        smoke_argv, rc, stdout=output,
                         stderr="fictitious permission denied warning" if rc == 0 else "",
                     ),
                     push_argv: done(push_argv),
                     inspect_argv: done(inspect_argv, stdout=json.dumps([f"{plan.repository}@{PUSHED_DIGEST}"])),
                 })
                 built = build(host, plan)
-                self.assertEqual(built.ok, rc == 0)
+                success = rc == 0 and output == version_output
+                self.assertEqual(built.ok, success)
                 self.assertEqual(built.refusal, rc == 127)
                 calls = [call[0] for call in host.calls]
-                if rc == 0:
+                if success:
                     self.assertEqual(built.digest, PUSHED_DIGEST)
                     self.assertEqual(calls, [plan.build_argv, smoke_argv, push_argv, inspect_argv])
                 else:
                     self.assertTrue(built.fix)
                     self.assertEqual(calls, [plan.build_argv, smoke_argv])
+                    if rc == 0:
+                        self.assertIn("missing", built.problem or "")
+                        for version in pin.build_args.values():
+                            self.assertIn(version.split("-", 1)[0], built.problem or "")
+
+
+class ParseSmoke(unittest.TestCase):
+    """Run the image's script against fictitious kept files and installed metadata."""
+
+    def setUp(self) -> None:
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.pins = {
+            "docling": "1000.0.0",
+            "fictitious-package": "1001.0.0",
+            "torch": "1002.0.0+cpu",
+            "torchvision": "1003.0.0+cpu",
+        }
+        for filename, names, index in (
+            ("requirements.txt", ("docling", "fictitious-package"), "https://pypi.example/simple"),
+            ("requirements-torch.txt", ("torch", "torchvision"), "https://torch.example/whl/cpu"),
+        ):
+            lines = ["# Fictitious resolution", f"--index-url {index}", "--only-binary=:all:", "--require-hashes"]
+            lines.extend(f"{name}=={self.pins[name]} --hash=sha256:{'a' * 64}" for name in names)
+            (self.directory / filename).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.distributions = [
+            SimpleNamespace(metadata={"Name": "Fictitious_Package" if name == "fictitious-package" else name}, version=version)
+            for name, version in self.pins.items()
+        ]
+        self.pip = SimpleNamespace(metadata={"Name": "PIP"}, version="1004.0.0")
+        self.distributions.append(self.pip)
+
+        self.modules = {name: ModuleType(name) for name in (
+            "docling", "docling.document_converter", "docling.datamodel", "docling.datamodel.base_models", "torch",
+        )}
+        for package in ("docling", "docling.datamodel"):
+            self.modules[package].__path__ = []
+        self.modules["docling.document_converter"].__dict__.update(
+            DocumentConverter=object(), PdfFormatOption=object(),
+        )
+        self.modules["docling.datamodel.base_models"].__dict__.update(
+            ConversionStatus=object(), InputFormat=object(),
+        )
+        self.torch = self.modules["torch"]
+        self.torch_version = SimpleNamespace(cuda=None)
+        self.torch_cuda = SimpleNamespace(is_available=lambda: False)
+        self.torch.__dict__.update(
+            __version__=self.pins["torch"], version=self.torch_version, cuda=self.torch_cuda,
+        )
+        script = SMOKE["gideon-parse"].argv[2]
+        self.assertIn(repr(_PARSE_REQUIREMENTS_DIR), script)
+        self.script = script.replace(repr(_PARSE_REQUIREMENTS_DIR), repr(str(self.directory)))
+
+    @contextlib.contextmanager
+    def smoke_environment(self, uid: int = 10001, gid: int = 10001) -> Iterator[io.StringIO]:
+        output = io.StringIO()
+        with (
+            mock_patch.dict(sys.modules, self.modules),
+            mock_patch("importlib.metadata.distributions", return_value=self.distributions),
+            mock_patch("os.getuid", return_value=uid),
+            mock_patch("os.getgid", return_value=gid),
+            contextlib.redirect_stdout(output),
+        ):
+            yield output
+
+    def assert_smoke_refusal(self, *fragments: str) -> None:
+        with self.smoke_environment(), self.assertRaises(SystemExit) as caught:
+            exec(self.script, {})
+        for fragment in fragments:
+            self.assertIn(fragment, str(caught.exception))
+
+    def test_parse_smoke_imports_stdlib_and_reports_interpreter_and_ids(self) -> None:
+        smoke = SMOKE["gideon-parse"]
+        self.assertEqual(smoke.argv[:2], ("python", "-c"))
+        self.assertEqual(smoke.version_args, tuple(committed_parse_pin().build_args))
+        for module in (
+            "ctypes", "fcntl", "resource", "select", "selectors", "signal",
+            "socket", "subprocess", "tempfile", "threading",
+        ):
+            self.assertIn(f"import {module}\n", self.script)
+        self.assertIn("from docling.document_converter import DocumentConverter, PdfFormatOption\n", self.script)
+        self.assertIn("from docling.datamodel.base_models import ConversionStatus, InputFormat\n", self.script)
+        with self.smoke_environment() as output:
+            exec(self.script, {})
+        self.assertEqual(output.getvalue().splitlines(), [
+            *sys.version.splitlines(), "uid=10001 gid=10001",
+            *(f"{name} {version}" for name, version in sorted({**self.pins, "pip": self.pip.version}.items())),
+        ])
+        for uid, gid in ((0, 10001), (10001, 0), (10002, 10001), (10001, 10002)):
+            with self.subTest(uid=uid, gid=gid), self.smoke_environment(uid, gid) as output:
+                with self.assertRaises(SystemExit) as caught:
+                    exec(self.script, {})
+                self.assertIn("uid and gid must be 10001", str(caught.exception))
+                self.assertIn(sys.version, output.getvalue())
+                self.assertIn(f"uid={uid} gid={gid}", output.getvalue())
+
+    def test_parse_smoke_refuses_torch_without_cpu_build_or_with_cuda(self) -> None:
+        for version, cuda_version, available in (
+            (self.pins["torch"].removesuffix("+cpu"), None, False),
+            (self.pins["torch"], "1000.0", False),
+            (self.pins["torch"], None, True),
+        ):
+            with (
+                self.subTest(version=version, cuda_version=cuda_version, available=available),
+                mock_patch.object(self.torch, "__version__", version),
+                mock_patch.object(self.torch_version, "cuda", cuda_version),
+                mock_patch.object(self.torch_cuda, "is_available", return_value=available),
+            ):
+                self.assert_smoke_refusal("+cpu", "CUDA")
+
+    def test_parse_smoke_names_missing_extra_and_different_versions(self) -> None:
+        name = "fictitious-package"
+        wanted = f"{name}=={self.pins[name]}"
+        without_package = [dist for dist in self.distributions if dist.metadata["Name"] != "Fictitious_Package"]
+        extra = SimpleNamespace(metadata={"Name": "Invented_Extra"}, version="1005.0.0")
+        wrong = SimpleNamespace(metadata={"Name": "Fictitious_Package"}, version="1006.0.0")
+        for distributions, missing, unexpected in (
+            (without_package, [wanted], []),
+            ([*self.distributions, extra], [], [f"invented-extra=={extra.version}"]),
+            ([*without_package, wrong], [wanted], [f"{name}=={wrong.version}"]),
+        ):
+            with (
+                self.subTest(missing=missing, extra=unexpected),
+                mock_patch.object(self, "distributions", distributions),
+            ):
+                self.assert_smoke_refusal(f"missing={missing}", f"extra={unexpected}")
+
+    def test_parse_smoke_refuses_malformed_requirement_lines(self) -> None:
+        path = self.directory / "requirements.txt"
+        contents = path.read_text()
+        for line in (
+            "fictitious-extra==1000.0.0",
+            "fictitious-extra==1000.0.0 --hash=sha256:abc",
+            "fictitious-extra>=1000.0.0 --hash=sha256:" + "a" * 64,
+            "--fictitious-option",
+        ):
+            with self.subTest(line=line):
+                path.write_text(contents + line + "\n")
+                self.assert_smoke_refusal("invalid hashed requirement", path.name, line)
+
+    def test_parse_smoke_names_an_unreadable_build_file_without_dockers_refusal_words(self) -> None:
+        # The build tool reads "permission denied" on stderr as Docker's own refusal.
+        with (
+            self.smoke_environment(),
+            mock_patch.object(Path, "read_text", side_effect=PermissionError(13, "Permission denied")),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            exec(self.script, {})
+        self.assertIn(str(self.directory / "requirements.txt"), str(caught.exception))
+        self.assertIn("PermissionError", str(caught.exception))
+        self.assertNotIn("permission denied", str(caught.exception).lower())
+
+    def test_parse_smoke_refuses_distributions_without_names(self) -> None:
+        self.distributions.append(SimpleNamespace(metadata={}, version="1007.0.0"))
+        self.assert_smoke_refusal("no Name metadata")
+
+    def test_parse_smoke_refuses_repeated_normalized_installed_names(self) -> None:
+        self.distributions.append(SimpleNamespace(metadata={"Name": "fictitious.package"}, version=self.pins["fictitious-package"]))
+        self.assert_smoke_refusal("repeated installed distribution fictitious-package")
+
+    def test_parse_smoke_refuses_repeated_requirement_names_across_files(self) -> None:
+        first = self.directory / "requirements.txt"
+        repeated = next(line for line in first.read_text().splitlines() if line.startswith("docling=="))
+        second = self.directory / "requirements-torch.txt"
+        second.write_text(second.read_text() + repeated + "\n")
+        self.assert_smoke_refusal("repeated package docling", second.name)
 
 
 PROXY = {
@@ -587,7 +851,7 @@ class ProxyPlans(unittest.TestCase):
         assert result.lock is not None
         pin = result.lock.images[0]
         assert isinstance(pin, BuiltImagePin)
-        plan = build_plan(pin, RegistryTarget("http", "127.0.0.1:5000", ""), REPO, PROXY)
+        plan = build_plan(pin, RegistryTarget("http", "127.0.0.1:5000", ""), REPO, {}, PROXY)
         argv = " ".join(plan.build_argv)
         self.assertNotIn("s3cret", argv)
         self.assertIn("--build-arg HTTPS_PROXY --build-arg NO_PROXY", argv)
@@ -604,6 +868,26 @@ class ProxyPlans(unittest.TestCase):
 
 
 class BuildTool(unittest.TestCase):
+    def test_build_records_inputs_digest_over_build_files(self) -> None:
+        pin = fictitious_pin()
+        contents = BUILD_FILE_TEXT.encode("utf-8")
+        digest = hashlib.sha256(contents).hexdigest()
+        host = FakeHost(
+            build_commands(file_digest=digest),
+            files={**files(lock_text=LOCK_WITH_FILE), BUILD_FILE_PATH: BUILD_FILE_TEXT},
+        )
+        code, out, err = run_tool(host)
+        self.assertEqual((code, err), (0, ""), out)
+        recorded = fictitious_pin(host.files[LOCK_PATH])
+        self.assertEqual(recorded.digest, PUSHED_DIGEST)
+        self.assertEqual(recorded.build_files, pin.build_files)
+        self.assertEqual(recorded.inputs_digest, compute_inputs_digest(
+            pin.base_digest, pin.build_args, DOCKERFILE.encode("utf-8"), {BUILD_FILE: contents},
+        ))
+        self.assertNotEqual(recorded.inputs_digest, compute_inputs_digest(
+            pin.base_digest, pin.build_args, DOCKERFILE.encode("utf-8"), {},
+        ))
+
     def test_build_sequence_records_digest_and_regenerates_fixtures(self) -> None:
         host = FakeHost(build_commands(), files=files())
         code, out, err = run_tool(host)
@@ -633,7 +917,7 @@ class BuildTool(unittest.TestCase):
         self.assertEqual(pin.digest, PUSHED_DIGEST)
         self.assertEqual(
             pin.inputs_digest,
-            compute_inputs_digest(BASE_DIGEST, {"PGBACKREST_VERSION": VERSION}, DOCKERFILE.encode()),
+            compute_inputs_digest(BASE_DIGEST, {"PGBACKREST_VERSION": VERSION}, DOCKERFILE.encode(), {}),
         )
 
     def test_prune_shortfall_reports_removed_and_named_counts(self) -> None:
@@ -736,7 +1020,7 @@ class BuildTool(unittest.TestCase):
                 self.assertEqual(pin.digest, PUSHED_DIGEST)
                 self.assertEqual(
                     pin.inputs_digest,
-                    compute_inputs_digest(BASE_DIGEST, {"PGBACKREST_VERSION": VERSION}, DOCKERFILE.encode()),
+                    compute_inputs_digest(BASE_DIGEST, {"PGBACKREST_VERSION": VERSION}, DOCKERFILE.encode(), {}),
                 )
 
     def test_failed_smoke_does_not_push_or_write_lock(self) -> None:
@@ -779,11 +1063,7 @@ class BuildTool(unittest.TestCase):
 class CheckTool(unittest.TestCase):
     def check_commands(self, labels: Mapping[str, str] | None = None) -> dict[tuple[str, ...], subprocess.CompletedProcess[str]]:
         ref = f"127.0.0.1:5000/postgres@{BUILT_DIGEST}"
-        expected_labels = labels or {
-            "org.opencontainers.image.base.name": "docker.io/library/example:18",
-            "org.opencontainers.image.base.digest": BASE_DIGEST,
-            "gideon.build-arg.PGBACKREST_VERSION": VERSION,
-        }
+        expected_labels = postgres_labels() if labels is None else labels
         return {
             ("docker", "manifest", "inspect", "--insecure", ref): done(("docker", "manifest", "inspect")),
             ("docker", "pull", ref): done(("docker", "pull", ref)),
@@ -809,8 +1089,53 @@ class CheckTool(unittest.TestCase):
         self.assertIn("label org.opencontainers.image.base.name", out)
         self.assertFalse(any("buildx" in call[0] for call in host.calls))
 
+    def test_check_compares_build_file_labels_and_names_the_moved_digest(self) -> None:
+        pin = fictitious_pin()
+        contents = BUILD_FILE_TEXT.encode("utf-8")
+        digest = hashlib.sha256(contents).hexdigest()
+        commands = self.check_commands(postgres_labels(digest))
+        host = FakeHost(commands, files={**files(lock_text=LOCK_WITH_FILE), BUILD_FILE_PATH: BUILD_FILE_TEXT})
+        code, out, err = run_tool(host, argv=[pin.name, "--to", TARGET.authority, "--check"])
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"{pin.name}: ok", out)
+        self.assertEqual([call[0] for call in host.calls], list(commands))
+
+        moved = hashlib.sha256(contents + b"x").hexdigest()
+        host = FakeHost(commands)
+        checked = check(host, TARGET, pin, {BUILD_FILE: moved})
+        self.assertFalse(checked.ok)
+        self.assertIn(f"label gideon.build-file.{BUILD_FILE}", checked.problem)
+        self.assertIn(digest, checked.problem)
+        self.assertIn(moved, checked.problem)
+        self.assertIn(f"python3 -m tools.imagebuild {pin.name} --to {TARGET.authority}", checked.fix)
+        self.assertEqual([call[0] for call in host.calls], list(commands)[:-1])
+
+    def test_check_refuses_missing_file_digest_before_any_docker_command(self) -> None:
+        pin = fictitious_pin()
+        host = FakeHost()
+        checked = check(host, TARGET, pin, {})
+        self.assertFalse(checked.ok)
+        self.assertIn(BUILD_FILE, checked.problem)
+        self.assertIn("digest", checked.problem)
+        self.assertIn(f"python3 -m tools.imagebuild {pin.name} --to {TARGET.authority}", checked.fix)
+        self.assertEqual(host.calls, [])
+
 
 class Refusals(unittest.TestCase):
+    def test_missing_build_file_refuses_before_build_or_check_probes(self) -> None:
+        for options in ([], ["--check"]):
+            with self.subTest(options=options):
+                host = FakeHost(files=files(lock_text=LOCK_WITH_FILE))
+                fetcher = FakeFetcher()
+                code, out, err = run_tool(host, fetcher, ["postgres", "--to", TARGET.authority, *options])
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("build file is missing", err)
+                self.assertIn(BUILD_FILE_PATH, err)
+                self.assertIn(f"Fix: Add the build file {BUILD_FILE_PATH}", err)
+                self.assertEqual(fetcher.calls, [])
+                self.assertEqual(host.calls, [])
+                self.assertEqual(host.writes, [])
+
     def test_egress_refusal_lists_unreachable_hosts(self) -> None:
         host = FakeHost(files=files())
         fetcher = FakeFetcher({"apt.postgresql.org", "deb.debian.org"})

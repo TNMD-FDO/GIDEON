@@ -42,7 +42,13 @@ REQUIRED_PATHS = {
     "alerts.recipients",
 }
 
+HTTPS_ADDRESS_FIX = (
+    "Fix: Set https_address in /etc/gideon/site.yaml to the server's own address "
+    "in dotted IPv4 form, such as 192.0.2.10, or remove the line to leave it unset."
+)
+
 DEFAULTS = {
+    "https_address": "",
     "https_only_cidrs": [],
     "ssh_only_cidrs": [],
     "auth.ldap.port": 636,
@@ -52,6 +58,7 @@ DEFAULTS = {
     "auth.ldap.admins_group": "GIDEON-Admins",
     "auth.ldap.mirror_groups": [],
     "auth.session_hours": 12,
+    "backup.target.protected_path": None,
     "backup.local_days": 7,
     "backup.remote_days": 30,
     "backup.drill_interval": "1m",
@@ -120,7 +127,7 @@ class SiteValidation(unittest.TestCase):
         self.assertIsNotNone(result.config)
         assert result.config is not None
 
-        self.assertEqual(len(DEFAULTS), 23)
+        self.assertEqual(len(DEFAULTS), 25)
         for path, expected in DEFAULTS.items():
             with self.subTest(path=path):
                 self.assertEqual(config_value(result.config, path), expected)
@@ -150,7 +157,7 @@ class SiteValidation(unittest.TestCase):
         self.assertEqual(
             render_errors(result.errors),
             "Missing required key 'auth.ldap.host'; see "
-            f"config/site.example.yaml:31. {GENERAL_FIX}",
+            f"config/site.example.yaml:32. {GENERAL_FIX}",
         )
 
     def test_bad_enum_fixtures_list_all_allowed_values(self) -> None:
@@ -269,6 +276,90 @@ class SiteValidation(unittest.TestCase):
                 result = self._load_document(document)
                 self.assertIn(path, {error.key_path for error in result.errors})
 
+    def test_https_address_loads_empty_and_canonical_ipv4_addresses(self) -> None:
+        for address in ("", "192.0.2.7", "198.51.100.7", "203.0.113.7"):
+            with self.subTest(address=address):
+                document = self._example_document()
+                document["lan_cidrs"] = ["192.0.2.0/24"]
+                document["https_only_cidrs"] = ["198.51.100.0/24"]
+                document["https_address"] = address
+                result = self._load_document(document)
+                self.assertTrue(result.ok, render_errors(result.errors))
+                assert result.config is not None
+                self.assertEqual(result.config.https_address, address)
+        spec = next(spec for spec in FIELD_REGISTRY if spec.path == "https_address")
+        self.assertTrue(spec.office_value)
+
+    def test_bad_https_address_fixture_has_a_specific_refusal_and_fix(self) -> None:
+        self.assertEqual(
+            self._render_fixture("bad-https-address.yaml"),
+            "Invalid value for 'https_address': expected one address, not a range "
+            f"with a prefix length. {HTTPS_ADDRESS_FIX}",
+        )
+
+    def test_https_address_refuses_invalid_forms_without_echoing_value(self) -> None:
+        not_string = "expected a string"
+        a_range = "expected one address, not a range with a prefix length"
+        not_address = "expected an IPv4 address in canonical dotted form, never a name"
+        cases = (
+            ("integer", 42, not_string),
+            ("boolean", False, not_address),
+            ("null", None, not_string),
+            ("list", ["192.0.2.7"], not_string),
+            ("range", "192.0.2.0/24", a_range),
+            ("host prefix", "192.0.2.7/32", a_range),
+            ("hostname", "gideon.example.org", not_address),
+            ("IPv6", "2001:db8::1", "expected an IPv4 address, not an IPv6 address"),
+            (
+                "IPv4-mapped IPv6",
+                "::ffff:192.0.2.7",
+                "expected an IPv4 address, not an IPv6 address",
+            ),
+            ("leading zero", "192.0.2.007", not_address),
+            ("short form", "192.0.7", not_address),
+            ("whitespace", "192.0.2.7 ", not_address),
+            ("out of range", "192.0.2.256", not_address),
+            ("URL", "https://192.0.2.7", not_address),
+            ("port", "192.0.2.7:443", not_address),
+            (
+                "loopback",
+                "127.0.0.1",
+                "a loopback address cannot be reached from another device",
+            ),
+            (
+                "other loopback",
+                "127.0.0.2",
+                "a loopback address cannot be reached from another device",
+            ),
+            ("unspecified", "0.0.0.0", "the unspecified address names no server"),
+        )
+        for label, value, detail in cases:
+            with self.subTest(case=label):
+                document = self._example_document()
+                document["https_address"] = value
+                result = self._load_document(document)
+                self.assertFalse(result.ok)
+                self.assertIsNone(result.config)
+                self.assertEqual([error.key_path for error in result.errors], ["https_address"])
+                rendered = render_errors(result.errors)
+                self.assertEqual(
+                    rendered,
+                    f"Invalid value for 'https_address': {detail}. {HTTPS_ADDRESS_FIX}",
+                )
+                self.assertNotIn(str(value), rendered)
+
+    def test_https_address_error_is_collected_with_other_errors(self) -> None:
+        document = self._example_document()
+        document["https_address"] = "192.0.2.7/32"
+        del document["hostname"]
+        result = self._load_document(document)
+        self.assertFalse(result.ok)
+        self.assertEqual([error.key_path for error in result.errors], ["hostname", "https_address"])
+        self.assertEqual(
+            render_errors(result.errors).splitlines()[-1],
+            self._render_fixture("bad-https-address.yaml"),
+        )
+
     def test_https_only_cidrs_loads_empty_and_canonical_ipv4_networks(self) -> None:
         for ranges in ([], ["198.51.100.0/24", "203.0.113.7/32"]):
             with self.subTest(ranges=ranges):
@@ -378,11 +469,11 @@ class SiteValidation(unittest.TestCase):
         self.assertEqual([error.key_path for error in result.errors], ["lan_cidrs"])
         self.assertEqual(
             result.errors[0].problem,
-            "Missing required key 'lan_cidrs'; see config/site.example.yaml:19.",
+            "Missing required key 'lan_cidrs'; see config/site.example.yaml:20.",
         )
 
     def test_ssh_only_cidrs_loads_empty_and_canonical_ipv4_networks(self) -> None:
-        """The optional list accepts the office VPN pool."""
+        """The optional list accepts the office VPN pools."""
 
         for ranges in ([], ["198.51.100.0/25", "203.0.113.7/32"]):
             with self.subTest(ranges=ranges):
@@ -428,10 +519,10 @@ class SiteValidation(unittest.TestCase):
 
     def test_ssh_only_cidrs_counts_distinct_addresses_at_the_bound(self) -> None:
         for ranges in (
-            ["198.51.100.0/24"],
-            ["198.51.100.0/25", "203.0.113.0/25"],
-            ["198.51.100.0/24", "198.51.100.128/25"],
-            ["198.51.100.128/25", "198.51.100.0/24"],
+            ["198.51.100.0/24", "203.0.113.0/24"],
+            ["198.51.100.0/25", "198.51.100.128/25", "203.0.113.0/25", "203.0.113.128/25"],
+            ["198.51.100.128/25", "198.51.100.0/24", "203.0.113.0/24"],
+            ["198.51.100.0/24", "203.0.113.0/24", "198.51.100.128/25"],
         ):
             with self.subTest(ranges=ranges):
                 document = self._example_document()
@@ -443,10 +534,13 @@ class SiteValidation(unittest.TestCase):
 
     def test_ssh_only_cidrs_refuses_first_entry_exceeding_address_bound(self) -> None:
         cases = (
+            # A single network wider than the bound.
             (["198.18.0.0/20"], 0),
-            (["198.51.100.0/24", "203.0.113.7/32"], 1),
-            (["198.51.100.0/25", "198.51.100.128/25", "203.0.113.7/32"], 2),
-            (["198.51.100.0/25", "198.51.100.0/24", "203.0.113.7/32", "203.0.113.8/32"], 2),
+            # Exactly one extra distinct address at the refused index.
+            (["198.51.100.0/24", "203.0.113.0/24", "198.18.0.7/32"], 2),
+            (["198.51.100.0/25", "198.51.100.128/25", "203.0.113.0/25", "203.0.113.128/25", "198.18.0.7/32"], 4),
+            (["198.51.100.128/25", "198.51.100.0/24", "203.0.113.0/24", "198.18.0.7/32"], 3),
+            (["198.51.100.0/24", "203.0.113.0/24", "198.51.100.128/25", "198.18.0.7/32", "198.18.0.8/32"], 3),
         )
         for ranges, index in cases:
             with self.subTest(ranges=ranges):
@@ -456,11 +550,18 @@ class SiteValidation(unittest.TestCase):
                 self.assertFalse(result.ok)
                 self.assertEqual([error.key_path for error in result.errors], ["ssh_only_cidrs"])
                 error = result.errors[0]
-                self.assertIn(f"ssh_only_cidrs[{index}]", error.problem)
-                self.assertIn(f"{SSH_ONLY_MAX_ADDRESSES} distinct addresses", error.problem)
-                self.assertIn("Name the VPN pool alone", error.fix)
+                self.assertEqual(
+                    error.problem,
+                    f"ssh_only_cidrs[{index}] brings the total above "
+                    f"{SSH_ONLY_MAX_ADDRESSES} distinct addresses.",
+                )
+                self.assertEqual(
+                    error.fix,
+                    "Name the office's VPN pools alone in ssh_only_cidrs in /etc/gideon/site.yaml.",
+                )
+                rendered = render_errors(result.errors)
                 for value in ranges:
-                    self.assertNotIn(value.split("/")[0], render_errors(result.errors))
+                    self.assertNotIn(value.split("/")[0], rendered)
 
     def test_docker_address_pool_refuses_overlap_with_ssh_only_cidr(self) -> None:
         document = self._example_document()
@@ -682,16 +783,49 @@ class SiteValidation(unittest.TestCase):
 
     def test_example_line_table_points_at_each_key(self) -> None:
         lines = EXAMPLE.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(_EXAMPLE_LINES["https_only_cidrs"], 20)
-        self.assertTrue(lines[19].startswith("# https_only_cidrs: []"))
-        self.assertEqual(_EXAMPLE_LINES["ssh_only_cidrs"], 21)
-        self.assertTrue(lines[20].startswith("# ssh_only_cidrs: []"))
+        self.assertEqual(_EXAMPLE_LINES["https_address"], _EXAMPLE_LINES["hostname"] + 1)
+        self.assertTrue(lines[_EXAMPLE_LINES["https_address"] - 1].startswith('# https_address: ""'))
+        self.assertEqual(_EXAMPLE_LINES["https_only_cidrs"], 21)
+        self.assertTrue(lines[20].startswith("# https_only_cidrs: []"))
+        self.assertEqual(_EXAMPLE_LINES["ssh_only_cidrs"], 22)
+        self.assertTrue(lines[21].startswith("# ssh_only_cidrs: []"))
+        self.assertTrue(lines[_EXAMPLE_LINES["backup.target.protected_path"] - 1].lstrip().startswith("# protected_path:"))
         for path, line_number in _EXAMPLE_LINES.items():
             with self.subTest(path=path):
                 key = path.rsplit(".", 1)[-1]
                 self.assertGreaterEqual(line_number, 1)
                 self.assertLessEqual(line_number, len(lines))
                 self.assertIn(f"{key}:", lines[line_number - 1])
+
+    def test_protected_path_accepts_an_absolute_path_inside_the_live_directory(self) -> None:
+        document = self._example_document()
+        backup = cast(dict[str, object], document["backup"])
+        target = cast(dict[str, object], backup["target"])
+        value = str(target["path"]) + "/#snapshot"
+        target["protected_path"] = value
+        loaded = self._load_document(document)
+        self.assertTrue(loaded.ok, render_errors(loaded.errors))
+        assert loaded.config is not None
+        self.assertEqual(loaded.config.backup.target.protected_path, value)
+
+    def test_invalid_protected_paths_refuse_alongside_other_errors(self) -> None:
+        for form in ("relative", "", "/fictitious\npath", "equal", "trailing-slash"):
+            with self.subTest(form=form):
+                document = self._example_document()
+                backup = cast(dict[str, object], document["backup"])
+                target = cast(dict[str, object], backup["target"])
+                target["protected_path"] = (
+                    str(target["path"]) if form == "equal"
+                    else str(target["path"]) + "/" if form == "trailing-slash"
+                    else form
+                )
+                del document["hostname"]
+                loaded = self._load_document(document)
+                self.assertIsNone(loaded.config)
+                self.assertEqual({error.key_path for error in loaded.errors}, {"hostname", "backup.target.protected_path"})
+                error = next(error for error in loaded.errors if error.key_path == "backup.target.protected_path")
+                self.assertEqual(error.fix, GENERAL_FIX.removeprefix("Fix: "))
+                self.assertNotIn(str(target["path"]), error.problem)
 
     def test_loader_refusals_have_problem_specific_fixes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

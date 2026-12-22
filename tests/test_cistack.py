@@ -64,6 +64,8 @@ from gideon.host.render.ci import (
     RECORD_RELAY_SERVICE_NAME,
     RELAY_SERVICE_NAME,
     RERANK_RELAY_SERVICE_NAME,
+    SIBLING_READER_ROLE,
+    SIBLING_READER_SECRET_NAME,
     ci_compose_document,
     ci_instruction,
     ci_manifest,
@@ -94,10 +96,12 @@ from gideon.host.render.parse import (
 )
 from gideon.host.render.relay import RELAY_CONTAINER_PATH, RELAY_SOURCE
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
-from gideon.host.render.worker import DIR_MODE
+from gideon.host.render.worker import DIR_MODE, WORKER_SERVICE_NAME
 from gideon.host.report import StageResult
-from gideon.host.secrets import EnsureResult
+from gideon.host.secrets import PRODUCTION_SECRETS_DIR, EnsureResult
+from gideon.host.steps.command import INSTALL_HOME
 from gideon.host.sysio import Command, PathLike
+from gideon.worker import corpuscheck
 from tools.cistack import cli
 from tools.cistack import run as cistack_run
 
@@ -131,6 +135,7 @@ class FakeHost:
         self.network_containers: dict[str, dict[str, object]] = {}
         self.job_id: int | None = None
         self.job_returncode = 0
+        self.corpus_check_result: subprocess.CompletedProcess[str] | OSError | None = None
         self.generation_reply: tuple[int, str] = (0, "")
         self.manifest_replies: dict[str, tuple[int, str]] = {}
         self.turn_reader_authorized = True
@@ -145,6 +150,10 @@ class FakeHost:
             os.fspath(SITE_PATH): (ROOT / "config/site.example.yaml").read_text(
                 encoding="utf-8"
             ),
+            **{
+                str(PRODUCTION_SECRETS_DIR / name): f"fictitious production {name}\n"
+                for name in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME, SIBLING_READER_SECRET_NAME)
+            },
         }
         self.stats: dict[str, os.stat_result | OSError] = {}
         self.read_errors: dict[str, OSError] = {}
@@ -185,6 +194,12 @@ class FakeHost:
         )
         if command[0] in self.failing_programs:
             return completed(command, returncode=1, stderr="fixture failure\n")
+        if command == tuple(host_stack.exec_argv(CI_ROOT, WORKER_SERVICE_NAME, "python", "-m", "gideon.worker.corpuscheck")):
+            if isinstance(self.corpus_check_result, OSError):
+                raise self.corpus_check_result
+            if self.corpus_check_result is not None:
+                return self.corpus_check_result
+            return completed(command)
         generation_reply = matters_record_result(
             command, input, CI_ROOT, rows=self.matters_rows, events=self.matters_stores.events,
         )
@@ -1161,6 +1176,54 @@ class Stages(unittest.TestCase):
         self.assertEqual(events, ["preconditions", "secrets"])
         self.assertNotIn("render: ok", output.getvalue())
 
+    def test_up_refuses_unavailable_production_secret_files_before_render_and_start(self) -> None:
+        render_inputs = inputs()
+        for name in (ENGINE_SECRET_NAME, EMBED_SECRET_NAME, RERANK_SECRET_NAME, SIBLING_READER_SECRET_NAME):
+            path = PRODUCTION_SECRETS_DIR / name
+            for problem in ("missing", "directory", "unreadable"):
+                with self.subTest(name=name, problem=problem), command_form(False):
+                    sibling = ci_stack()
+                    host = FakeHost()
+                    if problem == "missing":
+                        del host.files[str(path)]
+                        detail = "Production secret file is missing"
+                    elif problem == "directory":
+                        del host.files[str(path)]
+                        host.directories.add(str(path))
+                        detail = "Production secret is not a regular file"
+                    else:
+                        host.stats[str(path)] = PermissionError("fictitious private diagnostic")
+                        detail = "Production secret file could not be inspected"
+                    output = io.StringIO()
+                    with (
+                        patch.object(cistack_run.secrets, "SECRETS_DIR", sibling.secrets_dir),
+                        patch.object(cistack_run.secrets, "ensure_generated", return_value=EnsureResult()),
+                        patch.object(cistack_run, "load_render_inputs", return_value=(render_inputs, "", "", "", "", ())),
+                        patch.object(host, "stat", wraps=host.stat) as stat_file,
+                        patch.object(host, "read_text", wraps=host.read_text) as read_text,
+                        contextlib.redirect_stdout(output),
+                    ):
+                        code = cistack_run.up(sibling, host, site_path=SITE_PATH, sleep=lambda _: None)
+                    self.assertEqual(code, 1, output.getvalue())
+                    rows = output.getvalue().splitlines()
+                    self.assertEqual(len(rows), 2, rows)
+                    self.assertTrue(rows[0].startswith("preconditions: ok"), rows)
+                    self.assertIn(f"secrets: refuse — {detail}: {path}", rows[1])
+                    self.assertIn(f"{report.command('apply')} from {INSTALL_HOME}", rows[1])
+                    self.assertIn("on production", rows[1])
+                    self.assertIn("sudo python3 -m tools.cistack up again", rows[1])
+                    if name == SIBLING_READER_SECRET_NAME:
+                        self.assertIn(report.command("upgrade <tag>"), rows[1])
+                        self.assertIn(SIBLING_READER_ROLE, rows[1])
+                    self.assertNotIn("fictitious private diagnostic", rows[1])
+                    stat_file.assert_any_call(path)
+                    for call in read_text.call_args_list:
+                        self.assertFalse(Path(call.args[0]).is_relative_to(PRODUCTION_SECRETS_DIR))
+                    self.assertEqual(host.writes, [])
+                    self.assertNotIn(f"{CI_ROOT}/compose.yaml", host.files)
+                    self.assertFalse(any(argv[:2] == ("docker", "compose") and "up" in argv for argv in host.commands))
+                    self.assertNotIn(cistack_run.backuplock.ENGINE_LOCK.path, host.locks)
+
     def test_idempotent_up_reuses_the_same_ordered_stages(self) -> None:
         host = FakeHost()
         inputs = cast(RenderInputs, object())
@@ -1410,6 +1473,9 @@ class VerifyListing(unittest.TestCase):
         health = tuple(host_stack.exec_argv(
             self.sibling.project_dir, API_SERVICE_NAME, "python3", "-c", cistack_run._HEALTH_SCRIPT,
         ))
+        corpus = tuple(host_stack.exec_argv(
+            self.sibling.project_dir, WORKER_SERVICE_NAME, "python", "-m", "gideon.worker.corpuscheck",
+        ))
 
         def listing() -> owui.Response:
             self.assertIn(health, self.host.commands)
@@ -1422,11 +1488,70 @@ class VerifyListing(unittest.TestCase):
             "verify", True,
             "CI services are running and healthy; frontend and gideon-api are ready, "
             f"{GENERAL_MODEL_ID} appeared in the Open WebUI live model listing on reading 2; "
-            "turn readers read 0 generation(s) in opensearch, 0 generation(s) in qdrant",
+            "production corpus reader verified; turn readers read 0 generation(s) in opensearch, 0 generation(s) in qdrant",
             "",
         ))
+        generation_read = next(i for i, (_, request) in enumerate(self.host.inputs) if request and "FROM public.index_generations" in request)
+        self.assertLess(self.host.inputs.index((corpus, None)), generation_read)
         self.assertEqual(self.frontend.calls, [("GET", "/ready"), ("GET", "/api/models"), ("GET", "/api/models")])
         self.assertEqual(self.sleeps, [2.0])
+
+    def test_corpus_exit_codes_restate_the_worker_module(self) -> None:
+        self.assertEqual(
+            (cistack_run._CORPUS_SIGN_IN_REFUSED, cistack_run._CORPUS_HOST_UNREACHABLE, cistack_run._CORPUS_TABLE_REFUSED),
+            (corpuscheck.SIGN_IN_REFUSED, corpuscheck.HOST_UNREACHABLE, corpuscheck.TABLE_REFUSED),
+        )
+
+    def test_corpus_refusals_stop_verify_with_their_production_fixes(self) -> None:
+        argv = tuple(host_stack.exec_argv(
+            self.sibling.project_dir, WORKER_SERVICE_NAME, "python", "-m", "gideon.worker.corpuscheck",
+        ))
+        with command_form(False):
+            for code, detail, fix_parts in (
+                (corpuscheck.SIGN_IN_REFUSED, "production corpus sign-in refused", (
+                    SIBLING_READER_ROLE, report.command("upgrade <tag>"),
+                    f"{report.command('apply')} from {INSTALL_HOME}",
+                    report.command(f"secrets rotate {SIBLING_READER_SECRET_NAME}"),
+                    "hand procedure", "password and file back together",
+                    "sudo python3 -m tools.cistack down and sudo python3 -m tools.cistack up",
+                )),
+                (corpuscheck.HOST_UNREACHABLE, "production corpus host unreachable", (
+                    host_stack.logs_fix(self.sibling.project_dir, RECORD_RELAY_SERVICE_NAME),
+                    "sudo python3 -m tools.cistack up again",
+                )),
+                (corpuscheck.TABLE_REFUSED, "production corpus table read refused", (
+                    f"{report.command('upgrade <tag>')} on production", "release carrying the sibling reader's grants",
+                    f"{report.command('apply')} from {INSTALL_HOME}", "sudo python3 -m tools.cistack up again",
+                )),
+                (corpuscheck.CHECK_FAILED, f"worker corpus check exited {corpuscheck.CHECK_FAILED}", (
+                    host_stack.logs_fix(self.sibling.project_dir, WORKER_SERVICE_NAME),
+                )),
+                (127, "worker corpus check exited 127", (
+                    host_stack.logs_fix(self.sibling.project_dir, WORKER_SERVICE_NAME),
+                )),
+            ):
+                with self.subTest(code=code):
+                    self.host.commands.clear()
+                    self.host.inputs.clear()
+                    self.host.corpus_check_result = completed(
+                        argv, returncode=code, stdout="fictitious private output", stderr="fictitious private reply",
+                    )
+                    result = self.verify()
+                    self.assertEqual((result.name, result.ok, result.detail), ("verify", False, detail))
+                    for part in fix_parts:
+                        self.assertIn(part, result.fix)
+                    self.assertNotIn("fictitious private", repr(result))
+                    self.assertEqual(self.host.inputs[-1], (argv, None))
+                    self.assertEqual(self.frontend.calls, [])
+                    self.assertEqual(self.sleeps, [])
+
+    def test_corpus_check_exec_refusal_keeps_the_diagnostic_out_of_verify(self) -> None:
+        self.host.corpus_check_result = OSError("fictitious private exec diagnostic")
+        result = self.verify()
+        self.assertEqual((result.name, result.ok, result.detail), ("verify", False, "worker corpus check could not run (OSError)"))
+        self.assertIn(host_stack.logs_fix(self.sibling.project_dir, WORKER_SERVICE_NAME), result.fix)
+        self.assertNotIn("fictitious private", repr(result))
+        self.assertEqual(self.frontend.calls, [])
 
     def test_verify_names_the_listing_for_an_undeclared_service(self) -> None:
         detail = "unexpected service(s): fictitious-stray"
@@ -1836,9 +1961,7 @@ class DownAndSecrets(unittest.TestCase):
             self.assertEqual(document["secrets"][name], {"file": f"{CI_SECRETS_DIR}/{name}"})
 
     def test_selector_precedes_every_render_secret_read(self) -> None:
-        host = FakeHost()
         events: list[str] = []
-        fake_inputs = cast(RenderInputs, object())
 
         def select(path: Path) -> None:
             events.append(f"select:{path}")
@@ -1847,17 +1970,33 @@ class DownAndSecrets(unittest.TestCase):
             events.append(f"ensure:{','.join(skip)}")
             return EnsureResult()
 
-        with (
-            patch.object(cistack_run.secrets, "select_directory", select),
-            patch.object(cistack_run.secrets, "ensure_generated", ensure),
-            patch.object(cistack_run, "load_render_inputs", lambda *args, **kwargs: (fake_inputs, "", "", "")),
-        ):
-            result, inputs = cistack_run._secrets_stage(ci_stack(), host, site_path=SITE_PATH)
-        self.assertTrue(result.ok)
-        self.assertIs(inputs, fake_inputs)
-        self.assertEqual(
-            events, [f"select:{CI_SECRETS_DIR}", f"ensure:{','.join(CI_SKIPPED_SECRETS)}"]
-        )
+        for render_inputs in (inputs(), trial_inputs()):
+            with self.subTest(profile=render_inputs.profile.name):
+                host = FakeHost()
+                names = [ENGINE_SECRET_NAME, EMBED_SECRET_NAME, SIBLING_READER_SECRET_NAME]
+                if RERANK_RELAY_SERVICE_NAME in {row.service_name for row in ci_relays(render_inputs)}:
+                    names.append(RERANK_SECRET_NAME)
+                else:
+                    del host.files[str(PRODUCTION_SECRETS_DIR / RERANK_SECRET_NAME)]
+                events.clear()
+                with (
+                    patch.object(cistack_run.secrets, "select_directory", select),
+                    patch.object(cistack_run.secrets, "ensure_generated", ensure),
+                    patch.object(cistack_run, "load_render_inputs", return_value=(render_inputs, "", "", "", "", ())),
+                    patch.object(host, "stat", wraps=host.stat) as stat_file,
+                    patch.object(host, "read_text", wraps=host.read_text) as read_text,
+                ):
+                    result, loaded_inputs = cistack_run._secrets_stage(ci_stack(), host, site_path=SITE_PATH)
+                self.assertTrue(result.ok, result.detail)
+                self.assertIs(loaded_inputs, render_inputs)
+                self.assertEqual(
+                    events, [f"select:{CI_SECRETS_DIR}", f"ensure:{','.join(CI_SKIPPED_SECRETS)}"]
+                )
+                self.assertCountEqual(
+                    [call.args[0] for call in stat_file.call_args_list],
+                    [PRODUCTION_SECRETS_DIR / name for name in names],
+                )
+                read_text.assert_not_called()
 
     def test_bootstrap_uses_the_in_memory_frontend_factory(self) -> None:
         host = FakeHost()
@@ -1895,7 +2034,7 @@ class DownAndSecrets(unittest.TestCase):
         host = FakeHost()
         manifest_path = f"{CI_ROOT}/open-webui/manifest.yaml"
         compose_path = f"{CI_ROOT}/compose.yaml"
-        fake_inputs = cast(RenderInputs, object())
+        fake_inputs = inputs()
         key_names = ("gideon_admin_api_key", "gideon_eval_api_key")
         minted_values: list[tuple[str, str]] = []
         first_values: tuple[str, str] = ("", "")
@@ -1931,7 +2070,7 @@ class DownAndSecrets(unittest.TestCase):
                 patch.object(
                     cistack_run,
                     "load_render_inputs",
-                    return_value=(fake_inputs, "", "", ""),
+                    return_value=(fake_inputs, "", "", "", "", ()),
                 ),
                 patch.object(cistack_run, "_preconditions", return_value=success),
                 patch.object(cistack_run, "_render_stage", render_stage),

@@ -717,6 +717,11 @@ class Invariance(unittest.TestCase):
                         first_loaded.cases_by_id[case_id].get("template") not in research_qa_slice.REPORTED_TEMPLATES
                         for case_id in expected_ids
                     )
+                elif slice_name == TREATMENT:
+                    expected_count = sum(
+                        cast(Mapping[str, object], first_loaded.cases_by_id[case_id]["expected"])["state"]
+                        in ("negative", "caution") for case_id in expected_ids
+                    )
                 elif slice_name == "gold-drop":
                     expected_count = sum(
                         SHAPE_REGISTRY[cast(

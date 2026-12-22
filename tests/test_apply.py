@@ -7,16 +7,17 @@ import json
 import math
 import os
 import shlex
+import ssl
 import stat as stat_module
 import subprocess
 import sys
 import unittest
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
@@ -27,7 +28,7 @@ from derivedstores_fake import (
     matters_record_result,
     opensearch_authinfo_result,
 )
-from forms_harness import assert_logs_fix, command_form
+from forms_harness import COMMAND_PREFIXES, assert_logs_fix, command_form
 from test_announcements import window_query_argv
 from test_imagestore import image_listing
 from test_index_record import row_for
@@ -42,6 +43,7 @@ from test_servedpins import (
     lock_with_altered_generator,
 )
 from test_style import FakeTerminal, Screen, drawn_output, strip_sgr, terminal_output
+from test_tls import ADDRESS, address_connection
 from test_windowrecord import END, EVENT, KEY, START, reply
 
 from gideon.host import (
@@ -59,6 +61,7 @@ from gideon.host import (
     servedpins,
     stack,
     style,
+    tls,
     weights,
     worker,
 )
@@ -245,6 +248,32 @@ def healthy_ingress() -> dict[tuple[str, ...], Outcome]:
         SERVED_FP: done(SERVED_FP, stdout=FINGERPRINT),
         PLACED_FP: done(PLACED_FP, stdout=FINGERPRINT),
     }
+
+
+def address_check_argv(address: str) -> tuple[str, ...]:
+    return ("openssl", "x509", "-in", CERT, "-noout", "-checkip", address)
+
+
+def healthy_address_commands(address: str) -> dict[tuple[str, ...], Outcome]:
+    check = address_check_argv(address)
+    handshake = (
+        "openssl", "s_client", "-connect", "127.0.0.1:443", "-noservername",
+        "-verify_ip", address, "-CAfile", CA_PATH, "-verify_return_error",
+    )
+    return {
+        check: done(check, stdout=f"IP {address} does match certificate\n"),
+        handshake: done(handshake, stdout=f"CONNECTED\n{LEAF}---\n"),
+    }
+
+
+@contextlib.contextmanager
+def address_origin_response() -> Iterator[Mock]:
+    connection = address_connection()
+    with (
+        patch.object(tls.ssl, "create_default_context", return_value=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)),
+        patch.object(tls, "SniHTTPSConnection", return_value=connection),
+    ):
+        yield connection
 
 
 def manifest_inspect(ref: str, *, insecure: bool) -> tuple[str, ...]:
@@ -714,6 +743,8 @@ def healthy_commands(
         PROJECT_STOP: done(PROJECT_STOP),
         **healthy_ingress(),
     }
+    if render_inputs.site.https_address:
+        commands.update(healthy_address_commands(render_inputs.site.https_address))
     for _, active in TIMER_STARTS:
         show = timer_show(active[-1])
         commands[show] = done(
@@ -1266,7 +1297,8 @@ class HappyPath(unittest.TestCase):
         )
         handshake2 = tuple("gideon.exd.example.internal" if part == "gideon.example.org" else part for part in HANDSHAKE)
         host.commands[handshake2] = host.commands[HANDSHAKE]
-        code, out, _ = apply(host)
+        with address_origin_response():
+            code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
         inspect = manifest_inspect(LOOPBACK_REF, insecure=True)
         env = next(call[1] for call in host.calls if call[0] == inspect)
@@ -1290,7 +1322,8 @@ class HappyPath(unittest.TestCase):
             for part in HANDSHAKE
         )
         host.commands[handshake2] = host.commands[HANDSHAKE]
-        code, out, _ = apply(host)
+        with address_origin_response():
+            code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
         self.assertIn(manifest_inspect(bridge_ref, insecure=True), argv_calls(host))
 
@@ -1308,7 +1341,8 @@ class HappyPath(unittest.TestCase):
             for part in HANDSHAKE
         )
         host.commands[handshake2] = host.commands[HANDSHAKE]
-        code, out, _ = apply(host)
+        with address_origin_response():
+            code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
         self.assertIn(manifest_inspect(hostname_ref, insecure=False), argv_calls(host))
 
@@ -2000,6 +2034,50 @@ class Refusals(unittest.TestCase):
         self.assertIn("render: refuse", out)
         self.assertIn("Repair the applied manifest, then re-run apply.", out)
 
+    def test_address_certificate_refusal_preserves_rendered_tree_before_disruption(self) -> None:
+        check = address_check_argv(ADDRESS)
+        for installed in (False, True):
+            with command_form(installed):
+                prefix = COMMAND_PREFIXES[installed]
+                host = ApplyHost(healthy_commands(), base_files())
+                self.assertEqual(apply(host)[0], 0)
+                host.files[SITE] += f"\nhttps_address: {ADDRESS}\n"
+                reissue = (
+                    "Install a certificate covering the hostname and https_address as described in "
+                    f"docs/runbooks/office-services-setup.md §4, run {prefix} tls reload if "
+                    f"https_address is already applied, then re-run {prefix} apply."
+                )
+                withdraw = f" Or remove https_address from /etc/gideon/site.yaml, then re-run {prefix} apply."
+                for certificate, outcome, expected, fix in (
+                    ("cert", done(check, stdout=f"IP {ADDRESS} does NOT match certificate\n"),
+                     "certificate does not match https_address", reissue + withdraw),
+                    ("cert", done(check, 1, stderr="unable to load certificate"),
+                     "certificate check for https_address failed", reissue),
+                    (None, done(check), "TLS file is missing for the https_address check", reissue),
+                ):
+                    with self.subTest(installed=installed, expected=expected):
+                        if certificate is None:
+                            del host.files[CERT]
+                        else:
+                            host.files[CERT] = certificate
+                        host.commands[check] = outcome
+                        before = dict(host.files)
+                        host.calls.clear()
+                        host.writes.clear()
+                        host.pull_calls.clear()
+                        code, out, err = apply(host)
+                        self.assertEqual((code, err), (1, ""), out)
+                        self.assertEqual(stages(out), ["preconditions", "secrets", "render"])
+                        row = out.splitlines()[-1]
+                        self.assertIn(f"render: refuse — {expected}", row)
+                        self.assertNotIn(ADDRESS, row)
+                        self.assertEqual(row.partition(" Fix: ")[2], fix)
+                        self.assertEqual((host.files, host.writes, host.pull_calls), (before, [], []))
+                        calls = argv_calls(host)
+                        self.assertEqual([call for call in calls if call[0] == "docker"], [VERSION])
+                        self.assertEqual(calls.count(check), int(certificate is not None))
+                        self.assertEqual(host.locks, {})
+
     def test_missing_digest_in_registry_names_it_and_the_mirror_fix(self) -> None:
         references = (
             (PUBLIC_REF, CADDY_DIGEST),
@@ -2429,8 +2507,30 @@ class ModelsStage(unittest.TestCase):
 class ServedFingerprint(unittest.TestCase):
     def test_probe_commands_are_part_of_verify(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
-        apply(host)
-        self.assertIn(SERVED_FP, argv_calls(host))
+        with patch.object(tls, "certificate_address_problem", wraps=tls.certificate_address_problem) as check:
+            code, out, err = apply(host)
+        self.assertEqual((code, err), (0, ""), out)
+        check.assert_not_called()
+        self.assertEqual([
+            call for call in argv_calls(host)
+            if call[:2] == ("openssl", "s_client") or "-fingerprint" in call or "-checkip" in call
+        ], [HANDSHAKE, SERVED_FP, PLACED_FP])
+
+    def test_verify_passes_the_configured_address_to_ingress(self) -> None:
+        render_inputs = replace(_EXAMPLE_INPUTS, site=replace(_EXAMPLE_INPUTS.site, https_address=ADDRESS))
+        files = base_files()
+        files[SITE] += f"\nhttps_address: {ADDRESS}\n"
+        host = ApplyHost(healthy_commands(render_inputs=render_inputs), files)
+        with address_origin_response() as connection, patch.object(tls, "probe_ingress", wraps=tls.probe_ingress) as probe:
+            code, out, err = apply(host)
+        self.assertEqual((code, err), (0, ""), out)
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args, (host, render_inputs.site.hostname))
+        self.assertEqual(probe.call_args.kwargs["address"], ADDRESS)
+        connection.request.assert_called_once_with("GET", "/grafana", headers={"Host": ADDRESS})
+        calls = argv_calls(host)
+        self.assertEqual(calls.count(address_check_argv(ADDRESS)), 1)
+        self.assertLess(calls.index(address_check_argv(ADDRESS)), calls.index(PULL))
 
 
 class VerifyModelListing(unittest.TestCase):
@@ -2693,6 +2793,53 @@ class NewStages(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("password manager", out)
         self.assertIn("secrets: ok — no generated secret was missing", out)
+
+    def test_wrapper_refuses_missing_print_once_password_before_writing_any_secret(self) -> None:
+        print_once = [secret.name for secret in secrets.SECRET_REGISTRY if secret.print_once]
+        ordinary = next(secret.name for secret in secrets.SECRET_REGISTRY if secret.kind == "password" and not secret.print_once)
+        for missing in print_once:
+            with self.subTest(missing=missing):
+                files = base_files()
+                for name in print_once:
+                    files[str(secrets.secret_path(name))] = f"fictitious-standing-{name}\n"
+                del files[str(secrets.secret_path(missing))]
+                files.pop(str(secrets.secret_path(ordinary)), None)
+                host = ApplyHost(healthy_commands(), files)
+                value = "fictitious-minted-password"
+                with (
+                    patch.dict(os.environ, {report.GIDEON_SESSION_WRAPPER: "1"}),
+                    patch.object(secrets, "mint_password", return_value=value) as mint,
+                ):
+                    code, out, err = apply(host)
+                self.assertEqual(code, 1, out + err)
+                self.assertEqual(stages(out), ["preconditions", "secrets"])
+                self.assertIn("secrets: refuse", out)
+                self.assertIn(str(secrets.secret_path(missing)), out)
+                self.assertIn("The box administrator must run gideon apply", out)
+                self.assertIn("office password manager", out)
+                self.assertNotIn(value, out + err)
+                for name in print_once:
+                    self.assertNotIn(f"fictitious-standing-{name}", out + err)
+                self.assertFalse(any(PRINT_ONCE_LINE.fullmatch(line) for line in (out + err).splitlines()))
+                self.assertEqual(host.files, files)
+                self.assertEqual(host.writes, [])
+                mint.assert_not_called()
+
+    def test_wrapper_applies_when_print_once_passwords_already_exist(self) -> None:
+        files = base_files()
+        print_once = {str(secrets.secret_path(secret.name)): files[str(secrets.secret_path(secret.name))]
+                      for secret in secrets.SECRET_REGISTRY if secret.print_once}
+        ordinary = next(secret.name for secret in secrets.SECRET_REGISTRY if secret.kind == "password" and not secret.print_once)
+        path = str(secrets.secret_path(ordinary))
+        files.pop(path, None)
+        host = ApplyHost(healthy_commands(), files)
+        with patch.dict(os.environ, {report.GIDEON_SESSION_WRAPPER: "1"}):
+            code, out, err = apply(host)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn(path, host.writes)
+        self.assertTrue(host.files[path].strip())
+        self.assertEqual({name: host.files[name] for name in print_once}, print_once)
+        self.assertFalse(any(PRINT_ONCE_LINE.fullmatch(line) for line in (out + err).splitlines()))
 
     def test_migration_failure_refuses_in_stores_before_the_frontend_starts(self) -> None:
         commands = healthy_commands()
@@ -3172,7 +3319,8 @@ class NewStages(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn(
             "stores: ok — created roles: openwebui, gideon, gideon_audit, gideon_ro_metrics, "
-            "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload; created databases: "
+            "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload, "
+            "gideon_ro_sibling; created databases: "
             "openwebui, gideon; applied migrations: 0001_audit_log",
             out,
         )

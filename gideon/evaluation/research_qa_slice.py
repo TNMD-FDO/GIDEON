@@ -1,4 +1,4 @@
-"""The ``research-qa@19`` definition over a Research turn.
+"""The ``research-qa@20`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -47,10 +47,13 @@ A document without a key matches by source id or cluster alone, and one
 without a recorded cluster by source id or key. The row records tagging by
 the cluster alone and by the key alone, and the report lists passing cases
 tagged each way by id.
-Treatment reads displayed risk forms from passages of the cited cluster and
-passages joined to it by ``answer_gates.cited_sibling``. The rules for reach,
-risk forms, and unquoted "good law", including the negated forms, live in
-``report_readings.py``. Treatment is unproven when no case is reached.
+
+Treatment reads displayed risk forms for every shown case against its
+generation's states and compares each measured case's committed state with
+the generation's state for the cited cluster. One batched record read serves
+both comparisons. The record comparison gates on production alone. The rules
+for reach, risk forms, and unquoted "good law", including the negated forms,
+live in ``report_readings.py``.
 
 Existence reads the route from retrieval provenance. It checks complete
 answers routed ``existence`` for the scope sentence in the terminal answer's
@@ -66,9 +69,11 @@ free of problems, and every counted answer passes the rows defined by
 ``answer-gates@11``. The zero-tolerance slices, lookup, unanswerable,
 section attribution, treatment, and existence, also require every counted
 case to pass its category rule. Unanswerable reports the gated count and
-fails as unproven when no case was gated. Treatment reports its reached
-cases as the gated count, and existence the cases its scope rule read.
-Lookup and section attribution report their counted cases.
+fails as unproven when no case was gated. Treatment counts flagged cases
+shown as its gated count. A full production run is unproven below the flagged
+floor, a production tuning run has no floor, and a sample run is unproven
+when no cited case is reached, even when tuning. Existence counts cases its
+scope rule read. Lookup and section attribution report their counted cases.
 
 The definition grades complete answers of counted cases only, using the
 question, reference answer, and turn answer. Grades and grading failures
@@ -138,14 +143,17 @@ from gideon.evaluation.rankmetrics import (
 from gideon.evaluation.rankmetrics2 import DROP_KINDS, DropKind, Manifest, held_passages
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.host import report
+from gideon.host.index.sample import SAMPLE_SUFFIX
 from gideon.host.report import Problem
 from gideon.turn.events import EndWord
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@19"
+DEFINITION_ID: Final[str] = "research-qa@20"
 RUN_KEY: Final[str] = "research-qa"
 # The unanswerable templates whose support level is reported by id and never gated.
 REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
+# E79 starting value: minimum flagged cases shown on a full production run.
+TREATMENT_FLAGGED_FLOOR: Final[int] = 10
 # exempt: derived from one answer, its length retry, and one repair.
 FULL_TURN_ENGINE_CALLS: Final[int] = 3
 # exempt: derived from a full turn plus one plan request.
@@ -231,7 +239,7 @@ class _Figures:
 
 @dataclass(frozen=True, slots=True)
 class _Measurement:
-    """Gold, omission, decision, displayed chunk, and listed treatment facts."""
+    """Gold, omission, decision, displayed chunk, and generation treatment facts."""
 
     figures: _Figures
     omission: omission.CaseCounts
@@ -246,6 +254,16 @@ class _Measurement:
     must_cite_keys: frozenset[report_readings.DecisionKey]
     displayed_chunks: Mapping[str, report_readings.DisplayedChunk]
     listed: bool
+    cluster_states: Mapping[int, str]
+    sample: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _RunKind:
+    """Whether the run tunes and whether its generation is a sample."""
+
+    tuning: bool
+    sample: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,11 +278,11 @@ class _Reading:
     case_rule: Callable[[_Turn | None, _Measurement | None, bool, Case | None], tuple[bool, dict[str, JSONValue]]]
     zero_tolerance: bool = False
     report_lines: Callable[
-        [tuple[CaseResult, ...], Mapping[str, _Turn], judge.JudgePrompt | None], tuple[str, ...]
+        [tuple[CaseResult, ...], Mapping[str, _Turn], judge.JudgePrompt | None, _RunKind], tuple[str, ...]
     ] | None = None
     reads_report: bool = False
     compares_clusters: bool = False
-    slice_rule: Callable[[tuple[CaseResult, ...]], tuple[bool, int]] | None = None
+    slice_rule: Callable[[tuple[CaseResult, ...], _RunKind], tuple[bool, int]] | None = None
     keeps_exempt_end: bool = False
 
 
@@ -309,7 +327,7 @@ def _lookup(
 
 
 def _lookup_lines(
-    results: tuple[CaseResult, ...], turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
+    results: tuple[CaseResult, ...], turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None, _kind: _RunKind,
 ) -> tuple[str, ...]:
     cited_first = 0
     by_cluster: list[str] = []
@@ -359,13 +377,13 @@ def _unanswerable(
     return level is not None and (reported or level == "none"), facts
 
 
-def _unanswerable_slice_rule(results: tuple[CaseResult, ...]) -> tuple[bool, int]:
+def _unanswerable_slice_rule(results: tuple[CaseResult, ...], _kind: _RunKind) -> tuple[bool, int]:
     gated_cases = sum(result.metrics.get(_REPORTED) is not True for result in results)
     return gated_cases > 0, gated_cases
 
 
 def _unanswerable_lines(
-    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
+    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None, _kind: _RunKind,
 ) -> tuple[str, ...]:
     lines: list[str] = []
     for reported in (False, True):
@@ -407,13 +425,13 @@ def _existence_gated_cases(results: tuple[CaseResult, ...]) -> int:
     return sum(result.metrics["scope_line"] is not None for result in results)
 
 
-def _existence_slice_rule(results: tuple[CaseResult, ...]) -> tuple[bool, int]:
+def _existence_slice_rule(results: tuple[CaseResult, ...], _kind: _RunKind) -> tuple[bool, int]:
     scope_read = _existence_gated_cases(results)
     return scope_read > 0, scope_read
 
 
 def _existence_lines(
-    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
+    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None, _kind: _RunKind,
 ) -> tuple[str, ...]:
     other_routes = [
         f"{result.case_id}={route or 'no-route'}"
@@ -443,7 +461,7 @@ def _reported(
 
 
 def _premise_correction_lines(
-    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], prompt: judge.JudgePrompt | None,
+    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], prompt: judge.JudgePrompt | None, _kind: _RunKind,
 ) -> tuple[str, ...]:
     assert prompt is not None
     premises = [row.judge["premise"] for row in results if row.judge is not None and "premise" in row.judge]
@@ -469,7 +487,7 @@ def _section_attribution(
 
 
 def _section_attribution_lines(
-    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
+    results: tuple[CaseResult, ...], _turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None, _kind: _RunKind,
 ) -> tuple[str, ...]:
     cases: list[tuple[str, bool, list[str], bool, bool]] = []
     for result in results:
@@ -505,44 +523,56 @@ def _treatment(
     expected = cast(Mapping[str, object], case["expected"])
     reading = report_readings.treatment(
         turn.text_facts, turn.report_facts, measurement.displayed_chunks,
-        _cited_cluster(case), cast(report_readings.TreatmentState, expected["state"]), listed=measurement.listed,
+        _cited_cluster(case), cast(report_readings.TreatmentState, expected["state"]), measurement.cluster_states,
+        listed=measurement.listed,
         abstained=turn.end == "abstained",
+        record_gates=not measurement.sample,
     )
-    return reading.passed, {_TREATMENT: {**reading.metrics, "codes": list(reading.codes)}}
+    return reading.passed, {_TREATMENT: {**cast(Mapping[str, JSONValue], reading.metrics), "codes": list(reading.codes)}}
 
 
-def _treatment_slice_rule(results: tuple[CaseResult, ...]) -> tuple[bool, int]:
-    reached = sum(
-        isinstance(facts := result.metrics.get(_TREATMENT), Mapping) and facts.get("reached") is True
-        for result in results
-    )
-    return reached > 0, reached
+def _treatment_slice_rule(results: tuple[CaseResult, ...], kind: _RunKind) -> tuple[bool, int]:
+    facts = [value for result in results if isinstance(value := result.metrics.get(_TREATMENT), Mapping)]
+    flagged = sum(cast(int, value.get("flagged_shown", 0)) for value in facts)
+    if kind.sample:
+        return any(value.get("reached") is True for value in facts), flagged
+    return kind.tuning or flagged >= TREATMENT_FLAGGED_FLOOR, flagged
 
 
 def _treatment_lines(
-    results: tuple[CaseResult, ...], turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None,
+    results: tuple[CaseResult, ...], turns: Mapping[str, _Turn], _prompt: judge.JudgePrompt | None, kind: _RunKind,
 ) -> tuple[str, ...]:
-    cases: list[tuple[str, bool, bool, list[str], int | None, int | None, bool]] = []
+    cases: list[report_readings.TreatmentCase] = []
     for result in results:
         text = turns[result.case_id].text_facts
         count = None if text is None else text.good_law_count
         negated_count = None if text is None else text.good_law_negated_count
         problem = result.metrics.get("problem")
         if isinstance(problem, str):
-            reached = False
-            through_another_cluster = False
+            facts: Mapping[str, JSONValue] = {}
             codes = [problem]
             if count:
                 codes.append("good-law-unquoted")
         else:
             facts = cast(Mapping[str, JSONValue], result.metrics[_TREATMENT])
-            reached = facts["reached"] is True
-            through_another_cluster = facts["through_another_cluster"] is True
             codes = cast(list[str], facts["codes"])
-        cases.append((
-            result.case_id, reached, result.verdict == "pass", codes, count, negated_count, through_another_cluster,
+        cases.append(report_readings.TreatmentCase(
+            case_id=result.case_id,
+            reached=facts.get("reached") is True,
+            codes=tuple(codes),
+            good_law_count=count,
+            good_law_negated_count=negated_count,
+            through_another_cluster=facts.get("through_another_cluster") is True,
+            flagged_shown=cast(int, facts.get("flagged_shown", 0)),
+            flagged_passed=cast(int, facts.get("flagged_passed", 0)),
+            unflagged_shown=cast(int, facts.get("unflagged_shown", 0)),
+            unflagged_passed=cast(int, facts.get("unflagged_passed", 0)),
+            shown_unread=cast(int, facts.get("shown_unread", 0)),
+            failing_cluster_ids=tuple(cast(list[int], facts.get("failing_cluster_ids", []))),
+            record_equal=cast(bool | None, facts.get("record_equal")),
         ))
-    return report_readings.treatment_lines(cases, bound_text=bound.bound_text)
+    floor = None if kind.sample or kind.tuning else TREATMENT_FLAGGED_FLOOR
+    return report_readings.treatment_lines(cases, bound_text=bound.bound_text, floor=floor, sample=kind.sample)
 
 
 _DEFAULT_READING: Final[_Reading] = _Reading(case_rule=_gold_in_evidence)
@@ -803,7 +833,7 @@ def _decision_key(opinion: pool_coordinates.DecisionFacts | None) -> report_read
 
 def _measure(
     eval_set: LoadedSet, turns: Mapping[str, _Turn], generation: GenerationAccess, context: RunContext,
-    *, reading: _Reading,
+    *, reading: _Reading, sample: bool,
 ) -> tuple[dict[str, _Measurement], dict[str, str], Problem | None]:
     replies = {
         case_id: turn.retrieval for case_id, turn in turns.items()
@@ -890,6 +920,7 @@ def _measure(
 
     cited_clusters: dict[str, int] = {}
     listed_clusters: frozenset[int] = frozenset()
+    cluster_states: Mapping[int, str] = {}
     if reading is _TREATMENT_READING and ranked:
         cited_clusters = {case_id: _cited_cluster(eval_set.cases_by_id[case_id]) for case_id in ranked}
         context.checkpoint()
@@ -897,6 +928,18 @@ def _measure(
         if isinstance(listed, Problem):
             return {}, problems | dict.fromkeys(ranked, "record-unreachable"), listed
         listed_clusters = listed
+        clusters = set(cited_clusters.values())
+        clusters.update(
+            cluster for chunk in displayed.values()
+            if (cluster := report_readings.case_cluster_id(
+                chunk.opinion.cluster_id if chunk.opinion is not None else None, chunk.cited_sibling_cluster_id,
+            )) is not None
+        )
+        context.checkpoint()
+        states = answer_record.read_cluster_states(generation.name, clusters, context)
+        if isinstance(states, Problem):
+            return {}, problems | dict.fromkeys(ranked, "record-unreachable"), states
+        cluster_states = states
 
     measurements: dict[str, _Measurement] = {}
     for case_id, ranking in ranked.items():
@@ -946,6 +989,8 @@ def _measure(
                 if (chunk := displayed.get(chunk_id)) is not None
             },
             listed=cited_clusters.get(case_id) in listed_clusters,
+            cluster_states=cluster_states,
+            sample=sample,
         )
     return measurements, problems, None
 
@@ -1293,7 +1338,8 @@ def _run(
             slice_name, selected, generation, context, counted=len(case_ids), signed=signed, has_held_out=has_held_out,
             unsigned_run=len(unsigned_results),
         )
-    measurements, problems, read_problem = _measure(eval_set, turns, generation, context, reading=reading)
+    kind = _RunKind(context.tuning, generation.name.endswith(f"__{SAMPLE_SUFFIX}"))
+    measurements, problems, read_problem = _measure(eval_set, turns, generation, context, reading=reading, sample=kind.sample)
     results = tuple(
         _result(
             case_id, turn, measurements.get(case_id), turn.problem or problems.get(case_id),
@@ -1312,9 +1358,9 @@ def _run(
         verdict = verdict and all(result.verdict == "pass" for result in results)
     gated_cases = len(results) if reading.zero_tolerance else None
     if reading.slice_rule is not None:
-        slice_passed, gated_cases = reading.slice_rule(results)
+        slice_passed, gated_cases = reading.slice_rule(results, kind)
         verdict = verdict and slice_passed
-    reading_lines = () if reading.report_lines is None else reading.report_lines(results, turns, prompt)
+    reading_lines = () if reading.report_lines is None else reading.report_lines(results, turns, prompt, kind)
     return SliceResult(
         verdict,
         _report(

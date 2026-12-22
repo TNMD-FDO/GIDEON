@@ -1,5 +1,6 @@
 """Pure build plans and Host-seam operations for built image pins."""
 
+import hashlib
 import json
 import os
 import shlex
@@ -13,8 +14,8 @@ from typing import Final
 
 from gideon.host import report
 from gideon.host.images import DIGEST, BuiltImagePin, RegistryTarget, reference
-from gideon.host.report import command_detail, one_line
-from gideon.host.sysio import Host
+from gideon.host.report import Problem, command_detail, one_line
+from gideon.host.sysio import Host, ReadBytesHost
 from tools.pinwatch.patch import PatchError, apply_bump
 from tools.pinwatch.pins import Bump, Change
 
@@ -25,6 +26,7 @@ class Smoke:
 
     argv: tuple[str, ...]
     version_args: tuple[str, ...]
+    no_network: bool = False
 
 
 _GIDEON_SMOKE_SCRIPT: Final[str] = (
@@ -66,6 +68,8 @@ _GIDEON_SMOKE_SCRIPT: Final[str] = (
 )
 
 
+_PARSE_REQUIREMENTS_DIR: Final[str] = "/opt/gideon-parse/requirements"
+
 _PARSE_SMOKE_SCRIPT: Final[str] = (
     "import ctypes\n"
     "import fcntl\n"
@@ -84,6 +88,51 @@ _PARSE_SMOKE_SCRIPT: Final[str] = (
     "print(f'uid={uid} gid={gid}')\n"
     "if (uid, gid) != (10001, 10001):\n"
     "    raise SystemExit(\"the parse image's default uid and gid must be 10001\")\n"
+    "from docling.document_converter import DocumentConverter, PdfFormatOption\n"
+    "from docling.datamodel.base_models import ConversionStatus, InputFormat\n"
+    "import torch\n"
+    "if (torch.__version__.partition('+')[2] != 'cpu' or torch.version.cuda is not None\n"
+    "        or torch.cuda.is_available()):\n"
+    "    raise SystemExit('torch must be the +cpu build with no CUDA support')\n"
+    "import importlib.metadata\n"
+    "import re\n"
+    "from pathlib import Path\n"
+    "expected = {}\n"
+    r"option = re.compile(r'--index-url(?:=|\s+)https://\S+|--only-binary(?:=|\s+):all:|--require-hashes')" "\n"
+    r"requirement = re.compile(r'([a-z0-9]+(?:-[a-z0-9]+)*)==(\S+)\s+--hash=sha256:[0-9a-f]{64}')" "\n"
+    "for filename in ('requirements.txt', 'requirements-torch.txt'):\n"
+    f"    path = Path({_PARSE_REQUIREMENTS_DIR!r}) / filename\n"
+    "    try:\n"
+    "        lines = path.read_text(encoding='utf-8').splitlines()\n"
+    "    except (OSError, UnicodeError) as exc:\n"
+    "        raise SystemExit(f'cannot read build file {path} ({type(exc).__name__})') from exc\n"
+    "    for number, text in enumerate(lines, 1):\n"
+    "        line = text.strip()\n"
+    "        if line.startswith('#') or option.fullmatch(line):\n"
+    "            continue\n"
+    "        match = requirement.fullmatch(line)\n"
+    "        if match is None:\n"
+    "            raise SystemExit(f'invalid hashed requirement at {path}:{number}: {line!r}')\n"
+    "        name, version = match.groups()\n"
+    "        if name in expected:\n"
+    "            raise SystemExit(f'repeated package {name} in {path}:{number}')\n"
+    "        expected[name] = version\n"
+    "installed = {}\n"
+    "for distribution in importlib.metadata.distributions():\n"
+    "    name = distribution.metadata.get('Name')\n"
+    "    if not name or not name.strip():\n"
+    "        raise SystemExit('installed distribution has no Name metadata')\n"
+    "    name = re.sub(r'[-_.]+', '-', name).lower()\n"
+    "    if name in installed:\n"
+    "        raise SystemExit(f'repeated installed distribution {name}')\n"
+    "    installed[name] = distribution.version\n"
+    "for name, version in sorted(installed.items()):\n"
+    "    print(name, version)\n"
+    "installed.pop('pip', None)\n"
+    "missing = sorted(f'{name}=={version}' for name, version in expected.items() - installed.items())\n"
+    "extra = sorted(f'{name}=={version}' for name, version in installed.items() - expected.items())\n"
+    "if missing or extra:\n"
+    "    raise SystemExit(f'installed distributions differ from build files: missing={missing}, extra={extra}')\n"
 )
 
 
@@ -127,7 +176,7 @@ SMOKE: Final[Mapping[str, Smoke]] = {
         "CHARSET_NORMALIZER_VERSION",
         "FAST_DIFF_MATCH_PATCH_VERSION",
     )),
-    "gideon-parse": Smoke(("python", "-c", _PARSE_SMOKE_SCRIPT), ()),
+    "gideon-parse": Smoke(("python", "-c", _PARSE_SMOKE_SCRIPT), ("DOCLING_VERSION",), no_network=True),
 }
 
 
@@ -248,7 +297,37 @@ def _docker_error(
     )
 
 
-def image_labels(pin: BuiltImagePin) -> dict[str, str]:
+def read_build_files(host: Host, root: Path, pin: BuiltImagePin) -> dict[str, bytes] | Problem:
+    """Read the pin's UTF-8 build files, preserving their on-disk bytes."""
+
+    files: dict[str, bytes] = {}
+    for name in sorted(pin.build_files):
+        path = root / pin.build / name
+        try:
+            # RealHost reads bytes to preserve line endings; text-only Hosts
+            # supply the file's UTF-8 text directly.
+            if isinstance(host, ReadBytesHost):
+                data = host.read_bytes(path)
+                data.decode("utf-8")
+            else:
+                if not host.exists(path):
+                    raise FileNotFoundError(path)
+                data = host.read_text(path).encode("utf-8")
+        except FileNotFoundError:
+            return Problem(f"build file is missing: {path}", f"Add the build file {path} named by the built pin")
+        except (OSError, UnicodeError) as exc:
+            return Problem(f"build file is unreadable: {path} ({exc})", f"Fix {path} so it is readable UTF-8 text")
+        files[name] = data
+    return files
+
+
+def build_file_digests(files: Mapping[str, bytes]) -> dict[str, str]:
+    """The SHA-256 of each build file, by name, as its image label carries it."""
+
+    return {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+
+
+def image_labels(pin: BuiltImagePin, file_digests: Mapping[str, str]) -> dict[str, str]:
     """The OCI labels a built image carries: its base and every build input.
 
     Stamped by the build and compared by ``check``, so the registry's image
@@ -260,6 +339,10 @@ def image_labels(pin: BuiltImagePin) -> dict[str, str]:
         "org.opencontainers.image.base.digest": pin.base_digest,
     }
     labels.update({f"gideon.build-arg.{name}": value for name, value in pin.build_args.items()})
+    for name in sorted(pin.build_files):
+        if name not in file_digests:
+            raise ValueError(f"missing digest for build file '{name}'")
+        labels[f"gideon.build-file.{name}"] = file_digests[name]
     return labels
 
 
@@ -267,6 +350,7 @@ def build_plan(
     pin: BuiltImagePin,
     target: RegistryTarget,
     root: Path,
+    file_digests: Mapping[str, str],
     proxy_variables: Mapping[str, str] | None = None,
 ) -> BuildPlan:
     """Compute the build tag, labels, argv, and context without host access."""
@@ -280,7 +364,7 @@ def build_plan(
         (name, value) for name, value in pin.build_args.items()
     )
     environment = dict(proxy_variables or {})
-    labels = image_labels(pin)
+    labels = image_labels(pin, file_digests)
     argv: list[str] = [
         "docker", "build", "--builder", "default", "--provenance=false", "--sbom=false",
     ]
@@ -417,7 +501,8 @@ def prune(host: Host, plan: BuildPlan) -> PruneResult:
 
 
 def _smoke_argv(image: str, smoke: Smoke) -> tuple[str, ...]:
-    return ("docker", "run", "--rm", "--entrypoint", smoke.argv[0], image, *smoke.argv[1:])
+    network = ("--network", "none") if smoke.no_network else ()
+    return ("docker", "run", "--rm", *network, "--entrypoint", smoke.argv[0], image, *smoke.argv[1:])
 
 
 def _smoke(
@@ -517,6 +602,7 @@ def check(
     host: Host,
     target: RegistryTarget,
     pin: BuiltImagePin,
+    file_digests: Mapping[str, str],
     environment: Mapping[str, str] | None = None,
 ) -> CheckReport:
     """Prove the registry image, labels, and smoke command against a lock pin."""
@@ -530,6 +616,10 @@ def check(
     image = reference(target, pin)
     registry = f"{target.authority}/{target.prefix}".rstrip("/")
     fix = _BUILD_FIX.format(name=pin.name, registry=registry)
+    try:
+        expected_labels = image_labels(pin, file_digests)
+    except ValueError as exc:
+        return CheckReport(False, str(exc), fix)
     inspect = host.run(
         (
             "docker",
@@ -557,7 +647,7 @@ def check(
         return CheckReport(False, "Docker image inspect returned invalid labels JSON", fix)
     if not isinstance(labels, dict):
         labels = {}
-    for name, value in image_labels(pin).items():
+    for name, value in expected_labels.items():
         if labels.get(name) != value:
             return CheckReport(
                 False,

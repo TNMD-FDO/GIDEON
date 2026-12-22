@@ -1,8 +1,26 @@
-# GIDEON's parse image carries the pinned Python interpreter and service user.
+# GIDEON's parse image carries the pinned Python interpreter, service user,
+# and Docling's resolved package set, including PyTorch's CPU wheels.
 # The only build is `python3 -m tools.imagebuild gideon-parse` on the box.
 # The service bind-mounts the GIDEON package from the applying checkout.
 ARG BASE
 FROM ${BASE}
+ARG DOCLING_VERSION
+COPY requirements.txt requirements-torch.txt /opt/gideon-parse/requirements/
+# The service user reads the kept files, whatever modes the checkout gave them.
+# COPY --chmod would give the directories it creates the files' mode as well.
+RUN set -eux; \
+    chmod 0755 /opt/gideon-parse /opt/gideon-parse/requirements; \
+    chmod 0644 /opt/gideon-parse/requirements/*.txt; \
+    pip --isolated install --no-deps --no-cache-dir \
+        --requirement /opt/gideon-parse/requirements/requirements.txt; \
+    pip --isolated install --no-deps --no-cache-dir \
+        --requirement /opt/gideon-parse/requirements/requirements-torch.txt; \
+    pip check; \
+    installed="$(python -c 'from importlib.metadata import version; print(version("docling"))')"; \
+    if [ "$installed" != "$DOCLING_VERSION" ]; then \
+        echo "installed docling $installed differs from DOCLING_VERSION $DOCLING_VERSION" >&2; \
+        exit 1; \
+    fi
 RUN groupadd --gid 10001 gideon && \
     useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin gideon
 ENV PYTHONDONTWRITEBYTECODE=1 \

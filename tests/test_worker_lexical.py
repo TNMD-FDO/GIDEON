@@ -868,6 +868,7 @@ class StoreAdapter(unittest.TestCase):
         payload = self.requests[3].content
         self.assertTrue(payload.endswith(b"\n"))
         self.assertEqual(self.requests[3].headers["Content-Type"], "application/x-ndjson")
+        self.assertEqual(dict(self.requests[3].url.params), {})
         self.assertEqual(json.loads(payload.splitlines()[1]), json.loads(json.dumps(asdict(document))))
         self.assertEqual(json.loads(self.requests[4].content), lexical.FINISH_SETTINGS)
         self.assertEqual(self.requests[0].extensions["timeout"], lexical.HTTP_TIMEOUT.as_dict())
@@ -942,6 +943,147 @@ class StoreAdapter(unittest.TestCase):
         self.assertEqual(self.store(respond).bulk_update(NAME, updates), len(updates))
         self.assertTrue(self.requests[0].content.endswith(b"\n"))
         self.assertEqual(self.requests[0].headers["Content-Type"], "application/x-ndjson")
+        self.assertEqual(dict(self.requests[0].url.params), {})
+
+    def test_bulk_index_writes_plain_fields_and_overwrites_the_same_ids_on_rerun(self) -> None:
+        name = "matters__m1__fictitious-space"
+        documents = (
+            ("fictitious-point-one", {"kb_id": "fictitious-tenant", "text": TEXT, "ordinal": 0}),
+            ("fictitious-point-two", {"kb_id": "fictitious-tenant", "text": "Fictitious second chunk", "boilerplate": False}),
+        )
+        stored: dict[str, dict[str, object]] = {}
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            lines = [json.loads(line) for line in request.content.splitlines()]
+            items = []
+            for action, mapping in zip(lines[::2], lines[1::2], strict=True):
+                identifier = action["index"]["_id"]
+                status = 200 if identifier in stored else 201
+                stored[identifier] = mapping
+                items.append({"index": {"_id": identifier, "status": status}})
+            return httpx.Response(200, json={"items": items})
+
+        store = self.store(respond)
+        self.assertEqual(store.bulk_index(name, documents), len(documents))
+        self.assertEqual(stored, dict(documents))
+        rerun = tuple((identifier, {**mapping, "text": "Fictitious refreshed chunk"}) for identifier, mapping in documents)
+        self.assertEqual(store.bulk_index(name, rerun), len(rerun))
+        self.assertEqual(stored, dict(rerun))
+        for request, expected in zip(self.requests, (documents, rerun), strict=True):
+            self.assertEqual((request.method, request.url.path), ("POST", f"/{name}/_bulk"))
+            self.assertEqual(dict(request.url.params), {"refresh": "wait_for"})
+            self.assertEqual(request.headers["Content-Type"], "application/x-ndjson")
+            self.assertTrue(request.content.endswith(b"\n"))
+            lines = [line for identifier, mapping in expected for line in ({"index": {"_id": identifier}}, mapping)]
+            self.assertEqual([json.loads(line) for line in request.content.splitlines()], lines)
+        self.requests.clear()
+        self.assertEqual(store.bulk_index(name, ()), 0)
+        self.assertFalse(self.requests)
+
+    def test_bulk_index_retries_pressed_items_and_obeys_the_byte_bound(self) -> None:
+        name = "matters__m1__fictitious-space"
+        documents = (("fictitious-first", {"text": TEXT}), ("fictitious-second", {"text": TEXT}))
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            ids = [json.loads(line)["index"]["_id"] for line in request.content.splitlines()[::2]]
+            return httpx.Response(200, json={"items": [
+                {"index": {"_id": identifier, "status": 503 if len(ids) == 2 and identifier == documents[1][0] else 201}}
+                for identifier in ids
+            ]})
+
+        store = self.store(respond)
+        self.assertEqual(store.bulk_index(name, documents), len(documents))
+        self.assertEqual(self.waits, [lexical.RETRY_WAITS[0]])
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[1].content, lexical._bulk_lines("index", documents[1]))
+        bound = max(len(lexical._bulk_lines("index", item)) for item in documents)
+        self.requests.clear()
+        with patch.object(lexical, "BULK_BYTES", bound):
+            self.assertEqual(store.bulk_index(name, documents), len(documents))
+        self.assertEqual(len(self.requests), 2)
+        self.assertTrue(all(len(request.content) <= bound for request in self.requests))
+        self.assertTrue(all(dict(request.url.params) == {"refresh": "wait_for"} for request in self.requests))
+        self.requests.clear()
+        with patch.object(lexical, "BULK_BYTES", len(lexical._bulk_lines("index", documents[0])) - 1), self.assertRaises(lexical.LexicalFailure) as raised:
+            store.bulk_index(name, documents)
+        self.assertEqual((raised.exception.reason, raised.exception.error), ("store", "BulkDocumentTooLarge"))
+        self.assertFalse(self.requests)
+
+    def test_bulk_index_refuses_bad_items_and_exhausted_pressure(self) -> None:
+        name = "matters__m1__fictitious-space"
+        identifier = "fictitious-point"
+        documents = ((identifier, {"text": TEXT}),)
+        for items in (
+            None, [], [{"create": {"_id": identifier, "status": 201}}],
+            [{"index": {"_id": "fictitious-other", "status": 200}}],
+            [{"index": {"_id": identifier, "status": True}}],
+            [{"index": {"_id": identifier, "status": 201, "error": "FICTITIOUS_PRIVATE_ERROR"}}],
+            [{"index": {"_id": identifier, "status": 409}}],
+            [{"index": {"_id": identifier, "status": 400}}],
+        ):
+            with self.subTest(items=items), self.assertRaises(lexical.LexicalFailure) as raised:
+                self.store(self.response({"items": items})).bulk_index(name, documents)
+            self.assertEqual(raised.exception.reason, "store")
+            self.assertNotIn("FICTITIOUS_PRIVATE_ERROR", str(raised.exception))
+        self.requests.clear()
+        with self.assertRaises(lexical.LexicalFailure) as raised:
+            self.store(self.response({"items": [{"index": {"_id": identifier, "status": 429}}]})).bulk_index(name, documents)
+        self.assertEqual((raised.exception.reason, raised.exception.error), ("store", "BulkRetriesExhausted"))
+        self.assertEqual(len(self.requests), len(lexical.RETRY_WAITS) + 1)
+        self.assertTrue(all(dict(request.url.params) == {"refresh": "wait_for"} for request in self.requests))
+
+    def test_filtered_count_and_delete_use_the_same_query(self) -> None:
+        name = "matters__m1__fictitious-space"
+        terms = {"kb_id": "session:fictitious-chat", "doc_id": "a" * 64}
+        replies = iter((
+            {"count": 7, "_shards": {"failed": 0}}, {"_shards": {"failed": 0}},
+            {"failures": [], "timed_out": False}, {"count": 0, "_shards": {"failed": 0}},
+        ))
+        store = self.store(lambda request: httpx.Response(200, json=next(replies)))
+        self.assertEqual(store.count(name, terms), 7)
+        store.delete_matching(name, terms)
+        self.assertEqual(store.count(name, terms), 0)
+        query = {"query": {"bool": {"filter": [{"term": {key: value}} for key, value in terms.items()]}}}
+        self.assertEqual([(request.method, request.url.path, dict(request.url.params),
+                           json.loads(request.content) if request.content else None)
+                          for request in self.requests], [
+            ("POST", f"/{name}/_count", {}, query),
+            # An acknowledged write whose refresh never ran is made visible before the delete searches.
+            ("POST", f"/{name}/_refresh", {}, None),
+            ("POST", f"/{name}/_delete_by_query", {"refresh": "true"}, query),
+            ("POST", f"/{name}/_count", {}, query),
+        ])
+
+    @staticmethod
+    def replies(*bodies: object) -> Callable[[httpx.Request], httpx.Response]:
+        pending = iter(bodies)
+        return lambda request: httpx.Response(200, json=next(pending))
+
+    def test_filtered_count_and_delete_refuse_invalid_and_partial_replies(self) -> None:
+        name = "matters__m1__fictitious-space"
+        terms = {"kb_id": "fictitious-tenant"}
+        count_replies: tuple[object, ...] = (
+            None, [], {}, {"count": -1}, {"count": True}, {"count": "7"}, {"count": 1.5},
+            {"count": 0, "_shards": {"failed": 1}}, {"count": 0, "_shards": {}}, {"count": 0},
+        )
+        for reply in count_replies:
+            with self.subTest(count=reply), self.assertRaises(lexical.LexicalFailure) as raised:
+                self.store(self.response(reply)).count(name, terms)
+            self.assertEqual(raised.exception.reason, "store")
+        for reply in (None, [], {}, {"failures": [], "timed_out": True}, {"failures": []},
+                      {"failures": None, "timed_out": False}, {"failures": [], "timed_out": 0},
+                      {"failures": [{"reason": "FICTITIOUS_PRIVATE_ERROR"}], "timed_out": False}):
+            with self.subTest(delete=reply), self.assertRaises(lexical.LexicalFailure) as raised:
+                self.store(self.replies({"_shards": {"failed": 0}}, reply)).delete_matching(name, terms)
+            self.assertEqual(raised.exception.reason, "store")
+            self.assertNotIn("FICTITIOUS_PRIVATE_ERROR", str(raised.exception))
+        with self.subTest(refresh="shard failure"), self.assertRaises(lexical.LexicalFailure):
+            self.store(self.response({"_shards": {"failed": 1}})).delete_matching(name, terms)
+        for method in ("count", "delete_matching"):
+            for respond in (self.response(status=500), lambda request: httpx.Response(200, text="FICTITIOUS_INVALID_REPLY")):
+                with self.subTest(method=method), self.assertRaises(lexical.LexicalFailure) as raised:
+                    getattr(self.store(respond), method)(name, terms)
+                self.assertEqual(raised.exception.reason, "store")
 
     def test_bulk_update_retries_only_pressed_items_and_obeys_byte_bound(self) -> None:
         updates = (("1" * 64, lexical.TextKeys("a" * 64, True)),

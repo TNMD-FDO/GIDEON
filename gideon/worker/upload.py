@@ -7,7 +7,7 @@ import math
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,13 +17,12 @@ from typing import Final
 import gideon.host.cas
 from gideon.host.report import Problem
 from gideon.host.sysio import RealHost
-from gideon.parse import allowlist
+from gideon.parse import allowlist, limits, table
 from gideon.parse.client import ParseFailure
-from gideon.parse.limits import BOUND_REASONS, READER_REFUSAL_REASONS
 
-from . import documents, parsing, sections
+from . import documents, parsing, sections, sheets
 from .caselaw import MODELS_ROOT
-from .pipeline import PIPELINE_VERSION, PIPELINES, TokenizerPin
+from .pipeline import PIPELINE_VERSION, PIPELINES, Pipeline, TokenizerPin
 from .tokens import Counter, TokenizerProblem, load_counter
 
 UPLOAD_TASK: Final = "gideon.worker.tasks.upload"
@@ -34,7 +33,7 @@ HASH_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 UPLOAD_FAILURE_REASONS: Final = frozenset({"invalid", "store", "database", "local", "chunker"})
 # The row's reason for each way a parse fails.
 PARSE_ROW_REASONS: Final = MappingProxyType({
-    **{reason: reason for reason in BOUND_REASONS | READER_REFUSAL_REASONS},
+    **{reason: reason for reason in limits.BOUND_REASONS | limits.READER_REFUSAL_REASONS},
     "reader": "unparseable",
     "busy": "deadline",
     "cancelled": "interrupted",
@@ -55,6 +54,28 @@ FINISH_FAILED_SQL: Final = "SELECT public.upload_finish_failed(%s, %s, %s, %s)"
 EXPIRE_SQL: Final = "SELECT * FROM public.upload_expire(%s)"
 
 _LOGGER = logging.getLogger(__name__)
+
+type _Output = tuple[str, tuple[documents.SectionSpan, ...], tuple[documents.AnchorSpan, ...], table.Closing]
+
+
+def _text_output(path: Path, pipeline: Pipeline, count: Counter) -> _Output:
+    del pipeline, count
+    text = path.read_bytes().decode("utf-8")
+    section = sections.Section("unknown", "none", 0, len(text), None, None, None)
+    return text, (section,), (), table.Closing(0, 0, 0, 0, 0, 0)
+
+
+def _sheet_output(path: Path, pipeline: Pipeline, count: Counter) -> _Output:
+    with path.open("rb") as source:
+        assembled = table.assemble(source, limits.SHEET_OUTPUT_BYTES)
+    text, section_spans, anchor_spans = sheets.build(assembled, pipeline, count)
+    return text, section_spans, anchor_spans, assembled.counts
+
+
+OUTPUT_BUILDERS: Final[Mapping[str, Callable[[Path, Pipeline, Counter], _Output]]] = MappingProxyType({
+    "text": _text_output,
+    "sheet": _sheet_output,
+})
 
 
 class UploadFailure(Exception):
@@ -202,6 +223,7 @@ def _ingest(
                 )
             try:
                 accepted = allowlist.ACCEPTED_TYPES[type_destination.read_bytes().decode("ascii")]
+                build = OUTPUT_BUILDERS[accepted.reader_key]
             except (KeyError, UnicodeDecodeError):
                 raise documents.DocumentFailure("local") from None
         finally:
@@ -213,22 +235,21 @@ def _ingest(
                     parse_sockets, parse_client_directory, accepted.reader_key, source, destination,
                     deadline=deadline, clock=monotonic,
                 )
-            text = destination.read_bytes().decode("utf-8")
+            pipeline = PIPELINES[PIPELINE_VERSION]
+            try:
+                count = counter_loader(pipeline.tokenizer, MODELS_ROOT)
+            except TokenizerProblem:
+                raise documents.DocumentFailure("local") from None
+            text, section_spans, anchor_spans, counts = build(destination, pipeline, count)
         finally:
             destination.unlink(missing_ok=True)
-        pipeline = PIPELINES[PIPELINE_VERSION]
-        try:
-            count = counter_loader(pipeline.tokenizer, MODELS_ROOT)
-        except TokenizerProblem:
-            raise documents.DocumentFailure("local") from None
-        section_rows = documents.section_rows(
-            doc_id, pipeline.version, (sections.Section("unknown", "none", 0, len(text), None, None, None),),
-        )
+        section_rows = documents.section_rows(doc_id, pipeline.version, section_spans)
+        anchor_rows = documents.anchor_rows(doc_id, pipeline.version, anchor_spans)
         chunk_rows = documents.chunk_rows(doc_id, pipeline, text, section_rows, (), count)
         canonical = documents.put(host, store_root, text)
         at = clock()
         record.finish_document_ready(
-            doc_id, pipeline.version, sha256, canonical, at, section_rows, (), chunk_rows,
+            doc_id, pipeline.version, sha256, canonical, at, section_rows, anchor_rows, chunk_rows,
             update=(FINISH_READY_SQL, (doc_id, job_id, sha256, canonical, at)),
         )
     except ParseFailure as exc:
@@ -236,14 +257,18 @@ def _ingest(
         reason = PARSE_ROW_REASONS[parse_reason]
         if parse_reason == "cancelled" and monotonic() >= deadline:
             reason = "deadline"
-    except (documents.DocumentFailure, OSError, UnicodeDecodeError) as exc:
+    except (documents.DocumentFailure, OSError, UnicodeDecodeError, table.TableError, limits.LimitExceeded) as exc:
         reason = "interrupted"
         _LOGGER.info("upload job_id=%d doc_id=%s reason=%s", job_id, doc_id,
                      exc.reason if isinstance(exc, documents.DocumentFailure) else "local")
     else:
-        _LOGGER.info("upload job_id=%d doc_id=%s state=ready type=%s chars=%d sections=%d chunks=%d seconds=%.3f",
-                     job_id, doc_id, accepted.key, len(text), len(section_rows), len(chunk_rows),
-                     time.monotonic() - started)
+        _LOGGER.info(
+            "upload job_id=%d doc_id=%s state=ready type=%s chars=%d sections=%d chunks=%d "
+            "anchors=%d sheets=%d rows=%d formulas_without_cache=%d sheets_not_read=%d drawings_not_read=%d seconds=%.3f",
+            job_id, doc_id, accepted.key, len(text), len(section_rows), len(chunk_rows),
+            len(anchor_rows), counts.sheets, counts.rows, counts.formulas_without_cache,
+            counts.sheets_not_read, counts.drawings_not_read, time.monotonic() - started,
+        )
         return
 
     wrote = record.finish_upload_failed(doc_id, job_id, reason, original_name)

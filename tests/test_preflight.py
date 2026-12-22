@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
+from typing import cast
 
 import yaml  # type: ignore[import-untyped]
 
@@ -643,6 +644,26 @@ class AdvisoryReading(unittest.TestCase):
 
 
 class Reporting(unittest.TestCase):
+    def test_later_checks_receive_immutable_snapshots_of_earlier_reports(self) -> None:
+        seen: list[Mapping[str, CheckReport]] = []
+
+        class RecordingCheck(FixedCheck):
+            def run(self, context: PreflightContext) -> CheckReport:
+                seen.append(context.earlier_reports)
+                return super().run(context)
+
+        first = CheckReport(Severity.REFUSE, "first refused", "first fix")
+        second = CheckReport(Severity.WARN, "second warned", "second fix")
+        code, out, error = preflight(checks=[
+            RecordingCheck("first", first), RecordingCheck("second", second),
+            RecordingCheck("third", CheckReport(Severity.PASS, "third passed")),
+        ])
+        self.assertEqual(code, 1, error)
+        self.assertIn("third: pass", out)
+        self.assertEqual(seen, [{}, {"first": first}, {"first": first, "second": second}])
+        with self.assertRaises(TypeError):
+            cast(dict[str, CheckReport], seen[1])["third"] = second
+
     def test_steps_report_before_checks_and_summary_counts(self) -> None:
         steps: list[Step] = [FixedStep("good", Disposition.CONVERGED)]
         checks: list[PreflightCheck] = [

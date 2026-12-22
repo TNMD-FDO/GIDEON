@@ -5,8 +5,9 @@
 # copied byte-for-byte with `skopeo copy --all --preserve-digests`. A built
 # pin records the Dockerfile directory (`build`), the mirrored base it starts
 # FROM (`base` + `base_digest`, kept in the same repository under its tag),
-# its build inputs (`build_args`, each watched upstream per `watch`), a digest
-# over those inputs (`inputs_digest`), and the digest of the image
+# its build inputs (`build_args`, watched upstream per `watch`, and any
+# `build_files` resolved with a watched argument), a digest over those inputs
+# (`inputs_digest`), and the digest of the image
 # `python3 -m tools.imagebuild <name>` pushed (`digest`) — both `unbuilt`
 # until the first build. The pin watch proposes the next value as
 # a pull request; the resolution record lives in git history and in each bump
@@ -219,13 +220,24 @@ images:
         pypi_project: fast-diff-match-patch
     inputs_digest: sha256:071bd8e584310bb5fcc1f4299c79ebb18f759267d0fcf4b234086e88fbaaa03f
     digest: sha256:591c1d032ee6bb03c122c93f11f46897f6169e547c9da14f8f22d634dbbaee89
-  # The parse sandbox's interpreter, on the gideon pin's base tag. Each
-  # base digest moves through its own bump and box build.
+  # The parse sandbox's interpreter, on the gideon pin's base tag, and
+  # Docling's resolved package set. Regenerate both build files whole when
+  # resolving the set again at a Docling bump. PyTorch's wheels come from
+  # its CPU index. The OCR packages ride unused until the engine is chosen.
+  # Each base digest moves through its own bump and box build.
   gideon-parse:
     build: images/gideon-parse
     base: docker.io/library/python:3.14-slim-trixie
     base_digest: sha256:caaf356f40667c496d405780745b9ac25771c189a51dfcc42430d531ea09f8a2
-    build_args: {}
-    watch: {}
-    inputs_digest: sha256:ce66e99cef0b332d39dc7ce8c2d6429cfa6ec402d76ad1f37e65f3ead9b9d4e1
-    digest: sha256:8b5da68cee4c81a272a54a4f90dd8b8dfdf3f77b3d74bf573ae0e542dcb6a16a
+    build_args:
+      DOCLING_VERSION: "2.159.1"
+    watch:
+      DOCLING_VERSION:
+        pypi_project: docling
+    build_files:
+      requirements.txt:
+        resolved_with: DOCLING_VERSION
+      requirements-torch.txt:
+        resolved_with: DOCLING_VERSION
+    inputs_digest: sha256:ffb5fafc285d344e8089e3c8210034fa26e95b9010377d3bc4a4cee60f8d8a6a
+    digest: sha256:92f69b5a56a8720efa913866f638b077ebd5839f92ce0d9fba74793d986ddb7a

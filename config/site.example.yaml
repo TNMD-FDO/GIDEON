@@ -16,9 +16,10 @@ office:
   timezone: America/Chicago                                                   # IANA name; provision sets the host clock to it when the host is at the installed default, and refuses a zone another application set; every container gets it as TZ, every timer's OnCalendar carries it; the schedule uses office time
 
 hostname: gideon.example.org      # Caddy, WEBUI_URL, certificate subject
+# https_address: ""              # the server's own IPv4 address as a second HTTPS origin; the certificate must carry the address first (see docs/runbooks/office-services-setup.md §6); add the key after upgrading to a release that knows it
 lan_cidrs: [192.0.2.0/24]         # each range opens 443 (HTTPS) and 22 (SSH); one or more CIDRs
 # https_only_cidrs: []            # each range gains a 443 allow alone (example: 198.51.100.0/24); an address also inside a lan_cidrs or ssh_only_cidrs range keeps SSH; a VPN pool or a mobile network belongs here; add the key after upgrading to a release that knows it
-# ssh_only_cidrs: []              # each range gains a 22 allow alone (example: 203.0.113.0/24), for administrators' keys; a VPN pool belongs here and a mobile network never does; a range may also be in https_only_cidrs; none may overlap lan_cidrs; at most 256 distinct addresses in all; add the key after upgrading to a release that knows it
+# ssh_only_cidrs: []              # each range gains a 22 allow alone (example: 203.0.113.0/24), for administrators' keys; the office's VPN pools belong here and a mobile network never does; a range may also be in https_only_cidrs; none may overlap lan_cidrs; at most 512 distinct addresses in all; add the key after upgrading to a release that knows it
 
 # Home courts for ranking and labels, pulling nothing into the corpus: its lockfile's
 # courts[] decides what is ingested (preflight refuses a circuit or district missing
@@ -42,8 +43,9 @@ backup:
     host: nas.example.org          # any SSH host with rsync and disk; the account is an ordinary user; a NAS whose SSH service admits administrators alone (Synology and QNAP) needs the account in its administrators group
     path: /volume3/gideon-backup   # all dated snapshots live under this one path (same filesystem)
     # user: gideon-backup           # SSH account on the backup target (default; used by backup push and preflight)
+    # protected_path: "/volume3/gideon-backup/#snapshot"  # no default (unset); where the target shows its own read-only copies of path, taken on the target's schedule (read by backup push and preflight)
   # local_days: 7                  nightly sets kept on the server's own disk (at least 1; also the repository's point-in-time window)
-  # remote_days: 30                dated snapshots kept on the target; nothing older is recoverable (at least 1)
+  # remote_days: 30                dated snapshots kept in the target's live directory (at least 1); the target's protected copies can hold a pruned one longer
   # drill_interval: 1m             restore drill cadence: 1w | 2w | 1m | 3m | 6m | 1y (a Saturday at 04:00)
 
 alerts:

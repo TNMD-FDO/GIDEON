@@ -156,6 +156,12 @@
               "minLength": 1,
               "type": "string"
             },
+            "protected_path": {
+              "default": null,
+              "description": "Absolute path to the backup target's own read-only point-in-time copies.",
+              "minLength": 1,
+              "type": "string"
+            },
             "user": {
               "default": "gideon-backup",
               "description": "SSH account name on the backup target.",
@@ -194,6 +200,19 @@
     "hostname": {
       "description": "Caddy, WEBUI_URL, and certificate subject.",
       "minLength": 1,
+      "type": "string"
+    },
+    "https_address": {
+      "anyOf": [
+        {
+          "const": ""
+        },
+        {
+          "format": "ipv4"
+        }
+      ],
+      "default": "",
+      "description": "The server's own IPv4 address as a second HTTPS origin, for clients whose VPN rule captures the hostname's domain.",
       "type": "string"
     },
     "https_only_cidrs": {

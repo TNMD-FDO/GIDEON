@@ -1,13 +1,14 @@
 # Building a GIDEON image
 
-GIDEON's own images are `postgres`, Postgres 18 plus pgBackRest; `gideon`, the Python service image; `opensearch`, the server with its metrics plugin; and `gideon-parse`, the bare Python interpreter the parse containers run on. They are built **on the box, never by CI** because a build is not byte-reproducible. The lock `images.lock` records the digest that was actually pushed, and the hosted checks prove the lock is self-consistent by recomputing `inputs_digest` from the base digest, the build arguments, and the Dockerfile.
+GIDEON's own images are `postgres`, Postgres 18 plus pgBackRest; `gideon`, the Python service image; `opensearch`, the server with its metrics plugin; and `gideon-parse`, the Python interpreter and the Docling document-parsing packages the parse containers run on. They are built **on the box, never by CI** because a build is not byte-reproducible. The lock `images.lock` records the digest that was actually pushed, and the hosted checks prove the lock is self-consistent by recomputing `inputs_digest` from the base digest, the build arguments, the build files, and the Dockerfile. A build file is a file beside the Dockerfile that the build copies into the image and the lock names, such as a list of packages with their digests.
 
 The release registry on the box (`/data/registry`, in the backup set) is the only place a built digest exists before 1.0. At the public flip CI copies the pinned digest to GHCR; it does not rebuild.
 
 ## 1. When a build is due
 
 - A **pin-watch proposal** on a built pin moves the base (`images.postgres`, the stock base moved) or a watched build argument. An argument may be watched at an apt index, as `images.postgres.build_args.PGBACKREST_VERSION` is when PGDG publishes a newer pgBackRest, or on PyPI (`pypi_project` in the lock's `watch` entry; a newer stable release). Its hosted checks are red by design until the rebuild.
-- A change under `images/<name>/` requires a rebuild because the Dockerfile is a build input. The lock's `inputs_digest` stops matching and the hosted checks go red.
+- A proposal on `images.gideon-parse.build_args.DOCLING_VERSION` needs one step before the rebuild. The image's other packages were resolved together with Docling, so its two package files are resolved again first (§2, "A Docling proposal").
+- A change under `images/<name>/` requires a rebuild because the Dockerfile and the build files are build inputs. The lock's `inputs_digest` stops matching and the hosted checks go red.
 - A new built pin, written with `digest: unbuilt` and `inputs_digest: unbuilt`.
 
 For `images.opensearch`, pin-watch proposes a base move but watches neither plugin build argument. Type the matching plugin version (the base tag plus `.0`) and the release page's asset digest into the lock by hand before building.
@@ -42,7 +43,9 @@ The `opensearch` build also follows steps 1–5. Run `sudo python3 -m tools.imag
 
 The `gideon` Dockerfile builds `fast-diff-match-patch` from its pinned source in a builder stage because upstream has no CPython 3.14 wheel. The final stage installs that wheel with the other pinned binary packages. Hosted checks do not compile it, so the box build and smoke check prove it. Remove the builder stage when upstream publishes a compatible wheel.
 
-The `gideon-parse` build also follows steps 1–5. Run `sudo python3 -m tools.imagebuild gideon-parse --to 127.0.0.1:5000`, then the same command with `--check`. The image adds one user to the base and no package, so it has no build argument and its Dockerfile downloads nothing. The tool still probes the `image-build` egress group before any build (§4) and refuses when a host there is unreachable. Its smoke prints the interpreter's version and the process's ids, imports the standard-library modules the parse service uses, and refuses an image whose default uid and gid are not 10001, the ids the service's block and its spool directories name.
+The `gideon-parse` build also follows steps 1–5. Run `sudo python3 -m tools.imagebuild gideon-parse --to 127.0.0.1:5000`, then the same command with `--check`. The image adds one user and Docling's resolved package set to the base. The packages are listed in two build files, because each file is installed from one index: `requirements.txt` from PyPI, and `requirements-torch.txt`, which holds `torch` and `torchvision` alone, from PyTorch's index of processor-only wheels. PyPI's own `torch` wheel brings NVIDIA's libraries, several gigabytes the parse containers cannot use because they have no graphics card. Every line names one version and the SHA-256 of its wheel, so pip refuses a wheel whose bytes differ, and the build resolves nothing. The image is about 3.4 GB and every build downloads the whole set, so allow for a longer run than the other images take.
+
+The `gideon-parse` smoke runs with no network, as the service does. It prints the interpreter's version and the process's ids, and refuses an image whose default uid and gid are not 10001, the ids the service's block and its spool directories name. It then imports the parts of Docling a conversion uses, refuses a PyTorch that is not the processor-only build, and refuses unless the installed packages equal the two files' lines. It loads no model and converts no document.
 
 ### A base move on `gideon` or `gideon-parse`
 
@@ -50,6 +53,22 @@ The two images start from the same base tag, and a lock test holds the tags equa
 
 - **A digest refresh under the same tag** lands for each image by its own proposal and its own rebuild, in either order. The two base digests may differ in between.
 - **A tag change** arrives as one proposal for each image, and neither passes the hosted checks alone. Check out one proposal's branch, type the other image's `base` and `base_digest` there, build and check both images, and merge that one pull request. Leave the other open. The next pin-watch run finds `main` carrying its value and withdraws it.
+
+### A Docling proposal
+
+The pin watch follows Docling alone in the `gideon-parse` image. Every other package there moves only when the set is resolved again, because Docling's own version ranges decide which versions fit together. The proposal's hosted checks are red until the steps below are done, and editing one line of a package file by hand leaves them red as well.
+
+1. Check out the proposal's branch. In a container on the pin's base, resolve Docling with its OCR extras at the proposed version, against both indexes, and keep pip's report:
+
+   ```bash
+   pip --isolated install --ignore-installed --only-binary=:all: --no-cache-dir --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/cpu --report <report>.json "docling[rapidocr,onnxruntime]==<version>"
+   ```
+
+2. Write `torch` and `torchvision` into `images/gideon-parse/requirements-torch.txt`, at their `+cpu` versions and with the SHA-256 the report gives.
+3. Write every other package in the report into `images/gideon-parse/requirements.txt`, with the SHA-256 PyPI publishes for that wheel. Do this whichever index the report names, because PyTorch's index also serves a few ordinary packages and publishes no digest for some of them. Replace each file whole, with the names normalized and sorted. If PyPI does not serve a package at the resolved version, leave the proposal open and ask the developer.
+4. Build, check, and commit as in steps 1–4 above, with both package files in the same commit as `images.lock` and `tests/fixtures/render/`. The build refuses when the installed Docling is not the version the lock names.
+
+A fix in one of the other packages therefore reaches the image at the next Docling proposal, or sooner when a person resolves the set again at the same Docling version.
 
 ### Several proposals for one image
 
@@ -76,7 +95,7 @@ An image with several watched arguments can have several proposals open at once,
 
 ## 4. Egress
 
-The bases come from the loopback registry. Inside the builds, apt reaches `apt.postgresql.org` and `deb.debian.org`, the `gideon` build reaches `pypi.org` and `files.pythonhosted.org`, and the `opensearch` build reaches `github.com` and `release-assets.githubusercontent.com` for the plugin zip and its redirect.
+The bases come from the loopback registry. Inside the builds, apt reaches `apt.postgresql.org` and `deb.debian.org`, the `gideon` build reaches `pypi.org` and `files.pythonhosted.org`, and the `opensearch` build reaches `github.com` and `release-assets.githubusercontent.com` for the plugin zip and its redirect. The `gideon-parse` build reaches PyPI's two hosts, `download.pytorch.org` for PyTorch's index, and `download-r2.pytorch.org`, which serves that index's wheels.
 
 These destinations form the allowlist's `image-build` group (`config/egress.yaml`). The tool probes it before it builds. Preflight does not probe it because an office does not build. Behind `egress_proxy` the tool passes Docker's predefined proxy build arguments, which Docker keeps out of the image history and cache.
 
