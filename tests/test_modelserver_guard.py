@@ -5,6 +5,7 @@ import asyncio
 import os
 import sys
 import unittest
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,15 +21,23 @@ UNAUTHORIZED_HEADERS = [
 ]
 
 
+Receive = Callable[[], Awaitable[dict]]
+Send = Callable[[dict], Awaitable[None]]
+
+
 class RecordingApp:
     def __init__(self) -> None:
-        self.scopes: list[dict] = []
+        self.calls: list[tuple[dict, Receive, Send]] = []
 
-    async def __call__(self, scope: dict, receive: object, send: object) -> None:
-        self.scopes.append(scope)
+    @property
+    def scopes(self) -> list[dict]:
+        return [scope for scope, _, _ in self.calls]
+
+    async def __call__(self, scope: dict, receive: Receive, send: Send) -> None:
+        self.calls.append((scope, receive, send))
 
 
-def call_guard(guard: RouteGuard, scope: dict) -> list[dict]:
+def guard_streams() -> tuple[list[dict], Receive, Send]:
     messages: list[dict] = []
 
     async def receive() -> dict:
@@ -37,6 +46,11 @@ def call_guard(guard: RouteGuard, scope: dict) -> list[dict]:
     async def send(message: dict) -> None:
         messages.append(message)
 
+    return messages, receive, send
+
+
+def call_guard(guard: RouteGuard, scope: dict) -> list[dict]:
+    messages, receive, send = guard_streams()
     asyncio.run(guard(scope, receive, send))
     return messages
 
@@ -70,6 +84,16 @@ class RouteDecisions(unittest.TestCase):
         )
         self.assertEqual(self.app.scopes, called)
 
+    def assert_passed(self, scope: dict) -> None:
+        """The app receives the very scope and streams the guard was handed."""
+        messages, receive, send = guard_streams()
+        asyncio.run(self.guard(scope, receive, send))
+        self.assertEqual(messages, [])
+        passed_scope, passed_receive, passed_send = self.app.calls[-1]
+        self.assertIs(passed_scope, scope)
+        self.assertIs(passed_receive, receive)
+        self.assertIs(passed_send, send)
+
     def test_routes_refuse_missing_and_wrong_keys(self) -> None:
         paths = (
             "/classify",
@@ -98,7 +122,7 @@ class RouteDecisions(unittest.TestCase):
         for path in ("/health", "/metrics"):
             with self.subTest(path=path):
                 scope = http_scope(path)
-                self.assertEqual(call_guard(self.guard, scope), [])
+                self.assert_passed(scope)
                 self.assertEqual(self.app.scopes[-1], scope)
         self.assertEqual(len(self.app.scopes), 2)
 
@@ -108,7 +132,7 @@ class RouteDecisions(unittest.TestCase):
                 scope = http_scope(
                     path, headers=[(b"AUTHORIZATION", b"bEaReR " + KEY.encode())]
                 )
-                self.assertEqual(call_guard(self.guard, scope), [])
+                self.assert_passed(scope)
                 self.assertEqual(self.app.scopes[-1], scope)
         self.assertEqual(len(self.app.scopes), 2)
 
@@ -118,17 +142,51 @@ class RouteDecisions(unittest.TestCase):
         lifespan = {"type": "lifespan"}
         for scope in (options, lifespan):
             with self.subTest(scope=scope):
-                self.assertEqual(call_guard(self.guard, scope), [])
+                self.assert_passed(scope)
         self.assertEqual(self.app.scopes, [options, lifespan])
+
+    def test_authorization_after_another_header_is_read(self) -> None:
+        host = (b"host", b"gideon-embed:8000")
+        scope = http_scope(
+            "/v1/embeddings",
+            headers=[host, (b"authorization", b"Bearer " + KEY.encode())],
+        )
+        self.assert_passed(scope)
+        self.assert_http_refusal(
+            http_scope(
+                "/v1/embeddings",
+                headers=[host, (b"authorization", b"Bearer wrong-key")],
+            )
+        )
+        self.assertEqual(self.app.scopes, [scope])
 
     def test_root_path_is_removed_before_exact_probe_match(self) -> None:
         open_scope = http_scope("/prefix/health")
         open_scope["root_path"] = "/prefix"
-        self.assertEqual(call_guard(self.guard, open_scope), [])
+        self.assert_passed(open_scope)
         self.assertEqual(self.app.scopes, [open_scope])
 
         closed_scope = http_scope("/prefix/health/")
         closed_scope["root_path"] = "/prefix"
+        self.assert_http_refusal(closed_scope)
+        self.assertEqual(self.app.scopes, [open_scope])
+
+    def test_path_outside_the_root_is_judged_whole(self) -> None:
+        # Each path is the root's length, so cutting the root from it would leave a probe.
+        for path in ("/abcdef/health", "/abcdef/metrics"):
+            with self.subTest(path=path):
+                scope = http_scope(path)
+                scope["root_path"] = "/prefix"
+                self.assert_http_refusal(scope)
+        self.assertEqual(self.app.scopes, [])
+
+    def test_root_path_with_trailing_slash_exempts_its_probes_alone(self) -> None:
+        open_scope = http_scope("/prefix/health")
+        open_scope["root_path"] = "/prefix/"
+        self.assert_passed(open_scope)
+
+        closed_scope = http_scope("/prefix/v1/embeddings")
+        closed_scope["root_path"] = "/prefix/"
         self.assert_http_refusal(closed_scope)
         self.assertEqual(self.app.scopes, [open_scope])
 

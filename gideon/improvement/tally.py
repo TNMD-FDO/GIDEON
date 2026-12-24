@@ -9,6 +9,7 @@ from gideon.evaluation.command import git_argv
 from gideon.host import audit
 from gideon.host.sysio import Host, PathLike
 from gideon.improvement.sections import SectionReport
+from gideon.improvement.sections.review import REVIEW_SECTION
 from gideon.improvement.sections.triggers import TRIGGERS_SECTION
 
 if TYPE_CHECKING:
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 TALLY_KIND: Final[str] = "proposals_tally"
 DETAIL_KEYS: Final[tuple[str, ...]] = (
     "fired",
+    "waiting",
     "sections",
     "skipped",
     "refused",
@@ -40,7 +42,7 @@ def git_dirty(io: Host, checkout: Path) -> bool | None:
 
 
 def tally_detail(walk: "WalkResult", dirty: bool | None) -> Mapping[str, object]:
-    """Build the six closed detail fields from the report's own outcomes."""
+    """Build the seven closed detail fields from the report's own outcomes."""
 
     trigger_rows = [
         {"id": row.name, "state": row.state, "detail": row.detail}
@@ -48,8 +50,14 @@ def tally_detail(walk: "WalkResult", dirty: bool | None) -> Mapping[str, object]
         if outcome.section.name == TRIGGERS_SECTION.name and isinstance(outcome.result, SectionReport)
         for row in outcome.result.rows
     ]
+    waiting = next((
+        outcome.result.counts["waiting"]
+        for outcome in walk.outcomes
+        if outcome.section.name == REVIEW_SECTION.name and isinstance(outcome.result, SectionReport)
+    ), None)
     return {
         "fired": walk.fired,
+        "waiting": waiting,
         "sections": len(walk.outcomes),
         "skipped": walk.skipped,
         "refused": walk.refused,

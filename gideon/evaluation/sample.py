@@ -1,12 +1,13 @@
 """Collect eval gold and cited clusters for the sample build on the CI sibling."""
 
 import argparse
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 from gideon.evaluation import evalset
 from gideon.host.index import build, sample
 from gideon.host.index import header as context_header
+from gideon.host.sysio import PathLike
 
 
 def _gold_sources(loaded: evalset.LoadedSet) -> Iterator[tuple[str, str | None]]:
@@ -83,10 +84,15 @@ def gold_hashes(loaded: evalset.LoadedSet) -> Mapping[str, frozenset[str]]:
     return {identifier: frozenset(hashes[identifier]) for identifier in sorted(hashes)}
 
 
-def run_sample_build(args: argparse.Namespace, *, header: str | None = context_header.RELEASE_HEADER) -> int:
+def run_sample_build(
+    args: argparse.Namespace, *, checkout: PathLike | None = None,
+    host: build.IndexHost | None = None, site_path: PathLike = "/etc/gideon/site.yaml",
+    header: str | None = context_header.RELEASE_HEADER,
+    report_generation: Callable[[str], None] | None = None,
+) -> int:
     """Refuse eval-set findings before passing gold, cited clusters, and fill to the build."""
 
-    root = Path(__file__).parents[2]
+    root = Path(checkout) if checkout is not None else Path(__file__).parents[2]
     result = evalset.load_set(root / evalset.SET_ROOT)
     if result.findings:
         evalset.print_findings(result.findings)
@@ -96,4 +102,5 @@ def run_sample_build(args: argparse.Namespace, *, header: str | None = context_h
         gold_documents(result.loaded), sample.SAMPLE_FILL_PER_MILLION, result.loaded.version,
         cited_clusters=cited_clusters(result.loaded),
     )
-    return build.run_index_build(args, sample=selection, header=header)
+    return build.run_index_build(args, host=host, checkout=root, site_path=site_path, sample=selection,
+                                 header=header, report_generation=report_generation)

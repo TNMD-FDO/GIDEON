@@ -22,7 +22,7 @@ import yaml  # type: ignore[import-untyped]
 from forms_harness import assert_logs_fix, command_form, host_without_units
 
 from gideon.cli import main
-from gideon.host import archive, backuplock, models, nogpu, report, weights
+from gideon.host import archive, backuplock, egress, models, nogpu, report, weights
 from gideon.host.checks.network import PROBE_RETRY_WAIT_SECONDS, PROBE_TIMEOUT_SECONDS
 from gideon.host.corpus import lockfile
 from gideon.host.corpus.sources import SOURCES
@@ -443,9 +443,22 @@ class ArchiveTests(unittest.TestCase):
                 host.put(CHECKOUT / "config/egress.yaml", yaml.safe_dump(document).encode())
                 code, out, err = invoke(host)
                 self.assertEqual(code, 1, out + err)
-                self.assertIn("archive", err)
-                self.assertIn("config/egress.yaml", err)
+                self.assertEqual(out, "")
+                line, = err.splitlines()
+                row = report.read_row(line)
+                assert row is not None
+                self.assertEqual((row.name, row.state), ("preconditions", "refuse"))
+                self.assertIn("groups.archive", row.detail)
+                self.assertEqual(
+                    row.fix,
+                    f"{egress.ALLOWLIST_FIX} Then run {report.command('archive push')} again.",
+                )
                 self.assert_no_copy(host)
+
+    def test_the_module_holds_no_allowlist_fix_of_its_own(self) -> None:
+        source = Path(archive.__file__).read_text(encoding="utf-8")
+        for verb in ("Restore", "Correct", "Edit"):
+            self.assertNotIn(f"{verb} config/egress.yaml", source)
 
     def test_lock_refusal_preserves_the_holder_and_never_takes_the_corpus_lock(self) -> None:
         for record in (backuplock.Record("gideon archive push", os.getpid() + 1, NOW).to_json(), "unreadable holder"):

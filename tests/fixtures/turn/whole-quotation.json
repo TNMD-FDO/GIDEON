@@ -19,5 +19,10 @@
   {"words": "the fictitious lamp measured 2.5 units", "whole": false},
   {"words": "the fictitious lamp measured 2.5 units. The clerk filed it", "whole": true},
   {"words": "the keeper wrote ‘The fictitious watch stopped.’ The lantern stayed lit", "whole": true},
-  {"words": "  The fictitious ledger stayed open.  ", "whole": true}
+  {"words": "  The fictitious ledger stayed open.  ", "whole": true},
+  {"words": "The fictitious ledger\nremained open", "whole": true},
+  {"words": "(a) retain the record;\n\n(b) return the lantern", "whole": true},
+  {"words": "(a) retain the record;\r(b) return the lantern", "whole": true},
+  {"words": "(a) retain the record;\r\n(b) return the lantern", "whole": true},
+  {"words": "\n  the fictitious lantern  \r\n", "whole": false}
 ]

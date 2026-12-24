@@ -148,13 +148,15 @@ def passage(
     attribution: str = "",
     risk_state: Literal["negative", "caution"] | None = None, risk_parenthetical: str | None = None,
     badges: Sequence[str] = (), bare_citation: str = "",
+    writing_label: str | None = None,
     treatment_panel: TreatmentPanelPayload | None = None,
 ) -> bytes:
     return encode("passage", {
         "number": number, "chunk_id": chunk_id, "pool_rank": pool_rank,
         "name": name, "citation": citation, "document": document, "attribution": attribution,
         "risk_state": risk_state, "risk_parenthetical": risk_parenthetical,
-        "badges": list(badges), "bare_citation": bare_citation, "treatment_panel": treatment_panel,
+        "badges": list(badges), "bare_citation": bare_citation, "writing_label": writing_label,
+        "treatment_panel": treatment_panel,
         "payload": dict(payload),
     })
 

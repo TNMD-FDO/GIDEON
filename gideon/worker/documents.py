@@ -302,8 +302,9 @@ def ready_statements(
     citation_rows: tuple[citations.NewCitation, ...], chunk_rows: tuple[chunker.NewChunk, ...],
     *, update: tuple[str, tuple[object, ...]],
     extra_statements: tuple[tuple[str, tuple[object, ...]], ...] = (),
+    closing_statements: tuple[tuple[str, tuple[object, ...]], ...] = (),
 ) -> tuple[tuple[str, tuple[object, ...]], ...]:
-    """Compose a ready update and its rows with profile statements before chunks."""
+    """Compose a ready update, profile rows, chunks, and closing statements in order."""
 
     return (
         update,
@@ -312,6 +313,7 @@ def ready_statements(
         *citation_statements(doc_id, pipeline, citation_rows),
         *extra_statements,
         *chunk_statements(doc_id, chunk_rows),
+        *closing_statements,
     )
 
 
@@ -387,6 +389,7 @@ class PsycopgDocumentRecord:
         *, citation_rows: tuple[citations.NewCitation, ...] = (),
         update: tuple[str, tuple[object, ...]] | None = None,
         extra_statements: tuple[tuple[str, tuple[object, ...]], ...] = (),
+        closing_statements: tuple[tuple[str, tuple[object, ...]], ...] = (),
     ) -> None:
         """Commit a document's ready update and all its rows together."""
 
@@ -394,7 +397,7 @@ class PsycopgDocumentRecord:
             update = (READY_DOCUMENT_SQL, (sha256, canonical_sha256, at, at, doc_id))
         self._run(ready_statements(
             doc_id, pipeline, sections, anchors, citation_rows, chunk_rows,
-            update=update, extra_statements=extra_statements,
+            update=update, extra_statements=extra_statements, closing_statements=closing_statements,
         ))
 
     def finish_failed(

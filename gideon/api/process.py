@@ -31,12 +31,13 @@ from .settings import Settings
 PROCESS_PATH: Final = "/process"
 # E74 starting value: the time allowed for a file to become ready.
 DEADLINE_SECONDS: Final = 30 * 60
-# E75 starting value: the maximum number of original bytes read per upload.
-SIZE_LIMIT_BYTES: Final = 200 * 1_000_000
+# E75 starting value: the maximum number of original bytes read per upload,
+# using the frontend's megabyte unit.
+SIZE_LIMIT_BYTES: Final = 200 * 1024 * 1024
 # exempt: one database state read per second while the request waits.
 POLL_SECONDS: Final = 1.0
 
-TOO_LARGE_TEXT: Final = f"This file is larger than GIDEON accepts ({SIZE_LIMIT_BYTES // 1_000_000} MB)."
+TOO_LARGE_TEXT: Final = f"This file is larger than GIDEON accepts ({SIZE_LIMIT_BYTES // (1024 * 1024)} MB)."
 UNDECODABLE_TEXT: Final = "GIDEON could not read this file as text."
 EMPTY_TEXT: Final = "This file holds no text."
 BOUND_TEXT: Final = "This file is too large or too complex for GIDEON to read."
@@ -66,6 +67,10 @@ DEADLINE_TEXT: Final = (
     f"GIDEON did not finish reading this file in {DEADLINE_SECONDS // 60} minutes. Upload it again to retry."
 )
 INTERRUPTED_TEXT: Final = "GIDEON could not finish reading this file. Upload it again to retry."
+ROOM_TEXT: Final = (
+    "GIDEON has no room for more files right now. The files already in GIDEON can still be searched. "
+    "Ask your CSA to free room."
+)
 UNAVAILABLE_TEXT: Final = "GIDEON could not store this file."
 
 OPEN_SQL: Final = "SELECT * FROM public.upload_open(%s, %s)"
@@ -158,6 +163,8 @@ def _failed_response(reason: str | None) -> PlainTextResponse:
         return PlainTextResponse(UNPARSEABLE_TEXT, status_code=422)
     if reason == "deadline":
         return PlainTextResponse(DEADLINE_TEXT, status_code=504)
+    if reason == "room":
+        return PlainTextResponse(ROOM_TEXT, status_code=507)
     return PlainTextResponse(INTERRUPTED_TEXT, status_code=500)
 
 

@@ -26,6 +26,7 @@ contactPoints:
           subject: "[GIDEON TNMD-FDO] Proposals waiting"
           message: |
             Proposals waiting on this box: {{ (index .Alerts 0).Values.B }}
+            Rated answers waiting for review: {{ (index .Alerts 0).Values.E }}
             Read them with gideon proposals.
   - orgId: 1
     name: upstream

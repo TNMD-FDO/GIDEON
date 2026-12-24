@@ -246,6 +246,34 @@ def treatment_snapshot(lockfile: Lockfile) -> str | None:
     return None if pin is None else f"{OVERRULED_SOURCE}-{pin.snapshot_date}"
 
 
+def _sample_job_problem(
+    host: IndexHost, rendered_dir: PathLike, name: str, command_path: str,
+) -> Problem | None:
+    """Allow a sample retry to rejoin only its computed generation's live job."""
+
+    job = lexical.live_index_job(host, rendered_dir, report.command(command_path))
+    if isinstance(job, Problem) or job is None:
+        return job
+    for prefix in lexical.JOB_SUBJECTS:
+        held = lexical.live_job(host, rendered_dir, f"{prefix}{name}", prefix=prefix, command_path=command_path)
+        if isinstance(held, Problem):
+            return held
+        if held == job:
+            return None
+    # The queue and lock reads are separate statements: a job that ended between
+    # them is no other generation's, so only one still live after them is refused.
+    again = lexical.live_index_job(host, rendered_dir, report.command(command_path))
+    if isinstance(again, Problem):
+        return again
+    if again != job:
+        return None if again is None else _sample_job_problem(host, rendered_dir, name, command_path)
+    return Problem(
+        f"index job {job} is live outside the locks for {name}",
+        "Wait for that build to finish, or rejoin it with its original --lockfile label. "
+        f"Then run {report.command(command_path)} again.",
+    )
+
+
 def _preconditions(
     args: argparse.Namespace, host: IndexHost, rendered_dir: PathLike,
     checkout: Path, registry: Sequence[SourceDefinition], site_path: PathLike,
@@ -356,6 +384,9 @@ def _preconditions(
             inputs, name=name, sample=sample,
             inputs_hash=sample_inputs_hash(inputs.inputs_hash, lockfile.label, sample.fill_per_million),
         )
+        problem = _sample_job_problem(host, rendered_dir, name, command_path)
+        if problem is not None:
+            return problem
     return _Preconditions(inputs, treatment_snapshot(lockfile), guarded, resume_generation)
 
 
@@ -947,8 +978,13 @@ def run_index_build(
     sleep: Callable[[float], None] = time.sleep, monotonic: Callable[[], float] = time.monotonic,
     sources: Sequence[SourceDefinition] = SOURCES,
     dense_limit: int | None = None, sample: SampleInputs | None = None, header: str | None = context_header.RELEASE_HEADER,
+    report_generation: Callable[[str], None] | None = None,
 ) -> int:
-    """Check inputs, record an identity, cluster, build both indexes, materialize treatment, and write the report."""
+    """Check inputs, record an identity, cluster, build both indexes, materialize treatment, and write the report.
+
+    Report a sample's computed name to the caller after a successful whole build
+    or refill whose record used that name.
+    """
 
     io = host if host is not None else RealHost()
     root = Path(checkout) if checkout is not None else Path(__file__).parents[3]
@@ -1065,13 +1101,17 @@ def run_index_build(
             report.print_stage(StageResult("generation", True, f"{outcome.name}: generation is live; nothing built", ""))
             return 0
         if sample is not None:
-            return _build_sample(
+            result = _build_sample(
                 io, rendered_dir, inputs, command_path, sleep=sleep, monotonic=monotonic,
                 clock=clock, active_stage=active_stage, dense_limit=dense_limit,
                 corpus_dir=production_dir, chunk_guards=prepared.chunk_guards,
                 treatment_snapshot=prepared.treatment_snapshot, created=outcome.outcome == "created",
                 started_at=started_at, work_root=work_root,
             )
+            if (result == 0 and dense_limit is None and outcome.name == prepared.inputs.name
+                    and report_generation is not None):
+                report_generation(prepared.inputs.name)
+            return result
         return build_generation(
             io, rendered_dir, inputs, command_path, created=outcome.outcome == "created",
             started_at=started_at, sleep=sleep, monotonic=monotonic, clock=clock,

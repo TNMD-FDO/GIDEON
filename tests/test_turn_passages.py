@@ -13,7 +13,7 @@ import httpx
 
 from gideon.turn import passages
 from gideon.turn.fusion import PoolEntry
-from gideon.turn.states import State, TurnFailure
+from gideon.turn.states import CREDENTIAL_EMPTY, State, TurnFailure
 
 FIXTURE = Path(__file__).with_name("fixtures") / "turn" / "passages-mget.json"
 READER = "fixture-reader"
@@ -150,17 +150,22 @@ class PassageFetch(unittest.TestCase):
                 with self.assertRaises(TurnFailure) as raised:
                     self.read(transport, self.entries[:1])
                 self.assertEqual((raised.exception.state, raised.exception.word), (state, "passages"))
+                self.assertEqual(raised.exception.cause, str(status) if state == State.STORE_UNAVAILABLE else None)
                 self.assertNotIn("Fictitious store diagnostics", str(raised.exception.to_body()))
 
     def test_transport_failures_use_the_passages_word(self) -> None:
         for error, state in ((httpx.ConnectError, State.STORE_UNAVAILABLE), (httpx.ReadTimeout, State.RETRIEVAL_TIMEOUT)):
             with self.subTest(error=error):
                 def respond(request: httpx.Request, error: type[httpx.RequestError] = error) -> httpx.Response:
-                    raise error("Fictitious transport failure", request=request)
+                    raise error(f"Fictitious transport failure at {request.url}", request=request)
 
                 with self.assertRaises(TurnFailure) as raised:
                     self.read(httpx.MockTransport(respond), self.entries[:1])
                 self.assertEqual((raised.exception.state, raised.exception.word), (state, "passages"))
+                failure = raised.exception
+                self.assertEqual(failure.cause, error.__name__ if state == State.STORE_UNAVAILABLE else None)
+                for value in (failure.cause, repr(failure), repr(failure.to_body())):
+                    self.assertNotIn("http://store.example.invalid", value or "")
 
     def test_request_deadline_cancels_the_multi_get(self) -> None:
         cancelled = False
@@ -247,15 +252,20 @@ class PassageFetch(unittest.TestCase):
         ids = (self.entries[0].chunk_id,)
         for error, state in ((httpx.ConnectError, State.STORE_UNAVAILABLE), (httpx.ReadTimeout, State.RETRIEVAL_TIMEOUT)):
             def respond(request: httpx.Request, error: type[httpx.RequestError] = error) -> httpx.Response:
-                raise error("Fictitious failure", request=request)
+                raise error(f"Fictitious failure at {request.url}", request=request)
 
             with self.subTest(error=error), self.assertRaises(TurnFailure) as raised:
                 self.read_by_id(httpx.MockTransport(respond), ids)
             self.assertEqual((raised.exception.state, raised.exception.word), (state, "carry"))
+            failure = raised.exception
+            self.assertEqual(failure.cause, error.__name__ if state == State.STORE_UNAVAILABLE else None)
+            for value in (failure.cause, repr(failure), repr(failure.to_body())):
+                self.assertNotIn("http://store.example.invalid", value or "")
         for status, state in ((200, State.STORE_REPLY_INVALID), (503, State.STORE_UNAVAILABLE)):
             with self.subTest(status=status), self.assertRaises(TurnFailure) as raised:
                 self.read_by_id(httpx.MockTransport(lambda _, status=status: httpx.Response(status, text="Fictitious error")), ids)
             self.assertEqual((raised.exception.state, raised.exception.word), (state, "carry"))
+            self.assertEqual(raised.exception.cause, str(status) if state == State.STORE_UNAVAILABLE else None)
 
         async def stalled(_: httpx.Request) -> httpx.Response:
             return await asyncio.Future()
@@ -267,13 +277,22 @@ class PassageFetch(unittest.TestCase):
         def unexpected(_: httpx.Request) -> httpx.Response:
             self.fail("No request may reach the store.")
 
-        for contents in (b" \n", b"\xff", None):
-            if contents is not None:
-                self.password_file.write_bytes(contents)
-            else:
-                self.password_file.unlink()
-            transport = httpx.MockTransport(unexpected)
-            self.assertEqual(self.read_by_id(transport, ()), passages.PassageRead({}, frozenset()))
-            with self.assertRaises(TurnFailure) as raised:
-                self.read_by_id(transport, ids)
-            self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_UNAVAILABLE, "carry"))
+        for contents, cause in (
+            (b" \n", CREDENTIAL_EMPTY), (b"\xff", UnicodeDecodeError.__name__), (None, FileNotFoundError.__name__),
+        ):
+            with self.subTest(contents=contents):
+                if contents is not None:
+                    self.password_file.write_bytes(contents)
+                else:
+                    self.password_file.unlink()
+                transport = httpx.MockTransport(unexpected)
+                self.assertEqual(self.read_by_id(transport, ()), passages.PassageRead({}, frozenset()))
+                self.assertEqual(self.read(transport, ()), ())
+                with self.assertRaises(TurnFailure) as raised:
+                    self.read_by_id(transport, ids)
+                self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_UNAVAILABLE, "carry"))
+                self.assertEqual(raised.exception.cause, cause)
+                with self.assertRaises(TurnFailure) as raised:
+                    self.read(transport, self.entries[:1])
+                self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_UNAVAILABLE, "passages"))
+                self.assertEqual(raised.exception.cause, cause)

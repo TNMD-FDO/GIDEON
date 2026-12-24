@@ -18,7 +18,7 @@ from gideon.turn.config import RETRIEVAL_CONFIG
 from gideon.turn.fusion import LegHit
 from gideon.turn.objects import TurnExtraction, TurnObject, add_captions, object_leg
 from gideon.turn.provenance import RequestSpan
-from gideon.turn.states import State, TurnFailure
+from gideon.turn.states import CREDENTIAL_EMPTY, State, TurnFailure
 
 TYPED = "444 U. S. 987"
 INDEXED = "444 U.S. 987"
@@ -266,7 +266,7 @@ class ObjectLeg(unittest.TestCase):
 
     def test_client_maps_non_ok_json_transport_and_deadline_failures(self) -> None:
         def unavailable(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("fixture diagnostic", request=request)
+            raise httpx.ConnectError(f"fixture diagnostic at {request.url}", request=request)
 
         def read_timeout(request: httpx.Request) -> httpx.Response:
             raise httpx.ReadTimeout("fixture diagnostic", request=request)
@@ -277,19 +277,23 @@ class ObjectLeg(unittest.TestCase):
 
         held, _ = self.reply["responses"]
         missing = {**self.reply, "responses": [held, {"status": 404, "error": "Fictitious missing index"}]}
-        for handler, state, timeout in (
-            (lambda _: httpx.Response(404), State.NO_LIVE_GENERATION, 2),
-            (lambda _: httpx.Response(200, json=missing), State.NO_LIVE_GENERATION, 2),
-            (lambda _: httpx.Response(503), State.STORE_UNAVAILABLE, 2),
-            (lambda _: httpx.Response(200, content="fixture invalid JSON"), State.STORE_REPLY_INVALID, 2),
-            (unavailable, State.STORE_UNAVAILABLE, 2),
-            (read_timeout, State.RETRIEVAL_TIMEOUT, 2),
-            (stalled, State.RETRIEVAL_TIMEOUT, 0),
+        status = 503
+        for handler, state, timeout, cause in (
+            (lambda _: httpx.Response(404), State.NO_LIVE_GENERATION, 2, None),
+            (lambda _: httpx.Response(200, json=missing), State.NO_LIVE_GENERATION, 2, None),
+            (lambda _: httpx.Response(status), State.STORE_UNAVAILABLE, 2, str(status)),
+            (lambda _: httpx.Response(200, content="fixture invalid JSON"), State.STORE_REPLY_INVALID, 2, None),
+            (unavailable, State.STORE_UNAVAILABLE, 2, httpx.ConnectError.__name__),
+            (read_timeout, State.RETRIEVAL_TIMEOUT, 2, None),
+            (stalled, State.RETRIEVAL_TIMEOUT, 0, None),
         ):
             with self.subTest(handler=handler):
                 with self.assertRaises(TurnFailure) as failure:
                     self.search(httpx.MockTransport(handler), timeout=timeout)
                 self.assertEqual((failure.exception.state, failure.exception.word), (state, "objects"))
+                self.assertEqual(failure.exception.cause, cause)
+                for value in (failure.exception.cause, repr(failure.exception), repr(failure.exception.to_body())):
+                    self.assertNotIn("http://store.example.invalid", value or "")
 
     def test_client_refuses_missing_or_blank_password(self) -> None:
         def unexpected(_: httpx.Request) -> httpx.Response:
@@ -303,3 +307,4 @@ class ObjectLeg(unittest.TestCase):
                 with self.assertRaises(TurnFailure) as failure:
                     self.search(httpx.MockTransport(unexpected))
                 self.assertEqual((failure.exception.state, failure.exception.word), (State.STORE_UNAVAILABLE, "objects"))
+                self.assertEqual(failure.exception.cause, CREDENTIAL_EMPTY if exists else FileNotFoundError.__name__)

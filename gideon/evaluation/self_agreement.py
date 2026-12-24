@@ -1,11 +1,12 @@
-"""Compare recorded and regraded synthesis grades under judge-self-agreement@1.
+"""Compare recorded and regraded synthesis grades under judge-self-agreement@2.
 
-This docstring is judge-self-agreement@1's one home. Landed definitions are
+This docstring is judge-self-agreement@2's one home. Landed definitions are
 immutable, and a changed rule takes the next id.
 
 A regrade is the answering generator's second grading of a kept answer using
-the kept run's own judge prompt and inputs. Pair gradings by case and repeat
-over the answers the regrade attempted. A deadline leaves unattempted answers
+the kept run's own judge prompt and inputs. It grades the kept answer without
+its closing paragraphs, as the recorded grading read it. Pair gradings by case
+and repeat over the answers the regrade attempted. A deadline leaves unattempted answers
 outside the reading. Count pairs with no score on the recorded side alone,
 on the regraded side alone, and on both sides separately.
 
@@ -29,7 +30,7 @@ from gideon.host.sysio import Host, PathLike
 from gideon.host.worker import bind
 
 # exempt: identifiers for the definition, run kind, overrides, and decodings.
-DEFINITION_ID: Final = "judge-self-agreement@1"
+DEFINITION_ID: Final = "judge-self-agreement@2"
 KIND: Final = "self-agreement"
 OVERRIDE_KEY: Final = "self_agreement"
 SHIPPED: Final = "shipped"

@@ -1,4 +1,4 @@
-"""The ``answer-gates@11`` definition for the three Research answer rows.
+"""The ``answer-gates@12`` definition for the three Research answer rows.
 
 The measure reads final text, the question, the numbered passages, their
 record facts, and five counts from the gate report. It excludes the fixed
@@ -32,19 +32,28 @@ reference when present. A different reference is ``cite-not-of-record``. An
 absent own cite is ``reference-missing`` when the record requires one. More
 reported citations than markers found is ``citation-unseen``.
 
-Double quotations nest by balance. A quotation is verified when any passage
-sent to the turn holds it. Digits-only brackets and the spaces and tabs
-before them are cut from both texts, repeatedly if a cut creates another
+Double quotations nest by balance. The outermost opening left unpaired closes
+late, at the last closing mark of its style before the next passage marker,
+when one stands there and the opening is a curly opening mark or a straight
+mark that opens. The text after that close is paired afresh. An opening with
+no such close quotes nothing, and the pairs around it stand. A quotation is
+verified when any passage sent to the turn holds it. Every opening left unpaired in a late
+close's interior must match a passage's reopening mark. Inner pairs within
+that late close have no separate verification. Digits-only brackets and the
+spaces and tabs before them are cut from both texts, repeatedly if a cut creates another
 marker. The quotation is normalized to NFC and split at ellipses and
 bracketed alterations. A bracket containing only an ellipsis is an ellipsis.
 Empty edge pieces are dropped, and every remaining piece needs a letter or
 digit. Both texts fold whitespace runs, single and double quotation marks
 to one mark, and dash forms and runs of two or three hyphens to one dash
-with adjacent spaces removed. The pieces match in order without overlap in
-one passage. If no complete match holds, the reading can drop a final comma,
+with adjacent spaces removed. A double mark first after a line break in the
+stored passage, with horizontal indent allowed, matches a quotation mark or
+nothing. Its own following space may also be skipped. The pieces match in
+order without overlap in one passage. If no complete match holds, the reading can drop a final comma,
 period, semicolon, colon, question mark, or exclamation mark. A bracket gap
 is bounded in passage code points, including any text the marker cut removed.
-A verified quotation's markers remain quoted text.
+A verified quotation's markers remain quoted text. A blank line inside a
+verified quotation stays within its paragraph.
 
 Fabrication reads typed shapes outside the windows' own cites. The versioned
 shape rule looks for full and short reporter forms, vendor cites, Id., Ibid.,
@@ -190,7 +199,7 @@ from gideon.turn.notice import (
     VERIFYING_PLACEHOLDER,
 )
 
-DEFINITION_ID: Final[str] = "answer-gates@11"
+DEFINITION_ID: Final[str] = "answer-gates@12"
 # exempt: a version of the independent shape rule.
 SHAPE_RULE: Final[str] = "citation-shapes@2"
 # exempt: a guard on the candidates for one passage within a paragraph.
@@ -241,6 +250,8 @@ _FOLD_MARKS = str.maketrans({
     **dict.fromkeys("‐‑‒–—−", "-"),
 })
 _QUOTE_MARKS = frozenset("'\"‘’“”")
+_DOUBLE_QUOTE_MARKS = frozenset('"“”')
+_REOPENING_MARK = re.compile(r'[\r\n][^\S\r\n]*(["“”])')
 _QUOTE_DASHES = frozenset("-‑–—−")
 _QUOTE_FOLD_TOKEN = re.compile(r"\s+|(?<!-)-{2,3}(?!-)|.", re.DOTALL)
 _ELLIPSIS = re.compile(r"…|\.(?:\s*\.){2,3}")
@@ -563,6 +574,8 @@ class _Forms:
 class _FoldedQuotation:
     text: str = field(repr=False)
     origins: tuple[_Span, ...]
+    reopening: frozenset[int] = frozenset()
+    skippable: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,6 +583,7 @@ class _QuotePattern:
     pieces: tuple[str, ...] = field(repr=False)
     gaps: tuple[_Gap, ...]
     optional_terminal: bool
+    required_marks: tuple[frozenset[int], ...] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -670,6 +684,15 @@ def _fold_quote(text: str, offsets: Sequence[int]) -> _FoldedQuotation:
     return _FoldedQuotation("".join(characters), tuple(origins))
 
 
+def _fold_passage(text: str) -> _FoldedQuotation:
+    # Eligibility comes from the passage as stored, before bare markers move its offsets.
+    marks = {match.start(1) for match in _REOPENING_MARK.finditer(text)}
+    folded = _fold_quote(*_cut_quotation_markers(text))
+    reopening = frozenset(index for index, (start, _) in enumerate(folded.origins) if start in marks)
+    spaces = frozenset(index + 1 for index in reopening if folded.text[index + 1:index + 2] == " ")
+    return replace(folded, reopening=reopening, skippable=reopening | spaces)
+
+
 def _quote_gaps(text: str) -> Iterator[tuple[_Gap, _Span]]:
     for match in _QUOTE_GAP.finditer(text):
         bracket = match[1]
@@ -679,34 +702,58 @@ def _quote_gaps(text: str) -> Iterator[tuple[_Gap, _Span]]:
         yield kind, match.span()
 
 
-def _quote_pattern(text: str) -> _QuotePattern:
-    text = normalize("NFC", text).strip()
+def _quote_pattern(text: str, required: frozenset[int]) -> _QuotePattern:
+    normalized = normalize("NFC", text)
+    # NFC cannot consume a double mark, so its ordinal survives normalization.
+    required_offsets: set[int] = set()
+    if required:
+        trim = len(normalized) - len(normalized.lstrip())
+        required_offsets = {
+            after - trim
+            for before, after in zip(
+                (index for index, char in enumerate(text) if char in _DOUBLE_QUOTE_MARKS),
+                (index for index, char in enumerate(normalized) if char in _DOUBLE_QUOTE_MARKS),
+                strict=True,
+            )
+            if before in required
+        }
+    text = normalized.strip()
     gaps: list[_Gap] = []
-    literals: list[str] = []
+    literals: list[_FoldedQuotation] = []
     start = 0
     for kind, (left, right) in _quote_gaps(text):
-        literals.append(text[start:left])
+        literals.append(_fold_quote(text[start:left], range(start, left)))
         gaps.append(kind)
         start = right
-    literals.append(text[start:])
-    pieces = tuple(_fold_quote(literal, range(len(literal))).text for literal in literals)
+    literals.append(_fold_quote(text[start:], range(start, len(text))))
+    pieces = tuple(literal.text for literal in literals)
     first, last = 0, len(pieces) - 1
     while first < last and not pieces[first]:
         first += 1
     while last > first and not pieces[last]:
         last -= 1
     optional_terminal = last == len(pieces) - 1 and bool(text) and text[-1] in _QUOTE_TERMINAL
-    return _QuotePattern(pieces[first:last + 1], tuple(gaps[first:last]), optional_terminal)
+    marks = tuple(
+        frozenset(index for index, (left, _) in enumerate(literal.origins) if left in required_offsets)
+        for literal in literals[first:last + 1]
+    )
+    return _QuotePattern(
+        pieces[first:last + 1], tuple(gaps[first:last]), optional_terminal,
+        marks if sum(map(len, marks)) == len(required) else None,
+    )
 
 
-def _read_quotation(text: str, offset: int) -> _Quotation:
+def _read_quotation(text: str, offset: int, required: frozenset[int] = frozenset()) -> _Quotation:
     cut, origins = _cut_quotation_markers(text)
     # The answer offsets come from the typed text before normalization changes its length.
     alterations = tuple(
         (offset + origins[start], offset + origins[end - 1] + 1)
         for kind, (start, end) in _quote_gaps(cut) if kind == "bracket"
     )
-    return _Quotation(_quote_pattern(cut), alterations)
+    # The marker cut cannot remove a double mark.
+    required_marks = frozenset(index for index, origin in enumerate(origins) if origin in required)
+    assert len(required_marks) == len(required)
+    return _Quotation(_quote_pattern(cut, required_marks), alterations)
 
 
 def _quote_occurrences(text: str, piece: str) -> Iterator[_QuoteMatch]:
@@ -716,27 +763,63 @@ def _quote_occurrences(text: str, piece: str) -> Iterator[_QuoteMatch]:
         start = text.find(piece, start + 1)
 
 
-def _prepend_quote_piece(
-    source: _FoldedQuotation, piece: str, gap: _Gap, suffixes: list[_QuoteMatch],
+def _quote_piece_matches(
+    source: _FoldedQuotation, piece: str, required: frozenset[int],
+    suffixes: list[_QuoteMatch] | None, gap: _Gap | None,
 ) -> Iterator[_QuoteMatch]:
-    if not suffixes:
-        return
-    starts = [suffix.start for suffix in suffixes]
-    for match in _quote_occurrences(source.text, piece):
+    starts = [] if suffixes is None else [suffix.start for suffix in suffixes]
+
+    def complete(match: _QuoteMatch) -> _QuoteMatch | None:
+        if suffixes is None:
+            return match
         index = bisect_left(starts, match.end)
         if index == len(starts):
-            break
+            return None
         tail = suffixes[index]
         if gap == "bracket" and source.origins[tail.start][0] - source.origins[match.end - 1][1] > BRACKET_GAP_LIMIT:
+            return None
+        return _QuoteMatch(match.start, match.end, tail)
+
+    if not source.reopening:
+        if not required:
+            for occurrence in _quote_occurrences(source.text, piece):
+                if (matched := complete(occurrence)) is not None:
+                    yield matched
+        return
+
+    # Keep completing alignments by their starting position. This also admits
+    # a longer literal placement when a shorter one cannot reach the next piece.
+    frontier: dict[int, _QuoteMatch] = {}
+    for occurrence in _quote_occurrences(source.text, piece[-1]):
+        if len(piece) - 1 in required and occurrence.start not in source.reopening:
             continue
-        yield _QuoteMatch(match.start, match.end, tail)
+        if (matched := complete(occurrence)) is not None:
+            frontier[occurrence.start] = matched
+    for index in range(len(piece) - 2, -1, -1):
+        if not frontier:
+            return
+        reachable = dict(frontier)
+        for position, matched in frontier.items():
+            while position - 1 in source.skippable and position - 1 not in reachable:
+                position -= 1
+                reachable[position] = matched
+        frontier = {}
+        for position, matched in reachable.items():
+            start = position - 1
+            if position and source.text[start] == piece[index] and (index not in required or start in source.reopening):
+                frontier[start] = matched
+    for start in sorted(frontier):
+        match = frontier[start]
+        yield _QuoteMatch(start, match.end, match.tail)
 
 
-def _match_quote_pieces(source: _FoldedQuotation, pieces: tuple[str, ...], gaps: tuple[_Gap, ...]) -> Iterator[_QuoteMatch]:
-    matches = _quote_occurrences(source.text, pieces[-1])
+def _match_quote_pieces(
+    source: _FoldedQuotation, pieces: tuple[str, ...], gaps: tuple[_Gap, ...], required: tuple[frozenset[int], ...],
+) -> Iterator[_QuoteMatch]:
+    matches = _quote_piece_matches(source, pieces[-1], required[-1], None, None)
     # Build completing suffixes first so each occurrence chooses a suffix that can finish the match.
-    for piece, gap in reversed(tuple(zip(pieces[:-1], gaps, strict=True))):
-        matches = _prepend_quote_piece(source, piece, gap, list(matches))
+    for index in range(len(gaps) - 1, -1, -1):
+        matches = _quote_piece_matches(source, pieces[index], required[index], list(matches), gaps[index])
     return matches
 
 
@@ -751,15 +834,15 @@ def _placement_spans(source: _FoldedQuotation, match: _QuoteMatch) -> _Placement
 
 def _quote_placements(quote: _Quotation, source: _FoldedQuotation) -> Iterator[_Placement]:
     pattern = quote.pattern
-    if not all(any(char.isalpha() or char.isdigit() for char in piece) for piece in pattern.pieces):
+    if pattern.required_marks is None or not all(any(char.isalpha() or char.isdigit() for char in piece) for piece in pattern.pieces):
         return
-    matches = _match_quote_pieces(source, pattern.pieces, pattern.gaps)
+    matches = _match_quote_pieces(source, pattern.pieces, pattern.gaps, pattern.required_marks)
     first = next(matches, None)
     if first is not None:
         matches = chain((first,), matches)
     elif pattern.optional_terminal:
         pieces = (*pattern.pieces[:-1], pattern.pieces[-1][:-1].rstrip())
-        matches = _match_quote_pieces(source, pieces, pattern.gaps)
+        matches = _match_quote_pieces(source, pieces, pattern.gaps, pattern.required_marks)
     for match in matches:
         yield _placement_spans(source, match)
 
@@ -770,27 +853,64 @@ def _opens_straight(text: str, index: int) -> bool:
     return (before.isspace() or before in _QUOTE_LEADS) and not after.isspace() and after not in _QUOTE_TRAILS
 
 
-def _quotations(text: str) -> dict[_Span, _Quotation]:
-    """Read every double-quoted span; quotations nest by balance at every depth.
-
-    A straight mark after a space or opening bracket and before a word opens a
-    nested quotation; any other straight mark closes the innermost straight one.
-    """
-
+def _balanced_quotes(text: str, offset: int = 0) -> tuple[list[_Span], list[tuple[str, int]]]:
+    """Read the nested pairs and the openings left on the stack."""
     spans: list[_Span] = []
     openings: list[tuple[str, int]] = []
-    for index, char in enumerate(text):
+    for index in range(offset, len(text)):
+        char = text[index]
         if char == "“":
-            openings.append(("”", index + 1))
+            openings.append(("”", index))
         elif char == "”":
             if openings and openings[-1][0] == "”":
-                spans.append((openings.pop()[1], index))
+                spans.append((openings.pop()[1] + 1, index))
         elif char == '"':
             if openings and openings[-1][0] == '"' and not _opens_straight(text, index):
-                spans.append((openings.pop()[1], index))
+                spans.append((openings.pop()[1] + 1, index))
             else:
-                openings.append(('"', index + 1))
-    return {span: _read_quotation(text[slice(*span)], span[0]) for span in sorted(spans)}
+                openings.append(('"', index))
+    return spans, openings
+
+
+def _late_close(text: str, closer: str, opening: int) -> int | None:
+    """Find the last closing mark of an unpaired opening's style before the next passage marker."""
+
+    if closer == '"' and not _opens_straight(text, opening):
+        return None
+    marker = _MARKER.search(text, opening + 1)
+    if marker is None:
+        return None
+    bound = marker.start()
+    close = text.rfind(closer, opening + 1, bound)
+    # A straight mark against the marker closes, whatever its reading as an opening one.
+    while close != -1 and closer == '"' and close + 1 != bound and _opens_straight(text, close):
+        close = text.rfind(closer, opening + 1, close)
+    return None if close == -1 else close
+
+
+def _quotations(text: str) -> dict[_Span, _Quotation]:
+    """Read nested pairs, allowing an unpaired opening to close before its marker."""
+
+    quotations: dict[_Span, _Quotation] = {}
+    offset = 0
+    while offset < len(text):
+        spans, openings = _balanced_quotes(text, offset)
+        late = next(((opening, close) for closer, opening in openings
+                     if (close := _late_close(text, closer, opening)) is not None), None)
+        if late is None:
+            # A stray mark that never closes leaves every other pair as it reads.
+            quotations.update((span, _read_quotation(text[slice(*span)], span[0])) for span in spans)
+            break
+        opening, close = late
+        # Only the outer range can verify where the outer opening was left
+        # unpaired. A nested pair cannot excuse text inside a refused late close.
+        quotations.update((span, _read_quotation(text[slice(*span)], span[0])) for span in spans if span[1] < opening)
+        start = opening + 1
+        interior = text[start:close]
+        _, unpaired = _balanced_quotes(interior)
+        quotations[start, close] = _read_quotation(interior, start, frozenset(index for _, index in unpaired))
+        offset = close + 1
+    return dict(sorted(quotations.items()))
 
 
 def _verified_quotes(
@@ -802,9 +922,11 @@ def _verified_quotes(
     )
 
 
-def _paragraphs(text: str) -> Iterator[_Span]:
+def _paragraphs(text: str, verified: frozenset[_Span]) -> Iterator[_Span]:
     start = 0
     for separator in _PARAGRAPH_BREAK.finditer(text):
+        if any(_contains(span, separator.span()) for span in verified):
+            continue
         yield start, separator.start()
         start = separator.end()
     yield start, len(text)
@@ -812,7 +934,7 @@ def _paragraphs(text: str) -> Iterator[_Span]:
 
 def _windows(text: str, quotes: frozenset[_Span]) -> Iterator[_Window]:
     quoted_or_footnote = (*quotes, *(badge.span() for badge in _FOOTNOTE_BADGE.finditer(text)))
-    for paragraph in _paragraphs(text):
+    for paragraph in _paragraphs(text, quotes):
         start, end = paragraph
         for marker in _MARKER.finditer(text, start, end):
             if any(_contains(span, marker.span()) for span in quoted_or_footnote):
@@ -1345,7 +1467,7 @@ def measure(
     by_number = {str(passage.number): passage for passage in passages}
     quotations = _quotations(text)
     sources = {
-        number: _fold_quote(*_cut_quotation_markers(passage.text)) for number, passage in by_number.items()
+        number: _fold_passage(passage.text) for number, passage in by_number.items()
     } if quotations else {}
     verified = _verified_quotes(quotations, sources.values())
     scans, tag_literals = _UNFINISHED_TAG.subn(lambda match: " " * len(match[0]), text)

@@ -37,6 +37,14 @@ _ALERT_MARKERS = frozenset(_ALERT_OPEN % kind for kind in (_CAUTION, _WARNING, _
 _SOURCE_ROW = re.compile(r"\| \[[1-9][0-9]*\] \| (?:\\\||[^|])* \| [^|]* \|")
 _PILLS = re.compile(r"\[[1-9][0-9]*\](?: \[[1-9][0-9]*\])*")
 _UNDERLINE_TAGS = re.compile(f"({re.escape(_UNDERLINE_OPEN)}|{re.escape(_UNDERLINE_CLOSE)})")
+_LINK_SITE = re.compile(
+    r"(?P<prefix><[a-z][a-z0-9+.-]{1,31})\\*:"
+    r"|(?:(?<=http)|(?<=https)|(?<=ftp))\\*:(?=//)"
+    r"|(?<=www)\\*\."
+    r"|(?<=[a-z0-9.!#$%&'*+/=?^_`{|}~-])\\*@(?=[a-z0-9])"
+    r"|(?<=\])\\*[:(]",
+    re.IGNORECASE | re.ASCII,
+)
 _ALERT_LABELS = {_CAUTION: "Caution", _WARNING: "Warning", _NOTE: "Note", _IMPORTANT: "Important"}
 
 _EXECUTE = """try {
@@ -79,6 +87,20 @@ class _Text(NamedTuple):
 
 
 _Block = _Card | _Alert | _Table | _Text
+
+
+def _undo_link_escapes(text: str) -> str:
+    def undo(match: re.Match[str], *, dots: bool) -> str:
+        prefix = match["prefix"] or ""
+        site = match[0][-1]
+        run = match[0][len(prefix):-1]
+        if (site == ".") != dots or len(run) % 2 == 0:
+            return match[0]
+        return prefix + run[:len(run) // 2] + site
+
+    # Restore www periods within angle schemes before locating their colons.
+    text = _LINK_SITE.sub(lambda match: undo(match, dots=True), text)
+    return _LINK_SITE.sub(lambda match: undo(match, dots=False), text)
 
 
 def _quote_end(lines: list[str], start: int) -> int:
@@ -138,6 +160,7 @@ def _source_cells(line: str) -> tuple[str, str, str]:
 
 
 def _read_blocks(text: str) -> list[_Block]:
+    text = _undo_link_escapes(text)
     lines = [line.rstrip("\r\n") for line in text.splitlines(keepends=True)]
     table_header = "| " + " | ".join(_TABLE_HEADER) + " |"
     blocks: list[_Block] = []

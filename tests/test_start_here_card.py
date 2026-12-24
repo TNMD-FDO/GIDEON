@@ -479,14 +479,18 @@ class CommittedTree(unittest.TestCase):
 
     def test_upstream_page_and_proposals_nudge_name_the_maintaining_office(self) -> None:
         lines = (ROOT / CARD).read_text(encoding="utf-8").splitlines()
-        for title, scope in (
-            ("Upstream watch notice", "pages only the maintaining office"),
-            ("Proposals waiting", "the maintaining office's Monday nudge"),
+        for title, phrases in (
+            ("Upstream watch notice", ("pages only the maintaining office",)),
+            ("Proposals waiting", (
+                "fired `gideon proposals` rows go to the developer for a ruling",
+                "rated answers to `gideon feedback review --reviewer <role-id>`",
+            )),
         ):
             with self.subTest(title=title):
                 items = [line for line in lines if line.startswith("- ") and f"`{title}`" in line]
                 self.assertEqual(len(items), 1)
-                self.assertIn(scope, items[0])
+                for phrase in phrases:
+                    self.assertIn(phrase, items[0])
 
 
 class SeededTrees(unittest.TestCase):

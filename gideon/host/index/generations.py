@@ -5,9 +5,9 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from gideon.host.caselaw import CourtGeography
 from gideon.host.corpus.lockfile import Lockfile
 from gideon.host.corpus.sources import SOURCES, SourceDefinition
+from gideon.host.courts import CourtGeography
 from gideon.host.index.sample import SampleInputs
 from gideon.host.render import worker
 

@@ -13,12 +13,12 @@ from urllib.parse import urlsplit
 
 import test_render
 import yaml  # type: ignore[import-untyped]
-from regenerate_render_fixtures import fixture_lockfile_inputs
+from regenerate_render_fixtures import FIXED_SECRETS, fixture_lockfile_inputs
 from test_render import render_templates, trial_inputs
 from test_render_qdrant import assert_read_token
 from test_secrets import FakeHost
 
-from gideon.host import weights
+from gideon.host import report, weights
 from gideon.host.cas import ROOT as CAS_ROOT
 from gideon.host.courts import load_court_map
 from gideon.host.egress import load_egress_allowlist
@@ -66,6 +66,7 @@ from gideon.host.render.ci import (
     CI_CASELAW_CAS_ROOT,
     CI_CORPUS_SECRET_NAME,
     CI_COURTS_DIGEST_LABEL,
+    CI_EXTRACTION_KEY_FIX,
     CI_INSTRUCTION_DIGEST_LABEL,
     CI_OPENSEARCH_DATA_ROOT,
     CI_OPENSEARCH_MEMORY_GB,
@@ -157,6 +158,7 @@ from gideon.host.render.services.api import api_service
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService
 from gideon.host.render.services.postgres import (
+    POSTGRES_LOG_SETTINGS,
     POSTGRES_SHM_SIZE_BYTES,
     PostgresService,
 )
@@ -203,6 +205,7 @@ def inputs(**overrides: object) -> RenderInputs:
             "engine_api_key": "fixture-engine",
             "embed_api_key": "fixture-embed",
             "gideon_api_key": "fixture-api",
+            EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
             "qdrant_api_key": "fixture-qdrant-main",
             "qdrant_read_only_api_key": "fixture-qdrant-read-only",
         },
@@ -298,6 +301,36 @@ class Compose(unittest.TestCase):
         self.assertEqual(worker_block["mem_limit"], memory_limit_bytes(changed_profile, WORKER_SERVICE_NAME))
         self.assertNotEqual(worker_block["mem_limit"], mapping(baseline[WORKER_SERVICE_NAME])["mem_limit"])
 
+    def test_worker_ceiling_uses_the_sibling_qdrant_limit_and_profile_chunk_size(self) -> None:
+        base = inputs()
+        changed_guards = replace(
+            base.profile.chunk_guards,
+            resident_bytes_per_chunk=base.profile.chunk_guards.resident_bytes_per_chunk - 1,
+        )
+        changed = replace(base, profile=replace(base.profile, chunk_guards=changed_guards))
+        for render_inputs in (base, trial_inputs(), changed):
+            guards = render_inputs.profile.chunk_guards
+            target = parse_registry(render_inputs.site.registry)
+            assert target is not None
+            production = WorkerService().block(render_inputs, target)
+            self.assertEqual(
+                mapping(production["environment"])[worker.SERVING_CEILING_CHUNKS_ENV],
+                str(guards.serving_ceiling_chunks),
+            )
+            for limit_gb in (CI_QDRANT_MEMORY_GB, CI_QDRANT_MEMORY_GB + 1):
+                with (
+                    self.subTest(profile=render_inputs.profile.name, guards=guards, limit_gb=limit_gb),
+                    patch("gideon.host.render.ci.CI_QDRANT_MEMORY_GB", limit_gb),
+                ):
+                    services = mapping(ci_compose_document(render_inputs)["services"])
+                    limit = mapping(services[QDRANT_SERVICE_NAME])["mem_limit"]
+                    assert isinstance(limit, int)
+                    environment = mapping(mapping(services[WORKER_SERVICE_NAME])["environment"])
+                    self.assertEqual(
+                        environment[worker.SERVING_CEILING_CHUNKS_ENV],
+                        str(limit // guards.resident_bytes_per_chunk),
+                    )
+
     def test_service_blocks_differ_from_definitions_only_at_sibling_keys(self) -> None:
         render_inputs = inputs()
         target = parse_registry(render_inputs.site.registry)
@@ -322,7 +355,17 @@ class Compose(unittest.TestCase):
         postgres = mapping(services[PostgresService.name])
         self.assertEqual(postgres["volumes"], [f"{CI_ROOT}/postgres:/var/lib/postgresql"])
         self.assertEqual(postgres["networks"], [NETWORK_NAME])
-        self.assertNotIn("command", postgres)
+        self.assertEqual(
+            postgres["command"],
+            [
+                "postgres",
+                *(
+                    arg
+                    for name, value in POSTGRES_LOG_SETTINGS.items()
+                    for arg in ("-c", f"{name}={value}")
+                ),
+            ],
+        )
         self.assertEqual(postgres["shm_size"], POSTGRES_SHM_SIZE_BYTES)
 
         frontend = mapping(services[OpenWebuiService.name])
@@ -458,6 +501,9 @@ class Compose(unittest.TestCase):
             worker.CORPUS_DATABASE_ROLE_ENV: SIBLING_READER_ROLE,
             worker.CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_CORPUS_SECRET_NAME}",
             worker.EMBED_URL_ENV: f"http://{EMBED_RELAY_SERVICE_NAME}:{EMBED.port}",
+            worker.SERVING_CEILING_CHUNKS_ENV: str(
+                CI_QDRANT_MEMORY_GB * GIGABYTE // render_inputs.profile.chunk_guards.resident_bytes_per_chunk
+            ),
         })
         secrets = production["secrets"]
         assert isinstance(secrets, list)
@@ -878,6 +924,7 @@ class Compose(unittest.TestCase):
         assert_read_token(self, token, render_inputs.secrets[QDRANT_SECRET_NAME], OWUI_COLLECTION_NAMES)
         self.assertNotIn(render_inputs.secrets[QDRANT_SECRET_NAME], env_text)
         self.assertIn("OPENAI_API_KEYS=fixture-api\n", env_text)
+        self.assertIn(f"EXTERNAL_DOCUMENT_LOADER_API_KEY={render_inputs.secrets[EXTRACTION_SECRET_NAME]}\n", env_text)
 
         manifest_text = ci_manifest(render_inputs)
         self.assertNotIn("ENABLE_WEB_SEARCH", manifest_text)
@@ -890,7 +937,20 @@ class Compose(unittest.TestCase):
 
     def test_secret_names_are_the_env_files_reads_with_the_directory_off(self) -> None:
         self.assertEqual(CI_SECRET_NAMES, owui_secret_names(inputs(), directory=False))
+        self.assertIn(EXTRACTION_SECRET_NAME, CI_SECRET_NAMES)
         self.assertIn(QDRANT_SECRET_NAME, CI_SECRET_NAMES)
+
+    def test_empty_hook_key_refuses_with_the_siblings_own_recovery_not_productions(self) -> None:
+        base = inputs()
+        for value in ("", " \n"):
+            with self.subTest(value=value), self.assertRaises(ValueError) as ctx:
+                ci_env_file(replace(base, secrets={**base.secrets, EXTRACTION_SECRET_NAME: value}))
+            message = str(ctx.exception)
+            self.assertIn("empty or whitespace", message)
+            self.assertIn(CI_EXTRACTION_KEY_FIX, message)
+            self.assertLess(message.index("tools.cistack down"), message.index("tools.cistack up"))
+            self.assertNotIn(report.command("apply"), message)
+            self.assertNotIn("secrets rotate", message)
 
     def test_sibling_reader_matches_the_role_and_secret_registries(self) -> None:
         self.assertIn(RoleSpec(SIBLING_READER_ROLE, SIBLING_READER_SECRET_NAME), ROLE_SPECS)

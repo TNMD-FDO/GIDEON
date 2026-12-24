@@ -538,7 +538,7 @@ class SyntheticSetContract(TestCase):
             category: path for category in self.paths
             if (path := slices / "smoke" / f"{category}.ids").is_file()
         }
-        self.assertTrue({"lookup", "unanswerable", "section-attribution"} <= smoke_lists.keys())
+        self.assertTrue({"lookup", "unanswerable", "section-attribution", "existence"} <= smoke_lists.keys())
         for category, path in smoke_lists.items():
             with self.subTest(category=category):
                 ids = path.read_text(encoding="utf-8").splitlines()

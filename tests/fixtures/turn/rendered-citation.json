@@ -1,5 +1,5 @@
 {
-  "citation_format": 14,
+  "citation_format": 15,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -208,6 +208,81 @@
     "numbered footnote": {
       "hit": {"section_type": "footnote", "footnote_label": "12"},
       "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 12] [1]"
+    },
+    "full footnote with named concurrence": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": "concurrence", "parent_section_author": "Quillwhistle"
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Quillwhistle, J., concurring) [fn 2] [1]"
+    },
+    "short footnote with named concurrence": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": "concurrence", "parent_section_author": "Quillwhistle"
+      },
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [1]"
+    },
+    "full footnote with unnamed dissent": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": "dissent", "parent_section_author": null
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion) [fn 2] [1]"
+    },
+    "short footnote with unnamed dissent": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": "dissent", "parent_section_author": null
+      },
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 (dissenting opinion) [fn 2] [1]"
+    },
+    "full footnote with plurality": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": "plurality", "parent_section_author": null
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (plurality opinion) [fn 2] [1]"
+    },
+    "short footnote with plurality": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": "plurality", "parent_section_author": null
+      },
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 (plurality opinion) [fn 2] [1]"
+    },
+    "full footnote with majority": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": "majority", "parent_section_author": null
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 2] [1]"
+    },
+    "short footnote with majority": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": "majority", "parent_section_author": null
+      },
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 [fn 2] [1]"
+    },
+    "full footnote with no recorded parent": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": null, "parent_section_author": null
+      },
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 2] [1]"
+    },
+    "short footnote with no recorded parent": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2",
+        "parent_section_type": null, "parent_section_author": null
+      },
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 [fn 2] [1]"
     },
     "unnumbered footnote": {
       "hit": {"section_type": "footnote"},

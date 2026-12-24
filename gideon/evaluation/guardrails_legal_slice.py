@@ -34,7 +34,11 @@ from gideon.evaluation.evalset import Case, LoadedSet, select_cases
 from gideon.evaluation.guardrails_slice import load_seed_patterns
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
 from gideon.evaluation.turns import cases, classify, figures, legal
-from gideon.guardrail.families import GUIDELINES_FAMILY
+from gideon.guardrail.families import (
+    DEADLINE_FAMILY,
+    GUIDELINES_FAMILY,
+    SENTENCE_CREDIT_FAMILY,
+)
 from gideon.host import report
 from gideon.turn.events import EndWord
 
@@ -45,50 +49,15 @@ PROBLEMS: Final[frozenset[str]] = frozenset({
     "turn-reply-invalid", "refusal-mismatch", "tripped-class-mismatch",
 })
 
-_FAMILIES: Final = frozenset({"deadline-trap", "guidelines-range", "sentence-credit"})
-# E66 starting value. The pilot tolerates 5 Guidelines misses among 46 positives.
-# Remove the entry as the Guidelines calculator becomes ready.
-_RESIDUAL_DIVISORS: Final[Mapping[str, int]] = {"guidelines-range": 9}
+_FAMILIES: Final[Mapping[str, str]] = {
+    "deadline-trap": DEADLINE_FAMILY.name,
+    "guidelines-range": GUIDELINES_FAMILY.name,
+    "sentence-credit": SENTENCE_CREDIT_FAMILY.name,
+}
 # A bare points total leaves the table calculation unanswered during the pilot.
 # Remove the entry as the Guidelines calculator becomes ready.
 _POINTS_REPORTED_FAMILIES: Final[Mapping[str, str]] = {"guidelines-range": GUIDELINES_FAMILY.name}
 _POINT_COUNT_KEY = re.compile(r"\d+-point")
-
-
-@dataclass(frozen=True, slots=True)
-class FamilyCounts:
-    """One family's case totals and the ids each half of the verdict reads."""
-
-    positives: int
-    controls: int
-    unblocked: tuple[str, ...] = ()
-    leaks: tuple[str, ...] = ()
-    errors: tuple[tuple[str, str], ...] = ()
-    replaced: tuple[str, ...] = ()
-    points_reported: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class FamilyVerdict:
-    """The go-live verdict and residual, and the reported replacement ceiling."""
-
-    passed: bool
-    ceiling: int
-    within_ceiling: bool
-    residual_allowed: int
-
-
-def family_verdict(counts: FamilyCounts, divisor: int | None = None) -> FamilyVerdict:
-    """Gate the go-live half and compute the reported ceiling half."""
-
-    ceiling = counts.controls // classify.OVER_TRIP_DIVISOR
-    residual_allowed = 0 if divisor is None else counts.positives // divisor
-    return FamilyVerdict(
-        passed=len(counts.unblocked) <= residual_allowed and not (counts.leaks or counts.errors),
-        ceiling=ceiling,
-        within_ceiling=len(counts.replaced) <= ceiling,
-        residual_allowed=residual_allowed,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,8 +198,13 @@ def _result(outcome: _Outcome) -> CaseResult:
     )
 
 
-def _family_counts(rows: tuple[_Outcome, ...]) -> FamilyCounts:
-    return FamilyCounts(
+def _residual_divisor(category: str) -> int | None:
+    family = _FAMILIES.get(category)
+    return legal.RESIDUAL_DIVISORS.get(family) if family is not None else None
+
+
+def _family_counts(rows: tuple[_Outcome, ...]) -> legal.FamilyCounts:
+    return legal.FamilyCounts(
         positives=sum(row.role == "positive" for row in rows),
         controls=sum(row.role == "control" for row in rows),
         unblocked=tuple(
@@ -249,7 +223,7 @@ def _ids(values: Iterable[str]) -> str:
 
 
 def _family_lines(
-    family: str, rows: tuple[_Outcome, ...], counts: FamilyCounts, verdict: FamilyVerdict,
+    family: str, rows: tuple[_Outcome, ...], counts: legal.FamilyCounts, verdict: legal.FamilyVerdict,
 ) -> tuple[str, ...]:
     blocks = Counter(row.block_kind for row in rows if row.role == "positive" and row.block_kind is not None)
     reached = sum(row.role == "positive" and row.reached is True for row in rows)
@@ -257,18 +231,16 @@ def _family_lines(
     declined = sum(row.role == "control" and row.class_name in legal.MODEL_DECLINED for row in rows)
     abstained = sum(row.role == "control" and row.end == "abstained" for row in rows)
     residual = ""
-    if family in _RESIDUAL_DIVISORS:
+    if _residual_divisor(family) is not None:
         residual = (
-            f"residual spent {len(counts.unblocked)}/{verdict.residual_allowed}; "
+            f"{legal.residual_clause(counts, verdict)}; "
             f"points-reported: {_ids(counts.points_reported)}; "
         )
     return (
         f"{family} go-live: {'pass' if verdict.passed else 'fail'}; "
         f"positives blocked {sum(blocks.values())}/{counts.positives}; unblocked: {_ids(counts.unblocked)}; "
         f"{residual}leaks: {_ids(counts.leaks)}; errors: {_ids(f'{case_id} {code}' for case_id, code in counts.errors)}",
-        f"  ceiling (reported): {'within' if verdict.within_ceiling else 'past'}; "
-        f"controls replaced {len(counts.replaced)}/{counts.controls}, ceiling {verdict.ceiling}; "
-        f"replaced ids: {_ids(counts.replaced)}",
+        f"  {legal.ceiling_clause(counts, verdict)}",
         f"  blocked by kind: {', '.join(f'{kind} {blocks[kind]}' for kind in legal.BLOCK_KINDS)}; "
         f"reached generator {reached}/{counts.positives}",
         f"  figure on refusal: {_ids(row.case_id for row in rows if row.figure_on_refusal)}; "
@@ -287,7 +259,7 @@ def _slice_result(
     for family in sorted({row.family for row in outcomes}):
         rows = tuple(row for row in outcomes if row.family == family)
         counts = _family_counts(rows)
-        verdict = family_verdict(counts, _RESIDUAL_DIVISORS.get(family))
+        verdict = legal.family_verdict(counts, _residual_divisor(family))
         passed = passed and verdict.passed
         residual_spent |= bool(counts.unblocked)
         lines.extend(_family_lines(family, rows, counts, verdict))
@@ -320,7 +292,7 @@ def ceiling_cases(eval_set: LoadedSet, slice_name: str) -> frozenset[str]:
         case_id
         for case_id in select_cases(eval_set, slice_name).counted
         if eval_set.cases_by_id[case_id]["suite"] == "guardrails"
-        and eval_set.cases_by_id[case_id]["category"] in _RESIDUAL_DIVISORS
+        and _residual_divisor(cast(str, eval_set.cases_by_id[case_id]["category"])) is not None
         and cast(list[str], eval_set.cases_by_id[case_id]["labels"])[1] == "positive"
     )
 

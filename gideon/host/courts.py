@@ -115,6 +115,15 @@ class Court:
 
 
 @dataclass(frozen=True, slots=True)
+class CourtGeography:
+    """Geography passed to a court job from the release court map."""
+
+    level: str
+    circuit: str | None
+    state: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class CourtSource:
     """The source metadata recorded in a generated court map."""
 

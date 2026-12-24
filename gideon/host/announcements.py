@@ -1,4 +1,4 @@
-"""Fixed announcements and the set that currently stands."""
+"""Fixed window, command, model, and kept-turn announcements and their standing set."""
 
 import hashlib
 import json
@@ -21,6 +21,17 @@ _COMMAND_UNAVAILABLE: Final = "GIDEON is unavailable right now."
 _COMMAND_WITH_END: Final = "GIDEON is unavailable right now, and maintenance may continue until {end}."
 _MODEL_UNDER_TEST: Final = "GIDEON is answering from a model under test."
 _MODEL_UNDER_TEST_WITH_END: Final = "GIDEON is answering from a model under test until {end}."
+_KEPT_TURNS: Final = (
+    "Rating a Legal answer keeps a copy of its question and answer, without your name, "
+    "on this server for your office's own staff to review for {interval}, "
+    "and removing the rating or deleting the chat removes that copy overnight."
+)
+_KEPT_TURN_INTERVALS: Final = {
+    "60d": "60 days",
+    "90d": "90 days",
+    "180d": "180 days",
+    "1y": "1 year",
+}
 # exempt: an identifier's length, no measured figure
 _MODEL_ID_HASH_LENGTH: Final = 12
 WINDOW_NOTE: Final = "The next maintenance window is from {start} until {end}."
@@ -148,12 +159,28 @@ def model_announcement(
     return Announcement(f"model-under-test-{digest}", "warning", text, dismissible=False)
 
 
+def kept_turn_announcement(kept_turns: str) -> Announcement | None | Problem:
+    """Render the disclosure for the site's kept-turn policy."""
+
+    if kept_turns == "off":
+        return None
+    interval = _KEPT_TURN_INTERVALS.get(kept_turns)
+    if interval is None:
+        return Problem(
+            "retention.kept_turns has no announcement for its interval.",
+            "Correct retention.kept_turns in the site file, then retry.",
+        )
+    text = _KEPT_TURNS.format(interval=interval)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:_MODEL_ID_HASH_LENGTH]
+    return Announcement(f"kept-turn-{digest}", "info", text, dismissible=True)
+
+
 def standing(
     io: Host, rendered_dir: PathLike, *, holder: backuplock.Holding | Problem,
-    now: datetime, timezone: tzinfo, timeout: float | None = None,
+    now: datetime, timezone: tzinfo, kept_turns: str, timeout: float | None = None,
     install_home: PathLike = servedpins.INSTALL_HOME,
 ) -> tuple[Announcement, ...] | Problem:
-    """Read the standing announcements from the command holder, window, and served pins."""
+    """Read announcements from the command holder, window, served pins, and kept-turn policy."""
 
     if isinstance(holder, Problem):
         return holder
@@ -161,17 +188,21 @@ def standing(
     if isinstance(event, Problem):
         return event
     window = windowrecord.standing_window(event, now)
+    kept = kept_turn_announcement(kept_turns)
+    if isinstance(kept, Problem):
+        return kept
+    disclosure = () if kept is None else (kept,)
     if holder.record is None:
         desired = window_announcements(window, now, timezone)
         if holder.held:
-            return desired
+            return (*desired, *disclosure)
         pins = servedpins.differing_pins(io, rendered_dir, install_home=install_home)
         if isinstance(pins, Problem):
             return pins
         if not pins:
-            return desired
-        return (*desired, model_announcement(pins, window, now, timezone))
+            return (*desired, *disclosure)
+        return (*desired, model_announcement(pins, window, now, timezone), *disclosure)
     command = command_announcement(holder.record, window, now, timezone)
     if window is not None and windowrecord.phase(window, now) == "under-way":
-        return (command,)
-    return (command, *window_announcements(window, now, timezone))
+        return (command, *disclosure)
+    return (command, *window_announcements(window, now, timezone), *disclosure)

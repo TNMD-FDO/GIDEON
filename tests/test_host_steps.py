@@ -9384,8 +9384,8 @@ class DevWrapperHost(FakeHost):
         self.operations: list[tuple[str, str]] = []
         self.fail_after: int | None = None
         self.fail_tool: str | None = None
-        self.archive_link = False
-        self.archive_without_sibling = False
+        self.tracked_link = False
+        self.without_sibling = False
         self.seed_file(self.outside / "keep", "outside survives")
         if old_copy:
             self.stats[str(self.home)] = directory_stat(0o755)
@@ -9396,6 +9396,8 @@ class DevWrapperHost(FakeHost):
             for directory in ("tools", "tools/cistack"):
                 self.stats[str(self.old / directory)] = directory_stat(0o755)
             self.seed_file(self.old / "tools/cistack/__main__.py", "example old sibling entry")
+            self.stats[str(self.old / "tools/turns")] = directory_stat(0o755)
+            self.seed_file(self.old / "tools/turns/__main__.py", "example old turn entry")
             self.seed_link(self.current, self.old.name)
             leftover = self.home / "interrupted-copy"
             self.stats[str(leftover)] = directory_stat(0o700)
@@ -9452,8 +9454,10 @@ class DevWrapperHost(FakeHost):
             cwd: PathLike | None = None, env: Mapping[str, str] | None = None,
             timeout: float | None = None, passthrough: bool = False) -> subprocess.CompletedProcess[str]:
         command = tuple(argv)
-        tool = "archive" if command[0] == "/bin/sh" else Path(command[0]).name
-        if tool not in {"archive", "tar", "chown", "chmod", "ln", "mv", "rm", "readlink", "find"}:
+        tool = "bundle" if command[0] == "/bin/sh" else Path(command[0]).name
+        if tool in {"git", "prlimit"} and command[0] != "sudo":
+            return self.private_git(command, cwd, env)
+        if tool not in {"bundle", "chown", "chmod", "ln", "mv", "rm", "readlink", "find"}:
             return super().run(argv, check=check, input=input, cwd=cwd, env=env, timeout=timeout, passthrough=passthrough)
         self.runs.append((command, cwd, env))
         if self.fail_tool == tool:
@@ -9469,26 +9473,16 @@ class DevWrapperHost(FakeHost):
         path = Path(command[-1])
         if tool == "readlink":
             return completed(command, self.links[str(path)] + "\n")
-        if tool == "archive":
+        if tool == "bundle":
             path = Path(command[4])
             assert cwd == INSTALL_HOME
-            assert command[5:] == self.git("archive", "--format=tar", self.commit)
-            assert command[2] == 'umask 077; archive=$1; shift; exec "$@" > "$archive"'
+            assert command[5:] == ("sudo", "-u", self.owner, "/usr/bin/prlimit",
+                                   f"--fsize={releasetag.MAX_BUNDLE_BYTES}:{releasetag.MAX_BUNDLE_BYTES}",
+                                   "--", "git", "bundle", "create", "-", f"refs/tags/{self.tag}")
+            assert command[2] == 'umask 077; bundle=$1; shift; exec "$@" > "$bundle"'
+            assert env == releasetag.ROOT_GIT_ENV
             assert path.parent.parent == self.home and stat.S_IMODE(self.stat(path.parent).st_mode) == 0o700
-            self.seed_file(path, "example archive", mode=0o600)
-        elif tool == "tar":
-            assert command[0] == "/usr/bin/tar"
-            assert "--no-same-owner" in command and "--no-same-permissions" in command
-            path = Path(command[command.index("--directory") + 1])
-            assert str(command[command.index("--file") + 1]) in self.files
-            self.stats[str(path / "gideon")] = directory_stat(0o700)
-            self.seed_file(path / "gideon/__main__.py", "example current release", mode=0o600)
-            if not self.archive_without_sibling:
-                for directory in ("tools", "tools/cistack"):
-                    self.stats[str(path / directory)] = directory_stat(0o700)
-                self.seed_file(path / "tools/cistack/__main__.py", "example sibling entry", mode=0o600)
-            if self.archive_link:
-                self.seed_link(path / "gideon/example.py", str(self.outside / "keep"))
+            self.seed_file(path, "example bundle", mode=0o600)
         elif tool in {"chown", "chmod"}:
             assert command[1:-2] == (("-hR", "-P", "root:root") if tool == "chown" else ("-R", "u=rwX,go=rX"))
             for key, facts in list(self.stats.items()):
@@ -9519,6 +9513,58 @@ class DevWrapperHost(FakeHost):
         return completed(command)
 
 
+    def private_git(self, command: tuple[str, ...], cwd: PathLike | None,
+                    env: Mapping[str, str] | None) -> subprocess.CompletedProcess[str]:
+        self.runs.append((command, cwd, env))
+        assert cwd is not None and Path(cwd).is_relative_to(self.home) and cwd != INSTALL_HOME
+        assert env is not None and all(env[key] == value for key, value in releasetag.ROOT_GIT_ENV.items())
+        words = command[1:] if command[0] == "/usr/bin/git" else command[4:]
+        tool = next(word for word in words if not word.startswith("-") and "=" not in word)
+        if self.fail_tool == tool:
+            return subprocess.CompletedProcess(command, 1, "", "example child failed")
+        ref = f"refs/tags/{self.tag}"
+        if words[:2] == ("bundle", "list-heads"):
+            return completed(command, f"{self.commit} {ref}\n")
+        if tool == "init":
+            path = Path(words[-1])
+            self.stats[str(path)] = directory_stat(0o700)
+            self.changed("init", path)
+        elif tool == "fetch":
+            assert words[:6] == ("-c", "transfer.fsckObjects=true", "-c", "fetch.unpackLimit=1",
+                                 "-c", "transfer.unpackLimit=1")
+            self.changed("fetch", cwd)
+        elif tool == "cat-file":
+            return completed(command, "tag\n")
+        elif tool == "for-each-ref":
+            return completed(command, self.tag + "\0-----BEGIN SSH SIGNATURE-----\nexample\n")
+        elif tool == "verify-tag":
+            return completed(command)
+        elif tool == "rev-parse":
+            return completed(command, self.commit + "\n")
+        elif tool == "read-tree":
+            assert env.get("GIT_INDEX_FILE") == str(Path(cwd).parent / "index")
+            self.seed_file(Path(env["GIT_INDEX_FILE"]), "example index", mode=0o600)
+            self.changed("read-tree", cwd)
+        elif tool == "ls-files":
+            paths = [path for path in wrappers._ENTRYPOINTS
+                     if not self.without_sibling or str(path) != "tools/cistack/__main__.py"]
+            listing = "".join(f"100644 {self.commit} 0\t{path}\0" for path in paths)
+            if self.tracked_link:
+                listing += f"120000 {self.commit} 0\tgideon/example.py\0"
+            return completed(command, listing)
+        elif tool == "checkout-index":
+            assert env.get("GIT_INDEX_FILE") == str(Path(cwd).parent / "index")
+            path = Path(words[-1].removeprefix("--prefix="))
+            for entry in wrappers._ENTRYPOINTS:
+                for parent in reversed(entry.parents[:-1]):
+                    self.stats[str(path / parent)] = directory_stat(0o700)
+                self.seed_file(path / entry, "example entry point", mode=0o600)
+            self.changed("checkout-index", path)
+        else:
+            raise AssertionError(command)
+        return completed(command)
+
+
 class DevWrappersStepTests(unittest.TestCase):
     step = wrappers.DevWrappersStep()
 
@@ -9534,6 +9580,7 @@ class DevWrappersStepTests(unittest.TestCase):
         self.assertIn(host.tag, result.detail)
         name = host.links[str(host.current)]
         target = host.home / name
+        self.assertTrue(target.name.startswith("tree-"))
         self.assertEqual(set(host.listdir(host.home)), {"current", target.name})
         self.assertEqual(host.files[str(target / wrappers.MARKER)], f"{host.tag}\n{host.commit}\n")
         for spec in wrappers.WRAPPERS:
@@ -9550,10 +9597,11 @@ class DevWrappersStepTests(unittest.TestCase):
 
     def test_install_and_order(self) -> None:
         self.assertEqual({spec.grammar for spec in wrappers.WRAPPERS},
-                         {"tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "status",
+                         {"tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "ci-turns", "ci-eval-run", "ci-sample-build", "ci-program", "status",
                           "apply", "render-diff", "host-provision", "upgrade",
-                          "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start"})
-        self.assertEqual(len(wrappers.WRAPPERS), 18)
+                          "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
+                          "engine-verify", "eval-pair", "eval-reference", "eval-run", "turns"})
+        self.assertEqual(len(wrappers.WRAPPERS), 27)
         host = DevWrapperHost()
         self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
         announcement = self.apply(host)
@@ -9563,10 +9611,10 @@ class DevWrappersStepTests(unittest.TestCase):
         events = host.operations
         def event(action: str, path: Path) -> int:
             return events.index((action, str(path)))
-        archive = next(i for i, (action, _) in enumerate(events) if action == "archive")
-        self.assertLess(event("rm", host.home / "interrupted-copy"), archive)
-        self.assertLess(archive, event("tar", target))
-        self.assertLess(event("tar", target), event("write", target / wrappers.MARKER))
+        bundle = next(i for i, (action, _) in enumerate(events) if action == "bundle")
+        self.assertLess(event("rm", host.home / "interrupted-copy"), bundle)
+        self.assertLess(bundle, event("checkout-index", target))
+        self.assertLess(event("checkout-index", target), event("write", target / wrappers.MARKER))
         self.assertLess(event("write", target / wrappers.MARKER), event("mv", host.current))
         for spec in wrappers.WRAPPERS:
             path = wrappers.WRAPPER_HOME / spec.name
@@ -9594,7 +9642,7 @@ class DevWrappersStepTests(unittest.TestCase):
                 self.assert_converged(host)
 
     def test_child_failures_refuse_before_publishing_a_new_copy(self) -> None:
-        for tool in ("rm", "archive", "tar", "chown", "chmod", "ln", "mv", "readlink"):
+        for tool in ("rm", "bundle", "init", "fetch", "cat-file", "for-each-ref", "verify-tag", "rev-parse", "read-tree", "ls-files", "checkout-index", "chown", "chmod", "ln", "mv", "readlink"):
             with self.subTest(tool=tool):
                 host = DevWrapperHost()
                 host.fail_tool = tool
@@ -9607,28 +9655,28 @@ class DevWrappersStepTests(unittest.TestCase):
                 self.apply(host)
                 self.assert_converged(host)
 
-    def test_an_archive_holding_a_link_is_never_published(self) -> None:
+    def test_a_tracked_link_is_never_published(self) -> None:
         host = DevWrapperHost()
-        host.archive_link = True
+        host.tracked_link = True
         with self.assertRaises(StepFailure) as failure:
             self.apply(host)
-        self.assertIn("holds a link", failure.exception.detail)
+        self.assertIn("unsafe entry", failure.exception.detail)
         self.assertEqual(host.links[str(host.current)], host.old.name)
         self.assertFalse(any(action == "mv" for action, _ in host.operations))
 
-    def test_an_archive_without_the_sibling_entry_is_never_published(self) -> None:
+    def test_a_tree_without_the_sibling_entry_is_never_published(self) -> None:
         host = DevWrapperHost()
-        host.archive_without_sibling = True
+        host.without_sibling = True
         with self.assertRaises(StepFailure) as failure:
             self.apply(host)
-        self.assertIn("invalid layout", failure.exception.detail)
+        self.assertIn("required entry point", failure.exception.detail)
         self.assertEqual(host.links[str(host.current)], host.old.name)
         self.assertFalse(any(action == "mv" for action, _ in host.operations))
 
     def test_each_copy_or_wrapper_drift_converges(self) -> None:
         faults: list[tuple[str, Path | None]] = [
             (fault, None) for fault in ("home mode", "home owner", "missing current", "current directory", "marker", "marker missing",
-                                      "copy mode", "copy owner", "entry missing", "sibling entry missing", "entry link",
+                                      "copy mode", "copy owner", "entry missing", "sibling entry missing", "turns entry missing", "entry link",
                                       "inner directory writable", "inner file owner", "inner link", "leftover")
         ]
         faults.extend((fault, wrappers.WRAPPER_HOME / spec.name) for spec in wrappers.WRAPPERS
@@ -9664,6 +9712,9 @@ class DevWrappersStepTests(unittest.TestCase):
                 elif fault == "sibling entry missing":
                     del host.stats[str(target / "tools/cistack/__main__.py")]
                     del host.files[str(target / "tools/cistack/__main__.py")]
+                elif fault == "turns entry missing":
+                    del host.stats[str(target / "tools/turns/__main__.py")]
+                    del host.files[str(target / "tools/turns/__main__.py")]
                 elif fault == "entry link":
                     host.seed_link(target / "gideon/__main__.py", str(host.outside / "keep"))
                 elif fault == "inner directory writable":
@@ -9691,9 +9742,28 @@ class DevWrappersStepTests(unittest.TestCase):
                 updated = self.assert_converged(host)
                 if fault.startswith(("wrapper", "home")) or fault == "leftover":
                     self.assertEqual(updated, target)
-                    self.assertFalse(any(action == "archive" for action, _ in host.operations))
+                    self.assertFalse(any(action == "bundle" for action, _ in host.operations))
                 else:
                     self.assertNotEqual(updated, target)
+
+    def test_legacy_copy_names_are_drift(self) -> None:
+        for name in ("release-example", "other-copy"):
+            with self.subTest(name=name):
+                host = DevWrapperHost()
+                self.apply(host)
+                target = self.assert_converged(host)
+                renamed = host.home / name
+                def rename_entries[T](mapping: dict[str, T], target: Path = target, renamed: Path = renamed) -> None:
+                    for key in list(mapping):
+                        if Path(key).is_relative_to(target):
+                            mapping[str(renamed / Path(key).relative_to(target))] = mapping.pop(key)
+                rename_entries(host.stats)
+                rename_entries(host.files)
+                rename_entries(host.links)
+                host.seed_link(host.current, name)
+                self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
+                self.apply(host)
+                self.assertNotEqual(self.assert_converged(host), renamed)
 
     def test_unreadable_sibling_program_is_unfixable_before_writes(self) -> None:
         host = DevWrapperHost()
@@ -9705,6 +9775,17 @@ class DevWrappersStepTests(unittest.TestCase):
             with self.assertRaises(StepFailure) as failure:
                 self.apply(host)
             self.assertEqual(failure.exception.detail, reading.detail)
+            self.assertEqual(host.operations, [])
+
+    def test_unreadable_harness_program_is_unfixable_before_writes(self) -> None:
+        host = DevWrapperHost()
+        with TemporaryDirectory() as temp, patch.object(wrappers.harnesswrap, "__file__", temp):
+            reading = self.check(host)
+            self.assertEqual(reading.disposition, Disposition.UNFIXABLE)
+            self.assertIn("cannot read the release's harness wrapper source", reading.detail)
+            self.assertIn("Restore the harness wrapper source", reading.fix)
+            with self.assertRaises(StepFailure):
+                self.apply(host)
             self.assertEqual(host.operations, [])
 
     def test_outside_and_noncanonical_current_links_are_replaced(self) -> None:

@@ -90,6 +90,7 @@ from gideon.turn import (
     latercopy,
     lean,
     lexical,
+    links,
     measures,
     messagebound,
     notice,
@@ -149,7 +150,7 @@ from gideon.turn.research import (
     turn_hash,
 )
 from gideon.turn.scope import SearchedCorpus, read_court_file
-from gideon.turn.states import RequestWord, State, TurnFailure
+from gideon.turn.states import RequestWord, State, TurnFailure, store_failure
 from gideon.turn.tier import Jurisdiction, authority_tier
 
 MESSAGE = "Fictitious turn sentinel Cobalt Widget Q7"
@@ -314,7 +315,7 @@ def expected_hold_checks(*, held: int = 0, repaired: int = 0, removed: int = 0) 
     """Build the check totals for fixtures whose held sentences fail tag resolution."""
 
     checks = {check.id: {"held": 0, "repaired": 0, "removed": 0} for check in CHECKS}
-    checks[CHECKS[0].id] = {"held": held, "repaired": repaired, "removed": removed}
+    checks["tag_resolution"] = {"held": held, "repaired": repaired, "removed": removed}
     return checks
 
 
@@ -365,6 +366,11 @@ def checked_log_fields(record: logging.LogRecord) -> dict[str, object]:
     task_name = fields.get("taskName")
     if isinstance(task_name, str) and ASYNCIO_TASK_NAME.fullmatch(task_name):
         del fields["taskName"]
+    # A float argument is a measured duration whose formatted text the message check reads; its full
+    # repr reaches a page label's digits by chance (run 51132363766), while text arguments stay checked.
+    args = fields.get("args")
+    if isinstance(args, tuple):
+        fields["args"] = tuple(arg for arg in args if type(arg) is not float)
     return fields
 
 
@@ -385,6 +391,23 @@ class CheckedLogFields(unittest.TestCase):
         for name in (f"turn {label}", f"Task-{label} {MESSAGE}"):
             with self.subTest(name=name):
                 self.assertIn(label, repr(checked_log_fields(asyncio.run(record_in(name)))))
+
+    def test_a_float_arguments_digits_are_dropped_and_a_text_argument_is_checked(self) -> None:
+        """An access line's elapsed seconds can hold a page label's digits; a label in a text or int argument still fails."""
+        label = "81249"
+        logger = logging.getLogger("gideon.api.request")
+
+        def record(*args: object) -> logging.LogRecord:
+            return logger.makeRecord(logger.name, logging.INFO, __file__, 1, "%s %s %s %.3fs%s", args, None)
+
+        timed = record("POST", "/turn", 200, 0.08124900000000013, "")
+        self.assertEqual(timed.getMessage(), "POST /turn 200 0.081s")
+        self.assertIn(label, repr(timed.args))
+        self.assertNotIn(label, repr(checked_log_fields(timed)))
+        self.assertIn("'/turn', 200", repr(checked_log_fields(timed)))
+        for args in (("POST", f"/turn {label}", 200, 0.5, ""), ("POST", "/turn", int(label), 0.5, "")):
+            with self.subTest(args=args):
+                self.assertIn(label, repr(checked_log_fields(record(*args))))
 
 
 class TurnEndpointFixture(unittest.TestCase):
@@ -429,8 +452,8 @@ class TurnEndpointFixture(unittest.TestCase):
         self.sibling_rows: Sequence[tuple[str, int, str | None, str, list[str], int | None]] = ()
         self.opinion_cursor: AsyncMock
         self.canonical_cursor: AsyncMock
-        self.section_rows: Sequence[tuple[str, str | None, str, str | None]] = [
-            (passage_docs[2]["_source"]["section_id"], None, "row", None),
+        self.section_rows: Sequence[tuple[str, str | None, str, str | None, str | None, str | None, str | None]] = [
+            (passage_docs[2]["_source"]["section_id"], None, "row", None, None, None, None),
         ]
         treatment = turn_fixture("cluster-treatment.json")
         self.treatment_pipeline: str = treatment["pipeline"]
@@ -998,6 +1021,11 @@ class TurnEndpointFixture(unittest.TestCase):
             self.assertIsInstance(badges, list)
             self.assertTrue(all(key in citation.BADGE_KEYS for key in badges))
             self.assertIsInstance(bare_citation, str)
+            writing_label = data["writing_label"]
+            if writing_label is not None:
+                self.assertIsInstance(writing_label, str)
+                self.assertTrue(writing_label)
+                self.assertIn(writing_label, bare_citation)
             treatment_panel = data["treatment_panel"]
             if treatment_panel is not None:
                 self.assertEqual(set(treatment_panel), {"heading", "paragraphs"})
@@ -1015,6 +1043,7 @@ class TurnEndpointFixture(unittest.TestCase):
                 "attribution": attribution,
                 "risk_state": risk_state, "risk_parenthetical": risk_parenthetical,
                 "badges": badges, "bare_citation": bare_citation,
+                "writing_label": writing_label,
                 "treatment_panel": treatment_panel,
                 "payload": {**hit, "section_type": source["section_type"], "case": case, "writing": writing},
             }
@@ -2086,6 +2115,7 @@ class TurnEndpoint(TurnEndpointFixture):
         upstream = self.upstream
         calls: dict[str, list[httpx.Request]] = {}
         failure: str | None = None
+        store_error = httpx.ConnectError("Fictitious amendment store failure at http://store.example.invalid")
 
         def respond(request: httpx.Request) -> httpx.Response:
             key = self.store_key(request)
@@ -2102,6 +2132,8 @@ class TurnEndpoint(TurnEndpointFixture):
                 return httpx.Response(400, json={"error": {"message": _EMBEDDER_WINDOW_ERROR}})
             if failure == "named-store" and key == self.dense_path:
                 return httpx.Response(404)
+            if failure == "store" and key == self.dense_path:
+                raise store_error
             return httpx.Response(200, json=second_replies[key])
 
         rerank_calls: list[dict[str, Any]] = []
@@ -2190,6 +2222,7 @@ class TurnEndpoint(TurnEndpointFixture):
             for failure, state, status in (("embedding", State.EMBEDDER_UNAVAILABLE, 503),
                                            ("embedding-window", State.MESSAGE_OUTSIDE_WINDOW, 400),
                                            ("named-store", State.GENERATION_NOT_READABLE, 409),
+                                           ("store", State.STORE_UNAVAILABLE, 503),
                                            ("rerank", State.PAIR_OUTSIDE_WINDOW, 400)):
                 with self.subTest(failure=failure):
                     calls.clear()
@@ -2202,6 +2235,16 @@ class TurnEndpoint(TurnEndpointFixture):
                                                 private_values=(message, text))
                     self.assert_refused(response, status, state, "amendment_search", pinned=True)
                     row = self.assert_failed_row(state, "amendment_search")
+                    cause = type(store_error).__name__ if failure == "store" else None
+                    self.assertEqual(row["failure_cause"], cause)
+                    suffix = f" cause={cause}" if cause is not None else ""
+                    self.assertEqual(
+                        self.turn_logs[0].getMessage(),
+                        f"state={state} word=amendment_search generation={self.generation}{suffix}",
+                    )
+                    if failure == "store":
+                        self.assertEqual(len(calls[self.dense_path]), 2)
+                        self.assertEqual(response.json(), TurnFailure(state, "amendment_search").to_body())
                     self.assertGreater(json.loads(row["timings_ms"])["amendment_search"], 0)
                     self.assertEqual(self.engine_requests, [])
                     if failure in ("rerank", "embedding-window"):
@@ -3397,7 +3440,7 @@ class TurnEndpoint(TurnEndpointFixture):
 
     def test_missing_and_repeated_footnote_rows_are_refused_under_opinions(self) -> None:
         self.passage_doc = turn_fixture("passages-mget.json")["docs"][1]
-        footnote = (self.passage_doc["_source"]["section_id"], "7", "markup", None)
+        footnote = (self.passage_doc["_source"]["section_id"], "7", "markup", None, None, None, None)
         for rows in ([], [footnote, footnote]):
             with self.subTest(rows=rows):
                 self.section_rows = rows
@@ -3459,6 +3502,8 @@ class TurnEndpoint(TurnEndpointFixture):
         with patch.dict(self.upstream_replies, {"/v1/embeddings": {}}):
             self.assert_refused(self.request(), 503, "embedder_unavailable", pinned=True)
         row = self.assert_failed_row("embedder_unavailable")
+        self.assertIsNone(row["failure_cause"])
+        self.assertEqual(self.turn_logs[0].getMessage(), f"state=embedder_unavailable word=- generation={self.generation}")
         self.assertEqual(json.loads(row["provenance"]), {"history": _NO_HISTORY_BEFORE_STRIP, "carry": _NO_PARENT_THREAD})
 
     def assert_window_refusal(
@@ -3600,6 +3645,17 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertIsNone(row["evidence"])
                 self.assertEqual(row["plan_mode"], "on")
                 self.assertEqual(json.loads(row["provenance"]), {**expected, "carry": _NO_PARENT_THREAD})
+
+    def test_dense_store_failure_records_its_cause_without_changing_the_reply(self) -> None:
+        error = httpx.ConnectError("Fictitious store connection failure at http://store.example.invalid")
+        with patch.dict(self.upstream_replies, {self.dense_path: error}):
+            response = self.request()
+
+        self.assert_refused(response, 503, "store_unavailable", "dense", pinned=True)
+        self.assertEqual(response.json(), TurnFailure(State.STORE_UNAVAILABLE, "dense").to_body())
+        cause = type(error).__name__
+        self.assertEqual(self.turn_logs[0].getMessage(), f"state=store_unavailable word=dense generation={self.generation} cause={cause}")
+        self.assertEqual(self.assert_failed_row("store_unavailable", "dense")["failure_cause"], cause)
 
     def test_each_store_refusal_writes_one_failed_row(self) -> None:
         for word, path, body in (
@@ -5771,6 +5827,8 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(row["support_level"], "thin")
         self.assertEqual(emitted[1][1]["retrieval"]["support_level"], "thin")
         self.assertIn(f"[fn {label}] [1]", emitted[0][1]["citation"])
+        self.assertIsNone(emitted[0][1]["writing_label"])
+        self.assertEqual(emitted[0][1]["payload"]["writing"], "footnote")
         self.assertIn(f"[fn {label}] [1]", composed_event_text(emitted[-1][1]))
         released = "".join(composed_event_text(data) for kind, data in emitted if kind == "text")
         self.assertNotRegex(released, notice.THIN_SUPPORT_PATTERN)
@@ -5905,7 +5963,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 counts = {"held": 1, "repaired": int(resolution == "repaired"), "removed": int(resolution == "removed")}
                 self.assertEqual(report["hold"]["sentences"], counts)
                 entry, = report["hold"]["entries"]
-                self.assertEqual((entry["check"], entry["reason"], entry["end"]), (CHECKS[0].id, "malformed", resolution))
+                self.assertEqual((entry["check"], entry["reason"], entry["end"]), ("tag_resolution", "malformed", resolution))
                 self.assertEqual([attempt["call"] for attempt in json.loads(row["engine_counters"])], ["answer", "repair"])
                 answer = composed_event_text(emitted[-1][1])
                 released = [composed_event_text(data) for kind, data in emitted if kind == "text"]
@@ -6649,7 +6707,7 @@ class TurnEndpoint(TurnEndpointFixture):
         section_id = self.passage_doc["_source"]["section_id"]
         for label, mark in (("7", "[fn 7]"), (None, "[fn]")):
             with self.subTest(label=label):
-                self.section_rows = [(section_id, label, "markup", None)]
+                self.section_rows = [(section_id, label, "markup", None, None, None, None)]
                 self.completions = [completion(FixtureStream(sse(payload({"content": "[SRC:1]"}, finish_reason="stop"))))]
                 emitted = self.read_events(self.request(payload=FULL_TURN))
                 self.assertEqual(self.opinion_cursor.execute.await_count, 2)
@@ -6659,6 +6717,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 bare = f"{self.opinion_name} {self.full_date_parenthetical()} {mark}"
                 rendered = f"{bare} [1]"
                 self.assertEqual(emitted[0][1]["citation"], rendered)
+                self.assertIsNone(emitted[0][1]["writing_label"])
                 span = sentence_payload("", "source_claim", citations=(placed_citation(bare, 0, before=""),))
                 self.assertEqual(emitted[-2], ("text", {"text": "", "sentences": [span]}))
                 self.assert_answer_close(emitted[-1][1], rendered)
@@ -6718,7 +6777,7 @@ class TurnEndpoint(TurnEndpointFixture):
             ("line", "", unnamed_label),
         ):
             with self.subTest(typed_by=typed_by, section_author=section_author):
-                self.section_rows = [(section_id, None, typed_by, section_author)]
+                self.section_rows = [(section_id, None, typed_by, section_author, None, None, None)]
                 self.completions = [completion(FixtureStream(stream))]
                 author_values = (header_author, section_author) if section_author else (header_author,)
                 with patch.object(endpoint.chip, "build_chips", wraps=endpoint.chip.build_chips) as build_chips:
@@ -6730,6 +6789,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 expected_chip = expected_citation.replace(f"{reporter}, {page}", reporter, 1)
                 (chip,) = (data for kind, data in emitted if kind == "passage" and data["chunk_id"] == chunk_id)
                 self.assertEqual((chip["number"], chip["citation"]), (number, expected_chip))
+                self.assertEqual(chip["writing_label"], label)
                 texts = [data for kind, data in emitted if kind == "text"]
                 self.assertEqual("".join(data["text"] for data in texts), f"{claim}.")
                 self.assertEqual([
@@ -6745,6 +6805,46 @@ class TurnEndpoint(TurnEndpointFixture):
                     self.assertNotIn(author, repr(build_chips.call_args.args[2]))
                     self.assertNotIn(author, repr(self.audit_row()))
                     self.assertNotIn(author, self.legal_request_messages()[-1]["content"])
+
+    def test_retrieved_footnote_and_its_concurrence_share_the_writing_label(self) -> None:
+        majority, footnote, _, _ = turn_fixture("passages-mget.json")["docs"]
+        concurrence = {**majority, "_source": {**majority["_source"], "section_type": "concurrence"}}
+        self.lexical_candidates((concurrence["_id"], footnote["_id"]))
+        self.upstream_replies[self.mget_path] = {
+            "docs": [{**doc, "_index": self.generation} for doc in (concurrence, footnote)],
+        }
+        author = "Quillwhistle"
+        label = f"({author}, J., concurring)"
+        self.section_rows = [
+            (concurrence["_source"]["section_id"], None, "line", author, None, None, None),
+            (footnote["_source"]["section_id"], "2", "markup", None, "concurrence", "line", author),
+        ]
+        self.completions = [completion(FixtureStream(sse(payload({
+            "content": "The fictitious opinion discusses its rule [SRC:1]. The footnote explains the rule [SRC:2].",
+        }, finish_reason="stop"))))]
+
+        emitted = self.read_events(self.request(payload=FULL_TURN, answer_values=(author,)))
+
+        row = self.assert_answer_row(emitted, "complete")
+        sources = {data["payload"]["section_type"]: data for kind, data in emitted if kind == "passage"}
+        self.assertEqual(sources.keys(), {"concurrence", "footnote"})
+        parent, nested = sources["concurrence"], sources["footnote"]
+        self.assertEqual(parent["writing_label"], label)
+        self.assertEqual(nested["writing_label"], label)
+        self.assertEqual(parent["payload"]["case"], nested["payload"]["case"])
+        self.assertEqual(parent["payload"]["writing"], nested["payload"]["writing"])
+        self.assertEqual(parent["payload"]["writing"], f"concurrence:author:{author}")
+        self.assertTrue(parent["bare_citation"].endswith(label))
+        self.assertTrue(nested["bare_citation"].endswith(f"{label} [fn 2]"))
+        expected_heading = (
+            f"{self.opinion_name} ({turn_fixture('courts.json')['courts'][self.opinion_court]['name']} "
+            f"{self.opinion_date.year}) | {TIER_LABELS[nested['payload']['authority_tier']]} | Footnote"
+        )
+        self.assertEqual(nested["attribution"], expected_heading)
+        prompt_lines = self.legal_request_messages()[-1]["content"].splitlines()
+        self.assertIn(f"[SRC:{nested['number']}] {expected_heading}", prompt_lines)
+        self.assertNotIn(author, "\n".join(prompt_lines))
+        self.assertEqual(json.loads(row["gate_report"])["citations"]["sections"], {"concurrence": 1, "footnote": 1})
 
     def test_legal_headers_use_record_attribution_and_keep_case_names_private(self) -> None:
         reporter, docket = "777 F.4th 901", "No. 99-901"  # Fictitious citations in the stored caption.
@@ -7297,6 +7397,7 @@ class TurnEndpoint(TurnEndpointFixture):
         count = 1 + short
         quote_check = next(check for check in CHECKS if check.id == "quote_verbatim")
         detail_check = next(check for check in CHECKS if check.id == "details")
+        link_check = next(check for check in CHECKS if check.id == "web_link")
         self.assertEqual(json.loads(row["gate_report"]), {
             "citation_format": CITATION_FORMAT,
             "quote_rule": QUOTE_RULE,
@@ -7304,6 +7405,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "quotes": dict.fromkeys(quote_check.tally_words, 0),
             "nested": {"names": 0, "name_sentences": 0},
             "details": dict.fromkeys(detail_check.tally_words, 0) | (detail_tally or {}),
+            "links": dict.fromkeys(link_check.tally_words, 0),
             "tag_resolution": {"tags": count, "resolved": count, "unresolved": 0, "malformed": 0},
             "bare_markers": {"count": 0, "entries": [], "entries_truncated": False},
             "citations": {
@@ -7323,6 +7425,7 @@ class TurnEndpoint(TurnEndpointFixture):
             "sentence_rule": SENTENCE_RULE,
             "kind_rule": KIND_RULE,
             "freeform_rule": freeform.FREEFORM_RULE,
+            "link_rule": links.LINK_RULE,
             "detail_rule": details.DETAIL_RULE,
             "equivalence_list": details.EQUIVALENCE_LIST,
             "hold": {
@@ -7838,6 +7941,50 @@ class TurnEndpoint(TurnEndpointFixture):
                 self.assertEqual(pending.sentence.text.strip(), held)
                 for record in (pending, pending.sentence, pending.reading, paragraph_hold.report, row, self.audit_row()):
                     self.assertNotIn(reporter, repr(record))
+
+    def test_web_address_is_held_and_repaired_or_removed(self) -> None:
+        address = "https://lantern.invalid/record"
+        held = f"Read {address}."
+        draft = f"{REPAIR_SUPPORTED} [SRC:1]. {held}"
+        full_cite = f"{self.opinion_name} {self.full_date_parenthetical()} [1]"
+        shown = f"{REPAIR_SUPPORTED} {full_cite}. "
+        position = {"paragraph": 1, "sentence": 2}
+        for end, rewrite in (("repaired", "The fictitious record is available."), ("removed", held)):
+            with self.subTest(end=end):
+                stream = FixtureStream(sse(payload({"content": draft}, finish_reason="stop")))
+                self.completions = [completion(stream), repair_response(rewrite)]
+                emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(address,)))
+                self.assertEqual([composed_event_text(body) for kind, body in emitted if kind == "text"], [
+                    shown + notice.VERIFYING_PLACEHOLDER,
+                ])
+                self.assertEqual([body for kind, body in emitted if kind == "phase" and body["stage"] == "repair"], [
+                    {"stage": "repair", "sent": 1, "line": REPAIR_ONE_LINE},
+                ])
+                answer = emitted[-1][1]
+                repaired = end == "repaired"
+                self.assert_answer_close(answer, shown + (rewrite if repaired else notice.REMOVAL_NOTICE))
+                self.assertEqual(answer["sentences"][-1]["reason"], None if repaired else "web_address_written")
+                self.assertEqual([part for part in answer["parts"] if part["kind"] == "removals"], [] if repaired else [{
+                    "kind": "removals", "reasons": [{"reason": "web_address_written", "count": 1}],
+                    "text": "Legal removed one of its own sentences because it gave a web address that is not in your question or in a passage it quoted.",
+                }])
+                self.assertTrue(stream.closed)
+
+                row = self.assert_answer_row(emitted, "complete")
+                report = json.loads(row["gate_report"])
+                self.assertEqual(report["link_rule"], links.LINK_RULE)
+                self.assertEqual(report["links"], {"read": 1, "quoted": 0, "user_held": 0, "held": 1})
+                counts = {"held": 1, "repaired": int(repaired), "removed": int(not repaired)}
+                self.assertEqual(report["hold"]["checks"], {**expected_hold_checks(), "web_link": counts})
+                self.assertEqual(report["hold"]["sentences"], counts)
+                entry = {"position": position, "check": "web_link", "reason": "address", "chunk_ids": []}
+                self.assertEqual(report["hold"]["entries"], [{**entry, "quotation": None, "tag_numbers": [], "end": end}])
+                if repaired:
+                    self.assertIsNone(row["misses"])
+                else:
+                    self.assertEqual(json.loads(row["misses"]), [{**entry, "kind": "sentence_removed", "stage2_scores": []}])
+                for record in (emitted, row, self.audit_row()):
+                    self.assertNotIn(address, repr(record))
 
     def test_unsupported_figures_are_repaired_or_removed_and_recorded_without_the_figures(self) -> None:
         for reason, subject, source, equivalent, sentinel, removed_figure in (
@@ -8386,7 +8533,7 @@ class TurnEndpoint(TurnEndpointFixture):
             (measures.COMPLETE_METRIC, measures.ANSWER_BUCKETS, timings["total"]),
         ))
         report = json.loads(row["gate_report"])
-        check = CHECKS[0].id
+        check = "tag_resolution"
         position = {"paragraph": 1, "sentence": 1}
         self.assertEqual(report["hold"]["checks"], expected_hold_checks(held=1, removed=1))
         self.assertEqual(report["hold"]["entries"], [{
@@ -8505,7 +8652,7 @@ class TurnEndpoint(TurnEndpointFixture):
         ))
         first_hit, *_ = json.loads(row["evidence"])
         self.assertEqual(first_hit["number"], 1)
-        check = CHECKS[0].id
+        check = "tag_resolution"
         first_position, last_position = ({"paragraph": paragraph, "sentence": 1} for paragraph in (2, 3))
         report = json.loads(row["gate_report"])
         self.assertEqual(report["tag_resolution"], {"tags": 3, "resolved": 1, "unresolved": 1, "malformed": 1})
@@ -8976,6 +9123,18 @@ class TurnEndpoint(TurnEndpointFixture):
                 if isinstance(reply, httpx.Response):
                     self.assertTrue(reply.is_closed)
 
+    def test_stream_failure_records_the_cause_without_changing_the_failure_event(self) -> None:
+        failure = store_failure("dense", error=httpx.ConnectError("Fictitious store failure"))
+        self.completions = [failure]
+        emitted = self.read_events(self.request(payload=FULL_TURN))
+        row = self.assert_stream_failure(emitted, failure.state, word=failure.word)
+        self.assertEqual(emitted[-1], ("failure", TurnFailure(failure.state, failure.word).to_body()))
+        self.assertEqual(row["failure_cause"], failure.cause)
+        self.assertEqual(
+            self.turn_logs[0].getMessage(),
+            f"state=store_unavailable word=dense generation={self.generation} cause={failure.cause}",
+        )
+
     def test_unfinished_stream_settles_text_before_invalid_reply_failure(self) -> None:
         text = "A short fictitious answer."
         for ending in (b"", b'data: {"choices":', sse(DONE_EVENT)):
@@ -9172,7 +9331,7 @@ class TurnEndpoint(TurnEndpointFixture):
             self.assertEqual(row["outcome"], "disconnected")
             self.assertIsNone(row["misses"])
             report = json.loads(row["gate_report"])
-            check = CHECKS[0].id
+            check = "tag_resolution"
             count = len(paragraphs)
             self.assertEqual(report["tag_resolution"], {"tags": count + 1, "resolved": count, "unresolved": 0, "malformed": 1})
             self.assertEqual((report["citations"]["full"], report["citations"]["short"]), (1, count - 1))

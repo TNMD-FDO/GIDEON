@@ -11,7 +11,7 @@ import httpx
 
 from gideon.turn.fusion import LegHit
 from gideon.turn.provenance import RequestSpan
-from gideon.turn.states import LegWord, State, TurnFailure
+from gideon.turn.states import LegWord, State, TurnFailure, store_failure
 from gideon.turn.tier import PRECEDENTIAL_VALUES
 
 # exempt: a starting bound, corrected by the M1 reading.
@@ -89,19 +89,19 @@ async def search(
     try:
         password = password_file.read_text(encoding="utf-8").strip()
         if not password:
-            raise TurnFailure(State.STORE_UNAVAILABLE, "lexical")
+            raise store_failure("lexical", credential_empty=True)
         async with asyncio.timeout(timeout):
             started = clock()
             response = await client.post(f"/{index}/_search", auth=(user, password), json=body)
             span = RequestSpan(started, clock())
     except (TimeoutError, httpx.TimeoutException):
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, "lexical") from None
-    except (OSError, UnicodeError, httpx.RequestError):
-        raise TurnFailure(State.STORE_UNAVAILABLE, "lexical") from None
+    except (OSError, UnicodeError, httpx.RequestError) as error:
+        raise store_failure("lexical", error=error) from None
     if response.status_code == HTTPStatus.NOT_FOUND:
         raise TurnFailure(State.NO_LIVE_GENERATION, "lexical")
     if response.status_code != HTTPStatus.OK:
-        raise TurnFailure(State.STORE_UNAVAILABLE, "lexical")
+        raise store_failure("lexical", status_code=response.status_code)
     try:
         reply = response.json()
     except ValueError:

@@ -14,9 +14,12 @@ from gideon.evaluation import (
     judge,
     kept_answers,
     record,
+    research_qa_slice,
     self_agreement,
+    slices,
     span_grounding,
 )
+from gideon.host import report
 from gideon.host.render.ci import CI_STACK
 from gideon.host.report import Problem
 
@@ -59,6 +62,7 @@ def source_document(answers: Sequence[kept_answers.KeptAnswer], pin: kept_answer
         "eval_set_version": "eval-v1000", "set_digest": "c3" * 32, "generation_id": "fictional-generation",
         "corpus_lockfile": "corpus-2099-01-02", "repeats": 2, "started_at": SOURCE_START.isoformat(),
         "kept_lines": None if pin is None else pin.lines, "kept_sha256": None if pin is None else pin.sha256,
+        "research_definition_id": research_qa_slice.DEFINITION_ID,
         "gradings": [
             {"case_id": answer.case_id, "repeat": answer.repeat, "prompt": answer.judge["prompt"],
              "score": answer.judge.get("score"), "failed": "failed" in answer.judge}
@@ -81,6 +85,7 @@ class SourceRunRead(TestCase):
         self.assertEqual(source.run_id, RUN)
         self.assertEqual(source.started_at, SOURCE_START)
         self.assertEqual(source.kept_pin, pin)
+        self.assertEqual(source.research_definition_id, document["research_definition_id"])
         self.assertEqual(source.cross_judge_count, document["cross_judge_count"])
         self.assertEqual(tuple((g.case_id, g.repeat, g.prompt, g.score) for g in source.gradings), (
             (answers[0].case_id, 2, PROMPT, 0), (answers[1].case_id, 1, PROMPT, None),
@@ -92,6 +97,7 @@ class SourceRunRead(TestCase):
         for fragment in (
             "WHERE run_id = :'source_run'::uuid", "result.run_started_at = run.started_at",
             "result.judge ->> 'prompt'", "result.judge -> 'score'",
+            f"overrides -> '{research_qa_slice.RUN_KEY}' ->> '{slices.DEFINITION_KEY}' AS research_definition_id",
         ):
             self.assertIn(fragment, sql)
         self.assertIn(
@@ -109,6 +115,7 @@ class SourceRunRead(TestCase):
         pin = kept_answers.pin(b"fictional kept file\n")
         document = source_document((_answer(901, 1, 0),), pin)
         invalid_grading = {"case_id": "research-qa-901", "repeat": 1, "prompt": PROMPT, "score": True, "failed": False}
+        invalid_definitions: tuple[object, ...] = (False, 1, 1.5, [], {})
         for row in (
             {**document, "kept_lines": None}, {**document, "kept_sha256": DETAIL}, {**document, "partial": 0},
             {**document, "repeats": 0}, {**document, "cross_judge_count": -1}, {**document, "stack": DETAIL},
@@ -116,6 +123,8 @@ class SourceRunRead(TestCase):
             {**document, "gradings": [invalid_grading]}, {**document, "gradings": [{**invalid_grading, "score": None}]},
             {**document, "gradings": [{**invalid_grading, "score": None, "failed": True, "reason": REASON}]},
             {**document, "run_id": str(UUID(int=201))},
+            {key: value for key, value in document.items() if key != "research_definition_id"},
+            *({**document, "research_definition_id": value} for value in invalid_definitions),
         ):
             with self.subTest(row=row):
                 host = FakeHost(stdout=json.dumps(row) + "\n")
@@ -127,6 +136,48 @@ class SourceRunRead(TestCase):
         ))
         self.assertIsNone(cross_judge.read_source_run(FakeHost(), RENDERED, RUN))
 
+    def test_definition_hold_requires_the_first_stripped_id_or_later_only_for_grading(self) -> None:
+        answers = (_answer(901, 1, 0),)
+        header = kept_answers.KeptHeader(
+            kept_answers.FORMAT, RUN, cross_judge.SLICE, PROMPT, "0.0.0-fictional",
+            "example/fictional-answering-generator", "a1" * 20,
+        )
+        pin = kept_answers.pin(b"fictional kept file\n")
+        first = research_qa_slice.FIRST_STRIPPED_DEFINITION_NUMBER
+        key = research_qa_slice.RUN_KEY
+        for definition, admitted in (
+            (None, False), ("fictitious-definition", False), (f"fictitious@{first}", False),
+            (f"{key}@", False), (f"{key}@{first}.0", False), (f"{key}@{first}\n", False),
+            (f"{key}@{first - 1}", False), (f"{key}@{first}", True), (f"{key}@{first + 1}", True),
+            (research_qa_slice.DEFINITION_ID, True),
+        ):
+            document = {**source_document(answers, pin), "research_definition_id": definition}
+            source = cross_judge.read_source_run(FakeHost(stdout=json.dumps(document) + "\n"), RENDERED, RUN)
+            assert isinstance(source, cross_judge.SourceRun), source
+            self.assertEqual(source.research_definition_id, definition)
+            for rehearsal in (False, True):
+                with self.subTest(definition=definition, rehearsal=rehearsal):
+                    problem = cross_judge.hold_source_run(source, header, answers, pin, rehearsal=rehearsal, grading=True)
+                    if admitted:
+                        self.assertIsNone(problem)
+                    else:
+                        if definition is None:
+                            detail = f"the source run records no {key} definition"
+                        elif definition == f"{key}@{first - 1}":
+                            detail = f"the source run's {definition} does not grade answers without their closing paragraphs"
+                        else:
+                            detail = f"the source run's recorded {key} definition is unreadable"
+                            self.assertNotIn(definition, detail)
+                        repeat = report.command(f"eval run --slice {cross_judge.SLICE} --keep <file>")
+                        self.assertEqual(problem, Problem(
+                            detail,
+                            f"Serve the generator that wrote these answers, repeat the source run with {repeat} under this release "
+                            "on its stack and kind, then serve the judge and retry with the new run and file.",
+                        ))
+                    self.assertIsNone(cross_judge.hold_source_run(
+                        source, header, answers, pin, rehearsal=rehearsal, grading=False,
+                    ))
+
     def test_self_agreement_run_cannot_be_the_source_even_in_rehearsal(self) -> None:
         answers = (_answer(901, 1, 0),)
         header = kept_answers.KeptHeader(
@@ -134,14 +185,14 @@ class SourceRunRead(TestCase):
             "example/fictional-answering-generator", "a1" * 20,
         )
         pin = kept_answers.pin(b"fictional kept file\n")
-        document = {**source_document(answers, pin), "kind": self_agreement.KIND}
+        document = {**source_document(answers, pin), "kind": self_agreement.KIND, "research_definition_id": None}
         host = FakeHost(stdout=json.dumps(document) + "\n")
         source = cross_judge.read_source_run(host, RENDERED, RUN)
         assert isinstance(source, cross_judge.SourceRun), source
 
         for rehearsal in (False, True):
             with self.subTest(rehearsal=rehearsal):
-                problem = cross_judge.hold_source_run(source, header, answers, pin, rehearsal=rehearsal)
+                problem = cross_judge.hold_source_run(source, header, answers, pin, rehearsal=rehearsal, grading=True)
                 assert isinstance(problem, Problem), problem
                 self.assertEqual(problem.problem, f"a {self_agreement.KIND} run cannot be used as the source")
                 self.assertEqual(problem.fix, f"Use the id of a complete recorded {cross_judge.SLICE} source run, then retry.")

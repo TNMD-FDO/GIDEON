@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Final, Literal, get_args
 
 from gideon.extraction.grammar import extract
-from gideon.turn import details, freeform
+from gideon.turn import details, freeform, links
 from gideon.turn.citation import (
     CitationHit,
     CitationRenderer,
@@ -34,7 +34,6 @@ from gideon.turn.kinds import (
     FigureDetail,
     SentenceKind,
     classify_sentence,
-    quotation_spans,
     read_sentence_details,
 )
 from gideon.turn.lean import LEAN_RULE, LEAN_SHAPES, LeanReader, LeanShape
@@ -54,8 +53,10 @@ from gideon.turn.quotes import (
     folded_prose,
     folded_quotation_pieces,
     opaque_sentence_text,
+    pending_quotation,
     quotation_ranges,
     quotation_run_index,
+    read_quotation_state,
     read_quotations,
     tag_runs,
 )
@@ -70,7 +71,7 @@ from gideon.turn.research import (
     valid_release_unit,
 )
 
-SENTENCE_RULE: Final = 3
+SENTENCE_RULE: Final = 4
 # exempt: bounds the row's held-sentence entries.
 HOLD_ENTRY_LIMIT: Final = 128
 
@@ -175,6 +176,8 @@ def _whole_quotation(words: str) -> bool:
     """Read a quotation for a complete sentence or an interior sentence break."""
 
     words = words.strip()
+    if "\n" in words or "\r" in words:
+        return True
     for match in _TERMINAL.finditer(words):
         mark, end = match.span()
         period = match["mark"] == "."
@@ -258,11 +261,61 @@ class _LineReader:
     def __init__(self) -> None:
         self._atoms: list[_Atom] = []
         self._after_cr = False
+        self._held: list[list[_Atom]] = []
+        self._pending: int | None = None
 
     def _close(self) -> list[_Atom]:
         atoms, self._atoms = self._atoms, []
         self._after_cr = False
         return atoms
+
+    def _hold_or_yield(self, atoms: list[_Atom]) -> Iterator[list[_Atom]]:
+        if sum(len(atom if isinstance(atom, str) else atom.text) for atom in atoms) <= freeform.READ_CHAR_LIMIT:
+            self._pending = pending_quotation(_opaque_atoms(atoms))
+            if self._pending is not None:
+                self._held.append(atoms)
+                return
+        yield atoms
+
+    def _settle(self, line: list[_Atom]) -> Iterator[list[_Atom]]:
+        """Settle a physical line, replaying from the next logical line when necessary."""
+
+        if not self._held:
+            yield from self._hold_or_yield(line)
+            return
+
+        held, self._held = self._held, []
+        pending, self._pending = self._pending, None
+        atoms = [*chain.from_iterable(held), *line]
+        text = _opaque_atoms(atoms)
+        line_start = len(atoms) - len(line)
+        tag = text.find("\0", line_start)
+        length = sum(len(atom if isinstance(atom, str) else atom.text) for atom in atoms)
+        offset = 0
+        # Replay yields one logical line at a time. The remaining held lines had
+        # no tags, so an opening still pending at their last end never settled
+        # at an intervening end. Read each remaining suffix once to keep replay
+        # work bounded.
+        for index, first in enumerate(held):
+            if index:
+                pending = pending_quotation(_opaque_atoms(first))
+            if pending is not None and length <= freeform.READ_CHAR_LIMIT:
+                if tag != -1:
+                    if (index == 0 or pending_quotation(text[offset:line_start]) == pending) and any(
+                        start == pending and closed and line_start - offset < end <= tag - offset
+                        for start, end, closed in quotation_ranges(text[offset:])
+                    ):
+                        # The joined line can itself end in a new pending quotation.
+                        yield from self._hold_or_yield(atoms[offset:])
+                        return
+                elif pending_quotation(text[offset:]) == pending:
+                    self._held = [*held[index:], line]
+                    self._pending = pending
+                    return
+            offset += len(first)
+            length -= sum(len(atom if isinstance(atom, str) else atom.text) for atom in first)
+            yield first
+        yield from self._hold_or_yield(line)
 
     def feed(self, pieces: Iterable[Piece], *, finish: bool = False) -> Iterator[list[_Atom]]:
         for piece in pieces:
@@ -271,33 +324,41 @@ class _LineReader:
                     if self._after_cr:
                         if part == "\n":
                             self._atoms.append(part)
-                            yield self._close()
+                            yield from self._settle(self._close())
                             continue
-                        yield self._close()
+                        yield from self._settle(self._close())
                     self._atoms.extend(part)
                     if part.endswith("\n"):
-                        yield self._close()
+                        yield from self._settle(self._close())
                     self._after_cr = part == "\r"
             else:
                 if self._after_cr:
-                    yield self._close()
+                    yield from self._settle(self._close())
                 self._atoms.append(piece)
-        if finish and self._atoms:
-            yield self._close()
+        if finish:
+            if self._atoms:
+                yield from self._settle(self._close())
+            # Only the first held logical line can have a tag. At the end there
+            # can be no further join, so replay the held lines in their order.
+            held, self._held = self._held, []
+            self._pending = None
+            yield from held
 
     def provisional(self, pieces: Iterable[Piece]) -> tuple[list[_Atom], int, bool]:
         """Read through the next line end, retaining the number of atoms already received."""
 
         reader = copy(self)
         reader._atoms = self._atoms.copy()
+        reader._held = self._held.copy()
         closed = next(reader.feed(pieces), None)
-        return (reader._atoms if closed is None else closed), len(self._atoms), closed is not None
+        received = len(self._atoms) if self._pending is None else self._pending
+        return (reader.atoms if closed is None else closed.copy()), received, closed is not None
 
     @property
-    def atoms(self) -> Sequence[_Atom]:
-        """The received atoms of the open line."""
+    def atoms(self) -> list[_Atom]:
+        """The received atoms of the held lines and the open physical line."""
 
-        return self._atoms
+        return [*chain.from_iterable(self._held), *self._atoms] if self._held else self._atoms
 
 
 def _blank_line(atoms: list[_Atom]) -> bool:
@@ -336,6 +397,74 @@ class Check:
     tally: Callable[[Sentence, Evidence, freeform.SentenceReading], Mapping[str, int]] | None = None
     tally_words: tuple[str, ...] = ()
     rewrite_condition: _RewriteCondition | None = None
+
+
+def _quoted_link(finding: links.LinkFinding, text: str, quote: QuotationEntry, evidence: Evidence) -> bool:
+    """Admit a whole link form that occurs verbatim in a passed quotation's matched passage text."""
+
+    start, end = finding.span
+    if (
+        quote.verdict != "passed" or not (quote.start <= start and end <= quote.end)
+        or any(start < right and left < end for left, right in quote.alteration_spans)
+    ):
+        return False
+    typed = text[start:end]
+    if finding.reason != "address" and not links.whole_angle_autolink(typed):
+        return False
+    assert quote.hit_number is not None
+    span = evidence.hits[quote.hit_number].span
+    assert span is not None
+    # The passage's own form must be the same whole form: a quotation ending inside a longer
+    # address has the passage's characters and a different destination. The passage's forms are
+    # read apart, so an address inside its angle autolink is still an address.
+    return any(
+        span.text[left:right] == typed
+        and any(span.char_start + left >= low and span.char_start + right <= high for low, high in quote.matched_ranges)
+        for left, right in (passage.span for passage in links.read_forms(span.text))
+    )
+
+
+type _LinkVerdict = Literal["quoted", "user_held", "held"]
+
+
+def _link_readings(sentence: Sentence, evidence: Evidence) -> Iterator[tuple[links.LinkFinding, _LinkVerdict]]:
+    """Read the typed sentence with each tag opaque, then the text the reader is shown.
+
+    Removing resolved tags, the whitespace before them, and bare markers can join text into a form
+    neither side held, so a form the shown text holds that the typed reading did not is held.
+    """
+
+    text = opaque_sentence_text(sentence.pieces)
+    addresses = evidence.citation_evidence.user_details.addresses
+    typed_forms: Counter[str] = Counter()
+    for finding in links.read_links(text):
+        start, end = finding.span
+        typed_forms[text[start:end]] += 1
+        if any(_quoted_link(finding, text, quote, evidence) for quote in sentence.quotations):
+            yield finding, "quoted"
+        elif finding.reason == "address" and finding.address in addresses:
+            yield finding, "user_held"
+        else:
+            yield finding, "held"
+    shown = CitationRenderer().render(sentence.pieces).text
+    for finding in links.read_links(shown):
+        start, end = finding.span
+        if typed_forms[shown[start:end]] > 0:
+            typed_forms[shown[start:end]] -= 1
+        else:
+            yield finding, "held"
+
+
+def _web_link(
+    sentence: Sentence, evidence: Evidence, classification: Classification, reading: freeform.SentenceReading,
+) -> tuple[CheckFailure, ...]:
+    reasons = dict.fromkeys(finding.reason for finding, verdict in _link_readings(sentence, evidence) if verdict == "held")
+    return tuple(CheckFailure(reason, ()) for reason in reasons)
+
+
+def _link_tally(sentence: Sentence, evidence: Evidence, reading: freeform.SentenceReading) -> Mapping[str, int]:
+    counts: Counter[str] = Counter(verdict for _, verdict in _link_readings(sentence, evidence))
+    return {**counts, "read": sum(counts.values())}
 
 
 def _tag_resolution(
@@ -488,7 +617,7 @@ def _read_details(
         figures.append(FigureReading(figure.figure_type, (figure.start, figure.end), runs[index], verdict))
 
     # Names skip quoted words even when the quotation started in an earlier sentence.
-    quote_spans = quotation_spans(text, quote_open) if quote_open else (
+    quote_spans = read_quotation_state(text, quote_open).spans if quote_open else (
         (start, end) for start, end, _ in quotation_ranges(text)
     )
     claimed = (
@@ -544,6 +673,10 @@ def _detail_tally(sentence: Sentence, evidence: Evidence, reading: freeform.Sent
 
 
 CHECKS: Final = (
+    Check(
+        "web_link", _web_link, "repair", get_args(links.LinkReason),
+        tally=_link_tally, tally_words=("read", "quoted", "user_held", "held"),
+    ),
     Check("tag_resolution", _tag_resolution, "repair", get_args(TagFailureReason)),
     Check("user_fact", _user_fact, "repair", get_args(DetailType)),
     Check("analysis_rule", _analysis_rule, "remove", get_args(DetailType)),
@@ -775,6 +908,7 @@ class HoldReport:
     sentence_rule: int
     kind_rule: int
     freeform_rule: int
+    link_rule: int = field(default=links.LINK_RULE, kw_only=True)
     detail_rule: int = field(default=details.DETAIL_RULE, kw_only=True)
     equivalence_list: int = field(default=details.EQUIVALENCE_LIST, kw_only=True)
     lean_rule: int = field(default=LEAN_RULE, kw_only=True)
@@ -1464,7 +1598,7 @@ class ParagraphHold[RefusalToken]:
         )
         # In an untagged sentence the kind rule reads an exact object or caption, under its citation and case reasons.
         return any(
-            check in ("free_citation", "nested_citation", "details") or failure.reason in ("citation", "case")
+            check in ("web_link", "free_citation", "nested_citation", "details") or failure.reason in ("citation", "case")
             for checked in _classify_rewrite(
                 pieces, self._evidence, segment[0].quote_start, analysis_repair=self._analysis_repair,
             )

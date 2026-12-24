@@ -38,6 +38,7 @@ rule. Codex has its own sandbox. Managed policy precedence, workflow agents,
 and harness updates need verification in the running harness.
 """
 
+import csv
 import json
 import os
 import posixpath
@@ -102,7 +103,7 @@ FENCED_SECRETS: Final = frozenset({
     "opensearch_transport_key", "opensearch_transport_cert", "opensearch_metrics_password",
     "opensearch_turn_password", "tls_key", "ldap_bind_password", "smtp_password", "proxy_auth",
     "backup_ssh_key", "backup_ssh_key.pub", "gh_runner_token",
-    "owui_extraction_key", "postgres_gideon_upload_password",
+    "owui_extraction_key", "postgres_gideon_upload_password", "postgres_gideon_ro_owui_password",
 })
 CONTAINER_SECRETS_DIR: Final = "/run/secrets"
 
@@ -189,10 +190,18 @@ _PROSE_FIELDS = frozenset({
     "description",
 })
 _ABSOLUTE_PATH = re.compile(r"(?<![\w./~+-])/[^\s'\"`;&|<>()=:,]*")
+_ATTACHED_ABSOLUTE_PATH = re.compile(
+    r"(?<![\w./~+-])-[^/\s'\"`;&|<>()=-][^/\s'\"`;&|<>()=]*(/[^\s'\"`;&|<>()=:,]*)"
+)
 _WORD_ABSOLUTE_PATH = re.compile(r"(?<![\w./~+*?\]-])/[^\s'\"`;&|<>()=:,]*")
+_PATH_WORD = re.compile(r"[^\s'\"`;&|<>()=:,]+")
 _HOME_PATH = re.compile(r"(?<![\w./~+-])~(?:root)?(/[^\s'\"`;&|<>()=:,]*)")
 _GLOB = re.compile(r"[*?\[]")
+_SHELL_PUNCTUATION = "();|&<>`\n"
+_PUNCTUATION_WORD = re.compile(rf"[{re.escape(_SHELL_PUNCTUATION)}]+\Z")
 _SHELL_SEPARATOR = re.compile(r"[;|&()`\n]+\Z")
+# Match compound operators before their single-character parts, including redirections.
+_SHELL_OPERATOR = re.compile(r"\|&|\|\||&&|[<>]\(|&>>|&>|[<>][&|]|<<<|<<|>>|<>|[();|&<>`\n]")
 # A word holding a blank or a shell separator may be an inner command, as sh -c's operand is.
 _INNER_COMMAND = re.compile(r"[\s;|&()`]")
 _INNER_DEPTH: Final = 4
@@ -311,12 +320,18 @@ _TARGET_OPTIONS = frozenset({
 _SHARING_OPTIONS = frozenset({
     "--volumes-from", "--network", "--net", "--pid", "--ipc", "--uts", "--userns", "--cgroupns",
 })
+_EXPORT_OUTPUT_OPTIONS = frozenset({"-o", "--output"})
+# Added and removed value options from the installed CLI's help, shared by Docker and Compose.
+_VERB_OPTION_ARITY: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "export": (_EXPORT_OUTPUT_OPTIONS, frozenset()),
+    "commit": (frozenset(), frozenset({"-p"})),
+    "cp": (frozenset(), frozenset({"-a"})),
+}
 _CONTAINER_ACCESS = frozenset({"exec", "cp", "attach", "export", "commit"})
-_COMPOSE_ACCESS = frozenset({"exec", "cp", "run"})
+_COMPOSE_ACCESS = _CONTAINER_ACCESS | {"run"}
 _CONFIG_METADATA = frozenset({
     "--hash", "--services", "--images", "--volumes", "--profiles", "--quiet",
 })
-_PATH_OPTIONS = frozenset({"-C", "-f"})
 _OPEN_SECRET_PATHS = frozenset(f"{SECRETS_DIR}/{name}" for name in OPEN_SECRETS)
 CLAUDE_HARNESS: Final = "claude"
 
@@ -340,6 +355,8 @@ _FIX = (
 )
 # exempt: a display bound on a diagnostic line, deciding no behaviour
 _DISPLAY_LIMIT: Final = 200
+# exempt: a bound on the hook's directory expansion that fails closed, deciding no behaviour
+_CONTAINER_DIRECTORY_LIMIT: Final = 256
 
 
 @dataclass(frozen=True)
@@ -531,8 +548,79 @@ def _file_rule(
     return None
 
 
+_Place = tuple[tuple[int, int, int], ...]
+
+
+def _punctuation_runs(command: str) -> list[str] | None:
+    """Read the shell's punctuation outside quotes, escapes, comments and parameter expansions."""
+
+    spans: list[tuple[int, int]] = []
+    # Each context carries whether punctuation is visible through all its enclosing contexts.
+    contexts = [("", True)]
+    previous = " "
+    index = 0
+    while index < len(command):
+        char = command[index]
+        context, visible = contexts[-1]
+        if context in {"'", "$'"}:
+            if char == "\\" and context == "$'":
+                index += 2
+                continue
+            if char == "'":
+                contexts.pop()
+        elif char == "\\":
+            previous = "\\"
+            index += 2
+            continue
+        elif context == '"' and char == '"':
+            contexts.pop()
+        elif char == "$" and command[index + 1:index + 2] == "{":
+            contexts.append(("${", False))
+            index += 2
+            previous = "{"
+            continue
+        elif context == "${" and char == "}":
+            contexts.pop()
+        elif context != '"' and char in "'\"":
+            contexts.append(("$'" if char == "'" and previous == "$" else char, False))
+        elif char == "(" and (context != '"' or previous == "$"):
+            contexts.append(("(", visible))
+        elif context == "(" and char == ")":
+            contexts.pop()
+        elif char == "`":
+            if context == "`":
+                contexts.pop()
+            else:
+                contexts.append(("`", visible))
+        elif context in {"", "(", "`"} and char == "#" and (
+            previous.isspace() or previous in ";|&()`"
+        ):
+            terminators = "\n`" if context == "`" else "\n"
+            while index < len(command) and command[index] not in terminators:
+                index += 1
+            previous = "#"
+            continue
+        if visible and char in _SHELL_PUNCTUATION:
+            if spans and spans[-1][1] == index:
+                spans[-1] = (spans[-1][0], index + 1)
+            else:
+                spans.append((index, index + 1))
+        previous = char
+        index += 1
+    if len(contexts) != 1:
+        return None
+    return [command[start:end] for start, end in spans]
+
+
 def _segments(command: str) -> Iterator[list[str]]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars="();|&<>`\n")
+    for words, _ in _placed_segments(command, distinguish=False):
+        yield words
+
+
+def _placed_segments(command: str, *, distinguish: bool = True) -> Iterator[tuple[list[str], _Place]]:
+    """Keep the lexer segments, giving them distinct places only when both readings agree."""
+
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=_SHELL_PUNCTUATION)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -541,16 +629,54 @@ def _segments(command: str) -> Iterator[list[str]]:
     except ValueError:
         # Keep the visible words when the command has an incomplete quote or escape.
         words = re.findall(r"[^\s'\"`;|&()<>]+|[;|&()`\n]+", command)
+        distinguish = False
+    if distinguish:
+        distinguish = _punctuation_runs(command) == [word for word in words if _PUNCTUATION_WORD.fullmatch(word)]
+
+    groups = [(0, 0, 0)]
+    openers = [""]
+    next_group = 1
+    place: _Place = ()
     segment: list[str] = []
     for word in words:
         if _SHELL_SEPARATOR.fullmatch(word):
             if segment:
-                yield segment
+                yield segment, place
                 segment = []
         else:
+            if not segment and distinguish:
+                place = tuple(groups)
             segment.append(word)
+        if not distinguish or not _PUNCTUATION_WORD.fullmatch(word):
+            continue
+        for operator in _SHELL_OPERATOR.findall(word):
+            group, pipeline, stage = groups[-1]
+            if operator in {"|", "|&"}:
+                groups[-1] = (group, pipeline, stage + 1)
+            elif operator in {";", "&", "&&", "||", "\n"}:
+                groups[-1] = (group, pipeline + 1, 0)
+            elif operator in {"(", "<(", ">("} or (operator == "`" and openers[-1] != "`"):
+                groups.append((next_group, 0, 0))
+                openers.append(operator)
+                next_group += 1
+            elif operator in {")", "`"} and len(groups) > 1:
+                groups.pop()
+                openers.pop()
+            # A punctuation word containing a redirection stays in its original segment.
+            # Its place must reach all of that segment's words, including across group boundaries.
+            while segment and place != tuple(groups[:len(place)]):
+                place = place[:-1]
     if segment:
-        yield segment
+        yield segment, place
+
+
+def _apart(left: _Place, right: _Place) -> bool:
+    """Whether two places first differ at stages of the same group's pipeline."""
+
+    for first, second in zip(left, right, strict=False):
+        if first != second:
+            return first[:2] == second[:2]
+    return False
 
 
 def _option(word: str, value_options: frozenset[str]) -> tuple[str, str | None]:
@@ -562,22 +688,120 @@ def _option(word: str, value_options: frozenset[str]) -> tuple[str, str | None]:
     return word, None
 
 
+def _attached_texts(word: str) -> Iterator[str]:
+    """Every non-empty text after a letter of a single-dash option group."""
+
+    if not word.startswith("-") or word.startswith("--"):
+        return
+    for index, letter in enumerate(word[1:-1], start=1):
+        if letter in "/=":
+            break
+        yield word[index + 1:]
+
+
 def _leading_options(
-    words: Sequence[str], value_options: frozenset[str],
+    words: Sequence[str], value_options: frozenset[str], *, interspersed: bool = False,
 ) -> tuple[list[tuple[str, str]], Sequence[str]]:
     options: list[tuple[str, str]] = []
+    operands: list[str] = []
+    value: str | None
     index = 0
-    while index < len(words) and words[index].startswith("-") and words[index] != "-":
+    while index < len(words):
         word = words[index]
+        if not word.startswith("-") or word == "-":
+            if not interspersed:
+                break
+            operands.append(word)
+            index += 1
+            continue
         index += 1
         if word == "--":
             break
-        key, value = _option(word, value_options)
+        if len(word) > 2 and not word.startswith("--"):
+            # A short group is flags up to its first value letter, which takes the rest or the next
+            # word; an = straight after a letter gives it the rest, so a later = is the value's own.
+            for offset, letter in enumerate(word[1:], start=1):
+                key, rest = "-" + letter, word[offset + 1:]
+                if rest.startswith("="):
+                    value = rest[1:]
+                    break
+                if key in value_options:
+                    value = rest or None
+                    break
+                options.append((key, ""))
+            else:
+                continue
+        else:
+            key, value = _option(word, value_options)
         if value is None and key in value_options and index < len(words):
             value = words[index]
             index += 1
         options.append((key, value or ""))
-    return options, words[index:]
+    return options, [*operands, *words[index:]]
+
+
+def _sharing_options(words: Sequence[str]) -> list[tuple[str, str]]:
+    """Read every sharing option, even after an operand or another option's value."""
+
+    options: list[tuple[str, str]] = []
+    for index, word in enumerate(words):
+        key, equals, value = word.partition("=")
+        if key in _SHARING_OPTIONS:
+            if not equals and index + 1 < len(words):
+                value = words[index + 1]
+            options.append((key, value))
+    return options
+
+
+def _option_values(
+    words: Sequence[str], long_options: frozenset[str], letter: str,
+) -> Iterator[tuple[str, str]]:
+    """Every value of the long options or a short letter, in any word, as the sharing read does."""
+
+    for index, word in enumerate(words):
+        key, equals, value = word.partition("=")
+        if key in long_options:
+            if not equals and index + 1 < len(words):
+                value = words[index + 1]
+        elif match := re.match(rf"-(?!-)[^/=]*?{letter}", word):
+            # As in _attached_texts, only the letters before a slash or equals can name an option.
+            key = "-" + letter
+            value = word[match.end():]
+            if not value and index + 1 < len(words):
+                value = words[index + 1]
+            else:
+                value = value.removeprefix("=")
+        else:
+            continue
+        yield key, value
+
+
+def _bind_sources(words: Sequence[str]) -> list[str]:
+    """Read every volume and mount source, including after the image or another option's value."""
+
+    sources: list[str] = []
+    for key, value in _option_values(words, frozenset({"--volume", "--mount"}), "v"):
+        if key == "--mount":
+            # Docker reads a mount as one CSV record and matches its field names in any case.
+            try:
+                fields = next(csv.reader([value], strict=True), [])
+            except csv.Error as error:
+                raise ValueError("unreadable mount value") from error
+            for field in fields:
+                name, equals, source = field.partition("=")
+                if equals and name.lower() in {"source", "src"}:
+                    sources.append(source)
+        else:
+            source, colon, _ = value.partition(":")
+            if colon and source:
+                sources.append(source)
+    return sources
+
+
+def _workdirs(words: Sequence[str]) -> list[str]:
+    """Read every working-directory option after the Docker verb."""
+
+    return [value for _, value in _option_values(words, frozenset({"--workdir"}), "w") if value]
 
 
 def _assigned(words: Sequence[str]) -> dict[str, str]:
@@ -670,6 +894,9 @@ class _DockerCall:
     operands: Sequence[str]
     documents: frozenset[str] = frozenset()
     alternates: frozenset[str] = frozenset()
+    sharing: Sequence[tuple[str, str]] = ()
+    sources: Sequence[str] = ()
+    workdirs: Sequence[str] = ()
 
     def accesses_container(self) -> bool:
         verbs = _COMPOSE_ACCESS if self.compose else _CONTAINER_ACCESS | {"run", "create"}
@@ -688,8 +915,8 @@ class _DockerCall:
         if self.verb in {"run", "create"} and not self.compose:
             return [
                 value.removeprefix("container:").split(":", 1)[0]
-                for key, value in self.options
-                if key in _SHARING_OPTIONS and (value.startswith("container:") or key == "--volumes-from")
+                for key, value in self.sharing
+                if value.startswith("container:") or key == "--volumes-from"
             ]
         if self.verb == "cp":
             return [word.split(":", 1)[0] for word in self.operands[:2] if ":" in word]
@@ -703,8 +930,8 @@ class _DockerCall:
             else:
                 yield _container_identity(name)
         if self.verb in {"run", "create"} and not self.compose:
-            for key, value in self.options:
-                if key in _SHARING_OPTIONS and value in NETWORK_NAMES:
+            for _, value in self.sharing:
+                if value in NETWORK_NAMES:
                     yield NETWORK_NAMES[value], ""
 
 
@@ -741,8 +968,14 @@ def _docker_call(
             )
         if tail:
             verb = tail[0]
-            options, operands = _leading_options(tail[1:], _TARGET_OPTIONS | _SHARING_OPTIONS)
-            return _DockerCall(compose, verb, project, options, operands, documents, alternates)
+            added, removed = _VERB_OPTION_ARITY.get(verb, (frozenset(), frozenset()))
+            value_options = (_TARGET_OPTIONS | _SHARING_OPTIONS | added) - removed
+            options, operands = _leading_options(tail[1:], value_options, interspersed=verb == "export")
+            sharing = _sharing_options(tail[1:]) if verb in {"run", "create"} and not compose else ()
+            sources = _bind_sources(tail[1:]) if verb in {"run", "create"} else ()
+            return _DockerCall(
+                compose, verb, project, options, operands, documents, alternates, sharing, sources, _workdirs(tail[1:]),
+            )
     return None
 
 
@@ -759,6 +992,43 @@ def _mount_fenced(path: str, project: str) -> bool:
     return mount not in OPEN_SECRETS
 
 
+def _cd_operands(words: Sequence[str]) -> Iterator[str]:
+    """Read every cd operand in order, including those in quoted inner commands."""
+
+    for index, word in enumerate(words):
+        if word == "cd":
+            operand = next((part for part in words[index + 1:] if not part.startswith("-")), None)
+            if operand is not None:
+                yield operand
+        if _INNER_COMMAND.search(word):
+            for segment in _segments(word):
+                if segment != [word]:
+                    yield from _cd_operands(segment)
+
+
+def _container_directories(workdirs: Sequence[str], words: Sequence[str]) -> list[str]:
+    """The distinct directories that can anchor relative words in the container."""
+
+    directories = dict.fromkeys(("/", *map(_normal, workdirs)))
+    if len(directories) > _CONTAINER_DIRECTORY_LIMIT:
+        raise ValueError("too many container directories")
+    for operand in _cd_operands(words):
+        for directory in tuple(directories):
+            directories[_normal(posixpath.join(directory, operand))] = None
+            if len(directories) > _CONTAINER_DIRECTORY_LIMIT:
+                raise ValueError("too many container directories")
+    return list(directories)
+
+
+def _relative_words(word: str) -> Iterator[str]:
+    """Every relative path word and the relative text attached to a short option."""
+
+    for path in _PATH_WORD.findall(word):
+        if not path.startswith("/"):
+            yield path
+            yield from (text for text in _attached_texts(path) if not text.startswith("/"))
+
+
 def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None:
     names = docker.names()
     if docker.compose:
@@ -771,24 +1041,38 @@ def _container_rule(docker: _DockerCall, words: Sequence[str]) -> Refusal | None
     sharing = docker.verb in {"run", "create"} and not docker.compose
     if (guarded and not names) or ((guarded or sharing) and not all(map(_determinate, names))):
         return Refusal("container")
+    directories: list[str] | None = None
     for project, service in docker.targets():
         if project is None:
             continue
         if project in COMPOSE_FILES:
+            if directories is None:
+                directories = _container_directories(docker.workdirs, words)
+            patterns = (_ABSOLUTE_PATH, _ATTACHED_ABSOLUTE_PATH)
             match = next((
                 (word, path)
-                for word in words for expanded in _braces(word) for path in _ABSOLUTE_PATH.findall(expanded)
+                for word in words for expanded in _braces(word)
+                for pattern in patterns for path in pattern.findall(expanded)
                 if _mount_fenced(path, project) or _mount_fenced(_normal(path), project)
             ), None)
             if match is not None:
                 word, path = match
                 # Keep the source word when brace expansion produces the match.
-                spelling = path if path in _ABSOLUTE_PATH.findall(word) else word
+                spelling = path if any(path in pattern.findall(word) for pattern in patterns) else word
                 return Refusal("secret", spelling)
+            relative = next((
+                (word, path, directory)
+                for word in words for expanded in _braces(word) for path in _relative_words(expanded)
+                for directory in directories if _mount_fenced(_normal(posixpath.join(directory, path)), project)
+            ), None)
+            if relative is not None:
+                word, path, directory = relative
+                spelling = path if path in _relative_words(word) else word
+                return Refusal("secret", spelling, directory)
         if project not in _PROTECTED_PROJECTS:
             continue
         if (docker.accesses_container() and service in DATA_SERVICES | PARSE_SERVICES) or (
-            docker.verb == "inspect" and service in SECRET_ENV_SERVICES
+            docker.verb in {"inspect", "commit"} and service in SECRET_ENV_SERVICES
         ):
             return Refusal("container")
     if (docker.compose and docker.verb == "config"
@@ -802,7 +1086,7 @@ def _database_rule(words: Sequence[str], docker: _DockerCall | None) -> str | No
     tokens = set(_WORD.findall(" ".join(words)))
     if not tokens & DATABASE_CLIENTS:
         return None
-    tokens.update(word[2:] for word in tokens.copy() if word.startswith(("-d", "-h")))
+    tokens.update(text for word in tokens.copy() for text in _attached_texts(word))
     if tokens & _DATABASE_HOSTS or any(
         project in _PROTECTED_PROJECTS and service == POSTGRES_SERVICE
         for project, service in map(_container_identity, tokens)
@@ -1149,30 +1433,35 @@ def _command_rule(
     if (table := _KEPT_TURNS_WORD.search(command)) and _has_database_word(command, cwd, resolve, depth):
         return Refusal("kept-turns", table[0])
 
-    directories = {cwd: None}
-    # Each possible path, and whether a recursive reader takes it, so an ancestor refuses too.
-    possible_paths: dict[str, bool] = {}
+    # Keep directory order, with None for the working directory and each cd, which reach all places.
+    directories: dict[str, list[_Place] | None] = {cwd: None}
+    # Each possible path holds the place and recursive reach of every segment that names it.
+    possible_paths: dict[str, list[tuple[_Place, bool]]] = {}
     implicit_roots = _implicit_search_roots(command, cwd, origin)
     assignments = list(prior)
     minimal_mode = "CLAUDE_CODE_SIMPLE" in _assigned(assignments)
-    for words in _segments(command):
+    for words, place in _placed_segments(command):
+        segment_paths: dict[str, bool] = {}
         recursive, _, patterns = _recursive_reader(words)
         for index, word in enumerate(words):
-            _, value = _option(word, _PATH_OPTIONS)
-            path = (value or "") if word.startswith("-") else word
-            if path and not path.startswith("-"):
+            texts = (word.partition("=")[2], *_attached_texts(word)) if word.startswith("-") else (word,)
+            for path in texts:
+                if not path or path.startswith("-"):
+                    continue
                 # A quoted inner command, such as sh -c's, is read word by word too.
                 candidates = (path, *path.split(), *_WORD_ABSOLUTE_PATH.findall(path))
                 if patterns is not None and index in patterns:
                     for candidate in candidates:
-                        possible_paths.setdefault(candidate, False)
+                        segment_paths.setdefault(candidate, False)
                     continue
                 for candidate in candidates:
-                    possible_paths[candidate] = possible_paths.get(candidate, False) or recursive
+                    segment_paths[candidate] = segment_paths.get(candidate, False) or recursive
                 for absolute in _WORD_ABSOLUTE_PATH.findall(path):
                     # An open key is a file and cannot anchor a relative operand.
                     if not any(map(_open_secret_file, _path_forms(absolute, cwd, resolve))):
-                        directories[absolute] = None
+                        places = directories.setdefault(absolute, [])
+                        if places is not None and place not in places:
+                            places.append(place)
         if changed := _changed_directory(words, cwd):
             cwd, operand, base = changed
             origin = (operand, base)
@@ -1183,6 +1472,14 @@ def _command_rule(
             refusal = _container_rule(docker, words)
             if refusal:
                 return refusal
+            for source in docker.sources:
+                segment_paths[source] = True
+            if docker.verb == "export":
+                for key, value in docker.options:
+                    if key in _EXPORT_OUTPUT_OPTIONS and value:
+                        segment_paths.setdefault(value, False)
+        for value, search in segment_paths.items():
+            possible_paths.setdefault(value, []).append((place, search))
         nests = depth < _INNER_DEPTH
         # An inner command that runs its own docker call is judged inside it, where its exec target
         # is known; any other quoted word, a connection string among them, stays with its client.
@@ -1221,9 +1518,17 @@ def _command_rule(
             if rule:
                 return Refusal(rule, cd_word, root if cd_word is None else cd_base)
         possible_paths.pop(root, None)
-    for value, search in possible_paths.items():
+    # An absolute path is named before a relative one joined beneath it, as a group's earlier
+    # letters are when the absolute text after its last letter anchors them.
+    for value, entries in sorted(possible_paths.items(), key=lambda item: not posixpath.isabs(item[0])):
         absolute = posixpath.isabs(value)
         for directory in ("/",) if absolute else directories:
+            readers = entries
+            if not absolute and (anchors := directories[directory]) is not None:
+                readers = [entry for entry in entries if any(not _apart(entry[0], anchor) for anchor in anchors)]
+            if not readers:
+                continue
+            search = any(recursive for _, recursive in readers)
             for path in _path_forms(value, directory, resolve):
                 rule = _path_rule(path, search=search)
                 if rule:
@@ -1342,6 +1647,9 @@ def main() -> int:
     if refusal is None:
         return 0
 
+    # A plain string key has built-in hashing and equality, so the lookup cannot raise.
+    if type(refusal.rule) is not str or refusal.rule not in _REFUSALS:
+        refusal = Refusal("unreadable")
     rule = refusal.rule
     journal_note = ""
     try:

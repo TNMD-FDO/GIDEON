@@ -17,7 +17,7 @@ from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
 # Bump when rendered citation text or the choice of full and short forms changes.
-CITATION_FORMAT: Final = 14
+CITATION_FORMAT: Final = 15
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -32,6 +32,9 @@ SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "appendix": "(appendix)",
     "order": "(order)",
     "unknown": "(section not identified)",
+})
+LABELLED_SECTIONS: Final = frozenset({
+    "concurrence", "dissent", "concurrence_dissent", "plurality", "syllabus", "headmatter",
 })
 NAMED_SECTIONS: Final[Mapping[str, str]] = MappingProxyType({
     "concurrence": "concurring",
@@ -232,6 +235,8 @@ class CitationHit:
     span: CanonicalSpan | None = field(default=None, repr=False)
     page_facts: PageFacts | None = field(default=None, repr=False)
     case_key: str | None = None
+    parent_section_type: str | None = field(default=None, repr=False)
+    parent_section_author: str | None = field(default=None, repr=False)
 
     @property
     def case(self) -> str:
@@ -791,16 +796,40 @@ def shown_section_attribution(hit: CitationHit) -> tuple[str | None, str | None]
     return None, single_name(hit.section_author) if hit.section_type in NAMED_SECTIONS else None
 
 
-def _section_label(hit: CitationHit) -> str:
-    label = SECTION_LABELS.get(hit.section_type)
+def writing_attribution(hit: CitationHit) -> tuple[str, str | None]:
+    """Return the writing's section type and shown author, including for a footnote."""
+
+    if (
+        hit.section_type == "footnote" and hit.parent_section_type is not None
+        and hit.parent_section_type in LABELLED_SECTIONS
+    ):
+        hit = replace(hit, section_type=hit.parent_section_type, section_author=hit.parent_section_author)
+    return hit.section_type, shown_section_attribution(hit)[1]
+
+
+def _writing_section_label(section_type: str, author: str | None) -> str:
+    label = SECTION_LABELS.get(section_type)
     if label is None:
         raise ValueError("unsupported citation section type")
-    footnote, author = shown_section_attribution(hit)
-    if hit.section_type == "footnote":
-        return f"[fn {footnote}]" if footnote else "[fn]"
     if author:
-        return f"({author}, J., {NAMED_SECTIONS[hit.section_type]})"
+        return f"({author}, J., {NAMED_SECTIONS[section_type]})"
     return label
+
+
+def writing_label(hit: CitationHit) -> str | None:
+    """Return the citation's writing label for a labelled writing."""
+
+    section_type, author = writing_attribution(hit)
+    return _writing_section_label(section_type, author) if section_type in LABELLED_SECTIONS else None
+
+
+def _section_label(hit: CitationHit) -> str:
+    if hit.section_type == "footnote":
+        footnote, _ = shown_section_attribution(hit)
+        mark = f"[fn {footnote}]" if footnote else "[fn]"
+        label = writing_label(hit)
+        return f"{label} {mark}" if label else mark
+    return _writing_section_label(*writing_attribution(hit))
 
 
 def _badges(hit: CitationHit) -> dict[str, str]:

@@ -3,7 +3,8 @@
 Each pass clears any password set by a passwordless role, restores its past
 password validity, grants the database specs' named roles CONNECT and TEMPORARY,
 revokes both from PUBLIC on every database, and revokes PUBLIC's large-object
-constructors in GIDEON's database.
+constructors in both application databases. The frontend reader gains login
+only after its column grants have been verified against the frontend's catalog.
 
 Every statement reaches the server through ``docker compose exec`` over the
 container's unix socket, which the official image trusts for every role, so no
@@ -19,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
-from gideon.host import pgbackrest, report, stack
+from gideon.host import owuitables, pgbackrest, report, stack
 from gideon.host.secrets import read_secret
 from gideon.host.sysio import CompletedText, Host, PathLike
 
@@ -28,13 +29,18 @@ _SUPERUSER: Final = "postgres"
 _ADMIN_DATABASE: Final = "postgres"
 _SCHEMA_ROLE: Final = "gideon"
 _SCHEMA_DATABASE: Final = "gideon"
+_OWUI_DATABASE: Final = "openwebui"
+OWUI_READER_ROLE: Final = "gideon_ro_owui"
 # exempt: a fixed past instant, not a tuned figure. Postgres checks it on
 # every password method, so a password a passwordless role sets is expired.
 _PASSWORDLESS_VALID_UNTIL: Final = "2000-01-01 00:00:00+00"
 _LARGE_OBJECT_CONSTRUCTORS: Final = (
-    "pg_catalog.lo_create(oid), pg_catalog.lo_creat(integer), pg_catalog.lo_from_bytea(oid, bytea)"
+    "pg_catalog.lo_create(oid)", "pg_catalog.lo_creat(integer)", "pg_catalog.lo_from_bytea(oid, bytea)"
 )
 REPLAY_WAIT_SECONDS: Final = 900.0
+# exempt: mechanics, not a tuned figure. How long one session's end is awaited
+# before a refused reader convergence reports it still open.
+_READER_END_WAIT_MILLISECONDS: Final = 5000
 _REPLAY_POLL_SECONDS: Final = 2.0
 # The version is spliced into SQL as a literal, so the accepted names are the
 # characters a version can safely be.
@@ -43,13 +49,14 @@ _MIGRATION_NAME = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
 
 @dataclass(frozen=True, slots=True)
 class RoleSpec:
-    """One login role, its optional password file, and its predefined memberships."""
+    """One role, its optional password file, memberships, and initial login attribute."""
 
     name: str
     secret_name: str | None = None
     # Granted by the superuser on every converge (idempotent): a migration
     # runs as gideon, which may not grant a predefined role.
     memberships: tuple[str, ...] = ()
+    no_login: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,9 +81,11 @@ ROLE_SPECS: Final[tuple[RoleSpec, ...]] = (
     RoleSpec("gideon_keeper", "postgres_gideon_keeper_password"),
     RoleSpec("gideon_upload", "postgres_gideon_upload_password"),
     RoleSpec("gideon_ro_sibling", "postgres_gideon_ro_sibling_password"),
+    RoleSpec("gideon_retention"),
+    RoleSpec(OWUI_READER_ROLE, "postgres_gideon_ro_owui_password", no_login=True),
 )
 DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
-    DatabaseSpec("openwebui", "openwebui"),
+    DatabaseSpec(_OWUI_DATABASE, "openwebui", connect_roles=(OWUI_READER_ROLE,)),
     # Removing a role from either tuple requires an explicit revoke in that
     # change, since converge reasserts named grants and revokes only from PUBLIC.
     DatabaseSpec(
@@ -84,11 +93,18 @@ DATABASE_SPECS: Final[tuple[DatabaseSpec, ...]] = (
         connect_roles=(
             "gideon_audit", "gideon_ro_metrics", "gideon_eval", "gideon_worker",
             "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
-            "gideon_ro_sibling",
+            "gideon_ro_sibling", "gideon_retention",
         ),
         temporary_roles=("gideon_worker",),
     ),
 )
+
+# E81 starting value: bound one read within the reconcile's interval.
+OWUI_READER_STATEMENT_TIMEOUT_SECONDS: Final = 10
+# E81 starting value: release locks when the reader's transaction sits idle.
+OWUI_READER_IDLE_TRANSACTION_TIMEOUT_SECONDS: Final = 5
+# E81 starting value: end a whole read transaction within one reconcile interval.
+OWUI_READER_TRANSACTION_TIMEOUT_SECONDS: Final = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,13 +303,14 @@ def _statement(
     return None
 
 
-def _create_role_sql(role: str, password: str) -> str:
+def _create_role_sql(role: str, password: str, *, no_login: bool = False) -> str:
     """CREATE ROLE with its password bound through a psql variable, never interpolated."""
 
     if any(character in password for character in "\r\n\x00"):
         raise ValueError("the password contains CR, LF, or NUL")
     escaped = password.replace("'", "''")
-    return f"\\set pw '{escaped}'\nCREATE ROLE {role} LOGIN PASSWORD :'pw';\n"
+    login = "NOLOGIN" if no_login else "LOGIN"
+    return f"\\set pw '{escaped}'\nCREATE ROLE {role} {login} PASSWORD :'pw';\n"
 
 
 def _migration_files(io: Host, root: Path) -> tuple[Path, ...] | str:
@@ -378,9 +395,10 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
     lets a login set its own password, so every pass, as the superuser, nulls
     it and restores the past validity the role cannot move. ``CREATE
     DATABASE`` cannot share a transaction, so every creation is its own
-    autocommit statement, followed by the named CONNECT and TEMPORARY grants
-    before both privileges are revoked from PUBLIC on every database, and,
-    in GIDEON's database, the PUBLIC large-object constructors' revoke.
+    autocommit statement. The frontend's large-object constructors are fenced
+    before the named CONNECT and TEMPORARY grants. Both privileges are then
+    revoked from PUBLIC on every database, as are the constructors in GIDEON's
+    database.
     """
 
     checkout = Path(__file__).parents[2] if root is None else Path(root)
@@ -393,13 +411,14 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
         if spec.name in roles:
             continue
         if spec.secret_name is None:
-            sql = f"CREATE ROLE {spec.name} LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
+            login = "NOLOGIN" if spec.no_login else "LOGIN"
+            sql = f"CREATE ROLE {spec.name} {login} VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
         else:
             secret = read_secret(io, spec.secret_name)
             if not secret.ok or secret.value is None:
                 return replace(report, problem=secret.problem or f"Secret is unavailable: {spec.secret_name}.", fix=secret.fix)
             try:
-                sql = _create_role_sql(spec.name, secret.value)
+                sql = _create_role_sql(spec.name, secret.value, no_login=spec.no_login)
             except ValueError as exc:
                 return replace(
                     report,
@@ -468,6 +487,26 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
             return replace(report, problem=error, fix=_logs_fix(rendered_dir))
         report = replace(report, created_databases=report.created_databases + (database.name,))
 
+    # Function privileges are per database. The frontend's owner keeps its
+    # existing reach, and the reader cannot connect before this fence exists.
+    constructors = ", ".join(_LARGE_OBJECT_CONSTRUCTORS)
+    frontend = next(database for database in DATABASE_SPECS if database.name == _OWUI_DATABASE)
+    error = _statement(
+        io,
+        rendered_dir,
+        role=_SUPERUSER,
+        database=_OWUI_DATABASE,
+        sql=(
+            "BEGIN;\n"
+            f"REVOKE EXECUTE ON FUNCTION {constructors} FROM PUBLIC;\n"
+            f"GRANT EXECUTE ON FUNCTION {constructors} TO {frontend.owner};\n"
+            "COMMIT;\n"
+        ),
+        action="fence the frontend's large-object constructors",
+    )
+    if error is not None:
+        return replace(report, problem=error, fix=_logs_fix(rendered_dir))
+
     for database in DATABASE_SPECS:
         for privilege, roles in (
             ("CONNECT", database.connect_roles),
@@ -517,10 +556,207 @@ def converge(io: Host, rendered_dir: PathLike, root: PathLike | None = None) -> 
         rendered_dir,
         role=_SUPERUSER,
         database=_SCHEMA_DATABASE,
-        sql=f"REVOKE EXECUTE ON FUNCTION {_LARGE_OBJECT_CONSTRUCTORS} FROM PUBLIC;\n",
+        sql=f"REVOKE EXECUTE ON FUNCTION {constructors} FROM PUBLIC;\n",
         action="REVOKE EXECUTE ON the large-object constructors FROM PUBLIC",
     )
     if error is not None:
         return replace(report, problem=error, fix=_logs_fix(rendered_dir))
 
     return _run_migrations(io, rendered_dir, checkout, report)
+
+
+def _owui_catalog_sql(expected: str) -> str:
+    markers = ", ".join(f"'{name}'" for name in sorted(owuitables.SOFT_DELETE_MARKERS))
+    return f"""WITH expected(table_name, column_name, data_type) AS (VALUES
+{expected}
+), columns AS (
+    SELECT c.table_schema || '.' || c.table_name AS table_name, c.column_name, c.data_type
+    FROM information_schema.columns c
+    JOIN information_schema.tables t USING (table_catalog, table_schema, table_name)
+    WHERE t.table_type = 'BASE TABLE'
+)
+SELECT e.table_name || '.' || e.column_name
+FROM expected e
+WHERE NOT EXISTS (
+    SELECT 1 FROM columns c
+    WHERE c.table_name = e.table_name AND c.column_name = e.column_name AND c.data_type = e.data_type
+)
+UNION
+SELECT c.table_name || '.' || c.column_name FROM columns c
+WHERE c.table_name IN (SELECT table_name FROM expected) AND c.column_name IN ({markers})
+ORDER BY 1;
+"""
+
+
+def _owui_grant_sql() -> str:
+    # The reader keeps PUBLIC's USAGE on the schema, which its reads need.
+    grants = [
+        "BEGIN;",
+        f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {OWUI_READER_ROLE};",
+        f"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {OWUI_READER_ROLE};",
+        f"REVOKE CREATE ON SCHEMA public FROM {OWUI_READER_ROLE};",
+        f"REVOKE CREATE, TEMPORARY ON DATABASE {_OWUI_DATABASE} FROM {OWUI_READER_ROLE};",
+    ]
+    for table, columns in owuitables.TABLE_COLUMNS.items():
+        names = ", ".join(column.name for column in columns)
+        grants.append(f"GRANT SELECT ({names}) ON TABLE {table} TO {OWUI_READER_ROLE};")
+    grants.append("COMMIT;")
+    return "\n".join(grants) + "\n"
+
+
+def _owui_privileges_sql(expected: str) -> str:
+    # Effective privileges include PUBLIC's grants and inherited grants. The
+    # SELECT set must match in both directions, with no whole-table access,
+    # column writes, grant options, sequence access, object creation in any
+    # schema or the database, or access to a large-object constructor. The
+    # sequence check raises on any other relation, and the planner may test
+    # it before the kind filter, so the sequences are chosen behind a fence.
+    constructors = ", ".join(f"('{name}')" for name in _LARGE_OBJECT_CONSTRUCTORS)
+    return f"""WITH expected(table_name, column_name, data_type) AS (VALUES
+{expected}
+), relations AS (
+    SELECT c.oid, n.nspname || '.' || c.relname AS table_name
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+), columns AS (
+    SELECT r.oid, r.table_name, a.attname::text AS column_name, a.attnum
+    FROM relations r JOIN pg_catalog.pg_attribute a ON r.oid = a.attrelid
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+), readable AS (
+    SELECT table_name, column_name FROM columns
+    WHERE pg_catalog.has_column_privilege('{OWUI_READER_ROLE}', oid, attnum, 'SELECT')
+), missing AS (
+    SELECT table_name, column_name FROM expected EXCEPT SELECT * FROM readable
+), extra AS (
+    SELECT * FROM readable EXCEPT SELECT table_name, column_name FROM expected
+), sequences AS MATERIALIZED (
+    SELECT c.oid, n.nspname || '.' || c.relname AS sequence_name
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+    WHERE n.nspname = 'public' AND c.relkind = 'S'
+), constructors(signature) AS (VALUES {constructors})
+SELECT table_name FROM missing
+UNION SELECT table_name FROM extra
+UNION SELECT table_name FROM relations
+WHERE pg_catalog.has_table_privilege('{OWUI_READER_ROLE}', oid,
+    'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN')
+UNION SELECT table_name FROM columns
+WHERE pg_catalog.has_column_privilege('{OWUI_READER_ROLE}', oid, attnum,
+    'INSERT, UPDATE, REFERENCES, SELECT WITH GRANT OPTION')
+UNION SELECT sequence_name FROM sequences
+WHERE pg_catalog.has_sequence_privilege('{OWUI_READER_ROLE}', oid, 'USAGE, SELECT, UPDATE')
+UNION SELECT 'schema ' || n.nspname FROM pg_catalog.pg_namespace n
+WHERE pg_catalog.has_schema_privilege('{OWUI_READER_ROLE}', n.oid, 'CREATE')
+UNION SELECT 'database ' || pg_catalog.current_database()
+WHERE pg_catalog.has_database_privilege('{OWUI_READER_ROLE}', pg_catalog.current_database(), 'CREATE, TEMPORARY')
+UNION SELECT signature FROM constructors
+WHERE pg_catalog.to_regprocedure(signature) IS NULL
+    OR pg_catalog.has_function_privilege('{OWUI_READER_ROLE}', pg_catalog.to_regprocedure(signature), 'EXECUTE')
+ORDER BY 1;
+"""
+
+
+def _owui_psql(
+    io: Host, rendered_dir: PathLike, sql: str, action: str, *, query: bool = False,
+) -> tuple[str, ...] | report.Problem:
+    flags: tuple[str, ...] = ("-v", "ON_ERROR_STOP=1")
+    if query:
+        flags = ("-tA", *flags)
+    fix = _logs_fix(rendered_dir)
+    try:
+        result = _psql(io, rendered_dir, role=_SUPERUSER, database=_OWUI_DATABASE, flags=flags, sql=sql)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return report.Problem(f"psql {action} failed: {type(exc).__name__}", fix)
+    if result.returncode != 0:
+        return report.Problem(f"psql {action} failed: exit {result.returncode}", fix)
+    return tuple(line.strip() for line in result.stdout.splitlines() if line.strip())
+
+
+def converge_owui_reader(io: Host, rendered_dir: PathLike) -> str | report.Problem:
+    """Verify the frontend's catalog and converge its reader's column grants.
+
+    The tables exist only after the frontend's first start, so this runs once
+    the frontend is ready. The revoke and the grants share one transaction,
+    so a hand-added grant is removed without the reader losing its reach. Login
+    is given only after the privileges read back equal the column list, and
+    every refusal takes it away, so a reader whose reach is not exactly the
+    list cannot connect.
+    """
+    fix = stack.logs_fix(rendered_dir, "open-webui")
+
+    def refuse(problem: report.Problem) -> report.Problem:
+        # NOLOGIN refuses the next connection alone; a session already open
+        # keeps whatever reach the refused read-back found, so it is ended.
+        notes: list[str] = []
+        disabled = _owui_psql(
+            io, rendered_dir, f"ALTER ROLE {OWUI_READER_ROLE} NOLOGIN;\n", "disable frontend reader login",
+        )
+        if isinstance(disabled, report.Problem):
+            notes.append(disabled.problem)
+        ended = _owui_psql(
+            io,
+            rendered_dir,
+            # The planner may evaluate a WHERE clause's terms in any order,
+            # so the reader's sessions are chosen first behind a fence and
+            # no other session is ever passed to the terminate call. The call
+            # also answers false for a session that left on its own, so the
+            # survivors are counted afresh by a second statement.
+            "WITH readers AS MATERIALIZED (SELECT pid FROM pg_catalog.pg_stat_activity "
+            f"WHERE usename = '{OWUI_READER_ROLE}' AND pid <> pg_catalog.pg_backend_pid())\n"
+            f"SELECT count(pg_catalog.pg_terminate_backend(pid, {_READER_END_WAIT_MILLISECONDS})) FROM readers;\n"
+            "SELECT count(*) FROM pg_catalog.pg_stat_activity "
+            f"WHERE usename = '{OWUI_READER_ROLE}' AND pid <> pg_catalog.pg_backend_pid();\n",
+            "end frontend reader sessions",
+            query=True,
+        )
+        if isinstance(ended, report.Problem):
+            notes.append(ended.problem)
+        elif ended[-1:] != ("0",):
+            notes.append("a frontend reader session did not end")
+        if not notes:
+            return problem
+        # The follow-up's failure is the database server's, so its logs join
+        # the original fix when that names another service's.
+        postgres = _logs_fix(rendered_dir)
+        fix = problem.fix if problem.fix == postgres else f"{problem.fix}; {postgres}"
+        return report.Problem("; ".join((problem.problem, *notes)), fix)
+
+    expected = ",\n".join(
+        f"    ('{table}', '{column.name}', '{column.data_type}')"
+        for table, columns in owuitables.TABLE_COLUMNS.items() for column in columns
+    )
+    catalog = _owui_psql(io, rendered_dir, _owui_catalog_sql(expected), "frontend catalog query", query=True)
+    if isinstance(catalog, report.Problem):
+        return refuse(catalog)
+    if catalog:
+        return refuse(report.Problem(f"Frontend catalog differs at {', '.join(catalog)}", fix))
+
+    for sql, action in (
+        (_owui_grant_sql(), "converge frontend reader grants"),
+        (
+            "BEGIN;\n"
+            f"ALTER ROLE {OWUI_READER_ROLE} SET default_transaction_read_only = on;\n"
+            f"ALTER ROLE {OWUI_READER_ROLE} SET statement_timeout = '{OWUI_READER_STATEMENT_TIMEOUT_SECONDS}s';\n"
+            f"ALTER ROLE {OWUI_READER_ROLE} SET idle_in_transaction_session_timeout = '{OWUI_READER_IDLE_TRANSACTION_TIMEOUT_SECONDS}s';\n"
+            f"ALTER ROLE {OWUI_READER_ROLE} SET transaction_timeout = '{OWUI_READER_TRANSACTION_TIMEOUT_SECONDS}s';\n"
+            "COMMIT;\n",
+            "set frontend reader defaults",
+        ),
+    ):
+        result = _owui_psql(io, rendered_dir, sql, action)
+        if isinstance(result, report.Problem):
+            return refuse(result)
+
+    privileges = _owui_psql(
+        io, rendered_dir, _owui_privileges_sql(expected), "frontend privilege query", query=True,
+    )
+    if isinstance(privileges, report.Problem):
+        return refuse(privileges)
+    if privileges:
+        return refuse(report.Problem(f"Frontend reader privileges differ at {', '.join(privileges)}", fix))
+
+    enabled = _owui_psql(
+        io, rendered_dir, f"ALTER ROLE {OWUI_READER_ROLE} LOGIN;\n", "enable frontend reader login",
+    )
+    if isinstance(enabled, report.Problem):
+        return refuse(enabled)
+    return "frontend reader grants are current"

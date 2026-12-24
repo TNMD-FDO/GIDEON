@@ -507,6 +507,10 @@ def calls_to(node: ast.AST, *names: str) -> list[ast.Call]:
 
 def releases_after_down(teardown: ast.FunctionDef) -> bool:
     downs = calls_to(teardown, "stack.down", "cls.stack.down")
+    downs.extend(
+        call for call in calls_to(teardown, "cls.stack.compose")
+        if call.args and isinstance(call.args[0], ast.Constant) and call.args[0].value == "down"
+    )
     releases = calls_to(teardown, "cls.guard.release")
     if len(downs) != 1 or len(releases) != 1:
         return False
@@ -518,7 +522,7 @@ def releases_after_down(teardown: ast.FunctionDef) -> bool:
     )
 
 
-def wiring_findings(source: str) -> set[str]:
+def wiring_findings(source: str, *, shared_stack_source: str | None = None) -> set[str]:
     methods = {
         node.name: node for definition in ast.parse(source).body if isinstance(definition, ast.ClassDef)
         for node in definition.body if isinstance(node, ast.FunctionDef)
@@ -531,6 +535,22 @@ def wiring_findings(source: str) -> set[str]:
     if teardown is None or not releases_after_down(teardown):
         findings.add("release the guard in finally after stack.down()")
     compose = methods.get("compose")
+    if shared_stack_source is not None:
+        # The reconcile's module uses the manifest contract's stack directly.
+        # Its Host routes the product's Compose calls through that same stack.
+        if setup is None or not any(
+            ast.unparse(call) == "manifest_contract.ContractStack(cls.guard)"
+            for call in calls_to(setup, "manifest_contract.ContractStack")
+        ):
+            findings.add("pass the descriptor to the shared stack")
+        run = methods.get("run")
+        if run is None or not calls_to(run, "self.stack.compose"):
+            findings.add("route the product's Compose calls through the shared stack")
+        compose = next((
+            node for definition in ast.parse(shared_stack_source).body
+            if isinstance(definition, ast.ClassDef) and definition.name == "ContractStack"
+            for node in definition.body if isinstance(node, ast.FunctionDef) and node.name == "compose"
+        ), None)
     calls = [] if compose is None else calls_to(compose, "subprocess.run")
     if not calls or not all(
         any(keyword.arg == "pass_fds" and ast.unparse(keyword.value) == "(self.guard.fd,)"
@@ -546,6 +566,18 @@ class ContractWiring(unittest.TestCase):
         for filename in ("owui_apply_manifest.py", "search_sentinel.py"):
             with self.subTest(filename=filename):
                 self.assertEqual(wiring_findings((CONTRACT_DIR / filename).read_text()), set())
+
+    def test_reconcile_holds_the_guard_through_the_shared_stack(self) -> None:
+        source = (CONTRACT_DIR / "owui_reconcile_tables.py").read_text()
+        shared = (CONTRACT_DIR / "owui_apply_manifest.py").read_text()
+        self.assertEqual(wiring_findings(source, shared_stack_source=shared), set())
+        self.assertIn("pass the descriptor to the shared stack", wiring_findings(
+            source.replace("manifest_contract.ContractStack(cls.guard)", "manifest_contract.ContractStack()"),
+            shared_stack_source=shared,
+        ))
+        self.assertIn("route the product's Compose calls through the shared stack", wiring_findings(
+            source.replace("self.stack.compose(", "subprocess.run("), shared_stack_source=shared,
+        ))
 
     def test_each_wiring_check_rejects_a_seeded_source(self) -> None:
         source = textwrap.dedent("""\

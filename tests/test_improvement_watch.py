@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import get_args
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from test_improvement_feedback import SITE_PATH, SITE_TEXT
@@ -21,6 +21,8 @@ from test_improvement_proposals import (
     SUPPORT_RUNS_PATH,
     ReadOnlyHost,
 )
+from test_improvement_ratingwindows import _reading, _turn
+from test_improvement_shape import NOW
 
 from gideon.evaluation import evalset, judgments, panel_record
 from gideon.host import site
@@ -29,7 +31,13 @@ from gideon.host.sysio import Command, PathLike
 from gideon.improvement import candidatesfile, candidateswait, triggers
 from gideon.improvement.feedback import SectionRatings
 from gideon.improvement.measures import READERS
-from gideon.improvement.sections import FEEDBACK_WINDOW_DAYS, Context, SectionReport
+from gideon.improvement.sections import (
+    FEEDBACK_WINDOW_DAYS,
+    Context,
+    SectionReport,
+    shape,
+    window_cutoff,
+)
 from gideon.improvement.sections.triggers import (
     TRIGGERS_SECTION,
     evaluate_clause,
@@ -435,6 +443,44 @@ class CommittedRunTriggers(unittest.TestCase):
         loaded = triggers.load_trigger_registry(REGISTRY_PATH)
         assert loaded.registry is not None
         self.registry = loaded.registry
+
+    def test_abstention_floor_uses_both_figures_over_consecutive_windows(self) -> None:
+        trigger = self.registry.by_id["abstention-floor"]
+        assert trigger.condition is not None
+        rated, down_pct = trigger.condition.clauses
+        for downs, state, newest_share in (
+            ((4, 4), "fired", 67),
+            ((3, 4), "not fired", 50),
+            ((4, 3), "not fired", 67),
+            ((4,), "not yet measurable", 67),
+        ):
+            with self.subTest(downs=downs):
+                turns = tuple(
+                    _turn(
+                        "floor", "down" if index < down else "up",
+                        int(window_cutoff(NOW, window * FEEDBACK_WINDOW_DAYS)) - 1, f"{window}-{index}",
+                    )
+                    for window, down in enumerate(downs) for index in range(6)
+                )
+                records = tuple(record for record, _ in turns)
+                sql = shape.statement({record.message_id for record in records})
+                host = ReadOnlyHost(run_stdout_by_sql={sql: "\n".join(line for _, line in turns)})
+                reading = _reading(records, source="listed", covered_days=len(downs) * FEEDBACK_WINDOW_DAYS)
+                context = replace(
+                    reader_context(host, self.registry), candidates=dict,
+                    feedback=Mock(return_value=reading), now=lambda: NOW,
+                )
+                result = TRIGGERS_SECTION.render(context)
+                assert isinstance(result, SectionReport)
+                row = next(row for row in result.rows if row.name == trigger.id)
+                self.assertEqual(row.state, state)
+                self.assertEqual(row.detail, (
+                    f"{rated.figure} 6 {rated.op} {rated.value} on {rated.runs} runs "
+                    f"({len(downs)} of {rated.runs} measured); "
+                    f"{down_pct.figure} {newest_share} {down_pct.op} {down_pct.value} on {down_pct.runs} runs "
+                    f"({len(downs)} of {down_pct.runs} measured); reopens {trigger.reopens} ({trigger.register})"
+                ))
+                self.assertEqual(sum(statement == sql for _, statement in host.calls), 1)
 
     def test_judge_fallback_reads_the_standing_panel_figures(self) -> None:
         trigger = self.registry.by_id["judge-fallback"]

@@ -109,6 +109,15 @@ class PlacedCitation:
 
 
 @dataclass(frozen=True, slots=True)
+class QuotationSpan:
+    """A terminal quotation's clean-text offsets and whole flag."""
+
+    start: int
+    end: int
+    whole: bool
+
+
+@dataclass(frozen=True, slots=True)
 class SentenceSpan:
     """A terminal answer span with absent or unreadable fields held as None."""
 
@@ -118,6 +127,7 @@ class SentenceSpan:
     shown: events.SentenceShown | None
     passages: tuple[int, ...] | None
     citations: tuple[PlacedCitation, ...] | None = None
+    quotations: tuple[QuotationSpan, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +188,7 @@ class Failure:
 
 def _retrieve(
     io: Host, rendered_dir: PathLike, message: str, overrides: Mapping[str, object] | None,
-    *, message_id: str | None = None, generation: str | None = None,
+    *, message_id: str | None = None, generation: str | None = None, chat_id: str | None = None,
 ) -> door.DoorReply:
     body: dict[str, object] = {"message": message, "stop_after": "retrieve"}
     if message_id is not None:
@@ -189,7 +199,7 @@ def _retrieve(
         body["generation"] = generation
     return door.request(
         io, rendered_dir, url=f"http://{API_SERVICE_NAME}:{ENGINE_PORT}{TURN_PATH}",
-        body=body, max_time=TURN_TIMEOUT_SECONDS, keep_failure_detail=True,
+        body=body, max_time=TURN_TIMEOUT_SECONDS, keep_failure_detail=True, chat_id=chat_id,
     )
 
 
@@ -443,19 +453,35 @@ def _parse_frozen_retrieval(
     return FrozenRetrieval(evidence.lockfiles, cast(SupportLevel, support_level), expected, float(total))
 
 
+def _read_quotation_spans(quotations: object, start: int, end: int) -> tuple[QuotationSpan, ...] | None:
+    if not isinstance(quotations, list):
+        return None
+    spans = []
+    for entry in quotations:
+        if not isinstance(entry, dict):
+            return None
+        first, last, whole = entry.get("start"), entry.get("end"), entry.get("whole")
+        if type(first) is not int or type(last) is not int or type(whole) is not bool or not start <= first < last <= end:
+            return None
+        spans.append(QuotationSpan(first, last, whole))
+    return tuple(spans)
+
+
 def _read_sentence_span(span: Mapping[str, object]) -> SentenceSpan:
     # Inline composition has already checked offsets and any supplied citations.
     kind, shown, citations = span.get("kind"), span.get("shown"), span.get("citations")
+    start, end = cast(int, span["start"]), cast(int, span["end"])
     placed = (
         tuple(PlacedCitation(citation["passage"], citation["text"]) for citation in citations)
         if isinstance(citations, list) else None
     )
     return SentenceSpan(
-        start=cast(int, span["start"]), end=cast(int, span["end"]),
+        start=start, end=end,
         kind=cast(events.SentenceKind, kind) if kind in _SENTENCE_KINDS else None,
         shown=cast(events.SentenceShown, shown) if shown in _SENTENCE_SHOWN else None,
         passages=tuple(citation.passage for citation in placed) if placed is not None else None,
         citations=placed,
+        quotations=_read_quotation_spans(span.get("quotations"), start, end),
     )
 
 
@@ -651,11 +677,11 @@ def _refusal(reply: door.DoorReply) -> Failure | None:
 
 def send(
     io: Host, rendered_dir: PathLike, message: str, overrides: Mapping[str, object] | None = None,
-    *, message_id: str | None = None, generation: str | None = None,
+    *, message_id: str | None = None, generation: str | None = None, chat_id: str | None = None,
 ) -> Reply | Failure:
     """Run one retrieval turn and retain only checked facts or a fixed failure."""
 
-    reply = _retrieve(io, rendered_dir, message, overrides, message_id=message_id, generation=generation)
+    reply = _retrieve(io, rendered_dir, message, overrides, message_id=message_id, generation=generation, chat_id=chat_id)
     refused = _refusal(reply)
     if refused is not None:
         return refused

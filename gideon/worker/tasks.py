@@ -16,7 +16,7 @@ import gideon.worker.dupes
 import gideon.worker.upload
 
 from . import agreement as citation_agreement
-from . import binding, settings, staging
+from . import binding, room, settings, staging
 from . import caselaw as document_ingest
 from . import lexical as lexical_build
 from . import overruled as listed_overrulings
@@ -142,6 +142,38 @@ def upload(context: procrastinate.JobContext, doc_id: str, sha256: str) -> None:
         doc_id, sha256, job_id,
         gideon.worker.upload.PsycopgUploadRecord(worker_settings=configuration),
     )
+
+
+def read_room(timestamp: int) -> None:
+    """Refresh the search room reading outside the worker's event loop."""
+
+    del timestamp
+    try:
+        _read_room()
+    except room.RoomFailure as exc:
+        # The queue's log filter keeps an exception's class alone, so the reason is logged here.
+        _LOGGER.info("search room reading failed reason=%s", exc.reason)
+        raise
+
+
+def _read_room() -> None:
+    try:
+        configuration = settings.load_settings()
+    except settings.WorkerSettingsError:
+        raise room.RoomFailure("local") from None
+    record = room.PsycopgRoomRecord(worker_settings=configuration)
+    store = None
+    try:
+        try:
+            store = gideon.worker.dense.HttpxVectorStore(configuration)
+        except gideon.worker.dense.DenseFailure as exc:
+            raise room.RoomFailure("local" if exc.reason == "local" else "store") from None
+        room.take_reading(configuration, record, store)
+    finally:
+        for client in (store, record):
+            if client is not None:
+                with suppress(Exception):
+                    client.close()
 
 
 def bind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
@@ -326,7 +358,7 @@ def dupes(
 
 
 def register_tasks(app: procrastinate.App) -> None:
-    """Register verification, recovery, and synchronous document and index jobs."""
+    """Register verification, maintenance, and synchronous document and index jobs."""
 
     app.task(name=VERIFY_TASK, queue=VERIFY_QUEUE)(verify)
     task = app.task(
@@ -336,6 +368,14 @@ def register_tasks(app: procrastinate.App) -> None:
         pass_context=True,
     )(retry_stalled_jobs)
     app.periodic(cron=RECOVERY_CRON)(task)
+    reading = app.task(
+        name=room.ROOM_TASK,
+        queue=RECOVERY_QUEUE,
+        queueing_lock=room.ROOM_LOCK,
+        priority=room.ROOM_PRIORITY,
+        retry=False,
+    )(read_room)
+    app.periodic(cron=room.ROOM_CRON)(reading)
     app.task(
         name=FETCH_TASK,
         queue=FETCH_QUEUE,

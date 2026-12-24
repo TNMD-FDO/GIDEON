@@ -194,6 +194,7 @@ groups:
       - uid: gideon-proposals-waiting
         title: Proposals waiting
         condition: C
+        # Both reads use the same evaluation time, with a minute for the tally to commit.
         data:
           - refId: A
             relativeTimeRange: {from: 60, to: 0}
@@ -206,20 +207,47 @@ groups:
                 SELECT (detail->>'fired')::double precision AS value
                 FROM audit_log
                 WHERE kind = 'proposals_tally'
+                  AND at <= $__timeTo()::timestamptz - interval '1 minute'
                 ORDER BY at DESC LIMIT 1
               refId: A
           - refId: B
             relativeTimeRange: {from: 0, to: 0}
             datasourceUid: __expr__
             model: {datasource: {type: __expr__, uid: __expr__}, expression: A, reducer: last, refId: B, type: reduce}
+          - refId: D
+            relativeTimeRange: {from: 60, to: 0}
+            datasourceUid: gideon-rows
+            model:
+              datasource: {type: postgres, uid: gideon-rows}
+              format: table
+              rawQuery: true
+              rawSql: |
+                SELECT COALESCE((detail->>'waiting')::double precision, 0) AS value
+                FROM audit_log
+                WHERE kind = 'proposals_tally'
+                  AND at <= $__timeTo()::timestamptz - interval '1 minute'
+                ORDER BY at DESC LIMIT 1
+              refId: D
+          - refId: E
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model: {datasource: {type: __expr__, uid: __expr__}, expression: D, reducer: last, refId: E, type: reduce}
+          - refId: F
+            relativeTimeRange: {from: 0, to: 0}
+            datasourceUid: __expr__
+            model:
+              datasource: {type: __expr__, uid: __expr__}
+              expression: '${B} + ${E}'
+              refId: F
+              type: math
           - refId: C
             relativeTimeRange: {from: 0, to: 0}
             datasourceUid: __expr__
             model:
               conditions:
-                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [B, 5m, now]}, reducer: {params: [], type: avg}, type: query}
+                - {evaluator: {params: [0], type: gt}, operator: {type: and}, query: {params: [F, 5m, now]}, reducer: {params: [], type: avg}, type: query}
               datasource: {type: __expr__, uid: __expr__}
-              expression: B
+              expression: F
               intervalMs: 1000
               maxDataPoints: 43200
               refId: C

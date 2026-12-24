@@ -34,26 +34,28 @@ class TurnEvents(unittest.TestCase):
         self.assertEqual(
             events.passage(
                 2, "fixture-chunk", 7, name="Fictitious party [2]",
-                citation="Fictitious case (negative cite — check) [persuasive] [unpublished] [2]",
+                citation="Fictitious case (negative cite — check) (dissenting opinion) [persuasive] [unpublished] [2]",
                 document="Fictitious chunk.\nSecond line.",
-                attribution="Fictitious case (Fictitious Court 2099) | Persuasive authority | Majority opinion",
+                attribution="Fictitious case (Fictitious Court 2099) | Persuasive authority | Dissenting opinion",
                 risk_state="caution", risk_parenthetical="(negative cite — check)",
-                badges=("persuasive", "unpublished"), bare_citation="Fictitious case",
+                badges=("persuasive", "unpublished"), bare_citation="Fictitious case (dissenting opinion)",
+                writing_label="(dissenting opinion)",
                 treatment_panel={"heading": "Fictitious signals", "paragraphs": ["Fictitious first.", "Fictitious second."]},
                 payload=MappingProxyType({
-                    "doc_id": "fixture-doc", "section_type": "majority", "case": "99001", "writing": "majority",
+                    "doc_id": "fixture-doc", "section_type": "dissent", "case": "99001", "writing": "dissent:document:fixture-doc",
                 }),
             ),
             b'event: passage\ndata: {"number":2,"chunk_id":"fixture-chunk","pool_rank":7,'
             b'"name":"Fictitious party [2]",'
-            b'"citation":"Fictitious case (negative cite \\u2014 check) [persuasive] [unpublished] [2]",'
+            b'"citation":"Fictitious case (negative cite \\u2014 check) (dissenting opinion) [persuasive] [unpublished] [2]",'
             b'"document":"Fictitious chunk.\\nSecond line.",'
-            b'"attribution":"Fictitious case (Fictitious Court 2099) | Persuasive authority | Majority opinion",'
+            b'"attribution":"Fictitious case (Fictitious Court 2099) | Persuasive authority | Dissenting opinion",'
             b'"risk_state":"caution",'
             b'"risk_parenthetical":"(negative cite \\u2014 check)",'
-            b'"badges":["persuasive","unpublished"],"bare_citation":"Fictitious case",'
+            b'"badges":["persuasive","unpublished"],"bare_citation":"Fictitious case (dissenting opinion)",'
+            b'"writing_label":"(dissenting opinion)",'
             b'"treatment_panel":{"heading":"Fictitious signals","paragraphs":["Fictitious first.","Fictitious second."]},'
-            b'"payload":{"doc_id":"fixture-doc","section_type":"majority","case":"99001","writing":"majority"}}\n\n',
+            b'"payload":{"doc_id":"fixture-doc","section_type":"dissent","case":"99001","writing":"dissent:document:fixture-doc"}}\n\n',
         )
 
     def test_passage_encodes_missing_risk_citation_parts_and_panel(self) -> None:
@@ -63,7 +65,7 @@ class TurnEvents(unittest.TestCase):
             b'event: passage\ndata: {"number":1,"chunk_id":"fixture-chunk","pool_rank":1,'
             b'"name":"Fictitious party","citation":"Fictitious opinion","document":"Fictitious text.",'
             b'"attribution":"","risk_state":null,"risk_parenthetical":null,"badges":[],"bare_citation":"",'
-            b'"treatment_panel":null,"payload":{}}\n\n',
+            b'"writing_label":null,"treatment_panel":null,"payload":{}}\n\n',
         )
 
     def test_retrieve_phase_carries_the_retrieval_reply_and_line(self) -> None:

@@ -712,6 +712,45 @@ class TurnAnswer(unittest.TestCase):
                     self.assertNotIn(b"[7]", event.event)
                 self.assert_answer(terminal, released, clean, "complete", sentences=[span])
 
+    def test_joined_quotation_stream_at_every_byte_split_under_both_units(self) -> None:
+        passage = "“Amber glows.\n\n“Ferry waits.”"
+        claim = "The log says " + passage
+        following = " Next thought."
+        clean = claim + "." + following
+        hit = replace(CITATION_HIT, span=CanonicalSpan(CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(passage), passage))
+        rendered = render_citation(hit)
+        placed: events.CitationPayload = {
+            "offset": len(claim), "passage": hit.number, "before": " ", "text": rendered,
+            "form": "full", "bare_text": hit.case_name or "", "unpinciteable_line": None,
+        }
+        quotation: events.QuotationPayload = {"start": claim.index("“"), "end": len(claim), "whole": True}
+        spans = [
+            {**sentence_payload(claim + ".", "source_claim", citations=(placed,)), "quotations": [quotation]},
+            sentence_payload(following, offset=len(claim) + 1),
+        ]
+        chunks = ("The log says “Amber glows.\n\n", "“Ferry waits.” [SRC:", "1]." + following)
+        raw = b"".join(
+            b"data: " + json.dumps(json.loads(payload({"content": chunk}, finish_reason=reason)), ensure_ascii=False).encode() + b"\n\n"
+            for chunk, reason in zip(chunks, (None, None, "stop"), strict=True)
+        ) + b"data: [DONE]\n\n"
+        for split in range(len(raw) + 1):
+            reassembler = EventReassembler()
+            items = reassembler.feed(raw[:split]) + reassembler.feed(raw[split:])
+            self.assertFalse(reassembler.has_pending_bytes())
+            for unit in ("paragraph", "sentence"):
+                with self.subTest(split=split, unit=unit):
+                    mechanics = AnswerMechanics(
+                        stream_state(QUESTION, guardrail.EVAL_SOURCE), (hit,),
+                        {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, **citation_inputs(),
+                    )
+                    terminal, released = self.consume(mechanics, items)
+                    self.assertEqual(terminal.outcome, "finished")
+                    self.assertIsNone(terminal.pending_hold)
+                    self.assert_answer(terminal, released, clean, "complete", sentences=spans)
+                    assert terminal.report is not None
+                    self.assertEqual(terminal.report.sentences_checked, 2)
+                    self.assertEqual(terminal.report.tallies["quote_verbatim"]["passed"], 1)
+
     def test_a_tag_split_deadline_trips_before_release_at_every_stream_byte_split(self) -> None:
         head, tag, tail = TAGGED_DEADLINE.partition("[SRC:1]")
         chunks = (

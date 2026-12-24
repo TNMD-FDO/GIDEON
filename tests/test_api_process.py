@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import logging
+import re
 import tempfile
 import threading
 import unittest
@@ -44,6 +45,7 @@ from gideon.host.sysio import RealHost, StreamingBytesHost, StreamingReadBytesHo
 from gideon.parse import allowlist
 from gideon.parse.limits import BOUND_REASONS
 from gideon.turn.generation import Connect
+from gideon.worker import room
 from gideon.worker.upload import ROW_FAILURE_REASONS, document_id
 
 NOW = datetime(2099, 1, 2, 12, 34, tzinfo=UTC)
@@ -283,7 +285,7 @@ class Process(unittest.TestCase):
         self.assert_staging_empty()
 
     def test_byte_limit_refuses_even_with_no_or_understated_length(self) -> None:
-        expected_text = f"This file is larger than GIDEON accepts ({process.SIZE_LIMIT_BYTES // 1_000_000} MB)."
+        expected_text = f"This file is larger than GIDEON accepts ({process.SIZE_LIMIT_BYTES // (1024 * 1024)} MB)."
         for length in (None, "1"):
             record = Record()
             headers = HEADERS if length is None else {**HEADERS, "Content-Length": length}
@@ -369,6 +371,7 @@ class Process(unittest.TestCase):
             ("zeros", 422, "This file holds only zero bytes, so there is nothing in it to read. "
              "It may be an incomplete copy of the original."),
             ("deadline", 504, f"GIDEON did not finish reading this file in {process.DEADLINE_SECONDS // 60} minutes. Upload it again to retry."),
+            (room.ROOM_REASON, 507, "GIDEON has no room for more files right now. The files already in GIDEON can still be searched. Ask your CSA to free room."),
             ("no-text", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
             ("illegible", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
             ("interrupted", 500, "GIDEON could not finish reading this file. Upload it again to retry."),
@@ -387,6 +390,28 @@ class Process(unittest.TestCase):
                 self.assert_reply(self.request(record), status, text)
                 get.assert_not_called()
                 self.assertEqual(record.closed, 1)
+
+    def test_room_refusal_after_wait_uses_the_reason_shared_by_the_record_and_worker(self) -> None:
+        migration = (Path(__file__).resolve().parents[1] / "migrations/0067_search_room.sql").read_text()
+        reasons = re.search(r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN \(([^)]+)\)", migration)
+        assert reasons is not None
+        self.assertIn(room.ROOM_REASON, re.findall(r"'([^']+)'", reasons[1]))
+        self.assertIn(room.ROOM_REASON, ROW_FAILURE_REASONS)
+        record = Record([
+            self.open_row("opened", deadline=NOW + timedelta(seconds=process.DEADLINE_SECONDS)),
+            (process.STATE_SQL, self.clock.state("processing")),
+            (process.STATE_SQL, self.clock.state("failed", reason=room.ROOM_REASON)),
+        ])
+        with patch.object(cas, "get_stream") as get:
+            self.assert_reply(self.request(record), 507, process.ROOM_TEXT)
+        get.assert_not_called()
+        self.assertEqual(self.clock.sleeps, [process.POLL_SECONDS])
+        self.assertEqual(record.calls, [
+            (process.OPEN_SQL, (SHA256, process.DEADLINE_SECONDS)),
+            (process.STATE_SQL, (DOC_ID,)), (process.STATE_SQL, (DOC_ID,)),
+        ])
+        self.assertEqual(record.steps, [])
+        self.assertEqual(record.closed, 1)
 
     def test_empty_missing_or_invalid_canonical_objects_never_complete_a_success(self) -> None:
         for name in (self.store(b""), hashlib.sha256(b"missing invented bytes").hexdigest(), self.store(b"\xff")):

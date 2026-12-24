@@ -21,9 +21,9 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from forms_harness import command_form
-from test_announcements import window_query_argv
+from test_announcements import site_with_kept_turns, window_query_argv
 from test_apply import lock_stat, lock_table
-from test_owui import ADMIN_KEY, Frontend, factory_for
+from test_owui import ADMIN_KEY, Frontend, banner_row, factory_for
 from test_style import FakeTerminal, terminal_output
 
 import gideon
@@ -45,6 +45,7 @@ from gideon.host import (
 )
 from gideon.host.checks import CheckReport, PreflightCheck, PreflightContext, Severity
 from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
+from gideon.host.render.owui import BANNERS_ROUTE
 from gideon.host.site import load_site
 from gideon.host.steps import (
     CheckResult,
@@ -211,6 +212,7 @@ class FakeHost:
         identity_unlink_error: bool = False,
         unit_links: Mapping[str, str] | None = None,
         restored_applied_record: str | None = None,
+        restored_site_text: str | None = None,
     ) -> None:
         self.owner_uid = owner_uid
         self.dirty = dirty
@@ -236,6 +238,7 @@ class FakeHost:
         self.tag = ""
         self.unit_links = dict(unit_links or {})
         self.restored_applied_record = restored_applied_record
+        self.restored_site_text = restored_site_text
         self.disable_returncodes: dict[str, int] = {}
         self.unit_load_states: dict[str, str] = {}
         self.disable_removes_links: dict[str, bool] = {}
@@ -346,8 +349,11 @@ class FakeHost:
                     answer = f"gideon {self.tree_version or self.tag.removeprefix('v')}\n"
                 return completed(command, stdout=answer)
             failed = " ".join(arguments) == self.failing_child
-            if arguments[:1] == ("restore",) and not failed and self.restored_applied_record is not None:
-                self.files[APPLIED_RECORD] = self.restored_applied_record
+            if arguments[:1] == ("restore",) and not failed:
+                if self.restored_applied_record is not None:
+                    self.files[APPLIED_RECORD] = self.restored_applied_record
+                if self.restored_site_text is not None:
+                    self.files[str(EXAMPLE)] = self.restored_site_text
             if arguments == ("apply",) and not failed:
                 self.ps_rows = list(self.stack_after_apply)  # apply brings the stack up
                 if self.apply_records:  # and records the tree's release after verify
@@ -1615,6 +1621,112 @@ class AnnouncementLifecycle(CommandRunner):
         for rollback in (False, True):
             with self.subTest(rollback=rollback):
                 self.assert_announcement_spans_disruption(rollback=rollback)
+
+    def test_upgrade_raises_and_clears_with_the_site_kept_turn_policy(self) -> None:
+        host = FakeHost()
+        host.files[str(EXAMPLE)] = site_with_kept_turns(host.files[str(EXAMPLE)], "1y")
+        frontend = self.frontend_for(host)
+        notice = announcements.kept_turn_announcement("1y")
+        assert isinstance(notice, announcements.Announcement)
+        checkout = upgrade._checkout_stage
+
+        def at_checkout(*args: Any) -> report.StageResult:
+            record = backuplock.parse(host.held_files[backuplock.UNAVAILABLE_LOCK.path])
+            assert record is not None
+            command = announcements.command_announcement(record, None, NOW, ZONE)
+            self.assertEqual(frontend.banners, [{"title": None, **banner_row(item)} for item in (command, notice)])
+            return checkout(*args)
+
+        with (
+            patch.object(upgrade, "_checkout_stage", side_effect=at_checkout) as switched,
+            patch.object(announcesync, "raise_announcement", wraps=announcesync.raise_announcement) as raised,
+            patch.object(announcesync, "clear_announcement", wraps=announcesync.clear_announcement) as cleared,
+        ):
+            code, out, err, _, _ = self.run_upgrade(host, client_factory=factory_for(frontend))
+
+        self.assertEqual((code, err), (0, ""), out)
+        switched.assert_called_once()
+        raised.assert_called_once()
+        cleared.assert_called_once()
+        self.assertEqual(raised.call_args.kwargs["kept_turns"], "1y")
+        self.assertEqual(cleared.call_args.kwargs["kept_turns"], "1y")
+        self.assertEqual(frontend.banners, [{"title": None, **banner_row(notice)}])
+
+    def test_rollback_clear_reads_the_restored_kept_turn_policy(self) -> None:
+        original = EXAMPLE.read_text()
+        for before, after in (("off", "60d"), ("60d", "off")):
+            with self.subTest(before=before, after=after):
+                restored = site_with_kept_turns(original, after)
+                host = rollback_host(restored_site_text=restored)
+                host.files[str(EXAMPLE)] = site_with_kept_turns(original, before)
+                frontend = self.frontend_for(host)
+                with (
+                    patch.object(announcesync, "raise_announcement", wraps=announcesync.raise_announcement) as raised,
+                    patch.object(announcesync, "clear_announcement", wraps=announcesync.clear_announcement) as cleared,
+                ):
+                    code, out, err, _, _ = self.run_rollback(host, client_factory=factory_for(frontend))
+
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertTrue(any(argv[3:4] == ("restore",) for argv, _, _ in host.calls))
+                self.assertEqual(host.files[str(EXAMPLE)], restored)
+                raised.assert_called_once()
+                cleared.assert_called_once()
+                self.assertEqual(raised.call_args.kwargs["kept_turns"], before)
+                self.assertEqual(cleared.call_args.kwargs["kept_turns"], after)
+                expected = announcements.kept_turn_announcement(after)
+                assert expected is None or isinstance(expected, announcements.Announcement)
+                self.assertEqual(frontend.banners, [] if expected is None else [{"title": None, **banner_row(expected)}])
+                self.assertEqual(host.held_files, {})
+
+    def test_rollback_with_an_invalid_restored_site_releases_without_sync(self) -> None:
+        host = rollback_host(restored_site_text="retention: [fictitious invalid YAML", failing_child="apply")
+        frontend = self.frontend_for(host)
+        with (
+            patch.object(announcesync, "release_announcement", wraps=announcesync.release_announcement) as released,
+            patch.object(announcesync, "clear_announcement", wraps=announcesync.clear_announcement) as cleared,
+        ):
+            code, out, err, _, _ = self.run_rollback(host, client_factory=factory_for(frontend))
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("apply: refuse", out)
+        released.assert_called_once()
+        cleared.assert_not_called()
+        row = out.splitlines()[-1]
+        failure = load_site(EXAMPLE, host=cast(sysio.Host, host))
+        self.assertTrue(failure.errors)
+        self.assertIn(f"clear: ok — lock released, banner list left standing: could not load {EXAMPLE}", row)
+        for error in failure.errors:
+            self.assertIn(report.one_line(error.problem), row)
+        self.assertIn(f"Fix: Correct {EXAMPLE}, then run {report.command('announcements sync')}.", row)
+        self.assertEqual(host.held_files, {})
+        self.assertIn(("release", backuplock.UNAVAILABLE_LOCK.path), host.lock_log)
+        self.assertEqual([argv for argv, _, _ in host.calls if argv == window_query_argv(RENDERED)], [window_query_argv(RENDERED)])
+        self.assertEqual(frontend.calls, [("GET", BANNERS_ROUTE), ("POST", BANNERS_ROUTE), ("GET", BANNERS_ROUTE)])
+        [banner] = frontend.banners
+        self.assertEqual(banner["id"], released.call_args.args[1].id)
+
+    def test_checkout_only_rollback_reads_the_same_site_file_again_for_clear(self) -> None:
+        host = rollback_host(applied_release=PREVIOUS, render_release=PREVIOUS)
+        original = site_with_kept_turns(host.files[str(EXAMPLE)], "90d")
+        host.files[str(EXAMPLE)] = original
+        frontend = self.frontend_for(host)
+        with (
+            patch.object(upgrade.site, "load_site", wraps=load_site) as loaded,
+            patch.object(announcesync, "raise_announcement", wraps=announcesync.raise_announcement) as raised,
+            patch.object(announcesync, "clear_announcement", wraps=announcesync.clear_announcement) as cleared,
+        ):
+            code, out, err, _, _ = self.run_rollback(host, client_factory=factory_for(frontend))
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn("restore: ok — skipped (the new release never applied)", out)
+        self.assertFalse(any(argv[3:4] == ("restore",) for argv, _, _ in host.calls))
+        self.assertEqual(host.files[str(EXAMPLE)], original)
+        self.assertEqual([call.args for call in loaded.call_args_list], [(EXAMPLE,), (EXAMPLE,)])
+        self.assertEqual(raised.call_args.kwargs["kept_turns"], "90d")
+        self.assertEqual(cleared.call_args.kwargs["kept_turns"], "90d")
+        notice = announcements.kept_turn_announcement("90d")
+        assert isinstance(notice, announcements.Announcement)
+        self.assertEqual(frontend.banners, [{"title": None, **banner_row(notice)}])
 
     def test_exception_after_checkout_clears_the_announcement(self) -> None:
         for rollback in (False, True):

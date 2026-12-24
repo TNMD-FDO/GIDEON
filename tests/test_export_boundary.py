@@ -644,6 +644,12 @@ class CommittedTree(unittest.TestCase):
         self.assertFalse(is_excluded(path.as_posix()))
         self.assertFalse(absent_from_export(path, ROOT))
 
+    def test_harness_instruction_files_are_omitted(self) -> None:
+        for path in (Path("AGENTS.md"), Path("opencode.json")):
+            with self.subTest(path=path):
+                self.assertTrue(is_excluded(path.as_posix()))
+                self.assertEqual(absent_from_export(path, ROOT), in_export_tree(ROOT))
+
     def test_lookup_exports_the_synthetic_list_only(self) -> None:
         slice_dir = evalset.SET_ROOT / "slices" / "research-qa-lookup"
         harvest = slice_dir / "harvest.ids"
@@ -669,6 +675,15 @@ class CommittedTree(unittest.TestCase):
         items = rule_attributes(ROOT)
         if items:
             self.fail(render_findings(items))
+
+    def test_reference_importer_and_its_tests_are_omitted(self) -> None:
+        attributes = (ROOT / ATTRIBUTES_PATH).read_text().splitlines()
+        for path in ("tools/references.py", "tests/test_references_tool.py"):
+            with self.subTest(path=path):
+                self.assertIn(path, EXCLUDED_PREFIXES)
+                self.assertTrue(is_excluded(path))
+                if not in_export_tree(ROOT):
+                    self.assertIn(f"{path} export-ignore", attributes)
 
     def test_discovery_exports_cases_and_ids_without_documents(self) -> None:
         documents = evalset.SET_ROOT / "build-gates" / "discovery-50"

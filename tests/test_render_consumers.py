@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from regenerate_render_fixtures import FIXED_SECRETS
 from test_render import render_templates
 
 from gideon.host.courts import load_court_map
@@ -43,6 +44,7 @@ SECRETS = {
     "engine_api_key": "engine-api-key",
     "embed_api_key": "embed-api-key",
     "gideon_api_key": "gideon-api-key",
+    EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
     "searxng_secret_key": "searxng-secret-key",
     "qdrant_api_key": "qdrant-api-key",
     "qdrant_read_only_api_key": "qdrant-read-only-api-key",
@@ -136,10 +138,9 @@ class ConsumerMap(unittest.TestCase):
                 consumers["qdrant_read_only_api_key"],
                 SecretConsumers(("qdrant", API_SERVICE_NAME), ()),
             )
-        for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME):
-            for consumers in (gpu, second):
-                self.assertEqual(consumers[name], SecretConsumers((API_SERVICE_NAME,), ()))
-            self.assertNotIn(name, no_gpu)
+        for consumers in (gpu, second):
+            self.assertEqual(consumers[UPLOAD_SECRET_NAME], SecretConsumers((API_SERVICE_NAME,), ()))
+        self.assertNotIn(UPLOAD_SECRET_NAME, no_gpu)
         self.assertNotIn(TURN_READER_SECRET_NAME, no_gpu)
         self.assertEqual(
             no_gpu[OPENSEARCH_TURN_SECRET_NAME], SecretConsumers((OPENSEARCH_SERVICE_NAME,), ()),
@@ -165,6 +166,14 @@ class ConsumerMap(unittest.TestCase):
         leftover = inputs(secrets={**SECRETS, "proxy_auth": "proxy-user:proxy-password"})
         self.assertFalse(leftover.site.egress_proxy)
         self.assertEqual(consumers_of(leftover, "proxy_auth"), SecretConsumers((), ()))
+
+    def test_extraction_key_is_carried_by_the_frontend_even_without_an_api_mounter(self) -> None:
+        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            with self.subTest(site=site_path.name, no_gpu=no_gpu):
+                self.assertEqual(
+                    consumers_of(inputs(site_path, no_gpu=no_gpu), EXTRACTION_SECRET_NAME),
+                    SecretConsumers(() if no_gpu else (API_SERVICE_NAME,), ("open-webui",)),
+                )
 
     def test_secret_declarations_equal_the_names_read_by_each_env_emitter(self) -> None:
         leftover = inputs(secrets={**SECRETS, "proxy_auth": "proxy-user:proxy-password"})

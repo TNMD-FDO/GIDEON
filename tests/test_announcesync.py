@@ -15,7 +15,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from forms_harness import assert_logs_fix, command_form
-from test_announcements import window_query_argv
+from test_announcements import site_with_kept_turns, window_query_argv
 from test_owui import ADMIN_KEY, Frontend, banner_row, factory_for
 from test_owui import FakeHost as FrontendHost
 from test_servedpins import (
@@ -45,6 +45,7 @@ from gideon.host import (
 from gideon.host.render.owui import BANNERS_ROUTE
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.sysio import Command, PathLike
+from gideon.host.windowrecord import Window
 
 SITE_PATH = "/fictitious-site/site.yaml"
 SITE_TEXT = (Path(__file__).parent / "fixtures/site/second-office.yaml").read_text(encoding="utf-8")
@@ -171,6 +172,36 @@ class Sync(SyncFixture):
         self.assertEqual(self.host.reads, 1)
         self.assertEqual(self.host.timeouts, [None])
         self.assertEqual(self.frontend.calls, [("GET", BANNERS_ROUTE)])
+
+    def test_sync_adds_changes_and_removes_the_kept_turn_announcement(self) -> None:
+        first = announcements.kept_turn_announcement("60d")
+        second = announcements.kept_turn_announcement("90d")
+        assert isinstance(first, announcements.Announcement) and isinstance(second, announcements.Announcement)
+        window = announcements.window_announcements(
+            Window(KEY, START, END, EVENT.at, EVENT.actor), EVENT.at, ZONE,
+        )
+        for policy, desired, added, removed in (
+            ("60d", (*window, first), (BANNER_ID, first.id), ()),
+            ("90d", (*window, second), (second.id,), (first.id,)),
+            ("off", window, (), (second.id,)),
+        ):
+            with self.subTest(policy=policy):
+                result = announcesync.sync(
+                    self.host, RENDERED, hostname=HOSTNAME, timezone=ZONE, now=EVENT.at,
+                    kept_turns=policy, client_factory=factory_for(self.frontend),
+                )
+                assert isinstance(result, announcesync.SyncResult)
+                self.assertEqual(result.ids, tuple(item.id for item in desired))
+                self.assertEqual(result.changes, owui.BannerSync(added=added, removed=removed))
+                self.assertEqual(self.frontend.banners, [{"title": None, **banner_row(item)} for item in desired])
+
+    def test_command_reports_the_kept_turn_id_from_the_site_file(self) -> None:
+        self.host.files[SITE_PATH] = site_with_kept_turns(SITE_TEXT, "180d")
+        notice = announcements.kept_turn_announcement("180d")
+        assert isinstance(notice, announcements.Announcement)
+        self.assertEqual(self.run_sync(), (
+            0, f"standing: ok — {BANNER_ID}, {notice.id}\nbanners: ok — added: {BANNER_ID}, {notice.id}\n", "",
+        ))
 
     def test_override_install_home_adds_and_clears_only_the_model_banner(self) -> None:
         self.host.files.update(EXAMPLE_RENDERED_FILES)
@@ -480,15 +511,15 @@ class Hooks(SyncFixture):
         super().setUp()
         self.host.reply = ""
 
-    def raise_banner(self) -> tuple[announcesync.RaiseHandle, report.StageResult]:
+    def raise_banner(self, *, kept_turns: str = "off") -> tuple[announcesync.RaiseHandle, report.StageResult]:
         return announcesync.raise_announcement(
-            self.host, RENDERED, command=CHILD.command, hostname=HOSTNAME, timezone=ZONE,
+            self.host, RENDERED, command=CHILD.command, hostname=HOSTNAME, timezone=ZONE, kept_turns=kept_turns,
             now=START, client_factory=factory_for(self.frontend),
         )
 
-    def clear_banner(self, handle: announcesync.RaiseHandle) -> report.StageResult | None:
+    def clear_banner(self, handle: announcesync.RaiseHandle, *, kept_turns: str = "off") -> report.StageResult | None:
         return announcesync.clear_announcement(
-            self.host, RENDERED, handle, hostname=HOSTNAME, timezone=ZONE,
+            self.host, RENDERED, handle, hostname=HOSTNAME, timezone=ZONE, kept_turns=kept_turns,
             now=START, client_factory=factory_for(self.frontend),
         )
 
@@ -506,6 +537,74 @@ class Hooks(SyncFixture):
         self.assertEqual(self.frontend.banners, [])
         self.assertEqual(self.host.releases, [backuplock.UNAVAILABLE_LOCK.path])
         self.assertEqual(self.host.held_files, {})
+
+    def test_raise_and_clear_preserve_the_kept_turn_announcement(self) -> None:
+        notice = announcements.kept_turn_announcement("60d")
+        assert isinstance(notice, announcements.Announcement)
+        kept_row = {"title": None, **banner_row(notice)}
+        handle, raised = self.raise_banner(kept_turns="60d")
+        record = backuplock.parse(self.host.held_files[backuplock.UNAVAILABLE_LOCK.path])
+        assert record is not None
+        self.assertEqual(raised, report.StageResult("announce", True, f"raised {handle.id}", ""))
+        self.assertEqual(self.frontend.banners, [{"title": None, **banner_row(command_banner(record))}, kept_row])
+        self.assertEqual(self.clear_banner(handle, kept_turns="60d"), report.StageResult(
+            "clear", True, f"cleared {handle.id}", "",
+        ))
+        self.assertEqual(self.frontend.banners, [kept_row])
+        self.assertEqual(self.host.held_files, {})
+
+    def test_nested_clear_preserves_the_parent_and_kept_turn_announcement(self) -> None:
+        self.host.held_files[backuplock.UNAVAILABLE_LOCK.path] = PARENT.to_json()
+        notice = announcements.kept_turn_announcement("60d")
+        assert isinstance(notice, announcements.Announcement)
+        expected = [{"title": None, **banner_row(item)} for item in (command_banner(PARENT), notice)]
+        handle, raised = self.raise_banner(kept_turns="60d")
+        self.assertEqual(raised, report.StageResult("announce", True, f"announcement stands under {PARENT.command}", ""))
+        self.assertEqual(self.frontend.banners, expected)
+        self.assertEqual(self.clear_banner(handle, kept_turns="60d"), report.StageResult(
+            "clear", True, f"announcement still stands under {PARENT.command}", "",
+        ))
+        self.assertEqual(self.frontend.banners, expected)
+        self.assertEqual(self.host.held_files, {backuplock.UNAVAILABLE_LOCK.path: PARENT.to_json()})
+
+    def test_release_without_policy_leaves_the_banner_and_makes_no_requests(self) -> None:
+        handle, _ = self.raise_banner()
+        banners = list(self.frontend.banners)
+        self.frontend.calls.clear()
+        reads = self.host.reads
+        reason, fix = "fictitious policy failure", "Correct the fictitious policy."
+        self.assertEqual(announcesync.release_announcement(self.host, handle, reason=reason, fix=fix), report.StageResult(
+            "clear", True, f"lock released, banner list left standing: {reason}", fix,
+        ))
+        self.assertEqual(self.host.releases, [backuplock.UNAVAILABLE_LOCK.path])
+        self.assertEqual(self.host.held_files, {})
+        self.assertEqual(self.host.reads, reads)
+        self.assertEqual(self.frontend.calls, [])
+        self.assertEqual(self.frontend.banners, banners)
+
+    def test_release_without_a_lock_returns_no_row(self) -> None:
+        self.assertIsNone(announcesync.release_announcement(
+            self.host, announcesync.RaiseHandle(), reason="fictitious policy failure", fix="Correct the fictitious policy.",
+        ))
+        self.assertEqual(self.host.releases, [])
+        self.assertEqual(self.host.reads, 0)
+        self.assertEqual(self.frontend.calls, [])
+
+    def test_release_error_is_reported_with_the_policy_failure_and_fix(self) -> None:
+        handle, _ = self.raise_banner()
+        original = dict(self.host.held_files)
+        self.frontend.calls.clear()
+        reads = self.host.reads
+        reason, fix = "fictitious policy failure", "Correct the fictitious policy."
+        with patch.object(self.host, "release_lock", side_effect=OSError("fictitious release failure")) as release:
+            row = announcesync.release_announcement(self.host, handle, reason=reason, fix=fix)
+        release.assert_called_once_with(backuplock.UNAVAILABLE_LOCK.path)
+        self.assertEqual(row, report.StageResult(
+            "clear", True, f"the lock could not be released, banner list left standing: {reason}", fix,
+        ))
+        self.assertEqual(self.host.held_files, original)
+        self.assertEqual(self.host.reads, reads)
+        self.assertEqual(self.frontend.calls, [])
 
     def test_raise_skips_pins_and_clear_reads_them_after_releasing_its_lock(self) -> None:
         self.host.files.update(EXAMPLE_RENDERED_FILES)
@@ -615,7 +714,7 @@ class Hooks(SyncFixture):
             patch.object(owui.Client, "banners", autospec=True, side_effect=owui.OwuiTimeout(problem)) as banners,
         ):
             row = announcesync.clear_announcement(
-                self.host, RENDERED, handle, hostname=HOSTNAME, timezone=ZONE, now=START,
+                self.host, RENDERED, handle, hostname=HOSTNAME, timezone=ZONE, kept_turns="off", now=START,
             )
         self.assertEqual(row, report.StageResult(
             "clear", True, f"lock released, banner left to the next announcements sync firing: {problem}", "",

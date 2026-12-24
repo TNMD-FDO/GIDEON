@@ -1,17 +1,24 @@
-"""Read the owner, tracked state, release tag, and trust of a Git checkout."""
+"""Read and bundle signed release tags and read the markers of their tree copies."""
 
+import os
 import re
+import stat
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal
 
-from gideon.host.report import command_detail
+from gideon.host.report import Problem, command, command_detail
 from gideon.host.sysio import Host
 
 RELEASE_SIGNERS: Final = Path("config/release-signers")
-_COMMIT_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+MARKER: Final = ".gideon-release"
+ROOT_GIT_ENV: Final = {
+    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+}
+MAX_BUNDLE_BYTES: Final = 1024 * 1024 * 1024  # exempt: guard against filling the disk, never tuned
+COMMIT_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _VERSION_RE: Final = re.compile(
     r"^(?P<prefix>v?)(?P<major>0|[1-9][0-9]*)\."
     r"(?P<minor>0|[1-9][0-9]*)\."
@@ -36,6 +43,50 @@ def version_parts(value: str, *, require_tag: bool = False) -> tuple[int, int, i
         if identifier.isdigit() and len(identifier) > 1 and identifier[0] == "0":
             raise ValueError(f"numeric pre-release identifier has leading zero: {identifier}")
     return int(match.group("major")), int(match.group("minor")), int(match.group("patch")), prerelease
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseMarker:
+    tag: str
+    commit: str
+
+
+def read_marker(checkout: Path, *, root: int = 0) -> ReleaseMarker | None | Problem:
+    """Read a release marker from a real, root-owned tree, or report its absence or a problem."""
+
+    problem = Problem(
+        "the release marker is unreadable, unsafe or malformed",
+        f"Run {command('host provision --only dev-wrappers')} from the checkout.",
+    )
+    try:
+        directory = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return problem
+    try:
+        try:
+            info = os.stat(MARKER, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        tree = os.fstat(directory)
+        if (tree.st_uid != root or tree.st_mode & 0o022 or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != root or info.st_mode & 0o022):
+            return problem
+        descriptor = os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != root or info.st_mode & 0o022:
+                return problem
+            tag, commit = stream.read().decode("ascii").removesuffix("\n").split("\n")
+        version_parts(tag, require_tag=True)
+        if COMMIT_RE.fullmatch(commit) is None:
+            return problem
+    except (OSError, ValueError):
+        return problem
+    finally:
+        os.close(directory)
+    return ReleaseMarker(tag, commit)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,8 +118,11 @@ def checkout_owner(io: Host, checkout: Path) -> CheckoutOwner | str:
     return f"no passwd entry for checkout uid {uid}"
 
 
-def _git_argv(owner: CheckoutOwner, arguments: Sequence[str]) -> list[str]:
+def _git_argv(owner: CheckoutOwner, arguments: Sequence[str], *, file_limit: int | None = None) -> list[str]:
     argv = ["git", *arguments]
+    if file_limit is not None:
+        # Apply the ceiling in the owner's process, after sudo has set its limits.
+        argv = ["/usr/bin/prlimit", f"--fsize={file_limit}:{file_limit}", "--", *argv]
     if owner.uid != 0:
         argv = ["sudo", "-u", owner.name, *argv]
     return argv
@@ -80,24 +134,24 @@ def run_git(
     return io.run(_git_argv(owner, arguments), cwd=checkout)
 
 
-def archive_commit(
-    io: Host, checkout: Path, owner: CheckoutOwner, commit: str, destination: Path
+def bundle_tag(
+    io: Host, checkout: Path, owner: CheckoutOwner, tag: str, destination: Path
 ) -> subprocess.CompletedProcess[str]:
-    """Have the checkout owner export the commit to a file opened by root."""
+    """Have the checkout owner bundle one tag ref to a private file opened by root."""
 
-    if _COMMIT_RE.fullmatch(commit) is None:
-        raise ValueError("git archive requires a commit id")
+    version_parts(tag, require_tag=True)
     return io.run([
-        "/bin/sh", "-c", 'umask 077; archive=$1; shift; exec "$@" > "$archive"',
-        "git-archive", str(destination), *_git_argv(owner, ("archive", "--format=tar", commit)),
-    ], cwd=checkout)
+        "/bin/sh", "-c", 'umask 077; bundle=$1; shift; exec "$@" > "$bundle"',
+        "git-bundle", str(destination),
+        *_git_argv(owner, ("bundle", "create", "-", f"refs/tags/{tag}"), file_limit=MAX_BUNDLE_BYTES),
+    ], cwd=checkout, env=ROOT_GIT_ENV)
 
 
 def tracked_clean(io: Host, checkout: Path, owner: CheckoutOwner) -> bool | str:
     """True for a clean tracked tree, False for changes, or the reading's problem."""
 
     try:
-        # Untracked files are outside the release tree and its archive.
+        # Untracked files are outside the release tree.
         result = run_git(io, checkout, owner, ("status", "--porcelain", "--untracked-files=no"))
     except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         return str(exc)
@@ -120,7 +174,7 @@ def tag_at_head(io: Host, checkout: Path, owner: CheckoutOwner) -> HeadTag | str
         if head.returncode != 0:
             return f"current commit could not be read: {command_detail(head)}"
         commit = head.stdout.strip()
-        if _COMMIT_RE.fullmatch(commit) is None:
+        if COMMIT_RE.fullmatch(commit) is None:
             return "git rev-parse returned no commit id"
         listing = run_git(io, checkout, owner, (
             "for-each-ref", "--points-at", commit,

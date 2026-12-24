@@ -135,6 +135,7 @@ class _Announcement:
     rendered_dir: PathLike
     hostname: str
     timezone: ZoneInfo
+    kept_turns: str
     command: str
     clock: Callable[[], datetime]
     client_factory: Callable[..., owui.Client] | None
@@ -143,7 +144,7 @@ class _Announcement:
     def raise_banner(self) -> str:
         self.handle, row = announcesync.raise_announcement(
             self.io, self.rendered_dir, command=self.command, hostname=self.hostname,
-            timezone=self.timezone, now=self.clock(), client_factory=self.client_factory,
+            timezone=self.timezone, kept_turns=self.kept_turns, now=self.clock(), client_factory=self.client_factory,
         )
         return row.detail
 
@@ -152,7 +153,7 @@ class _Announcement:
             return
         row = announcesync.clear_announcement(
             self.io, self.rendered_dir, self.handle, hostname=self.hostname,
-            timezone=self.timezone, now=self.clock(), client_factory=self.client_factory,
+            timezone=self.timezone, kept_turns=self.kept_turns, now=self.clock(), client_factory=self.client_factory,
         )
         self.handle = None
         if row is None:
@@ -679,7 +680,8 @@ def run_index_reseed(
         lock_detail = f"{corpus.detail}; {backup_detail}; {engine.detail}"
         config = loaded.config
         announcement = _Announcement(
-            io, rendered_dir, config.hostname, ZoneInfo(config.office.timezone), label, clock, client_factory,
+            io, rendered_dir, config.hostname, ZoneInfo(config.office.timezone), config.retention.kept_turns,
+            label, clock, client_factory,
         )
         return announcement, lock_detail
 

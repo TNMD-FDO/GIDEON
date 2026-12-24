@@ -29,7 +29,18 @@ from gideon.parse import allowlist, limits, table
 from gideon.parse.client import ParseFailure
 from gideon.parse.limits import BOUND_REASONS, REASON_CODES
 from gideon.parse.protocol import Usage
-from gideon.worker import documents, logs, parsing, pipeline, staging, tokens, upload
+from gideon.worker import (
+    dense,
+    documents,
+    logs,
+    parsing,
+    pipeline,
+    room,
+    settings,
+    staging,
+    tokens,
+    upload,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2099, 1, 2, 12, 34, tzinfo=UTC)
@@ -48,6 +59,7 @@ class FakeRecord(upload.PsycopgUploadRecord):
         self.failed_result = failed
         self.seconds_result: list[tuple[Any, ...]] = [(30.0,)]
         self.expire_result: list[tuple[Any, ...]] = []
+        self.reserve_replies: list[list[tuple[Any, ...]]] = []
         self.transactions: list[tuple[tuple[str, tuple[object, ...]], ...]] = []
         self.refusals: dict[str, documents.DocumentFailure] = {}
         self.closed = False
@@ -64,6 +76,8 @@ class FakeRecord(upload.PsycopgUploadRecord):
             return [(self.start_state,)]
         if first == upload.SECONDS_LEFT_SQL:
             return self.seconds_result
+        if first == upload.RESERVE_SQL:
+            return self.reserve_replies.pop(0) if self.reserve_replies else [("reserved",)]
         if first == upload.FINISH_FAILED_SQL:
             return [(self.failed_result,)]
         if first == upload.EXPIRE_SQL:
@@ -79,7 +93,7 @@ class UploadIdentity(unittest.TestCase):
         self.assertEqual(set(upload.OUTPUT_BUILDERS), {entry.reader_key for entry in allowlist.ACCEPTED_TYPES.values()})
 
     def test_job_identity_matches_the_migration(self) -> None:
-        sql = (ROOT / "migrations/0060_upload_documents.sql").read_text()
+        sql = (ROOT / "migrations/0067_search_room.sql").read_text()
         defer = re.search(r"ROW\('([^']+)', '([^']+)', (\d+), v_doc_id, NULL,", sql)
         prefix = re.search(r"sha256\(convert_to\(E'([^']+)' \|\| p_sha256, 'UTF8'\)\)", sql)
         grammar = re.search(r"p_sha256 !~ '([^']+)'", sql)
@@ -91,6 +105,16 @@ class UploadIdentity(unittest.TestCase):
         self.assertEqual(upload.HASH_PATTERN.pattern, grammar[1].removeprefix("^").removesuffix("$"))
         digest = hashlib.sha256(ORIGINAL).hexdigest()
         self.assertEqual(upload.document_id(digest), hashlib.sha256(expected_prefix + digest.encode()).hexdigest())
+
+    def test_reserve_answers_and_statements_match_the_migration(self) -> None:
+        sql = (ROOT / "migrations/0067_search_room.sql").read_text()
+        reserve = re.search(r"CREATE OR REPLACE FUNCTION public\.(upload_reserve)\(([^)]+)\).*?\$function\$;", sql, re.DOTALL)
+        settle = re.search(r"CREATE OR REPLACE FUNCTION public\.(upload_settle)\(([^)]+)\).*?\$function\$;", sql, re.DOTALL)
+        assert reserve is not None and settle is not None
+        self.assertEqual(upload.RESERVE_STATES, set(re.findall(r"RETURN '([^']+)';", reserve[0])))
+        for function, statement in ((reserve, upload.RESERVE_SQL), (settle, upload.SETTLE_SQL)):
+            placeholders = ", ".join("%s" for _ in function[2].split(","))
+            self.assertEqual(statement, f"SELECT public.{function[1]}({placeholders})")
 
 
 class UploadJob(unittest.TestCase):
@@ -118,6 +142,7 @@ class UploadJob(unittest.TestCase):
         self.parse_call = Mock(side_effect=self.fake_parse)
         self.monotonic = Mock(return_value=100.0)
         self.measures = parsing.ParseMeasures()
+        self.reading = Mock()
 
     def fake_parse(
         self, sockets: tuple[Path, ...], client_directory: Path, reader: str,
@@ -148,7 +173,7 @@ class UploadJob(unittest.TestCase):
             upload.ingest(
                 self.root, self.sockets, self.client_directory, doc_id, sha256, JOB_ID, record,
                 parse_call=self.parse_call, counter_loader=self.counter, clock=lambda: NOW,
-                monotonic=self.monotonic,
+                monotonic=self.monotonic, reading=self.reading,
             )
         finally:
             self.assertTrue(record.closed)
@@ -192,7 +217,7 @@ class UploadJob(unittest.TestCase):
         self.assertEqual(cas.get(RealHost(), canonical, root=self.root), CANONICAL.encode())
         version = pipeline.PIPELINE_VERSION
         self.counter.assert_called_once_with(pipeline.PIPELINES[version].tokenizer, upload.MODELS_ROOT)
-        started, seconds, finished = record.transactions
+        started, seconds, reserved, finished = record.transactions
         self.assertEqual(started, ((upload.START_SQL, (self.doc_id, JOB_ID)),))
         self.assertEqual(seconds, ((upload.SECONDS_LEFT_SQL, (self.doc_id, JOB_ID)),))
         self.assertEqual(finished[0], (upload.FINISH_READY_SQL, (self.doc_id, JOB_ID, self.sha256, canonical, NOW)))
@@ -200,8 +225,12 @@ class UploadJob(unittest.TestCase):
         self.assertEqual(finished[1], (documents.SECTION_SQL, (
             section_id, self.doc_id, version, 0, "unknown", "none", 0, len(CANONICAL), None, None, None,
         )))
-        self.assertTrue(finished[2:])
-        for ordinal, (statement, row) in enumerate(finished[2:]):
+        self.assertTrue(finished[2:-1])
+        self.assertEqual(reserved, ((upload.RESERVE_SQL, (self.doc_id, JOB_ID, len(finished[2:-1]))),))
+        self.assertEqual(finished[-1], (upload.SETTLE_SQL, (self.doc_id, JOB_ID)))
+        self.assertIn(f"reserve=reserved chars={len(CANONICAL)} sections=1 chunks={len(finished[2:-1])}", log)
+        self.reading.assert_not_called()
+        for ordinal, (statement, row) in enumerate(finished[2:-1]):
             self.assertEqual(statement, documents.CHUNK_SQL)
             self.assertEqual(row[1:6], (self.doc_id, version, ordinal, section_id, "unknown"))
             start, end = row[6:8]
@@ -209,6 +238,112 @@ class UploadJob(unittest.TestCase):
             span = CANONICAL[start:end]
             self.assertEqual(row[8:], (hashlib.sha256(span.encode()).hexdigest(), len(span)))
         self.assertNotIn(MARKER, repr(record.transactions))
+
+    def test_reserve_skip_and_room_do_not_store_canonical_text_or_finish_ready(self) -> None:
+        canonical = cas.object_path(hashlib.sha256(CANONICAL.encode()).hexdigest(), self.root)
+        for answer in ("skip", room.ROOM_REASON):
+            record = FakeRecord()
+            record.reserve_replies = [[(answer,)]]
+            with self.subTest(answer=answer), self.assertLogs(upload.__name__, level="INFO") as logged:
+                self.run_job(record)
+            reserve, = record.transactions[2]
+            self.assertEqual(reserve[0], upload.RESERVE_SQL)
+            self.assertEqual(reserve[1][:2], (self.doc_id, JOB_ID))
+            self.assertIn(f"reserve={answer} chunks={reserve[1][2]}", logged.output[-1])
+            self.assertFalse(canonical.exists())
+            if answer == "skip":
+                self.assertEqual(len(record.transactions), 3)
+                self.assertIn("state=skip", logged.output[-1])
+            else:
+                self.assertEqual(len(record.transactions), 4)
+                self.assert_failed(record, self.doc_id, self.sha256, room.ROOM_REASON)
+        self.reading.assert_not_called()
+
+    def test_unread_takes_one_reading_and_retries_the_same_count(self) -> None:
+        canonical = cas.object_path(hashlib.sha256(CANONICAL.encode()).hexdigest(), self.root)
+        for answer in ("unread", "skip", room.ROOM_REASON, "reserved"):
+            record = FakeRecord()
+            record.reserve_replies = [[("unread",)], [(answer,)]]
+
+            def read(record: FakeRecord = record) -> None:
+                self.assertEqual(len(record.transactions), 3)
+                self.assertEqual(record.transactions[-1][0][0], upload.RESERVE_SQL)
+                self.assertFalse(canonical.exists())
+
+            self.reading = Mock(side_effect=read)
+            with self.subTest(answer=answer), self.assertLogs(upload.__name__, level="INFO") as logged:
+                self.run_job(record)
+            self.reading.assert_called_once_with()
+            self.assertEqual(record.transactions[2], record.transactions[3])
+            self.assertEqual(record.reserve_replies, [])
+            self.assertIn(f"reserve={answer}", logged.output[-1])
+            self.assertIn(f"chunks={record.transactions[2][0][1][2]}", logged.output[-1])
+            if answer == "reserved":
+                self.assertTrue(canonical.exists())
+                self.assertEqual(record.transactions[-1][-1], (upload.SETTLE_SQL, (self.doc_id, JOB_ID)))
+            elif answer == "skip":
+                self.assertFalse(canonical.exists())
+                self.assertEqual(len(record.transactions), 4)
+            else:
+                self.assertFalse(canonical.exists())
+                self.assert_failed(record, self.doc_id, self.sha256,
+                                   room.ROOM_REASON if answer == room.ROOM_REASON else "interrupted")
+                self.assertEqual(len(record.transactions), 5)
+
+    def test_failed_reading_closes_the_row_interrupted_without_retry_or_canonical_text(self) -> None:
+        for reason in room.ROOM_FAILURE_REASONS:
+            self.reading = Mock(side_effect=room.RoomFailure(reason))
+            record = FakeRecord()
+            record.reserve_replies = [[("unread",)]]
+            with self.subTest(reason=reason), self.assertLogs(upload.__name__, level="INFO") as logged:
+                self.run_job(record)
+            self.reading.assert_called_once_with()
+            self.assertEqual(len(record.transactions), 4)
+            self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
+            self.assertIn(f"reserve=unread chunks={record.transactions[2][0][1][2]}", logged.output[-1])
+            self.assertEqual([path for path in self.root.rglob("*") if path.is_file()], [
+                cas.object_path(self.sha256, self.root),
+            ])
+
+    def test_default_reading_uses_the_attempt_record_and_closes_the_store(self) -> None:
+        record = FakeRecord()
+        record.reserve_replies = [[("unread",)], [("reserved",)]]
+        configuration = Mock(spec=settings.Settings)
+        with (
+            patch.object(settings, "load_settings", return_value=configuration),
+            patch.object(dense, "HttpxVectorStore") as store,
+            patch.object(room, "take_reading") as read,
+        ):
+            upload.ingest(
+                self.root, self.sockets, self.client_directory, self.doc_id, self.sha256, JOB_ID, record,
+                parse_call=self.parse_call, counter_loader=self.counter, clock=lambda: NOW,
+                monotonic=self.monotonic,
+            )
+        store.assert_called_once_with(configuration)
+        read.assert_called_once_with(configuration, record, store.return_value)
+        store.return_value.close.assert_called_once_with()
+        self.assertTrue(record.closed)
+        self.assertEqual(record.transactions[2], record.transactions[3])
+        self.assertEqual(record.transactions[-1][-1], (upload.SETTLE_SQL, (self.doc_id, JOB_ID)))
+
+    def test_rerun_reserves_the_same_chunk_count(self) -> None:
+        first, second = FakeRecord(), FakeRecord()
+        for record in (first, second):
+            self.run_job(record)
+            chunks = sum(statement == documents.CHUNK_SQL for statement, _ in record.transactions[-1])
+            self.assertEqual(record.transactions[2], ((upload.RESERVE_SQL, (self.doc_id, JOB_ID, chunks)),))
+            self.assertEqual(record.transactions[-1][-1], (upload.SETTLE_SQL, (self.doc_id, JOB_ID)))
+        self.assertEqual(first.transactions[2], second.transactions[2])
+        self.reading.assert_not_called()
+
+    def test_malformed_reserve_replies_refuse_as_database_failures(self) -> None:
+        for rows in ([], [()], [("reserved", None)], [("reserved",), ("skip",)], [(None,)], [(True,)], [(MARKER,)]):
+            record = FakeRecord()
+            record.reserve_replies = [list(rows)]
+            with self.subTest(rows=rows), self.assertRaises(documents.DocumentFailure) as raised:
+                record.reserve(self.doc_id, JOB_ID, 17)
+            self.assertEqual(raised.exception.reason, "database")
+            self.assertNotIn(MARKER, repr(raised.exception))
 
     def test_deadline_uses_the_database_clock_and_is_anchored_before_the_read(self) -> None:
         record = FakeRecord()
@@ -336,7 +471,7 @@ class UploadJob(unittest.TestCase):
                 self.parse_call = Mock(side_effect=overlapped)
                 self.run_job(first)
                 for record in (first, second):
-                    self.assertEqual(len(record.transactions), 3)
+                    self.assertEqual(len(record.transactions), 4)
                     self.assertEqual(record.transactions[-1][0][0], upload.FINISH_READY_SQL)
 
     def test_malformed_seconds_reply_ends_the_attempt_as_interrupted(self) -> None:
@@ -389,7 +524,7 @@ class UploadJob(unittest.TestCase):
                         counter_loader=self.counter, clock=lambda: NOW,
                     )
                     self.assertTrue(record.closed)
-                    self.assertEqual(len(record.transactions), 3)
+                    self.assertEqual(len(record.transactions), 4 if isinstance(case.verdict, allowlist.AcceptedType) else 3)
                     self.assertEqual(list((spool / "scratch").iterdir()), [])
                     self.assertEqual(list(self.staging.iterdir()), [])
                     if isinstance(case.verdict, allowlist.AcceptedType):
@@ -854,7 +989,7 @@ class UploadJob(unittest.TestCase):
         self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
 
     def test_ready_or_child_refusal_uses_one_guarded_failure_path(self) -> None:
-        for refused_statement in (upload.FINISH_READY_SQL, documents.SECTION_SQL, documents.CHUNK_SQL):
+        for refused_statement in (upload.FINISH_READY_SQL, documents.SECTION_SQL, documents.CHUNK_SQL, upload.SETTLE_SQL):
             for written in (True, False, None):
                 with self.subTest(statement=refused_statement, written=written):
                     record = FakeRecord(failed=bool(written))
@@ -867,7 +1002,7 @@ class UploadJob(unittest.TestCase):
                         self.assertTrue(record.closed)
                     else:
                         self.run_job(record)
-                    self.assertEqual(len(record.transactions), 4)
+                    self.assertEqual(len(record.transactions), 5)
                     self.assert_failed(record, self.doc_id, self.sha256, "interrupted")
 
     def test_start_refusal_does_not_claim_a_document_or_touch_the_store(self) -> None:

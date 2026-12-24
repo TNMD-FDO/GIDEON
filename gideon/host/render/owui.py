@@ -18,7 +18,7 @@ from urllib.parse import quote, urlsplit
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import owuifeedbackshapes
+from gideon.host import owuifeedbackshapes, report
 from gideon.host.images import NO_PROXY_LOCAL
 from gideon.host.ldap import bind_identity, filter_value
 from gideon.host.render import Artifact, RenderInputs, template_text
@@ -26,8 +26,11 @@ from gideon.host.render.api import (
     API_INSTRUCTION_PATH,
     API_SECRET_NAME,
     API_SERVICE_NAME,
+    EXTRACTION_SECRET_NAME,
+    EXTRACTION_SIZE_LIMIT_MB,
     api_base_url,
     api_enabled,
+    extraction_base_url,
 )
 from gideon.host.render.proxy import PROXY_AUTH_NAME, proxy_environment_values
 from gideon.host.render.qdrant import (
@@ -38,6 +41,7 @@ from gideon.host.render.qdrant import (
 )
 from gideon.host.render.searxng import search_enabled, searxng_query_url
 from gideon.host.render.yamlout import dump
+from gideon.host.secrets import secret_path
 from gideon.host.site import group_name
 
 PERMISSIONS_TEMPLATE: Final = "open-webui/permissions.yaml"
@@ -121,6 +125,7 @@ OWUI_SECRET_NAMES: Final[tuple[str, ...]] = (
     "postgres_openwebui_password",
     "gideon_admin_password",
     API_SECRET_NAME,
+    EXTRACTION_SECRET_NAME,
     QDRANT_SECRET_NAME,
 )
 # The pinned frontend shows this once per chat while the search toggle stays
@@ -173,6 +178,14 @@ WEB_LOADER_USER_AGENT: Final[str] = "GIDEON (+https://github.com/TNMD-FDO/gideon
 # pages that answer in a fraction of a second: a starting value corrected by
 # watching the box.  exempt: policy.
 WEB_LOADER_TIMEOUT_SECONDS: Final[int] = 30
+CONTENT_EXTRACTION_ENGINE: Final[str] = "external"
+# The speech-to-text list holds one content type no file carries, so every
+# upload, audio included, goes to the extraction hook and none to the
+# frontend's own speech model, which cannot load on the box.
+# An empty list restores audio/* and video/webm on the pinned frontend, and
+# entries without a slash are dropped. Replace this placeholder with the
+# recorder's content type when chat dictation is enabled.
+AUDIO_STT_PLACEHOLDER_CONTENT_TYPE: Final[str] = "application/x-gideon-no-speech-to-text"
 # Three results per query, a fixed policy value recorded as exempt. The pinned
 # client enforces it per query in code, while the query count comes from the
 # task model.
@@ -180,6 +193,9 @@ WEB_SEARCH_RESULT_COUNT: Final[int] = 3
 # The frontend's audit sink defaults to a file under its data directory. An
 # explicit path gives the search-path check one known source.
 AUDIT_LOG_FILE: Final[str] = "/app/backend/data/audit.log"
+# The host directory the frontend's data mount binds, where the retention sweep
+# finds the audit file's rotated archives.
+OWUI_DATA_DIR: Final[str] = "/data/bulk/openwebui"
 # The pinned frontend's default excluded paths, rendered as its comma-separated
 # environment form.
 AUDIT_EXCLUDED_PATHS: Final[str] = "/chats,/chat,/folders"
@@ -449,6 +465,13 @@ def owui_environment(
     ldap = inputs.site.auth.ldap
     connected = engine and not inputs.no_gpu
     searching = engine and search and search_enabled(inputs)
+    extraction_url = extraction_base_url()
+    if not extraction_url:
+        raise ValueError(
+            "Cannot render Open WebUI: the extraction hook URL (EXTERNAL_DOCUMENT_LOADER_URL) "
+            "is empty. The release is broken because the frontend would use its built-in parsers. "
+            f"Run {report.command('apply')} from a released tag."
+        )
     environment: dict[str, str] = {
         "WEBUI_NAME": "GIDEON",
         "WEBUI_URL": urls[0],
@@ -528,6 +551,14 @@ def owui_environment(
         "RAG_EMBEDDING_MODEL": "",
         "HF_HUB_OFFLINE": "1",
         "STORAGE_PROVIDER": "local",
+        # Leave CONTENT_EXTRACTION_SUPPORTED_MEDIA_MIME_TYPES unset: even an
+        # empty value can mark video completed without text. Leave
+        # EXTERNAL_DOCUMENT_LOADER_HEADERS unset because a header template
+        # can override the hook's bearer key.
+        "CONTENT_EXTRACTION_ENGINE": CONTENT_EXTRACTION_ENGINE,
+        "EXTERNAL_DOCUMENT_LOADER_URL": extraction_url,
+        "AUDIO_STT_SUPPORTED_CONTENT_TYPES": AUDIO_STT_PLACEHOLDER_CONTENT_TYPE,
+        "RAG_FILE_MAX_SIZE": str(EXTRACTION_SIZE_LIMIT_MB),
         "ENABLE_OLLAMA_API": "false",
         "ENABLE_OPENAI_API": "false",
     }
@@ -717,9 +748,9 @@ def owui_environment(
     if inputs.site.egress_proxy:
         # The frontend's HTTP client reads the proxy variables unconditionally.
         # Including caddy keeps the search hop on the Compose network.
-        no_proxy = f"{NO_PROXY_LOCAL},caddy,postgres,open-webui"
-        if connected:
-            no_proxy += f",{API_SERVICE_NAME}"
+        # An upload must never leave through the proxy, even on hosts without
+        # the extraction hook.
+        no_proxy = f"{NO_PROXY_LOCAL},caddy,postgres,open-webui,{API_SERVICE_NAME}"
         if store:
             no_proxy += f",{QDRANT_SERVICE_NAME}"
         environment["NO_PROXY"] = no_proxy
@@ -832,9 +863,10 @@ def owui_secret_names(
 
     The one declaration the emitter and the consumer map share: the LDAP bind
     password, the frontend's database password, the break-glass password, the
-    service's key while the marker is absent, the store's main key to sign the
-    frontend's read-only token on its five collections when ``store`` is true,
-    and the proxy credential when the inputs carry it.
+    service's key while the marker is absent, the extraction hook's key on
+    every host, the store's main key to sign the frontend's read-only token on
+    its five collections when ``store`` is true, and the proxy credential
+    when the inputs carry it.
     """
 
     names = ["postgres_openwebui_password", "gideon_admin_password"]
@@ -842,6 +874,7 @@ def owui_secret_names(
         names.insert(0, "ldap_bind_password")
     if not inputs.no_gpu:
         names.append(API_SECRET_NAME)
+    names.append(EXTRACTION_SECRET_NAME)
     if store:
         names.append(QDRANT_SECRET_NAME)
     # The proxy helper reads the credential only under a configured proxy, so a
@@ -852,9 +885,17 @@ def owui_secret_names(
 
 
 def owui_secret_environment(
-    inputs: RenderInputs, *, directory: bool = True, store: bool = True
+    inputs: RenderInputs,
+    *,
+    directory: bool = True,
+    store: bool = True,
+    empty_key_fix: str | None = None,
 ) -> Mapping[str, str]:
-    """Return raw env-file values, including the service key and store token when enabled."""
+    """Return raw env-file values, including the hook's key on every host.
+
+    ``empty_key_fix`` replaces production's recovery for an empty hook key, so
+    a stack with its own secrets directory names its own commands.
+    """
 
     def required(name: str) -> str:
         value = inputs.secrets.get(name)
@@ -875,10 +916,32 @@ def owui_secret_environment(
         values = {"LDAP_APP_PASSWORD": required("ldap_bind_password"), **values}
     if API_SECRET_NAME in names:
         values["OPENAI_API_KEYS"] = required(API_SECRET_NAME)
+    extraction_key = required(EXTRACTION_SECRET_NAME)
+    if not extraction_key.strip():
+        raise ValueError(" ".join((
+            f"Extraction hook secret file is empty or whitespace: {secret_path(EXTRACTION_SECRET_NAME)}.",
+            "An empty key would restore the frontend's built-in parsers.",
+            empty_key_fix or extraction_key_fix(),
+        )))
+    values["EXTERNAL_DOCUMENT_LOADER_API_KEY"] = extraction_key
     if QDRANT_SECRET_NAME in names:
         values["QDRANT_API_KEY"] = qdrant_read_token(required(QDRANT_SECRET_NAME), OWUI_COLLECTION_NAMES)
     values.update(proxy_environment_values(inputs))
     return values
+
+
+def extraction_key_fix() -> str:
+    """Production's recovery from an empty hook key, in the order that works.
+
+    ``secrets rotate`` renders in its own preconditions, so it meets the same
+    refusal until ``apply`` has minted a key in place of the removed file.
+    """
+
+    return (
+        f"Remove the empty file, run {report.command('apply')} to generate a key, "
+        f"then run {report.command(f'secrets rotate {EXTRACTION_SECRET_NAME}')} "
+        "to refresh every consumer's key."
+    )
 
 
 def owui_env_file_text(values: Mapping[str, str]) -> str:
@@ -892,9 +955,10 @@ class OwuiEnvArtifact(Artifact):
 
     The frontend reads passwords and API keys from its environment only, so
     this file carries the LDAP bind password, database URL, break-glass
-    password, a token read-only on the five frontend collections signed by the
-    store's main key, and — on a GPU host — the service's key, which the
-    frontend pairs with its one base URL.
+    password, the extraction hook's key on every host, a token read-only on
+    the five frontend collections signed by the store's main key, and — on a
+    GPU host — the service's key, which the frontend pairs with its one base
+    URL.
     """
 
     name = "open-webui-env"

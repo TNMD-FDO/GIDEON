@@ -66,6 +66,14 @@ _REMOVAL_MARK = re.compile("|".join((
     re.escape(_SINGLE_REMOVAL_MARK),
     re.escape(_MULTIPLE_REMOVALS_MARK).replace("%d", r"(?:[2-9]|[1-9][0-9]+)"),
 )))
+_LINK_SITE = re.compile(
+    r"(?P<prefix><[a-z][a-z0-9+.-]{1,31})\\*:"
+    r"|(?:(?<=http)|(?<=https)|(?<=ftp))\\*:(?=//)"
+    r"|(?<=www)\\*\."
+    r"|(?<=[a-z0-9.!#$%&'*+/=?^_`{|}~-])\\*@(?=[a-z0-9])"
+    r"|(?<=\])\\*[:(]",
+    re.IGNORECASE | re.ASCII,
+)
 
 _SETTINGS_ERROR = "The research service connection is unavailable."
 _USER_ERROR = "The signed-in user could not be identified."
@@ -92,6 +100,7 @@ class _Passage(NamedTuple):
     risk_parenthetical: str | None
     badges: tuple[str, ...]
     bare_citation: str
+    writing_label: str | None
 
 
 class _CheckedCitation(NamedTuple):
@@ -147,6 +156,35 @@ def _content(content: object) -> str:
     return ""
 
 
+def _escape_links(text: str) -> str:
+    # Doubling preserves the backslashes the model typed before a site.
+    # A Markdown destination unescapes its scheme, so its parenthesis is a site.
+    def escape(match: re.Match[str]) -> str:
+        prefix = match["prefix"] or ""
+        run = match[0][len(prefix):-1]
+        site = match[0][-1]
+        # An angle scheme can contain a www site of its own.
+        if prefix:
+            prefix = _escape_links(prefix)
+        return prefix + run * 2 + "\\" + site
+
+    return _LINK_SITE.sub(escape, text)
+
+
+def _undo_link_escapes(text: str) -> str:
+    def undo(match: re.Match[str], *, dots: bool) -> str:
+        prefix = match["prefix"] or ""
+        site = match[0][-1]
+        run = match[0][len(prefix):-1]
+        if (site == ".") != dots or len(run) % 2 == 0:
+            return match[0]
+        return prefix + run[:len(run) // 2] + site
+
+    # Restore www periods within angle schemes before locating their colons.
+    text = _LINK_SITE.sub(lambda match: undo(match, dots=True), text)
+    return _LINK_SITE.sub(lambda match: undo(match, dots=False), text)
+
+
 def _quote_end(lines: list[str], start: int) -> int:
     while start < len(lines) and (lines[start] == ">" or lines[start].startswith("> ")):
         start += 1
@@ -182,6 +220,7 @@ def _history_card(subject: str, lines: list[str]) -> str:
 def _strip_history(text: str) -> str:
     """Restore the Pipe's assistant text for a follow-up turn."""
 
+    text = _undo_link_escapes(text)
     original = text.splitlines(keepends=True)
     lines = [line.rstrip("\r\n") for line in original]
     table_header = _table_row(*_TABLE_HEADER)
@@ -473,14 +512,14 @@ def _insert_marks(text: str, spans: list[_CheckedSpan]) -> str:
                 insertions.append((last, 0, len(insertions), _UNDERLINE_CLOSE))
 
     if not insertions:
-        return text
+        return _escape_links(text)
     parts: list[str] = []
     cursor = 0
     for offset, _, _, mark in sorted(insertions, key=lambda insertion: insertion[:3]):
         parts.extend((text[cursor:offset], mark))
         cursor = offset
     parts.append(text[cursor:])
-    return "".join(parts)
+    return _escape_links("".join(parts))
 
 
 def _marked_text(payload: dict[str, Any]) -> str:
@@ -563,6 +602,15 @@ def _source_card(subject: str, body: str) -> str:
     return "\n".join((_CARD_OPEN % subject, body, _CARD_CLOSE))
 
 
+def _labelled_name(name: str, label: str | None) -> str:
+    if label is None or label in name:
+        return name
+    pill = re.search(r" \[[1-9][0-9]*\]$", name)
+    if pill is not None:
+        return f"{name[:pill.start()]} {label}{pill.group()}"
+    return f"{name} {label}"
+
+
 def _quote_lines(text: str) -> str:
     return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
 
@@ -636,9 +684,10 @@ def _cards_body(
 ) -> str:
     blocks: list[str] = []
     prose: list[str] = []
+    first = _first_passages(passages)
     risks = {
         key: (passage.risk_state, _TREATMENT_SIGNAL % (names[key], passage.risk_parenthetical))
-        for key, passage in _first_passages(passages).items()
+        for key, passage in first.items()
         if passage.risk_parenthetical is not None
     }
     leading = ""
@@ -666,7 +715,7 @@ def _cards_body(
             continue
 
         # Fences need their own lines, including where two runs share a paragraph.
-        outside = "".join(prose)
+        outside = _escape_links("".join(prose))
         if blocks:
             outside = outside.lstrip()
         if outside.strip():
@@ -688,8 +737,8 @@ def _cards_body(
             whole = following_whole
             cursor = following.end
             index += 1
-        subject = _CARD_NAME_SEPARATOR.join(names[key] for key in sources)
-        blocks.append(_source_card(subject, "".join(run)))
+        subject = _CARD_NAME_SEPARATOR.join(_labelled_name(names[key], first[key].writing_label) for key in sources)
+        blocks.append(_source_card(subject, _escape_links("".join(run))))
         new_risks = {key: risks.pop(key) for key in sources if key in risks}
         for state, alert in (("negative", _CAUTION), ("caution", _WARNING)):
             paragraphs = [paragraph for risk, paragraph in new_risks.values() if risk == state]
@@ -697,7 +746,7 @@ def _cards_body(
                 blocks.append(_alert(alert, *paragraphs))
 
     prose.append(text[cursor:])
-    tail = "".join(prose)
+    tail = _escape_links("".join(prose))
     if not blocks:
         return tail
     if tail.strip():
@@ -830,13 +879,17 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
 
     number = payload.get("number")
     case, writing = _text_field(metadata, "case"), _text_field(metadata, "writing")
+    writing_label = payload.get("writing_label")
     if (
         type(number) is not int or number < 1 or not case or not writing
         or "risk_state" not in payload or "risk_parenthetical" not in payload
+        or "writing_label" not in payload
+        or (writing_label is not None and (not isinstance(writing_label, str) or not writing_label))
     ):
         raise _PipeError(_STREAM_ERROR)
     return source, _Passage(
         number, case, writing, name, citation, risk_state, risk_parenthetical, badge_keys, bare_citation,
+        writing_label,
     )
 
 

@@ -3,7 +3,11 @@
 import unittest
 from pathlib import Path
 
+import yaml  # type: ignore[import-untyped]
+from test_improvement_triggers import DictHost
+
 from gideon.host.egress import (
+    ALLOWLIST_FIX,
     default_egress_path,
     load_egress_allowlist,
     render_errors,
@@ -12,6 +16,7 @@ from gideon.host.egress import (
 from gideon.host.steps import docker as docker_step
 
 ARTIFACT = Path("config/egress.yaml")
+FAKE_PATH = "/fictitious/egress.yaml"
 
 
 class CommittedArtifact(unittest.TestCase):
@@ -140,12 +145,17 @@ def _document(**overrides: object) -> dict[str, object]:
 
 class Validation(unittest.TestCase):
     def assert_refuses(self, document: dict[str, object], fragment: str) -> None:
-        errors = validate_egress_allowlist(document)
+        host = DictHost(files={FAKE_PATH: yaml.safe_dump(document)})
+        result = load_egress_allowlist(FAKE_PATH, host=host)
+        self.assertFalse(result.ok)
+        self.assertIsNone(result.allowlist)
+        errors = result.errors
         rendered = render_errors(errors)
         self.assertTrue(errors, "expected a refusal")
         self.assertIn(fragment, rendered)
-        for line in rendered.splitlines():
-            self.assertIn("Fix:", line)
+        for line, error in zip(rendered.splitlines(), errors, strict=True):
+            self.assertEqual(error.fix, ALLOWLIST_FIX)
+            self.assertTrue(line.endswith(f"Fix: {error.fix}"))
 
     def test_valid_document_has_no_errors(self) -> None:
         self.assertEqual(validate_egress_allowlist(_document()), [])
@@ -223,8 +233,39 @@ class Validation(unittest.TestCase):
 
 
 class Loading(unittest.TestCase):
-    def test_missing_file_refuses_with_fix(self) -> None:
-        result = load_egress_allowlist("/nonexistent/egress.yaml")
-        self.assertFalse(result.ok)
-        self.assertIn("missing", render_errors(result.errors))
-        self.assertIn("Fix:", render_errors(result.errors))
+    def test_the_fix_restores_from_the_tag_and_points_at_the_allowlist_section(self) -> None:
+        self.assertEqual(
+            ALLOWLIST_FIX,
+            "Restore config/egress.yaml from the installed release tag; "
+            "a change to it is a pull request; consult docs/runbooks/release-files.md §5.",
+        )
+        self.assertNotIn("Edit", ALLOWLIST_FIX)
+        runbook = Path("docs/runbooks/release-files.md").read_text(encoding="utf-8")
+        self.assertIn("\n## 5. `config/egress.yaml`\n", runbook)
+
+    def test_read_failures_are_each_reported_once_with_the_fix(self) -> None:
+        cases: tuple[tuple[str | None, BaseException | None, str], ...] = (
+            (None, None, "missing"),
+            (None, PermissionError(FAKE_PATH), "permissions"),
+            (None, IsADirectoryError(FAKE_PATH), "unreadable"),
+            (None, OSError("read failure"), "unreadable"),
+            (None, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), "UTF-8"),
+            ("", None, "empty"),
+            ("[]", None, "mapping"),
+            ("version: [", None, "YAML parse error"),
+            ("version: 1\nversion: 1\n", None, "duplicate mapping key"),
+        )
+        for text, error, reason in cases:
+            with self.subTest(text=text, error=error):
+                host = DictHost(
+                    files={} if text is None else {FAKE_PATH: text},
+                    errors={} if error is None else {FAKE_PATH: error},
+                )
+                result = load_egress_allowlist(FAKE_PATH, host=host)
+                self.assertFalse(result.ok)
+                self.assertIsNone(result.allowlist)
+                finding, = result.errors
+                self.assertIsNone(finding.key_path)
+                self.assertIn(reason, finding.problem)
+                self.assertEqual(finding.fix, ALLOWLIST_FIX)
+                self.assertTrue(render_errors(result.errors).endswith(f"Fix: {finding.fix}"))

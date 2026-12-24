@@ -8,12 +8,15 @@ from typing import Final, Protocol
 
 from gideon.worker.citations import NewCitation, SectionSpan
 
-PATTERN_SET_ID: Final = "treatment/patterns@5"
+PATTERN_SET_ID: Final = "treatment/patterns@6"
 # On: the shipped rules signal 283 of 284 edge-level predictions correctly
 # (precision 0.996) on the CaseHOLD overruling sentences, measured on 2026-12-06
 # by `python3 -m tools.treatment measure`; the switch needs 0.95. The rules before
 # the acting case's cites and the comma form's later cites were skipped read 284
 # of 285, unchanged when recording the acting citation moved no detection rule.
+# Restricting a trailing history, an acting case, and a finding's verb read the same
+# 283 of 284, no id moved, on 2026-12-21. The measure labels a sentence, never which
+# cite a verb treats, so it shows that those three rules lose nothing there.
 SIGNAL_PATTERN: Final = True
 TREATMENT_SIGNALS: Final = (
     "overruled", "abrogated", "superseded", "reversed", "vacated", "disapproved",
@@ -75,6 +78,17 @@ COMMA_DIRECTION: Final[re.Pattern[str]] = re.compile(
     r"(?:\s+(?:in\s+part|on\s+other\s+grounds))?\s*,\s+",
     re.IGNORECASE,
 )
+# exempt: the cite tail is part of the versioned pattern set.
+_TAIL_PINCITE: Final = re.compile(
+    # The anchor walk reads backwards, including the pincite's modifiers.
+    r"[0-9]{1,6}(?![0-9])\*?"
+    r"(?:\s{0,600}[-–—]\s{0,600}[0-9]{1,6}(?![0-9])\*?)?"
+    r"(?:\s{0,600}\.n{1,2}\b(?:\s{0,600}&)?|\s{1,600}ta\b)?",
+    re.IGNORECASE,
+)
+# exempt: the balanced tail delimiters are part of the versioned pattern set.
+_TAIL_BRACKETS: Final = {")": "(", "]": "["}
+_FINDING = re.compile(r"\bclearly\s+erroneous\b", re.IGNORECASE)
 # exempt: starting non-case agent words, corrected by the batches.
 NON_CASE_AGENTS: Final[tuple[str, ...]] = (
     "statute", "act", "rule", "rules", "amendment", "regulation", "regulations", "constitution", "legislation",
@@ -130,6 +144,9 @@ class PatternRules:
     procedural_before: bool
     comma_skip: bool = False
     actor_skip: bool = False
+    trailing_history: bool = False
+    overruling_case: bool = False
+    finding_before: bool = False
 
     def __post_init__(self) -> None:
         if self.window <= 0:
@@ -144,9 +161,12 @@ class PatternRules:
 RULES_1: Final[PatternRules] = PatternRules(300, False, 3, False, True, "sentence", False, False)
 # The shipped set reads hyphenated spellings and excludes procedural objects near
 # the verb or before a performed verb. It skips cites after a verb with a comma
-# form and cites of the acting case.
+# form and cites of the acting case, restricts trailing history to its clause,
+# skips cites before an anchored -ing verb or past its clause, and skips a verb
+# that treats a finding.
 RULES: Final[PatternRules] = PatternRules(
     300, True, 3, True, True, "sentence", False, True, comma_skip=True, actor_skip=True,
+    trailing_history=True, overruling_case=True, finding_before=True,
 )
 PATTERN_WINDOW: Final = RULES.window
 
@@ -358,6 +378,85 @@ def _verb_actor(
     return following[2]
 
 
+def _verb_anchor(
+    text: str, start: int, end: int, section: SectionSpan,
+    citation_rows: Sequence[NewCitation], case_rows: Sequence[NewCitation],
+    rules: PatternRules,
+) -> NewCitation | None:
+    """Walk left through the verb's citation tail to its anchor case cite."""
+
+    first, _ = sentence(text, start, end, section, citation_rows, rules)
+    tail = text[first:start][::-1]
+    anchors = {
+        start - row.char_end: row for row in case_rows
+        if first <= row.char_end <= start
+    }
+    # Mask every citation for pincite matching. Parentheticals can still pass
+    # over citations using the original characters.
+    pincite_chars = list(tail)
+    for row in citation_rows:
+        left = max(0, start - row.char_end)
+        right = min(len(tail), start - row.char_start)
+        if left < right:
+            pincite_chars[left:right] = "\0" * (right - left)
+    pincite_tail = "".join(pincite_chars)
+
+    position = 0
+    directly_before_verb = True
+    while position <= len(tail):
+        if position in anchors:
+            return anchors[position]
+        if position == len(tail):
+            break
+        char = tail[position]
+        if char.isspace():
+            position += 1
+            continue
+        if char == "," or (directly_before_verb and char in "(["):
+            position += 1
+        elif char in _TAIL_BRACKETS:
+            openings = [_TAIL_BRACKETS[char]]
+            position += 1
+            while openings and position < len(tail):
+                char = tail[position]
+                if char in _TAIL_BRACKETS:
+                    openings.append(_TAIL_BRACKETS[char])
+                elif char in "([" and char != openings.pop():
+                    return None
+                position += 1
+            if openings:
+                return None
+        else:
+            pincite = _TAIL_PINCITE.match(pincite_tail, position)
+            if pincite is None:
+                return None
+            position = pincite.end()
+        directly_before_verb = False
+    return None
+
+
+def _treats_finding(fragment: str, verb_start: int, verb_end: int) -> bool:
+    """Read a performed verb after the words for a finding's review."""
+
+    return (
+        _DIRECTION.match(fragment, verb_end) is None
+        and _FINDING.search(fragment, 0, verb_start) is not None
+    )
+
+
+def _semicolon_between(
+    text: str, first: int, last: int, citation_rows: Sequence[NewCitation],
+) -> bool:
+    """Read clause boundaries between offsets, ignoring semicolons in citations."""
+
+    return any(
+        text[point] == ";" and not any(
+            row.char_start <= point < row.char_end for row in citation_rows
+        )
+        for point in range(first, last)
+    )
+
+
 def _procedural_object(fragment: str, before: list[re.Match[str]], verb_end: int) -> bool:
     after = list(_WORDS.finditer(fragment, verb_end))
     words = before + after
@@ -479,8 +578,9 @@ def signals(
 
     by_id = {section.section_id: section for section in sections}
     rows: list[NewSignal] = []
-    # A window can clip a verb, so a verb's actor is cached by its span.
+    # A cite's window can clip a verb's actor or anchor. Cache both by verb span.
     actors: dict[tuple[int, int], int | None] = {}
+    anchors: dict[tuple[int, int], NewCitation | None] = {}
     case_rows = tuple(
         row for row in sorted(citation_rows, key=lambda item: item.ordinal)
         if row.cite_type == "case_cite"
@@ -514,6 +614,32 @@ def signals(
                     )
                 if actors[start, end] == row.to_cluster:
                     continue
+            form = text[start:end].casefold().replace("-", "")
+            trailing = rules.trailing_history and form.endswith("ed")
+            overruling = rules.overruling_case and form.endswith("ing")
+            finding = rules.finding_before and _treats_finding(
+                fragment, occurrence.start, occurrence.end,
+            )
+            if trailing or overruling or finding:
+                if (start, end) not in anchors:
+                    anchors[start, end] = _verb_anchor(
+                        text, start, end, section, citation_rows, case_rows, rules,
+                    )
+                anchor = anchors[start, end]
+                # A verb directly after a cite is that cite's history, whatever a
+                # parenthetical before it says of a finding.
+                if anchor is None:
+                    if finding:
+                        continue
+                elif trailing or overruling:
+                    if overruling and row.char_end <= start:
+                        continue
+                    if _semicolon_between(text, end, row.char_start, citation_rows) or (
+                        trailing and _semicolon_between(
+                            text, row.char_end, anchor.char_start, citation_rows,
+                        )
+                    ):
+                        continue
             if rules.attribution == "nearest":
                 eligible = (
                     candidate for candidate in fragment_cites

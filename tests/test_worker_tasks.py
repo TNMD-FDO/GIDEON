@@ -39,6 +39,7 @@ from gideon.worker import (
     fetch,
     lexical,
     overruled,
+    room,
     settings,
     staging,
     tasks,
@@ -136,11 +137,23 @@ class RecoveryTask(unittest.TestCase):
         )
         self.assertEqual(
             {name for name in app.tasks if name.startswith("gideon.worker.tasks.")},
-            {tasks.VERIFY_TASK, tasks.RECOVERY_TASK, fetch.FETCH_TASK,
+            {tasks.VERIFY_TASK, tasks.RECOVERY_TASK, room.ROOM_TASK, fetch.FETCH_TASK,
              staging.STAGE_TASK, caselaw.CASELAW_TASK, agreement.AGREEMENT_TASK,
              lexical.LEXICAL_TASK, dense.DENSE_TASK, worker.OVERRULED_TASK, dupes.DUPES_TASK,
              upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK},
         )
+        reading = app.tasks[room.ROOM_TASK]
+        self.assertEqual(reading.queue, tasks.RECOVERY_QUEUE)
+        self.assertEqual(reading.priority, room.ROOM_PRIORITY)
+        self.assertGreater(reading.priority, upload.UPLOAD_PRIORITY)
+        self.assertEqual(reading.queueing_lock, room.ROOM_LOCK)
+        self.assertNotEqual(reading.queueing_lock, registered.queueing_lock)
+        self.assertEqual(app.periodic_registry.periodic_tasks[(room.ROOM_TASK, "")].cron, room.ROOM_CRON)
+        self.assertEqual(room.ROOM_CRON, "* * * * *")
+        self.assertEqual(room.ROOM_VALID_SECONDS, 5 * 60)
+        self.assertIsNone(reading.retry_strategy)
+        self.assertIs(reading.func, tasks.read_room)
+        self.assertFalse(inspect.iscoroutinefunction(reading.func))
         fetching = app.tasks[fetch.FETCH_TASK]
         self.assertEqual(fetching.queue, fetch.FETCH_QUEUE)
         self.assertTrue(fetching.pass_context)

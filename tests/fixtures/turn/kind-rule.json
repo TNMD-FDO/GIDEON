@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "cases": [
     {
       "name": "resolved tag takes precedence and opens a quotation",
@@ -1260,6 +1260,86 @@
           "shielded_spans": [],
           "matched_spans": [],
           "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "the sentence after a joined late close is analysis",
+      "question": "What does the fictitious log say?",
+      "history": [],
+      "case_names": ["Fictitious Harbor v. Beacon"],
+      "sentences": [
+        {
+          "text": "The log says \"Amber glows.\n\"Ferry waits.\" [SRC:1].",
+          "kind": "source_claim",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "That might explain the delay.",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a straight reopening mark in a carried quotation is content",
+      "question": "What does the fictitious log say?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "\"Amber glows.",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": true
+        },
+        {
+          "text": "\"Ferry waits.",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": true
+        },
+        {
+          "text": "Flags fly.\"",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": false
+        }
+      ]
+    },
+    {
+      "name": "a straight mark with no space before it still carries its quotation",
+      "question": "What does the fictitious log say?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "The log says:\"Amber glows.",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
+          "quote_open": true
+        },
+        {
+          "text": "Ferry waits.\"",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["quotation"],
           "quote_open": false
         }
       ]

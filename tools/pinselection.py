@@ -22,6 +22,7 @@ SELECTED = (
     "test_dispatch",
     "test_drill",
     "test_engine_verify",
+    "test_enginesample",
     "test_environment",
     "test_export_boundary",
     "test_export_tree_check",
@@ -77,6 +78,7 @@ SELECTED = (
     "test_weights",
     "test_window",
     "test_worker_pipeline",
+    "test_workflow_shell",
 )
 
 EXCLUDED = {
@@ -87,6 +89,7 @@ EXCLUDED = {
     "test_evaluation_cross_judge_command": "The module reads a pin file as one input of a command test.",
     "test_evaluation_preparation": "The module reads a pin file as one input of a command test.",
     "test_evaluation_run": "The module reads a pin file as one input of a command test.",
+    "test_evaluation_sample": "The module reads a pin file as one input of a command test.",
     "test_evaluation_sampling": "The module names a fictitious pin file as one input of the sampling hold.",
     "test_improvement_review": "The module names its fake host's lock_host.locks and reads no pin file.",
     "test_index_build": "The module reads a pin file as one input of a command test.",
@@ -96,6 +99,7 @@ EXCLUDED = {
     "test_menu": "The module names models.lock as a patched read's path and reads no pin file.",
     "test_office_values": "The module walks the whole tree and reads no pinned value.",
     "test_render_api": "The module imports the fixture lockfiles' courts as one input of the court file's render.",
+    "test_sessionhook": "The module names a render fixture's path as a judged command's text and reads no fixture.",
     "test_smoke_slice": "The module reads a pin file as one input of a command test.",
     "test_synthetic_kit": "The module reads a pin file as one input of a command test.",
     "test_turn_scope": "The module imports the fixture lockfiles' courts as one input of the scope's tests.",

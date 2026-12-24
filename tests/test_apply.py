@@ -29,10 +29,10 @@ from derivedstores_fake import (
     opensearch_authinfo_result,
 )
 from forms_harness import COMMAND_PREFIXES, assert_logs_fix, command_form
-from test_announcements import window_query_argv
+from test_announcements import site_with_kept_turns, window_query_argv
 from test_imagestore import image_listing
 from test_index_record import row_for
-from test_owui import live_model_actions
+from test_owui import banner_row, live_model_actions
 from test_render import artifact_source_files, declared_source_files, inputs
 from test_secrets import answer_pair_command
 from test_servedpins import (
@@ -51,6 +51,7 @@ from gideon.host import (
     announcesync,
     backuplock,
     derivedstores,
+    egress,
     grafana,
     imagestore,
     nogpu,
@@ -60,6 +61,7 @@ from gideon.host import (
     secrets,
     servedpins,
     stack,
+    stores,
     style,
     tls,
     weights,
@@ -166,6 +168,8 @@ PROJECT_STOP = tuple(compose_argv(RENDERED, "stop", *PROJECT_MEMBERS))
 PSQL_POSTGRES_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "postgres", "-tA", "-f", "-"))
 PSQL_POSTGRES_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_SUPERUSER_GIDEON_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-"))
+PSQL_SUPERUSER_OWUI_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "openwebui", "-v", "ON_ERROR_STOP=1", "-f", "-"))
+PSQL_SUPERUSER_OWUI_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "openwebui", "-tA", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_GIDEON_QUERY = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-tA", "-f", "-"))
 PSQL_GIDEON_STATEMENT = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-"))
 PSQL_MIGRATION = tuple(exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-"))
@@ -694,6 +698,8 @@ def healthy_commands(
         PSQL_POSTGRES_STATEMENT: done(PSQL_POSTGRES_STATEMENT),
         PSQL_GIDEON_QUERY: done(PSQL_GIDEON_QUERY, stdout=""),
         PSQL_SUPERUSER_GIDEON_STATEMENT: done(PSQL_SUPERUSER_GIDEON_STATEMENT),
+        PSQL_SUPERUSER_OWUI_STATEMENT: done(PSQL_SUPERUSER_OWUI_STATEMENT),
+        PSQL_SUPERUSER_OWUI_QUERY: done(PSQL_SUPERUSER_OWUI_QUERY),
         PSQL_GIDEON_STATEMENT: done(PSQL_GIDEON_STATEMENT),
         PSQL_MIGRATION: done(PSQL_MIGRATION),
         PSQL_WINDOW_QUERY: done(PSQL_WINDOW_QUERY),
@@ -1525,6 +1531,38 @@ class CommandAnnouncements(unittest.TestCase):
         self.assertIn(f"added banners: {identifier}", manifest_row)
         self.assertEqual(banner["type"], "warning")
         self.assertIs(banner["dismissible"], False)
+
+    def test_disruptive_apply_preserves_the_site_kept_turn_policy_through_all_three_syncs(self) -> None:
+        host = self._generator_swap_host()
+        host.files[SITE] = site_with_kept_turns(host.files[SITE], "90d")
+        notice = announcements.kept_turn_announcement("90d")
+        assert isinstance(notice, announcements.Announcement)
+        request = host.frontend.request
+        posts: list[list[object]] = []
+
+        def track_banner_post(method: str, path: str, body: object | None = None) -> Response:
+            response = request(method, path, body)
+            if method == "POST" and path == BANNERS_ROUTE:
+                posts.append([banner["id"] for banner in host.frontend.banners])
+            return response
+
+        with (
+            patch.object(announcesync, "sync", wraps=announcesync.sync) as synced,
+            patch.object(host.frontend, "request", side_effect=track_banner_post),
+        ):
+            code, out, err = apply(host, now=START)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual([call.kwargs["kept_turns"] for call in synced.call_args_list], ["90d"] * 3)
+        self.assertEqual([call.kwargs.get("timeout") for call in synced.call_args_list], [
+            announcesync._HOOK_TIMEOUT, None, announcesync._HOOK_TIMEOUT,
+        ])
+        (command_id, raised_id), (model_id, cleared_id) = posts
+        self.assertEqual((raised_id, cleared_id), (notice.id, notice.id))
+        self.assertIn(f"announce: ok — raised {command_id}", out)
+        self.assertTrue(out.endswith(f"clear: ok — cleared {command_id}\n"), out)
+        self.assertRegex(str(model_id), r"^model-under-test-")
+        self.assertEqual(host.frontend.banners[-1], banner_row(notice))
 
     def test_generator_swap_reads_pins_and_adds_the_model_warning_during_clear(self) -> None:
         host = self._generator_swap_host()
@@ -2498,8 +2536,11 @@ class ModelsStage(unittest.TestCase):
         host = ApplyHost(healthy_commands(), files)
         code, out, _ = apply(host, egress_path=bad_path)
         self.assertEqual(code, 1)
-        self.assertIn("models: refuse", out)
-        self.assertIn("config/egress.yaml", out)
+        line, = (line for line in out.splitlines() if line.startswith("models: refuse"))
+        row = report.read_row(line)
+        assert row is not None
+        self.assertEqual(row.fix, f"{egress.ALLOWLIST_FIX} Then re-run apply.")
+        self.assertNotIn("Correct config/egress.yaml", out)
         self.assertEqual(host.pull_calls, [])
         self.assertNotIn(RECREATE_POSTGRES, argv_calls(host))
 
@@ -2875,6 +2916,56 @@ class NewStages(unittest.TestCase):
         self.assertIn(("release", model_lock), host.lock_log)
         self.assertNotIn(model_lock, host.locks)
 
+    def test_manifest_stage_converges_reader_after_ready_and_before_loading(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        order = Mock()
+        with (
+            patch.object(owui, "wait_ready", wraps=owui.wait_ready) as ready,
+            patch.object(stores, "converge_owui_reader", wraps=stores.converge_owui_reader) as reader,
+            patch.object(owui, "load_manifest", wraps=owui.load_manifest) as loaded,
+        ):
+            order.attach_mock(ready, "ready")
+            order.attach_mock(reader, "reader")
+            order.attach_mock(loaded, "load")
+            code, out, err = apply(host)
+        self.assertEqual((code, err), (0, ""), out)
+        reader.assert_called_once_with(host, RENDERED)
+        self.assertEqual([call[0] for call in order.mock_calls[:3]], ["ready", "reader", "load"])
+        row = next(line for line in out.splitlines() if line.startswith("apply-manifest: ok"))
+        self.assertTrue(row.endswith("; frontend reader grants are current"), row)
+
+    def test_reader_refusal_stops_manifest_before_loading_or_pushing(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        problem = report.Problem("Fixture catalog differs at public.fixture_table.id", stack.logs_fix(RENDERED, "open-webui"))
+        with (
+            patch.object(stores, "converge_owui_reader", return_value=problem) as reader,
+            patch.object(owui, "load_manifest", wraps=owui.load_manifest) as loaded,
+            patch.object(owui, "bootstrap", wraps=owui.bootstrap) as pushed,
+        ):
+            code, out, err = apply(host)
+        self.assertEqual((code, err), (1, ""), out)
+        reader.assert_called_once_with(host, RENDERED)
+        loaded.assert_not_called()
+        pushed.assert_not_called()
+        row = report.stage_line(report.StageResult("apply-manifest", False, problem.problem, problem.fix))
+        self.assertIn(row, out.splitlines())
+        self.assertNotIn("verify:", out)
+        self.assertNotIn(f"{RENDERED}/applied.yaml", host.files)
+
+    def test_manifest_readiness_refusal_does_not_converge_reader(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+        problem = owui.ReadyResult(False, "Fixture frontend is not ready", stack.logs_fix(RENDERED, "open-webui"))
+        with (
+            patch.object(owui, "wait_ready", return_value=problem),
+            patch.object(stores, "converge_owui_reader", wraps=stores.converge_owui_reader) as reader,
+            patch.object(owui, "load_manifest", wraps=owui.load_manifest) as loaded,
+        ):
+            code, out, err = apply(host)
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn("apply-manifest: refuse — Fixture frontend is not ready", out)
+        reader.assert_not_called()
+        loaded.assert_not_called()
+
     def test_manifest_stage_reports_removals_and_minting(self) -> None:
         host = ApplyHost(healthy_commands(), base_files())
         host.frontend.functions.append({"id": "hand_added"})
@@ -2917,7 +3008,7 @@ class NewStages(unittest.TestCase):
         line = _EXAMPLE_INPUTS.profile.corpus_line or lockfile.DEFAULT_LINE_WORD
         self.assertIn(
             "apply-manifest: ok — frontend state matches the manifest; Legal's description is its "
-            f"fixed text because no installed lockfile is on line {line!r}\n", out,
+            f"fixed text because no installed lockfile is on line {line!r}; frontend reader grants are current\n", out,
         )
 
     def test_manifest_stage_holds_lock_through_coverage_read_and_push(self) -> None:
@@ -2980,7 +3071,10 @@ class NewStages(unittest.TestCase):
         self.assertEqual(legal["meta"], {**fixed, "description": f"{fixed['description']} {sentence}"})
         self.assertNotIn(sentence, out)
         row = next(line for line in out.splitlines() if line.startswith("apply-manifest:"))
-        self.assertEqual(row, f"apply-manifest: ok — frontend state matches the manifest; Legal coverage is from {small.label}")
+        self.assertEqual(
+            row, f"apply-manifest: ok — frontend state matches the manifest; Legal coverage is from {small.label}; "
+            "frontend reader grants are current",
+        )
         code, out, err = apply(host)
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(next(line for line in out.splitlines() if line.startswith("apply-manifest:")), row)
@@ -3318,12 +3412,11 @@ class NewStages(unittest.TestCase):
         code, out, _ = apply(host)
         self.assertEqual(code, 0, out)
         self.assertIn(
-            "stores: ok — created roles: openwebui, gideon, gideon_audit, gideon_ro_metrics, "
-            "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload, "
-            "gideon_ro_sibling; created databases: "
+            f"stores: ok — created roles: {', '.join(spec.name for spec in stores.ROLE_SPECS)}; created databases: "
             "openwebui, gideon; applied migrations: 0001_audit_log",
             out,
         )
+        self.assertIn(f"gideon_retention, {stores.OWUI_READER_ROLE}; created databases:", out)
 
     def test_store_tier_wait_uses_the_release_bound(self) -> None:
         rows = [json.loads(line) for line in running_rows().splitlines()]

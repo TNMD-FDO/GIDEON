@@ -20,7 +20,6 @@ from gideon.improvement.sections import (
     Scope,
     SectionReport,
     parse_lines,
-    read_fix,
 )
 
 SECTION_NAME: Final[str] = "challenger"
@@ -452,10 +451,9 @@ class ChallengerSection:
             return Problem(
                 f"challenger file has {len(loaded.findings)} findings: "
                 f"{first.key_path}: {first.problem}",
-                first.fix,
+                challenger.CHALLENGER_FIX,
             )
-        if loaded.config is None:
-            return Problem("challenger file could not be loaded", read_fix())
+        assert loaded.config is not None
         entry = loaded.config.challenger
         if entry is None:
             return SectionReport("none set", (Row(NEWEST_ROW, "skipped", "none set"),))

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 from collections import deque
 from collections.abc import (
     Callable,
@@ -189,6 +190,14 @@ class StreamingHost(Host, Protocol):
     def stream(self, argv: Command) -> contextlib.AbstractContextManager[CommandStream[str]]: ...
 
 
+class BoundedOutputHost(Host, Protocol):
+    """The host operations plus a fixed byte bound on a child's reply."""
+
+    def run_bounded(
+        self, argv: Command, *, input: bytes, limit: int, timeout: float,
+    ) -> subprocess.CompletedProcess[bytes]: ...
+
+
 class MergedStreamingHost(Host, Protocol):
     """The host operations plus a context-managed read of both child streams."""
 
@@ -286,6 +295,40 @@ class RealHost:
                     result.returncode, list(argv), result.stdout, result.stderr
                 ) from None
             return result
+
+    def run_bounded(
+        self, argv: Command, *, input: bytes, limit: int, timeout: float,
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Read at most one byte past the reply bound, under one deadline."""
+
+        args = list(argv)
+        deadline = time.monotonic() + timeout
+        with tempfile.TemporaryFile() as request:
+            request.write(input)
+            request.seek(0)
+            with subprocess.Popen(
+                args, stdin=request, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=_without_plain_copy(None),
+            ) as process:
+                assert process.stdout is not None
+                reply = bytearray()
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or not selector.select(remaining):
+                                raise subprocess.TimeoutExpired(args, timeout)
+                            block = os.read(process.stdout.fileno(), limit - len(reply) + 1)
+                            if not block:
+                                break
+                            reply.extend(block)
+                            if len(reply) > limit:
+                                raise ValueError("child reply exceeds its byte bound")
+                    code = process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                    return subprocess.CompletedProcess(args, code, bytes(reply), b"")
+                finally:
+                    _end_stream_process(process)
 
     def run_attached(self, argv: Command, *, cwd: PathLike, env: Mapping[str, str] | None = None) -> int:
         """Run a child with the caller's stdin, stdout, and stderr."""

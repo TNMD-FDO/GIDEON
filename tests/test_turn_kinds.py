@@ -1,6 +1,8 @@
 """The recorded sentence kind rule and the classifier's content-free representations."""
 
+import ast
 import json
+import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -8,10 +10,10 @@ from unittest.mock import patch
 
 from test_turn_citation import fictitious_hit
 
-from gideon.turn import details
+from gideon.turn import details, kinds
 from gideon.turn.citation import TagReader, TextPiece
 from gideon.turn.freeform import Finding, SentenceReading, build_citation_evidence
-from gideon.turn.history import USER_ROLE, HistoryEntry
+from gideon.turn.history import ASSISTANT_ROLE, USER_ROLE, HistoryEntry
 from gideon.turn.kinds import KIND_RULE, Detail, classify_sentence, read_user_details
 from gideon.turn.objects import CitationReading
 
@@ -64,6 +66,39 @@ class KindRule(unittest.TestCase):
         self.assertEqual(result.kind, "user_fact")
         self.assertEqual(result.matched_spans, ((len(prefix), len(prefix + figure)),))
 
+    def test_classification_reports_only_a_changing_quotation_mark(self) -> None:
+        hit = fictitious_hit()
+        user = read_user_details("What does the fictitious log say?")
+        for text, incoming, outgoing, mark in (
+            ('The log says "Amber glows. "Ferry waits." [SRC:1].', False, False, None),
+            ('The log says "Amber glows. [SRC:1]', False, True, '"'),
+            ('"Ferry waits. [SRC:1]', True, True, None),
+            ('Flags fly." Then “Lights dim.” [SRC:1].', True, False, "”"),
+            ('Amber” glows. [SRC:1].', False, False, None),
+        ):
+            with self.subTest(text=text):
+                reader = TagReader((hit,))
+                result = classify_sentence(reader.feed(text) + reader.finish(), incoming, user, ())
+                self.assertEqual((result.kind, result.quote_open, result.quote_mark), ("source_claim", outgoing, mark))
+
+    def test_kind_rule_imports_its_detail_and_quotation_readers(self) -> None:
+        allowed = {
+            "gideon.extraction.contract", "gideon.extraction.grammar", "gideon.turn", "gideon.turn.citation",
+            "gideon.turn.history", "gideon.turn.quotes", "gideon.turn.freeform",
+        }
+        source = Path(kinds.__file__).read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                modules = [node.module or ""]
+            else:
+                continue
+            for module in modules:
+                with self.subTest(module=module):
+                    self.assertTrue(module in allowed or module.partition(".")[0] in sys.stdlib_module_names)
+
     def test_unread_user_values_match_no_figure(self) -> None:
         text = "I waited 19 months in the fictitious harbor."
         with patch.object(details, "read_values", wraps=details.read_values) as read:
@@ -87,3 +122,40 @@ class KindRule(unittest.TestCase):
         self.assertNotIn("start", repr(detail))
         self.assertNotIn("end", repr(detail))
         self.assertNotIn("matched_spans", repr(classification))
+
+    def test_user_addresses_are_read_as_typed_from_user_messages_alone(self) -> None:
+        question = "My fictitious address is https://lantern.invalid/Entry, please repeat it."
+        history = (
+            HistoryEntry(USER_ROLE, "The prior fictitious address was (ftp://harbor.invalid/record)."),
+            HistoryEntry(ASSISTANT_ROLE, "See https://ledger.invalid."),
+            HistoryEntry(USER_ROLE, "I also typed https://lantern.invalid/Entry and https&colon;&sol;&sol;quay.invalid."),
+        )
+        expected = frozenset({"https://lantern.invalid/Entry", "ftp://harbor.invalid/record"})
+        user_details = read_user_details(question, history)
+        self.assertEqual(user_details.addresses, expected)
+        self.assertEqual(kinds.UserDetails(frozenset(), ()).addresses, frozenset())
+        messages = (question, *(entry.text for entry in history if entry.role == USER_ROLE))
+        evidence = build_citation_evidence(((message, ()) for message in messages), user_details)
+        self.assertEqual(evidence.user_details.addresses, expected)
+        for address in expected:
+            self.assertNotIn(address, repr(user_details))
+
+    def test_kinds_imports_only_the_standard_library_and_shared_turn_readers(self) -> None:
+        allowed = {
+            "gideon.extraction.contract", "gideon.extraction.grammar", "gideon.turn.citation",
+            "gideon.turn.details", "gideon.turn.freeform", "gideon.turn.history", "gideon.turn.links",
+            "gideon.turn.quotes",
+        }
+        source = Path(kinds.__file__).read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                modules = ([f"gideon.turn.{alias.name}" for alias in node.names]
+                           if node.module == "gideon.turn" else [node.module or ""])
+            else:
+                continue
+            for module in modules:
+                with self.subTest(module=module):
+                    self.assertTrue(module in allowed or module.partition(".")[0] in sys.stdlib_module_names)

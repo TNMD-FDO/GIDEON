@@ -17,7 +17,7 @@ import anyio
 from psycopg import AsyncConnection, AsyncCursor, DataError, Error
 
 from gideon.api.settings import RecordCoordinates
-from gideon.turn.citation import NAMED_SECTIONS, select_reporter_cite
+from gideon.turn.citation import NAMED_SECTIONS, SECTION_LABELS, select_reporter_cite
 from gideon.turn.generation import Connect
 from gideon.turn.states import State, TurnFailure
 from gideon.turn.tier import PRECEDENTIAL_VALUES
@@ -47,8 +47,11 @@ _SIBLINGS_SQL: Final = (
     "AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE"
 )
 _SECTIONS_SQL: Final = (
-    "SELECT s.section_id, s.label, s.typed_by, sa.author FROM public.sections AS s "
+    "SELECT s.section_id, s.label, s.typed_by, sa.author, p.section_type, p.typed_by, pa.author "
+    "FROM public.sections AS s "
     "LEFT JOIN public.section_authors AS sa ON sa.section_id = s.section_id AND sa.pipeline = s.pipeline "
+    "LEFT JOIN public.sections AS p ON p.section_id = s.parent_section_id AND p.pipeline = s.pipeline "
+    "LEFT JOIN public.section_authors AS pa ON pa.section_id = p.section_id AND pa.pipeline = p.pipeline "
     "WHERE s.section_id = ANY(%s)"
 )
 
@@ -82,6 +85,13 @@ class CaseFacts:
 
 
 type _Sibling = tuple[CaseFacts, int | None]
+type _SectionParent = tuple[str, str, str | None]
+
+
+def _eligible_author(section_type: str, source: str | None, author: str | None) -> str | None:
+    if section_type in NAMED_SECTIONS and source in ("row", "line"):
+        return author
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,13 +103,21 @@ class EvidenceRecord:
     typed_by: Mapping[str, str]
     section_authors: Mapping[str, str] = field(repr=False)
     cases: Mapping[str, CaseFacts]
+    parents: Mapping[str, _SectionParent] = field(default_factory=lambda: MappingProxyType({}), repr=False)
 
     def section_author(self, doc_id: str, section_id: str, section_type: str) -> str | None:
         """Return the author kept for a separate writing's section."""
 
-        if section_type in NAMED_SECTIONS and self.typed_by.get(section_id) in ("row", "line"):
-            return self.section_authors.get(section_id)
-        return None
+        return _eligible_author(section_type, self.typed_by.get(section_id), self.section_authors.get(section_id))
+
+    def footnote_parent(self, section_id: str) -> tuple[str | None, str | None]:
+        """Return a footnote's recorded parent type and eligible author."""
+
+        parent = self.parents.get(section_id)
+        if parent is None:
+            return None, None
+        section_type, source, author = parent
+        return section_type, _eligible_author(section_type, source, author)
 
 
 def _headers(rows: Sequence[tuple[object, ...]], requested: set[str]) -> dict[str, OpinionHeader]:
@@ -195,14 +213,15 @@ def _cases(headers: Mapping[str, OpinionHeader], siblings: Mapping[str, list[_Si
 
 def _sections(
     rows: Sequence[tuple[object, ...]], requested: set[str],
-) -> tuple[dict[str, str | None], dict[str, str], dict[str, str]]:
+) -> tuple[dict[str, str | None], dict[str, str], dict[str, str], dict[str, _SectionParent]]:
     labels: dict[str, str | None] = {}
     typed_by: dict[str, str] = {}
     authors: dict[str, str] = {}
+    parents: dict[str, _SectionParent] = {}
     for row in rows:
-        if not isinstance(row, tuple) or len(row) != 4:
+        if not isinstance(row, tuple) or len(row) != 7:
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-        section_id, label, source, author = row
+        section_id, label, source, author, parent_type, parent_source, parent_author = row
         if not (
             isinstance(section_id, str) and section_id in requested and section_id not in labels
             and (label is None or isinstance(label, str))
@@ -210,13 +229,24 @@ def _sections(
             and (author is None or isinstance(author, str))
         ):
             raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
+        if parent_type is None:
+            if parent_source is not None or parent_author is not None:
+                raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
+        elif (
+            not isinstance(parent_type, str) or parent_type not in SECTION_LABELS
+            or not isinstance(parent_source, str) or parent_source not in TYPED_BY
+            or (parent_author is not None and not isinstance(parent_author, str))
+        ):
+            raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
+        else:
+            parents[section_id] = (parent_type, parent_source, parent_author or None)
         labels[section_id] = label
         typed_by[section_id] = source
         if author:
             authors[section_id] = author
     if labels.keys() != requested:
         raise TurnFailure(State.RECORD_REPLY_INVALID, "opinions")
-    return labels, typed_by, authors
+    return labels, typed_by, authors, parents
 
 
 async def _fetch_rows(cursor: AsyncCursor[tuple[object, ...]]) -> list[tuple[object, ...]]:
@@ -253,6 +283,7 @@ async def read_opinions(
         labels: dict[str, str | None] = {}
         typed_by: dict[str, str] = {}
         authors: dict[str, str] = {}
+        parents: dict[str, _SectionParent] = {}
         siblings: dict[str, list[_Sibling]] = {}
         async with connection.cursor() as cursor:
             await cursor.execute(_OPINIONS_SQL, (ids,))
@@ -268,10 +299,10 @@ async def read_opinions(
                 siblings = _siblings(await _fetch_rows(cursor), set(qualifying))
             if distinct_section_ids:
                 await cursor.execute(_SECTIONS_SQL, (distinct_section_ids,))
-                labels, typed_by, authors = _sections(await _fetch_rows(cursor), set(distinct_section_ids))
+                labels, typed_by, authors, parents = _sections(await _fetch_rows(cursor), set(distinct_section_ids))
         return EvidenceRecord(
             MappingProxyType(headers), MappingProxyType(labels), MappingProxyType(typed_by), MappingProxyType(authors),
-            MappingProxyType(_cases(headers, siblings)),
+            MappingProxyType(_cases(headers, siblings)), MappingProxyType(parents),
         )
 
     task = asyncio.create_task(read_rows())

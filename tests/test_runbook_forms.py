@@ -26,6 +26,7 @@ CARD = "start-here.md"
 # Each phrase identifies the line whose long form is needed at that checkout.
 LONG_FORM_ENTRIES = (
     ("built-images.md", "python3 -m gideon registry mirror", "the proposal branch carries the image pin being mirrored"),
+    ("release-files.md", "python3 -m gideon registry mirror --to 127.0.0.1:5000", "the bump's checkout carries the frontend pin the contract modules pull"),
     ("built-images.md", "sudo python3 -m gideon eval run --slice extraction", "the rebuilt proposal image is checked before merge"),
     ("model-upgrade.md", "Command: `sudo python3 -B -m gideon render --diff`, then `sudo python3 -B -m gideon apply` from the proposal checkout.", "the proposal checkout must render and apply its own candidate"),
     ("model-upgrade.md", "Command: `sudo python3 -B -m gideon engine verify` from the proposal checkout.", "the proposal checkout supplies the candidate engine"),

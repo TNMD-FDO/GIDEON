@@ -35,6 +35,11 @@ database, creates no large object, and can only set a password that stays expire
 until reconvergence clears it. The upload cases exercise the schema's guarded
 attempt transitions, transaction rollback, row locking and role permissions.
 
+The frontend upload cases send text, audio and video/webm files to the stub
+extraction hook, check a staged media refusal in the stored file, and prove
+that zero-byte uploads and oversized decompressed document archives are
+refused before reaching the hook.
+
 Database access lists carry no PUBLIC privileges, connections outside the
 roles' databases are refused, and the worker alone among the non-owner
 application roles can create a temporary table. Reconvergence preserves the
@@ -51,6 +56,8 @@ startup, and holds the lock through teardown.
 """
 
 import hashlib
+import http.client
+import io
 import json
 import os
 import secrets as token_secrets
@@ -60,6 +67,8 @@ import sys
 import tempfile
 import time
 import unittest
+import wave
+import zipfile
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -80,8 +89,10 @@ from gideon.host.announcements import Announcement
 from gideon.host.audit import set_variable
 from gideon.host.images import load_image_lock, parse_registry, reference
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
+from gideon.host.render.api import EXTRACTION_SIZE_LIMIT_MB
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
+    AUDIO_STT_PLACEHOLDER_CONTENT_TYPE,
     BANNER_TIMESTAMP,
     BANNERS_ROUTE,
     BREAK_GLASS,
@@ -110,6 +121,7 @@ PORT = int(os.environ.get("GIDEON_CONTRACT_PORT", "18081"))
 BASE_URL = f"http://127.0.0.1:{PORT}"
 READY_ATTEMPTS = 90
 HEALTHY_ATTEMPTS = 60
+UPLOAD_STATUS_TIMEOUT_SECONDS = 60.0
 _MODELS_CONFIG_ROUTE = "/api/v1/configs/models"
 
 HAND_ADDED_FUNCTION = {
@@ -163,6 +175,45 @@ def image_references() -> dict[str, str]:
     return {pin.name: reference(target, pin) for pin in lock.images}
 
 
+def _post_file(token: str, filename: str, content_type: str, contents: bytes) -> owui.Response:
+    """Upload a fictitious file as a multipart form under a session bearer."""
+
+    boundary = token_secrets.token_hex(24)
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n"
+    ).encode("ascii") + contents + f"\r\n--{boundary}--\r\n".encode("ascii")
+    connection = http.client.HTTPConnection("127.0.0.1", PORT, timeout=15)
+    try:
+        connection.request("POST", "/api/v1/files/", body=body, headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Accept": "application/json",
+        })
+        response = connection.getresponse()
+        return owui.Response(response.status, json.loads(response.read()))
+    finally:
+        connection.close()
+
+
+def _media_uploads() -> tuple[tuple[str, str, bytes], ...]:
+    """A silent WAV and invented binary WebM bytes for the media routes."""
+
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x00" * 80)
+    # The NUL and binary bytes keep the video on the frontend's media path.
+    video = b"\x1a\x45\xdf\xa3\x00\xffFictitious video bytes."
+    return (
+        ("fictitious-silence.wav", "audio/wav", audio.getvalue()),
+        ("fictitious-video.webm", "video/webm", video),
+    )
+
+
 class ContractStack:
     """The throwaway project: a temp directory holding the Compose file, secrets, and env."""
 
@@ -200,8 +251,10 @@ class ContractStack:
             f"postgresql://openwebui:{quote(self.passwords['postgres_openwebui_password'], safe='')}"
             "@postgres:5432/openwebui"
         )
+        extraction_key = "contract-extraction-key"
         (self.directory / "open-webui.env").write_text(
             f"DATABASE_URL={database_url}\nWEBUI_ADMIN_PASSWORD={self.passwords['gideon_admin_password']}\n"
+            f"EXTERNAL_DOCUMENT_LOADER_API_KEY={extraction_key}\n"
         )
         (self.directory / "open-webui.env").chmod(0o600)
         images = image_references()
@@ -215,6 +268,9 @@ class ContractStack:
             f"DEFAULT_MODELS={GENERAL_MODEL_ID}\n"
             f"MODEL_ORDER_LIST={model_order_list()}\n"
             "CONTRACT_API_KEY=contract-test-key\n"
+            f"CONTRACT_EXTRACTION_KEY={extraction_key}\n"
+            f"AUDIO_STT_SUPPORTED_CONTENT_TYPES={AUDIO_STT_PLACEHOLDER_CONTENT_TYPE}\n"
+            f"RAG_FILE_MAX_SIZE={EXTRACTION_SIZE_LIMIT_MB}\n"
             "STUB_MODE=ok\n"
             f"STUB_MODEL_ID={stub_model_id()}\n"
         )
@@ -317,9 +373,11 @@ class FrontendContract(unittest.TestCase):
         document = owui.load_manifest(ContractHost(), MANIFEST)
         return dict(document)
 
+    def admin_token(self) -> str:
+        return owuiturn.signin(client_factory, BREAK_GLASS.email, self.stack.passwords["gideon_admin_password"])
+
     def admin_session(self) -> owui.Client:
-        token = owuiturn.signin(client_factory, BREAK_GLASS.email, self.stack.passwords["gideon_admin_password"])
-        return client_factory(token=token)
+        return client_factory(token=self.admin_token())
 
     def _assert_manifest_function_state(self, admin: owui.Client) -> None:
         """Hold the live Function rows and their valves to the manifest."""
@@ -898,6 +956,137 @@ class ApplyManifestContract(FrontendContract):
         self.assertEqual(cleared.removed_banners, (_BANNER.id,))
         self._assert_banner_list(admin.request("GET", BANNERS_ROUTE), ())
 
+    def _clear_process_stub(self) -> None:
+        (self.stack.turn_scripts / "process.json").unlink(missing_ok=True)
+        for path in self.stack.turn_verdicts.glob("process-*"):
+            path.unlink()
+
+    def _process_records(self) -> list[object]:
+        return [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in sorted(self.stack.turn_verdicts.glob("process-*.json"))
+        ]
+
+    def _upload_to_frontend(
+        self, filename: str, content_type: str, contents: bytes, *,
+        reply: Mapping[str, object] | None = None,
+    ) -> tuple[owui.Client, owui.Response]:
+        self._clear_process_stub()
+        self.addCleanup(self._clear_process_stub)
+        if reply is not None:
+            (self.stack.turn_scripts / "process.json").write_text(json.dumps(dict(reply)), encoding="utf-8")
+        token = self.admin_token()
+        return client_factory(token=token), _post_file(token, filename, content_type, contents)
+
+    def _processed_file(self, admin: owui.Client, uploaded: owui.Response) -> Mapping[str, object]:
+        """Wait for the background extraction's terminal status, then read the stored data."""
+
+        self.assertEqual(uploaded.status, 200, uploaded.body)
+        assert isinstance(uploaded.body, dict)
+        file_id = uploaded.body["id"]
+        assert isinstance(file_id, str) and file_id
+        path = f"/api/v1/files/{quote(file_id, safe='')}"
+        deadline = time.monotonic() + UPLOAD_STATUS_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            response = admin.request("GET", f"{path}/process/status?stream=false")
+            self.assertEqual(response.status, 200, response.body)
+            assert isinstance(response.body, Mapping)
+            status = response.body["status"]
+            if status in ("completed", "failed"):
+                stored = admin.request("GET", path)
+                self.assertEqual(stored.status, 200, stored.body)
+                assert isinstance(stored.body, Mapping)
+                data = stored.body["data"]
+                assert isinstance(data, Mapping)
+                self.assertEqual(data["status"], status)
+                return data
+            self.assertIn(status, ("pending", "processing"))
+            time.sleep(0.5)
+        self.fail(f"File {file_id} did not reach a terminal status within {UPLOAD_STATUS_TIMEOUT_SECONDS:g} seconds.")
+
+    def _assert_process_record(self, content_type: str, contents: bytes, status: int) -> None:
+        self.assertEqual(self._process_records(), [{
+            "key_matched": True,
+            "content_type": content_type,
+            "byte_count": len(contents),
+            "sha256": hashlib.sha256(contents).hexdigest(),
+            "status": status,
+        }])
+
+    def test_upload_text_audio_and_video_reach_the_extraction_hook(self) -> None:
+        text = "Fictitious text returned by the extraction hook."
+        for filename, content_type, contents in (
+            ("fictitious-original.txt", "text/plain", b"Fictitious original text.\r\n"),
+            *_media_uploads(),
+        ):
+            with self.subTest(content_type=content_type):
+                admin, uploaded = self._upload_to_frontend(
+                    filename, content_type, contents, reply={"status": 200, "text": text},
+                )
+                data = self._processed_file(admin, uploaded)
+                self.assertEqual(data["status"], "completed")
+                self.assertEqual(data["content"], text)
+                self._assert_process_record(content_type, contents, 200)
+
+    def test_upload_media_refusals_keep_the_hooks_error_text(self) -> None:
+        refusal = "Fictitious media refusal."
+        for filename, content_type, contents in _media_uploads():
+            with self.subTest(content_type=content_type):
+                admin, uploaded = self._upload_to_frontend(
+                    filename, content_type, contents, reply={"status": 422, "body": refusal},
+                )
+                data = self._processed_file(admin, uploaded)
+                self.assertEqual(data["status"], "failed")
+                self.assertEqual(data["error"], f"Error loading document: 422 {refusal}")
+                self._assert_process_record(content_type, contents, 422)
+
+    def test_zero_byte_upload_is_refused_before_the_extraction_hook(self) -> None:
+        _, uploaded = self._upload_to_frontend("fictitious-empty.txt", "text/plain", b"")
+        self.assertEqual(uploaded.status, 400, uploaded.body)
+        assert isinstance(uploaded.body, Mapping)
+        detail = uploaded.body["detail"]
+        assert isinstance(detail, str)
+        self.assertIn("Error uploading file", detail)
+        self.assertEqual(self._process_records(), [])
+
+    def test_oversized_decompressed_docx_is_refused_before_the_extraction_hook(self) -> None:
+        document = io.BytesIO()
+        with zipfile.ZipFile(document, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", (
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Override PartName="/word/document.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                '</Types>'
+            ))
+            archive.writestr("_rels/.rels", (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+                'Target="word/document.xml"/></Relationships>'
+            ))
+            archive.writestr("word/document.xml", (
+                b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                b'<w:body><w:p><w:r><w:t>' + b'a' * (11 * 1024 * 1024)
+                + b'</w:t></w:r></w:p></w:body></w:document>'
+            ))
+        contents = document.getvalue()
+        with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+            unpacked = sum(member.file_size for member in archive.infolist())
+        limit = EXTRACTION_SIZE_LIMIT_MB * 1024 * 1024
+        # The frontend checks the upload size first and then the archive's
+        # member sizes against this decompression bound.
+        self.assertLess(len(contents), limit)
+        self.assertGreater(unpacked, min(max(10 * 1024 * 1024, 100 * len(contents)), limit))
+        admin, uploaded = self._upload_to_frontend(
+            "fictitious-oversized.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            contents,
+        )
+        data = self._processed_file(admin, uploaded)
+        self.assertEqual(data["status"], "failed")
+        self.assertEqual(data["error"], "Document archive is too large after decompression")
+        self.assertEqual(self._process_records(), [])
+
     @staticmethod
     def _listed_rating(admin: owui.Client, feedback_id: str) -> owuifeedbackshapes.ListedItem | None:
         for row in admin.paged_items(owuifeedbackshapes.FEEDBACK_LIST_ROUTE):
@@ -1001,6 +1190,15 @@ class ApplyManifestContract(FrontendContract):
         self.assertIsInstance(row["job_id"], int)
         return sha256, doc_id, row["job_id"]
 
+    def _reserve_upload(self, doc_id: str, job_id: int, chunks: int = 1) -> None:
+        # The stack runs no worker: record the reading its minute task would
+        # take, with room to spare, then reserve as the upload job does before
+        # a finish, which refuses a document holding no room.
+        self._upload_sql("SELECT room_read(1000000, 0, 0, 0, 600);")
+        self.assertEqual(self._upload_sql(
+            f"SELECT upload_reserve('{doc_id}', {job_id}, {chunks});",
+        ), "reserved")
+
     def _pass_upload_deadline(self, doc_id: str) -> None:
         # Move the throwaway row's clock as the superuser so the contract need
         # not spend a real upload's deadline on each failure case.
@@ -1022,6 +1220,7 @@ class ApplyManifestContract(FrontendContract):
         self.assertEqual(self._upload_state(doc_id)["status"], "processing")
         self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {job_id});"), "run")
         self.assertEqual(self._upload_row(doc_id)["attempts"], 1)
+        self._reserve_upload(doc_id, job_id)
 
         canonical_hash = hashlib.sha256(text.lower()).hexdigest()
         section_id = hashlib.sha256(b"fictional observatory section").hexdigest()
@@ -1109,6 +1308,7 @@ class ApplyManifestContract(FrontendContract):
     def test_upload_late_finish_rolls_back_children_and_closes_only_its_row(self) -> None:
         sha256, doc_id, job_id = self._new_upload(b"A fictitious late manuscript.")
         self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {job_id});"), "run")
+        self._reserve_upload(doc_id, job_id)
         self._pass_upload_deadline(doc_id)
         section_id = hashlib.sha256(b"fictional late section").hexdigest()
         late = self._capture_psql(
@@ -1142,6 +1342,7 @@ class ApplyManifestContract(FrontendContract):
     def test_upload_expire_waits_for_the_finishing_transaction(self) -> None:
         sha256, doc_id, job_id = self._new_upload(b"A fictitious race at the observatory.")
         self.assertEqual(self._upload_sql(f"SELECT upload_start('{doc_id}', {job_id});"), "run")
+        self._reserve_upload(doc_id, job_id)
         # Keep the finish transaction open until Postgres itself sees a waiter
         # blocked by its row lock. A bounded wait also makes a missing lock fail.
         finish_sql = (

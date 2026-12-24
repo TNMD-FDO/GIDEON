@@ -16,6 +16,7 @@ from gideon.host.report import Problem, one_line, refusal
 from gideon.host.sysio import Host, PathLike, RealHost
 from gideon.improvement import proposals, ratings, triggers
 from gideon.improvement import sections as improvement_sections
+from gideon.improvement.sections.review import REVIEW_SECTION
 from gideon.status import attention, developer, fired, glance, panels
 
 _RENDERED_DIR: Final[Path] = Path("/etc/gideon/rendered")
@@ -30,6 +31,8 @@ _CLEAR_LINE: Final[str] = "status: nothing needs attention"
 _ATTENTION_LINE: Final[str] = "status: {count} need attention"
 _UNKNOWN_LINE: Final[str] = "status: could not check"
 _REGISTRY_PROBLEM: Final[str] = "trigger registry could not be loaded"
+# The review queue's counts belong to proposals, so status never reads the queue or prints its refusals.
+_EXCLUDED_SECTIONS: Final[tuple[improvement_sections.Section, ...]] = (REVIEW_SECTION,)
 
 
 def _print_block[T](
@@ -163,7 +166,10 @@ def run_status(
 
         # The registry read belongs to this block, though a pipe prints the heading after it.
         report.start_stage(_HEADERS[1])
-        registered = proposals.SECTIONS if sections is None else tuple(sections)
+        registered = (
+            tuple(section for section in proposals.SECTIONS if section not in _EXCLUDED_SECTIONS)
+            if sections is None else tuple(sections)
+        )
         context = _status_context(
             io,
             checkout_root=checkout,

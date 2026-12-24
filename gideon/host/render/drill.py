@@ -129,7 +129,7 @@ def drill_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         f"/etc/gideon/rendered/postgres/pgbackrest.conf:{PG_BACKREST_CONF_PATH}:ro",
     ]
     postgres["networks"] = [NETWORK_NAME]
-    postgres["command"] = postgres_argv(archive=False)
+    postgres["command"] = postgres_argv(archive=False, sizes=True)
 
     open_webui_definition = OpenWebuiService()
     open_webui = dict(open_webui_definition.block(inputs, target))

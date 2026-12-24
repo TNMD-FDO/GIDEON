@@ -5,7 +5,7 @@ from typing import Final
 
 from gideon.host.images import RegistryTarget, reference
 from gideon.host.render import RenderInputs
-from gideon.host.render.owui import owui_environment
+from gideon.host.render.owui import OWUI_DATA_DIR, owui_environment
 from gideon.host.render.services import ServiceDefinition, image_pin
 
 # The published OCI config carries no HEALTHCHECK (OCI drops Docker's), so
@@ -63,7 +63,7 @@ class OpenWebuiService(ServiceDefinition):
             "environment": owui_environment(inputs),
             "command": list(OWUI_COMMAND),
             "volumes": [
-                "/data/bulk/openwebui:/app/backend/data",
+                f"{OWUI_DATA_DIR}:/app/backend/data",
                 "/etc/gideon/ca.pem:/etc/gideon/ca.pem:ro",
             ],
             "secrets": ["webui_secret_key"],

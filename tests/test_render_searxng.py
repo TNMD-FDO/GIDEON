@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml  # type: ignore[import-untyped]
+from regenerate_render_fixtures import FIXED_SECRETS
 from test_render import render_templates
 
 from gideon.host.courts import load_court_map
@@ -22,6 +23,7 @@ from gideon.host.images import load_image_lock
 from gideon.host.lock import load_host_lock
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import RenderInputs, render_all
+from gideon.host.render.api import EXTRACTION_SECRET_NAME
 from gideon.host.render.command import (
     AppliedManifest,
     compose_digests,
@@ -73,6 +75,7 @@ SECRETS = {
     "engine_api_key": "engine-api-key",
     "embed_api_key": "embed-api-key",
     "gideon_api_key": "gideon-api-key",
+    EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
     SEARXNG_SECRET_NAME: "searxng-secret-key",
     "qdrant_api_key": "qdrant-api-key",
     "qdrant_read_only_api_key": "qdrant-read-only-api-key",

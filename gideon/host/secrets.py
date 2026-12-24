@@ -148,6 +148,7 @@ SECRET_REGISTRY: Final[tuple[GeneratedSecret, ...]] = (
         "postgres_gideon_ro_sibling_password", "password", False,
         "gideon-ci sibling corpus reader database role", "role",
     ),
+    GeneratedSecret("postgres_gideon_ro_owui_password", "password", False, "frontend reconcile reader database role", "role"),
 )
 # exempt: EC P-256 is the tested transport key algorithm; genpkey writes PKCS#8 PEM.
 OPENSEARCH_KEY_ALGORITHM: Final = "EC"

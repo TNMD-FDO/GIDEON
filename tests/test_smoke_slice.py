@@ -997,7 +997,12 @@ class SmokeSet(unittest.TestCase):
             if loaded.cases_by_id[case_id]["suite"] == "research-qa"
         )
         self.assertTrue(research_ids)
-        expected_calls = guardrail_calls + len(research_ids) * research_qa_slice.FULL_TURN_ENGINE_CALLS
+        expected_calls = guardrail_calls + sum(
+            research_qa_slice.PLANNED_FULL_TURN_ENGINE_CALLS
+            if loaded.cases_by_id[case_id]["category"] == "existence"
+            else research_qa_slice.FULL_TURN_ENGINE_CALLS
+            for case_id in research_ids
+        )
         engine_calls = SLICE_RUNNERS["smoke"].engine_calls
         assert engine_calls is not None
         self.assertEqual(engine_calls(loaded, "smoke"), expected_calls)
@@ -1020,13 +1025,31 @@ class SmokeSet(unittest.TestCase):
             self.assertEqual(smoke_path.read_bytes(), extraction_path.read_bytes())
         self.assertEqual(engine_calls(loaded, "smoke"), turn_run.SMOKE_TURNS)
 
-    def test_committed_smoke_reports_the_unlisted_existence_part(self) -> None:
+    def test_committed_smoke_routes_existence_and_reports_unlisted_treatment(self) -> None:
         loaded = _load(ROOT / SET_ROOT)
         _host, context = _context(loaded)
-        result = SLICE_RUNNERS["smoke"].runner(loaded, "smoke", replace(context, image=_IMAGE_ACCESS))
+        required = SMOKE_PARTS[EXISTENCE].required_overrides
+        facts = PartRunFacts(required, "fictitious-part-hash", tuple(sorted(required)))
+        runner = Mock(return_value=SliceResult(True, "Fictitious existence part passed.\n", ()))
+        composite = _composite_with_runner(EXISTENCE, runner)
 
-        self.assertIn(f"  {EXISTENCE} gate not run\n", result.report)
-        self.assertNotIn(f"{EXISTENCE} report", result.report)
+        result = composite.run(
+            loaded, "smoke", replace(context, image=_IMAGE_ACCESS, part_facts={EXISTENCE: facts}),
+        )
+
+        runner.assert_called_once()
+        narrowed, slice_name, part_context = runner.call_args.args
+        ids = loaded.slice_lists["smoke"]["existence"]
+        self.assertTrue(ids)
+        self.assertEqual(select_cases(narrowed, slice_name).counted, ids)
+        self.assertEqual(part_context.turn_overrides, facts.turn_overrides)
+        self.assertEqual(part_context.expected_config_hash, facts.expected_config_hash)
+        self.assertEqual(part_context.override_keys, facts.override_keys)
+        self.assertEqual(part_context.part_facts, {})
+        self.assertIn(f"{EXISTENCE} report", result.report)
+        self.assertIn(f"  {EXISTENCE} gate pass\n", result.report)
+        self.assertIn(f"  {TREATMENT} gate not run\n", result.report)
+        self.assertNotIn(f"{TREATMENT} report", result.report)
 
     def test_runner_selection_excludes_unsigned_cases_and_records_real_metric_shape(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 import yaml  # type: ignore[import-untyped]
 from forms_harness import host_without_units
-from regenerate_render_fixtures import fixture_lockfile_inputs
+from regenerate_render_fixtures import FIXED_SECRETS, fixture_lockfile_inputs
 
 from gideon.cli import build_parser, main
 from gideon.evaluation import challenger, command, runlists
@@ -53,6 +53,7 @@ from gideon.host.render.api import (
     API_JOB_NAME,
     API_METRICS_JOB_NAME,
     API_SERVICE_NAME,
+    EXTRACTION_SECRET_NAME,
     api_base_url,
     api_health_url,
 )
@@ -61,7 +62,9 @@ from gideon.host.render.ci import ci_compose_document
 from gideon.host.render.command import (
     _GENERATED_SECRET_PLACEHOLDER,
     GENERATED_SECRETS_LABEL,
+    RENDERED_DIRECTORY_MODE,
     AppliedManifest,
+    FileChange,
     RecreateJudgment,
     SecretPart,
     compose_digests,
@@ -168,6 +171,7 @@ from gideon.host.render.services.postgres import POSTGRES_SHM_SIZE_BYTES
 from gideon.host.render.worker import WORKER_JOB_NAME, WORKER_SERVICE_NAME
 from gideon.host.render.yamlout import dump_fragment
 from gideon.host.site import SiteConfig, load_site, load_site_text
+from gideon.host.steps.site_dirs import _DIR_MODES
 from gideon.host.sysio import Command, PathLike, RealHost
 from tools.exportboundary import absent_from_export, is_excluded
 
@@ -324,6 +328,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
             "engine_api_key": "engine-api-key",
             "embed_api_key": "embed-api-key",
             "gideon_api_key": "gideon-api-key",
+            EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
             "searxng_secret_key": "searxng-secret-key",
             "qdrant_api_key": "qdrant-api-key",
             "qdrant_read_only_api_key": "qdrant-read-only-api-key",
@@ -1371,9 +1376,7 @@ class Caddyfile(unittest.TestCase):
 \t\tformat filter {{
 \t\t\twrap json
 \t\t\tfields {{
-\t\t\t\trequest>uri query {{
-\t\t\t\t\treplace q redacted
-\t\t\t\t}}
+\t\t\t\trequest>uri regexp \\?.* ?redacted
 \t\t\t}}
 \t\t}}
 \t}}
@@ -1428,8 +1431,7 @@ class Caddyfile(unittest.TestCase):
                 ports = port.split("/", 1)[0].split(":")[-2:]
                 self.assertNotIn(str(SEARCH_HOP_PORT), ports, service)
 
-    def test_filter_encoder_redacts_prompt_parameters_on_all_logged_url_fields(self) -> None:
-        parameters = ("q", "shared", "redirect", "load-url", "youtube", "v")
+    def test_filter_encoder_redacts_whole_queries_on_all_logged_url_fields(self) -> None:
         fields = ("request>uri", "request>headers>Referer", "resp_headers>Location")
         for site_path in (EXAMPLE, SECOND):
             with self.subTest(site=site_path.name):
@@ -1451,19 +1453,17 @@ class Caddyfile(unittest.TestCase):
                 self.assertNotIn("hash", block)
                 self.assertNotIn("log_credentials", block)
                 self.assertNotIn(";", block)
-                self.assertEqual(block.count("replace "), 18)
-                for field in fields:
-                    with self.subTest(field=field):
-                        field_line = f"\t\t\t\t{field} query {{"
-                        field_index = lines.index(field_line)
-                        field_end = lines.index("\t\t\t\t}", field_index)
-                        self.assertEqual(
-                            lines[field_index + 1 : field_end],
-                            [f"\t\t\t\t\treplace {name} redacted" for name in parameters],
-                        )
+                self.assertNotIn("query", block)
+                self.assertNotIn("replace", block)
+                self.assertEqual(block.count("regexp "), 3)
+                start = lines.index("\t\t\tfields {")
+                end = lines.index("\t\t\t}", start)
+                self.assertEqual(
+                    lines[start + 1 : end],
+                    [f"\t\t\t\t{field} regexp \\?.* ?redacted" for field in fields],
+                )
 
     def test_proxy_warnings_leave_the_default_log_for_a_redacting_one(self) -> None:
-        parameters = ("q", "shared", "redirect", "load-url", "youtube", "v")
         expected = [
             "\tlog default {",
             "\t\texclude http.handlers.reverse_proxy http.log.error",
@@ -1474,12 +1474,8 @@ class Caddyfile(unittest.TestCase):
             "\t\tformat filter {",
             "\t\t\twrap json",
             "\t\t\tfields {",
-            "\t\t\t\trequest>uri query {",
-            *(f"\t\t\t\t\treplace {name} redacted" for name in parameters),
-            "\t\t\t\t}",
-            "\t\t\t\trequest>headers>Referer query {",
-            *(f"\t\t\t\t\treplace {name} redacted" for name in parameters),
-            "\t\t\t\t}",
+            "\t\t\t\trequest>uri regexp \\?.* ?redacted",
+            "\t\t\t\trequest>headers>Referer regexp \\?.* ?redacted",
             "\t\t\t}",
             "\t\t}",
             "\t}",
@@ -1497,6 +1493,46 @@ class Caddyfile(unittest.TestCase):
                 self.assertEqual(lines[start : start + len(expected)], expected)
                 self.assertEqual(text.count("http.handlers.reverse_proxy"), 2)
                 self.assertEqual(text.count("http.log.error"), 2)
+
+    def test_whole_file_redacts_every_query(self) -> None:
+        for site_path in (EXAMPLE, SECOND):
+            base = inputs(site_path)
+            for search, count in (("on", 6), ("off", 5)):
+                with self.subTest(site=site_path.name, search=search):
+                    site = replace(base.site, web=replace(base.site.web, search=search))
+                    text = CaddyfileArtifact().emit(replace(base, site=site))
+                    lines = [
+                        line.split() for line in text.splitlines()
+                        if not line.lstrip().startswith("#")
+                    ]
+                    filters = [line for line in lines if "regexp" in line]
+                    self.assertEqual(len(filters), count)
+                    for line in filters:
+                        self.assertEqual(line[1:], ["regexp", r"\?.*", "?redacted"])
+                    self.assertFalse(any("query" in line or "replace" in line for line in lines))
+
+    def test_query_redaction_pattern(self) -> None:
+        """Python's engine stands in for RE2 on a pattern both read alike.
+
+        The search-sentinel contract and the box prove Caddy's own engine.
+        """
+        text = CaddyfileArtifact().emit(inputs())
+        _, _, pattern, replacement = next(
+            line.split() for line in text.splitlines()
+            if line.lstrip().startswith("request>uri regexp ")
+        )
+        for address, expected in (
+            ("/search?text=imaginary+query&page=2", "/search?redacted"),
+            ("/api/config", "/api/config"),
+            ("https://example.test/explore?query=imaginary", "https://example.test/explore?redacted"),
+            ("/chat?q=imaginary?other#fragment", "/chat?redacted"),
+            ("/files/imaginary%3Fname", "/files/imaginary%3Fname"),
+            ("/search?redacted", "/search?redacted"),
+            ("/search?", "/search?redacted"),
+            ("/chat#fragment", "/chat#fragment"),
+        ):
+            with self.subTest(address=address):
+                self.assertEqual(re.sub(pattern, replacement, address), expected)
 
     def test_web_front_serves_http1_and_http2_alone(self) -> None:
         expected = ["\tservers :443 {", "\t\tprotocols h1 h2", "\t}"]
@@ -2325,6 +2361,7 @@ class DirHost(FakeHost):
         self.euid = euid
         self.writes: list[str] = []
         self.reads: list[str] = []
+        self.chmods: list[tuple[str, int]] = []
 
     def _is_dir(self, key: str) -> bool:
         return any(name.startswith(key.rstrip("/") + "/") for name in self.files)
@@ -2372,7 +2409,10 @@ class DirHost(FakeHost):
         return os.stat_result((mode, 0, 0, 1, 0, 0, len(self.files.get(key, "")), 0, 0, 0))
 
     def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
-        return None
+        super().mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    def chmod(self, path: PathLike, mode: int) -> None:
+        self.chmods.append((os.fspath(path), mode))
 
     def geteuid(self) -> int:
         return self.euid
@@ -2398,6 +2438,7 @@ def checkout_files() -> dict[str, str]:
         "/etc/gideon/secrets/engine_api_key": "engine-api-key",
         "/etc/gideon/secrets/embed_api_key": "embed-api-key",
         "/etc/gideon/secrets/gideon_api_key": "gideon-api-key",
+        str(secrets.secret_path(EXTRACTION_SECRET_NAME)): FIXED_SECRETS[EXTRACTION_SECRET_NAME],
         "/etc/gideon/secrets/searxng_secret_key": "searxng-secret-key",
         "/etc/gideon/secrets/qdrant_api_key": "qdrant-api-key",
         "/etc/gideon/secrets/qdrant_read_only_api_key": "qdrant-read-only-api-key",
@@ -2424,6 +2465,36 @@ def render(host: DirHost, *, diff: bool = False) -> tuple[int, str, str]:
 
 
 class RenderCommand(unittest.TestCase):
+    def test_production_render_loads_the_extraction_key_on_every_host_kind(self) -> None:
+        path = str(secrets.secret_path(EXTRACTION_SECRET_NAME))
+        for _, site_path, no_gpu, build_box in FIXTURE_CASES:
+            with self.subTest(site=site_path.name, no_gpu=no_gpu, build_box=build_box):
+                files = checkout_files()
+                files[SITE] = site_path.read_text()
+                if no_gpu:
+                    files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
+                if build_box:
+                    files[os.fspath(nogpu.BUILD_BOX_PATH)] = "declared\n"
+                if site(site_path).alerts.smtp.user:
+                    files[str(secrets.secret_path("smtp_password"))] = "fixture-smtp"
+                host = DirHost(files)
+                code, out, err = render(host)
+                self.assertEqual((code, err), (0, ""))
+                key = files[path]
+                self.assertIn(path, host.reads)
+                self.assertIn(f"EXTERNAL_DOCUMENT_LOADER_API_KEY={key}\n", host.files[f"{RENDERED}/open-webui/env"])
+                self.assertNotIn(key, out + err)
+
+                del host.files[path]
+                before = dict(host.files)
+                host.writes.clear()
+                code, _, err = render(host)
+                self.assertEqual(code, 1)
+                self.assertIn(path, err)
+                self.assertIn(report.command("apply"), err)
+                self.assertEqual(host.files, before)
+                self.assertEqual(host.writes, [])
+
     def test_fixes_follow_the_run_form(self) -> None:
         self.addCleanup(report.set_form_from_environment, os.environ.copy())
         for installed in (False, True):
@@ -2624,6 +2695,69 @@ class RenderCommand(unittest.TestCase):
         self.assertIn("caddy/Caddyfile: unchanged", out)
         self.assertEqual(host.writes, [f"{RENDERED}/manifest.yaml"])
 
+    def test_rendered_directory_mode_agrees_with_provision(self) -> None:
+        self.assertEqual(RENDERED_DIRECTORY_MODE, _DIR_MODES[Path(RENDERED)])
+
+    def test_unchanged_render_sets_directory_modes_parents_first(self) -> None:
+        host = DirHost(checkout_files())
+        self.assertEqual(render(host)[0], 0)
+        manifest = yaml.safe_load(host.files[f"{RENDERED}/manifest.yaml"])
+        root = Path(RENDERED)
+        directories = sorted({root / parent for relative in manifest["files"] for parent in Path(relative).parents})
+        host.mkdirs.clear()
+        host.chmods.clear()
+        host.writes.clear()
+
+        code, out, err = render(host)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"Summary: {len(manifest['files'])} unchanged.", out)
+        self.assertEqual(host.writes, [f"{RENDERED}/manifest.yaml"])
+        self.assertEqual(host.mkdirs, [
+            (str(path), RENDERED_DIRECTORY_MODE, path == root, True) for path in directories
+        ])
+        self.assertEqual(host.chmods, [(str(path), RENDERED_DIRECTORY_MODE) for path in directories])
+
+    def test_real_rendered_directories_are_readable_under_restrictive_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "etc" / "rendered"
+
+            class RealDirectoryHost(DirHost):
+                def mkdir(self, path: PathLike, *, mode: int = 0o755, parents: bool = False, exist_ok: bool = False) -> None:
+                    super().mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+                    if Path(path).is_relative_to(output):
+                        Path(path).mkdir(mode=mode, parents=parents, exist_ok=exist_ok)
+
+                def chmod(self, path: PathLike, mode: int) -> None:
+                    assert Path(path).is_relative_to(output)
+                    Path(path).chmod(mode)
+
+            host = RealDirectoryHost(checkout_files())
+            previous_umask = os.umask(0o077)
+            try:
+                for change in (FileChange.NEW, FileChange.UNCHANGED):
+                    with self.subTest(change=change):
+                        if change is FileChange.UNCHANGED:
+                            for path in (output, output / "caddy", output / "grafana/dashboards"):
+                                path.chmod(0o700)
+                        outcome = render_to_disk(
+                            host, rendered_dir=output, site_path=SITE, lock_path=ROOT / "host.lock",
+                            images_path=ROOT / "images.lock", models_path=ROOT / "models.lock",
+                            root=ROOT, diff=False, command="apply",
+                        )
+                        self.assertEqual(outcome.exit_code, 0)
+                        self.assertIsNotNone(outcome.rendered)
+                        assert outcome.rendered is not None
+                        self.assertEqual({kind for _, kind, _ in outcome.classifications}, {change})
+                        directories = {
+                            output / parent for rendered_file in outcome.rendered.files
+                            for parent in Path(rendered_file.relative_path).parents
+                        }
+                        self.assertEqual({output, *output.rglob("*")}, directories)
+                        for path in sorted(directories):
+                            self.assertEqual(stat_module.S_IMODE(path.stat().st_mode), RENDERED_DIRECTORY_MODE, str(path))
+            finally:
+                os.umask(previous_umask)
+
     def test_render_check_receives_the_same_loaded_inputs_once_before_writing(self) -> None:
         host = DirHost(checkout_files())
         self.assertEqual(render(host)[0], 0)
@@ -2779,10 +2913,14 @@ class RenderCommand(unittest.TestCase):
         )
         self.assertEqual(host.writes, [os.fspath(gpus.GPU_RECORD_PATH)])
         render(host)
+        host.mkdirs.clear()
+        host.chmods.clear()
         code, out, _ = render(host, diff=True)
         self.assertEqual(code, 0)
         self.assertNotIn("+++ ", out)
         self.assertIn(f"Summary: {len(render_all(inputs()).files)} unchanged.", out)
+        self.assertEqual(host.mkdirs, [])
+        self.assertEqual(host.chmods, [])
 
     def test_diff_previews_a_missing_carried_generated_secret(self) -> None:
         """An absent generated secret previews its carrier, the placeholder nowhere."""

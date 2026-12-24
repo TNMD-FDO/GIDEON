@@ -3,11 +3,11 @@
 import json
 import re
 import unittest
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TypedDict
+from typing import Any, TypedDict
 from unittest.mock import Mock, patch
 
 from test_turn_citation import NO_ANCHOR, fictitious_hit
@@ -16,13 +16,31 @@ from test_turn_details import (
     detail_case_evidence,
     recorded_detail_readings,
 )
+from test_turn_freeform import _findings, _hits
 from test_turn_history import finding_at
 from test_turn_legs import turn_fixture
 
 from gideon import guardrail
+from gideon.api.sse import EventReassembler
 from gideon.casecite.found import FoundCitation
-from gideon.turn import citation, details, events, freeform, hold, kinds, lean, notice
-from gideon.turn.answer import _sentence_payloads
+from gideon.turn import (
+    citation,
+    details,
+    events,
+    freeform,
+    hold,
+    kinds,
+    lean,
+    links,
+    notice,
+    quotes,
+)
+from gideon.turn.answer import (
+    AnswerMechanics,
+    AnswerStep,
+    _sentence_payloads,
+    stream_state,
+)
 from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
 from gideon.turn.prompt import repair_messages
@@ -100,6 +118,185 @@ def citation_inputs(
     return {"citation_evidence": evidence, "finder": finder}
 
 
+class LinkRuleRegression(unittest.TestCase):
+    rule_fixtures = ("sentence-rule", "kind-rule", "quote-rule", "freeform-rule", "detail-rule", "lean-rule")
+
+    @staticmethod
+    def _strings(value: object) -> Iterator[str]:
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from LinkRuleRegression._strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from LinkRuleRegression._strings(item)
+
+    def test_recorded_streams_and_rule_fixtures_contain_no_link_findings(self) -> None:
+        from test_turn_answer import recorded_answer
+
+        for name in self.rule_fixtures:
+            for case in turn_fixture(f"{name}.json")["cases"]:
+                with self.subTest(fixture=name, case=case["name"]):
+                    for text in self._strings(case):
+                        self.assertEqual(tuple(links.read_links(text)), ())
+        for path in sorted(FIXTURE.parent.glob("generator-*.sse")):
+            with self.subTest(stream=path.name):
+                # The hold receives the joined answer content; reasoning deltas stay in the stream parser.
+                text, _ = recorded_answer(EventReassembler().feed(path.read_bytes()))
+                self.assertEqual(tuple(links.read_links(text)), ())
+
+    def _without_link_counts(self, report: hold.HoldReport) -> hold.HoldReport:
+        self.assertEqual(report.link_rule, links.LINK_RULE)
+        if any(check.id == "web_link" for check in hold.CHECKS):
+            self.assertEqual(report.checks["web_link"], hold.CheckCounts(0, 0, 0))
+            self.assertEqual(report.tallies["web_link"], {"read": 0, "quoted": 0, "user_held": 0, "held": 0})
+        else:
+            self.assertNotIn("web_link", report.checks)
+            self.assertNotIn("web_link", report.tallies)
+        return replace(
+            report, checks={key: value for key, value in report.checks.items() if key != "web_link"},
+            tallies={key: value for key, value in report.tallies.items() if key != "web_link"},
+        )
+
+    @staticmethod
+    def _rule_input(name: str, case: dict[str, Any]) -> tuple[str, hold.Evidence]:
+        base = fictitious_hit()
+        if name == "detail-rule":
+            return case["line"], detail_case_evidence(case)
+        if name == "freeform-rule":
+            hits = _hits(case.get("passages", {}))
+            messages = tuple((message["text"], _findings(message["findings"])) for message in case["users"])
+            question, *prior = [text for text, _ in messages] or [""]
+            user = kinds.read_user_details(question, (HistoryEntry(USER_ROLE, text) for text in prior))
+            evidence = freeform.build_citation_evidence(messages, user, hits=tuple(
+                (hit, tuple(freeform.CitedCase(**record) for record in case.get("cited_cases", {}).get(str(number), ())))
+                for number, hit in hits.items()
+            ))
+            return case["line"], hold.Evidence(hits, evidence, Mock(return_value=_findings(case["findings"])))
+        if name == "kind-rule":
+            hits = {number: replace(base, number=number, case_name=caption) for number, caption in enumerate(case["case_names"], 1)}
+            history = tuple(HistoryEntry(**entry) for entry in case["history"])
+            user = kinds.read_user_details(case["question"], history)
+            texts = (case["question"], *(entry.text for entry in history if entry.role == USER_ROLE))
+            messages = tuple((text, _findings(case.get("message_findings", {}).get(str(index), ())))
+                             for index, text in enumerate(texts))
+            evidence = freeform.build_citation_evidence(messages, user, hits=tuple((hit, ()) for hit in hits.values()))
+            return "\n".join(sentence["text"] for sentence in case["sentences"]), hold.Evidence(hits, evidence, empty_citation_finder)
+        if name == "lean-rule":
+            draft = "".join(
+                ("" if index == 0 else "\n\n" if sentence["opens_paragraph"] else "\n" if sentence["opens_line"] else "")
+                + sentence["text"] for index, sentence in enumerate(case["sentences"])
+            )
+            return draft, hold.Evidence({}, **citation_inputs())
+
+        # Sentence and quotation fixtures both supply canonical spans; quotation spans also have document offsets.
+        hits = {}
+        spans = case.get("spans", {})
+        for number in (1, 2) if name == "sentence-rule" else map(int, spans):
+            chunk_id = f"fixture-chunk-{number}"
+            source = spans.get(str(number))
+            span = None
+            if source is not None:
+                start, text = (0, source) if isinstance(source, str) else (source["start"], source["text"])
+                span = citation.CanonicalSpan(chunk_id, base.doc_id, start, start + len(text), text)
+            hits[number] = replace(base, number=number, chunk_id=chunk_id, span=span)
+
+        def finder(text: str) -> tuple[FoundCitation, ...]:
+            case_cite = case.get("case_cite")
+            return (finding_at(text, case_cite, "full"),) if case_cite and case_cite in text else ()
+
+        return case["text" if name == "sentence-rule" else "sentence"], hold.Evidence(
+            hits, **citation_inputs(finder=finder, hits=tuple((hit, ()) for hit in hits.values())),
+        )
+
+    def test_rule_fixtures_leave_events_and_reports_equal_without_the_link_check(self) -> None:
+        registries = (hold.CHECKS, tuple(check for check in hold.CHECKS if check.id != "web_link"))
+        for name in self.rule_fixtures:
+            for case in turn_fixture(f"{name}.json")["cases"]:
+                for unit in ("paragraph", "sentence"):
+                    with self.subTest(fixture=name, case=case["name"], unit=unit):
+                        results = []
+                        for registry in registries:
+                            draft, evidence = self._rule_input(name, case)
+                            with patch.object(hold, "CHECKS", registry):
+                                reader = citation.TagReader(evidence.hits.values())
+                                gate = hold.ParagraphHold[object](
+                                    evidence.hits.values(), {**RESEARCH_CONFIG, RELEASE_UNIT: unit},
+                                    open_screen=open_screen(), citation_evidence=evidence.citation_evidence, finder=evidence.finder,
+                                )
+                                released = gate.feed(reader.feed(draft)) + gate.feed(reader.finish()) + gate.finish()
+                                final = gate.resolve()
+                                assert final is not None
+                                snapshots = tuple(
+                                    (events.text(release.text, _sentence_payloads(release.sentences)), release.text,
+                                     self._without_link_counts(release.report))
+                                    for release in released + final.releases
+                                )
+                                results.append((snapshots, final.text, self._without_link_counts(final.report),
+                                                AnswerStep.from_hold(final, finish_reason="stop").answer_event({})))
+                        self.assertEqual(results[0], results[1])
+
+    def test_recorded_streams_leave_events_and_reports_equal_without_the_link_check(self) -> None:
+        from test_turn_answer import (
+            CITATION_HIT,
+            QUESTION,
+            QUOTED_MARKER_STREAM,
+            event_data,
+        )
+
+        passage = turn_fixture("passages-mget.json")["docs"][0]["_source"]["text"]
+        quoted_hit = replace(CITATION_HIT, span=citation.CanonicalSpan(
+            CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(passage), passage,
+        ))
+        registries = (hold.CHECKS, tuple(check for check in hold.CHECKS if check.id != "web_link"))
+        for path in sorted(FIXTURE.parent.glob("generator-*.sse")):
+            hit = quoted_hit if path == QUOTED_MARKER_STREAM else CITATION_HIT
+            payloads = EventReassembler().feed(path.read_bytes())
+            for unit in ("paragraph", "sentence"):
+                with self.subTest(stream=path.name, unit=unit):
+                    results = []
+                    for registry in registries:
+                        with patch.object(hold, "CHECKS", registry):
+                            mechanics = AnswerMechanics(stream_state(QUESTION, guardrail.EVAL_SOURCE), (hit,),
+                                                        {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, **citation_inputs())
+                            steps = [mechanics.process(payload) for payload in payloads]
+                            self.assertIsNone(mechanics.failure)
+                            terminal, = (step for step in steps if step.outcome != "open")
+                            self.assertIsNone(terminal.pending_hold)
+                            snapshots = tuple((item.event, self._without_link_counts(item.report), item.is_paragraph)
+                                              for step in steps for item in step.events)
+                            released = "".join(event_data(item, "text")["text"] for step in steps for item in step.events)
+                            report = None if terminal.report is None else self._without_link_counts(terminal.report)
+                            results.append((snapshots, released, terminal.answer_event({}), terminal.outcome, terminal.finish_reason, report))
+                    self.assertEqual(results[0], results[1])
+
+    def test_link_tally_counts_each_finding_per_sentence_and_uses_quotation_precedence(self) -> None:
+        quoted = "https://lantern.invalid/record"
+        user = "https://harbor.invalid/record"
+        held = "https://quay.invalid/record"
+        passage = f"Read {quoted}"
+        question = f"I typed {quoted} and {user}."
+        base = fictitious_hit()
+        hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
+        inputs = citation_inputs(messages=(question,), hits=((hit, ()),))
+        draft = f"The ledger says “{passage}” [SRC:1] and points to {user}, {held}, {held} and [record](/record).\nRead {user}."
+        reader = citation.TagReader((hit,))
+        pieces = reader.feed(draft) + reader.finish()
+        first, second = hold._classify_rewrite(pieces, hold.Evidence({hit.number: hit}, **inputs), False)
+        self.assertEqual(first.tallies["web_link"], {"read": 5, "quoted": 1, "user_held": 1, "held": 3})
+        self.assertEqual(second.tallies["web_link"], {"read": 1, "user_held": 1})
+        self.assertEqual(first.failures["web_link"], (hold.CheckFailure("address", ()), hold.CheckFailure("construct", ())))
+        gate = hold.ParagraphHold[object]((hit,), PARAGRAPH_CONFIG, **inputs)
+        gate.feed(pieces)
+        gate.finish()
+        final = gate.resolve()
+        assert final is not None
+        self.assertEqual(final.report.tallies["web_link"], {"read": 6, "quoted": 1, "user_held": 2, "held": 3})
+        self.assertEqual(final.report.link_rule, links.LINK_RULE)
+        self.assertEqual(final.report.checks["web_link"], hold.CheckCounts(1, 0, 1))
+
+
 class SentenceRule(unittest.TestCase):
     def test_recorded_sentences_whole_and_at_every_split(self) -> None:
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -147,11 +344,62 @@ class SentenceRule(unittest.TestCase):
                     for paragraph, sentences in enumerate(case["paragraphs"], 1)
                     for sentence, expected_text in enumerate(sentences, 1)
                 ]
-                for split in range(len(text) + 1):
-                    with self.subTest(case=case["name"], split=split):
-                        check_parts((text[:split], text[split:]))
-                with self.subTest(case=case["name"], split="every character"):
-                    check_parts(text)
+                with patch.object(freeform, "READ_CHAR_LIMIT", case.get("read_char_limit", freeform.READ_CHAR_LIMIT)):
+                    for split in range(len(text) + 1):
+                        with self.subTest(case=case["name"], split=split):
+                            check_parts((text[:split], text[split:]))
+                    with self.subTest(case=case["name"], split="every character"):
+                        check_parts(text)
+
+    def test_joined_and_replayed_cases_match_at_every_split_under_both_units(self) -> None:
+        fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        base = fictitious_hit()
+
+        def drive(parts: Iterable[str], unit: str, hits: tuple[citation.CitationHit, ...], draft: str) -> tuple[hold.HoldResult, str, str]:
+            reader = citation.TagReader(hits)
+            gate = hold.ParagraphHold[object](
+                hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, open_screen=hold.OpenScreen(0, 0, lambda *_: ()),
+                **citation_inputs(hits=tuple((hit, ()) for hit in hits)),
+            )
+            releases = tuple(release for part in parts for release in gate.feed(reader.feed(part)))
+            releases += gate.finish(reader.finish())
+            self.assertEqual(gate.model_text(), draft)
+            final = gate.resolve()
+            assert final is not None
+            normalized = replace(final, report=replace(final.report, release_unit="paragraph"), releases=())
+            delivered = releases + final.releases
+            return normalized, "".join(release.text for release in delivered), "".join(map(composed_text, delivered))
+
+        for case in fixture["cases"]:
+            if "joined" not in case:
+                continue
+            draft = case["text"]
+            hits = tuple(
+                replace(
+                    base, number=int(number), chunk_id=f"fixture-chunk-{number}", doc_id=f"fixture-document-{number}",
+                    span=citation.CanonicalSpan(f"fixture-chunk-{number}", f"fixture-document-{number}", 0, len(text), text),
+                )
+                for number, text in case["spans"].items()
+            )
+
+            with patch.object(freeform, "READ_CHAR_LIMIT", case.get("read_char_limit", freeform.READ_CHAR_LIMIT)):
+                expected = drive((draft,), "paragraph", hits, draft)
+                for split in (*range(len(draft) + 1), "every character"):
+                    parts = (draft[:split], draft[split:]) if isinstance(split, int) else tuple(draft)
+                    for unit in ("paragraph", "sentence"):
+                        with self.subTest(case=case["name"], split=split, unit=unit):
+                            self.assertEqual(drive(parts, unit, hits, draft), expected)
+
+    def test_replay_of_many_untagged_openings_yields_each_line_in_order(self) -> None:
+        physical = ['"Amber glows.\n'] * 400 + ["Ferry waits [SRC:1].\n"]
+        reader = citation.TagReader((fictitious_hit(),))
+        lines = hold._LineReader()
+        finished = tuple(
+            "".join(piece.text for piece in hold._pieces(atoms))
+            for atoms in lines.feed(reader.feed("".join(physical)) + reader.finish(), finish=True)
+        )
+        self.assertEqual(finished, tuple(physical))
+        self.assertEqual(lines.atoms, [])
 
 
 class DetailHold(unittest.TestCase):
@@ -663,7 +911,7 @@ class ParagraphHold(unittest.TestCase):
         self.hold = hold.ParagraphHold[str](self.hits, PARAGRAPH_CONFIG, **citation_inputs())
         self.full = citation.render_citation(self.hit, pincite=NO_ANCHOR)
         self.short = citation.render_citation(self.hit, short=True)
-        self.check = hold.CHECKS[0].id
+        self.check = "tag_resolution"
 
     def feed(self, text: str) -> tuple[hold.Release, ...]:
         return self.hold.feed(self.reader.feed(text))
@@ -2085,6 +2333,44 @@ class SentenceRelease(unittest.TestCase):
                 self.assertEqual(final.text, "".join(release.text for release in releases))
                 self.assertEqual(gate.model_text(), draft + following)
 
+    def test_pending_quotation_caps_early_release_until_the_untagged_close_replays(self) -> None:
+        prefix = "The log is open [SRC:1]."
+        first = ' The note says “Amber glows.\n'
+        later = 'Ferry waits.” Next thought. More thought. Another thought. Final thought.\n'
+        draft = prefix + first + later
+        screened: list[str] = []
+
+        def judge(text: str, _: int) -> tuple[tuple[int, int], ...]:
+            screened.append(text)
+            return ()
+
+        results = []
+        for unit in ("paragraph", "sentence"):
+            reader = citation.TagReader(self.hits)
+            gate = hold.ParagraphHold[str](
+                self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit},
+                open_screen=hold.OpenScreen(len(first) + 2, 0, judge), **citation_inputs(),
+            )
+            releases: list[hold.Release] = []
+            early: list[str] = []
+            for index, char in enumerate(draft):
+                arrived = gate.feed(reader.feed(char))
+                if unit == "sentence" and index < len(draft) - 1 and arrived:
+                    self.assertGreaterEqual(index, len(prefix + first))
+                    early.extend(release.text for release in arrived)
+                    self.assertTrue(screened[-1].startswith(prefix.replace(" [SRC:1]", "") + first))
+                releases.extend(arrived)
+            if unit == "sentence":
+                self.assertEqual("".join(early), prefix.replace(" [SRC:1]", ""))
+            releases.extend(gate.finish(reader.finish()))
+            final = gate.resolve()
+            assert final is not None
+            self.assertEqual(gate.model_text(), draft)
+            self.assertEqual("".join(release.text for release in (*releases, *final.releases)), final.text)
+            results.append(replace(final, report=replace(final.report, release_unit="paragraph"), releases=()))
+        self.assertTrue(screened)
+        self.assertEqual(results[0], results[1])
+
     def test_candidates_share_a_read_and_an_unread_candidate_waits_for_its_line(self) -> None:
         first = "The pier opened [SRC:1]. Another claim [SRC:1]."
         following = self.following
@@ -2252,6 +2538,178 @@ class SentenceRelease(unittest.TestCase):
                 self.assertEqual([cite.text for span in final.sentences[1:] for cite in span.citations], shown_cites)
                 results.append(replace(final, report=replace(final.report, release_unit="paragraph")))
         self.assertEqual(results[0], results[1])
+
+    def test_forms_joined_by_a_removed_tag_or_marker_are_held_at_every_split(self) -> None:
+        opening = "Fictitious record [SRC:1]."
+        following = self.following + "."
+        typed = "https://lantern.invalid/entry"
+        cases = (
+            ("Read h[SRC:1]ttps://lantern.invalid/entry.", "address", ()),
+            ("Read h[1]ttps://lantern.invalid/entry [SRC:1].", "address", ()),
+            ("Read [record][SRC:1](//lantern.invalid/entry).", "construct", ()),
+            (f"Read {typed} [SRC:1]/more.", "address", (f"My fictitious address is {typed}.",)),
+        )
+        for pending, reason, messages in cases:
+            draft = f"{opening} {pending}{following}"
+            for split in range(len(draft) + 1):
+                for unit in ("paragraph", "sentence"):
+                    with self.subTest(pending=pending, split=split, unit=unit):
+                        gate = hold.ParagraphHold[str](
+                            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, open_screen=open_screen(),
+                            **citation_inputs(messages=messages),
+                        )
+                        releases = self.drive_with_lag(gate, draft, split, 0)
+                        self.assertEqual("".join(release.text for release in releases),
+                                         f"Fictitious record. {notice.VERIFYING_PLACEHOLDER}{following}")
+                        (held,) = gate.repairable_sentences
+                        # A marker inside a word also fails the free-form check; the link check's own entry is read.
+                        self.assertEqual(held.failures["web_link"], (hold.CheckFailure(reason, ()),))
+                        self.assertFalse(gate.check_rewrite(pending, held=held)[1])
+                        final = gate.resolve()
+                        assert final is not None
+                        self.assertEqual(final.text, f"Fictitious record. {notice.REMOVAL_NOTICE}{following}")
+                        self.assertEqual(final.sentences[1].reason, "web_address_written")
+                        held_count = final.report.tallies["web_link"]["held"]
+                        self.assertEqual(held_count, 1)
+
+    def test_bare_addresses_are_held_and_rewrites_rechecked_at_every_split(self) -> None:
+        opening = "Fictitious record [SRC:1]."
+        pending = "Read https://lantern.invalid and ftp://ledger.invalid."
+        following = self.following + "."
+        draft = f"{opening} {pending}{following}"
+        self.assertEqual(hold.CHECKS[0].id, "web_link")
+        for split in range(len(draft) + 1):
+            for unit in ("paragraph", "sentence"):
+                for rewrite, accepted in (
+                    ("The fictitious record is available.", True),
+                    ("Read www.harbor.invalid.", False),
+                ):
+                    with self.subTest(split=split, unit=unit, rewrite=rewrite):
+                        gate = hold.ParagraphHold[str](
+                            self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, open_screen=open_screen(), **citation_inputs(),
+                        )
+                        releases = self.drive_with_lag(gate, draft, split, 0)
+                        self.assertEqual("".join(release.text for release in releases),
+                                         f"Fictitious record. {notice.VERIFYING_PLACEHOLDER}{following}")
+                        (held,) = gate.repairable_sentences
+                        self.assertEqual(held.sentence.text.strip(), pending)
+                        self.assertEqual(held.failures, {"web_link": (hold.CheckFailure("address", ()),)})
+                        pieces, passes = gate.check_rewrite(rewrite, held=held)
+                        self.assertEqual(passes, accepted)
+                        final = gate.resolve({held.sentence.position: pieces if passes else None})
+                        assert final is not None
+                        self.assertEqual(final.text,
+                                         f"Fictitious record. {rewrite if accepted else notice.REMOVAL_NOTICE}{following}")
+                        self.assertEqual(final.sentences[1].reason, None if accepted else "web_address_written")
+                        self.assertEqual(final.report.checks["web_link"], hold.CheckCounts(1, int(accepted), int(not accepted)))
+
+    def test_construct_marks_hold_their_sentence_at_every_split(self) -> None:
+        opening = "Fictitious record [SRC:1].\n"
+        cases = (
+            ("[Fictitious record](\n/record)", "[Fictitious record](", "[Lantern]("),
+            ("[Fictitious record]:\n/record", "[Fictitious record]:", "[Lantern]:"),
+            ("[Fictitious record\nlabel]: /record", "label]: /record", "label]:"),
+            ("<div\nSRC=/record>", "SRC=/record>", "SRC="),
+            ("| Lantern | [record](/record) |", "| Lantern | [record](/record) |", "| Lantern | [record]("),
+            ("The fictitious text is `[record](/record)`.", "The fictitious text is `[record](/record)`.", "`[record](`"),
+            ("[The lantern stayed lit. The record](/record)", "The record](/record)", "record]("),
+            ("Read [record&rbrack;&lpar;", "Read [record&rbrack;&lpar;", "record］（"),
+        )
+        for text, pending, still_marked in cases:
+            draft = opening + text
+            released = draft.replace(" [SRC:1]", "")
+            for split in range(len(draft) + 1):
+                for unit in ("paragraph", "sentence"):
+                    for rewrite, accepted in (("The fictitious record is available.", True), (still_marked, False)):
+                        with self.subTest(text=text, split=split, unit=unit, rewrite=rewrite):
+                            gate = hold.ParagraphHold[str](
+                                self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, open_screen=open_screen(), **citation_inputs(),
+                            )
+                            releases = self.drive_with_lag(gate, draft, split, 0)
+                            self.assertEqual("".join(release.text for release in releases),
+                                             released.replace(pending, notice.VERIFYING_PLACEHOLDER))
+                            (held,) = gate.repairable_sentences
+                            self.assertEqual(held.sentence.text.strip(), pending)
+                            self.assertEqual(held.failures, {"web_link": (hold.CheckFailure("construct", ()),)})
+                            pieces, passes = gate.check_rewrite(rewrite, held=held)
+                            self.assertEqual(passes, accepted)
+                            final = gate.resolve({held.sentence.position: pieces if passes else None})
+                            assert final is not None
+                            self.assertEqual(final.text, released.replace(pending, rewrite if accepted else notice.REMOVAL_NOTICE))
+                            reasons = [span.reason for span in final.sentences if span.reason is not None]
+                            self.assertEqual(reasons, [] if accepted else ["web_address_written"])
+
+    def test_link_passes_and_holds_at_every_split(self) -> None:
+        opening = "Fictitious record [SRC:1].\n"
+        following = self.following + "."
+        base = self.hits[0]
+        for case in turn_fixture("link-rule.json")["cases"]:
+            if "spans" not in case:
+                continue
+            passage = case["spans"].get(str(base.number))
+            hit = base if passage is None else replace(base, span=citation.CanonicalSpan(
+                base.chunk_id, base.doc_id, passage["start"], passage["start"] + len(passage["text"]), passage["text"],
+            ))
+            self.hits = hits = (hit,)
+            inputs = citation_inputs(messages=case["messages"], hits=((hit, ()),))
+            line = case["line"]
+            expected_quotes = tuple(quotes.QuotationEntry(**{
+                **entry, "tag_numbers": tuple(entry["tag_numbers"]),
+                "matched_ranges": tuple(map(tuple, entry["matched_ranges"])),
+                "alteration_spans": tuple(map(tuple, entry["alteration_spans"])),
+            }) for entry in case["quotations"])
+            reader = citation.TagReader(hits)
+            self.assertEqual(quotes.read_quotations(reader.feed(line) + reader.finish(), {hit.number: hit}), expected_quotes)
+            draft = opening + line + following
+            shown = opening.replace(" [SRC:1]", "")
+            accepted = case["outcome"] == "shown"
+            clean_line = line.replace(" [SRC:1]", "")
+            for split in range(len(draft) + 1):
+                for unit in ("paragraph", "sentence"):
+                    with self.subTest(case=case["name"], split=split, unit=unit):
+                        gate = hold.ParagraphHold[str](
+                            hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, open_screen=open_screen(), **inputs,
+                        )
+                        releases = self.drive_with_lag(gate, draft, split, 0)
+                        self.assertEqual("".join(release.text for release in releases),
+                                         shown + (clean_line if accepted else notice.VERIFYING_PLACEHOLDER) + following)
+                        if accepted:
+                            self.assertEqual(gate.held_sentences, ())
+                        else:
+                            (held,) = gate.repairable_sentences
+                            self.assertEqual(held.sentence.text.strip(), line)
+                            self.assertEqual(tuple(entry.verdict for entry in held.sentence.quotations),
+                                             tuple(entry.verdict for entry in expected_quotes))
+                            reasons = dict.fromkeys(entry["reason"] for entry in case["findings"])
+                            self.assertEqual(held.failures["web_link"], tuple(hold.CheckFailure(reason, ()) for reason in reasons))
+                            self.assertFalse(gate.check_rewrite(line, held=held)[1])
+                        final = gate.resolve()
+                        assert final is not None
+                        self.assertEqual(final.text, shown + (clean_line if accepted else notice.REMOVAL_NOTICE) + following)
+                        self.assertEqual(final.sentences[1].reason, None if accepted else "web_address_written")
+                        self.assertEqual(final.report.checks["web_link"], hold.CheckCounts(int(not accepted), 0, int(not accepted)))
+
+    def test_rewrites_that_reform_a_construct_across_their_boundary_are_removed(self) -> None:
+        draft = "Fictitious record [SRC:1].\nRead https://lantern.invalid. Read https://harbor.invalid."
+        for unit in ("paragraph", "sentence"):
+            for second, accepted in (("= /record", False), ("The target is /record.", True)):
+                with self.subTest(unit=unit, second=second):
+                    gate = hold.ParagraphHold[str](
+                        self.hits, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, open_screen=open_screen(), **citation_inputs(),
+                    )
+                    self.drive_with_lag(gate, draft, len(draft), 0)
+                    first, neighbour = gate.repairable_sentences
+                    first_text = "The fictitious attribute is href"
+                    rewrites = {}
+                    for held, text in ((first, first_text), (neighbour, second)):
+                        pieces, passes = gate.check_rewrite(text, held=held)
+                        self.assertTrue(passes)
+                        rewrites[held.sentence.position] = pieces
+                    final = gate.resolve(rewrites)
+                    assert final is not None
+                    expected = f"{first_text} {second}" if accepted else f"{notice.REMOVAL_NOTICE} {notice.REMOVAL_NOTICE}"
+                    self.assertEqual(final.text, f"Fictitious record.\n{expected}")
+                    self.assertEqual(final.report.checks["web_link"], hold.CheckCounts(2, 2 * int(accepted), 2 * int(not accepted)))
 
     def test_trip_keeps_only_released_sentences_and_tails(self) -> None:
         first_text = "First claim [SRC:1].\n\n"
@@ -2478,6 +2936,74 @@ class QuotationHold(unittest.TestCase):
         for case in json.loads(path.read_text(encoding="utf-8")):
             with self.subTest(words=case["words"]):
                 self.assertIs(hold._whole_quotation(case["words"]), case["whole"])
+
+    def test_four_paragraphs_on_one_line_are_one_shown_or_held_sentence(self) -> None:
+        fixture = json.loads(FIXTURE.with_name("quote-rule.json").read_text(encoding="utf-8"))
+        cases = {case["name"]: case for case in fixture["cases"]}
+        base, _ = self.hits
+        for name, shown in (
+            ("four paragraphs on one line with reopening marks kept", True),
+            ("four paragraphs on one line with reopening marks dropped", True),
+            ("four paragraphs with a changed word", False),
+            ("four paragraphs with a skipped paragraph", False),
+            ("four paragraphs with an added paragraph", False),
+            ("late close with a changed word", False),
+        ):
+            with self.subTest(case=name):
+                case = cases[name]
+                passage = case["spans"]["1"]["text"]
+                hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
+                self.hits = (hit,)
+                draft = case["sentence"]
+                paragraph_hold, releases = self.finish_draft(draft)
+                if shown:
+                    self.assertEqual(paragraph_hold.held_sentences, ())
+                    release, = releases
+                    claim = draft.removesuffix(" [SRC:1].")
+                    self.assertEqual(release.text, claim + ".")
+                    span, = release.sentences
+                    self.assertEqual(span.shown, "sentence")
+                    self.assertEqual(span.quotations, (hold.QuotationSpan(claim.index('"'), len(claim), True),))
+                    self.assertEqual(span.citations, (expected_placement(len(claim), " ", hit, form="full", pincite=NO_ANCHOR),))
+                else:
+                    self.assertEqual(releases, ())
+                    held, = paragraph_hold.held_sentences
+                    self.assertEqual(held.sentence.text.strip(), draft)
+                    self.assertEqual(held.failures["quote_verbatim"], (hold.CheckFailure(case["entries"][0]["reason"], (1,), 1),))
+                    self.assertEqual(paragraph_hold.repairable_sentences, (held,))
+                final = paragraph_hold.resolve()
+                assert final is not None
+                self.assertEqual(final.report.sentences_checked, 1)
+                self.assertEqual(final.report.tallies["quote_verbatim"]["read"], 1)
+                self.assertEqual(final.report.tallies["quote_verbatim"]["passed"], int(shown))
+                self.assertEqual(final.text, draft.replace(" [SRC:1]", "") if shown else notice.NOTHING_SURVIVES_NOTICE)
+                self.assertEqual(final.report.checks["quote_verbatim"], hold.CheckCounts(int(not shown), 0, int(not shown)))
+
+    def test_a_failed_joined_quotation_has_one_repair_slot_and_one_removal(self) -> None:
+        passage = '“Amber glows.\n\n“Ferry waits.”'
+        opening = "The log is open [SRC:1].\n\n"
+        failed = 'The note reads “Amber glows.\n\n“Ferry sinks.” [SRC:1].'
+        base, _ = self.hits
+        self.hits = (replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage)),)
+        clean_opening = opening.replace(" [SRC:1]", "")
+        for rewrite in ("", 'The note reads “Amber glows.” [SRC:1].', f"The note reads {passage} [SRC:1]."):
+            with self.subTest(rewrite=rewrite):
+                paragraph, releases = self.finish_draft(opening + failed)
+                held, = paragraph.held_sentences
+                self.assertEqual(held.sentence.text, failed)
+                self.assertEqual(held.failures["quote_verbatim"], (hold.CheckFailure("unclosed", (1,), 1),))
+                self.assertEqual(paragraph.repairable_sentences, (held,))
+                self.assertEqual("".join(release.text for release in releases), clean_opening + notice.VERIFYING_PLACEHOLDER)
+                ends = None
+                if rewrite:
+                    pieces, passes = paragraph.check_rewrite(rewrite, held=held)
+                    self.assertTrue(passes)
+                    ends = {held.sentence.position: pieces}
+                final = paragraph.resolve(ends)
+                assert final is not None
+                self.assertEqual(final.text, clean_opening + (rewrite.replace(" [SRC:1]", "") if rewrite else notice.REMOVAL_NOTICE))
+                self.assertEqual(len(final.sentences), 2)
+                self.assertEqual(final.report.checks["quote_verbatim"], hold.CheckCounts(1, int(bool(rewrite)), int(not rewrite)))
 
     def test_removed_sentence_uses_the_first_failing_check(self) -> None:
         paragraph, (release,) = self.finish_draft(

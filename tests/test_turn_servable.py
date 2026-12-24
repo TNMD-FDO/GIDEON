@@ -17,7 +17,7 @@ from gideon.host.index.serving import StoreNames
 from gideon.turn import dense, lexical, servable
 from gideon.turn.generation import PinnedGeneration
 from gideon.turn.provenance import RequestSpan
-from gideon.turn.states import State, TurnFailure
+from gideon.turn.states import CREDENTIAL_EMPTY, State, TurnFailure, store_failure
 
 _USER = "fixture-turn-reader"
 _DIAGNOSTIC = "Fictitious private store diagnostics"
@@ -105,6 +105,7 @@ class Servable(unittest.IsolatedAsyncioTestCase):
                             with self.assertRaises(TurnFailure) as raised:
                                 await self.read(leg, client)
                             self.assertEqual((raised.exception.state, raised.exception.word), (expected, leg))
+                            self.assertEqual(raised.exception.cause, str(status))
                             self.assertNotIn(_DIAGNOSTIC, repr(raised.exception))
                         else:
                             reading = await self.read(leg, client)
@@ -136,13 +137,17 @@ class Servable(unittest.IsolatedAsyncioTestCase):
             for error, expected in ((httpx.ConnectError, State.STORE_UNAVAILABLE), (httpx.ReadTimeout, State.RETRIEVAL_TIMEOUT)):
                 with self.subTest(leg=leg, error=error):
                     def respond(request: httpx.Request, error: type[httpx.RequestError] = error) -> httpx.Response:
-                        raise error(_DIAGNOSTIC, request=request)
+                        raise error(f"{_DIAGNOSTIC} at {request.url}", request=request)
 
                     async with self.client(httpx.MockTransport(respond)) as client:
                         with self.assertRaises(TurnFailure) as raised:
                             await self.read(leg, client)
                     self.assertEqual((raised.exception.state, raised.exception.word), (expected, leg))
                     self.assertNotIn(_DIAGNOSTIC, repr(raised.exception))
+                    failure = raised.exception
+                    self.assertEqual(failure.cause, error.__name__ if expected == State.STORE_UNAVAILABLE else None)
+                    for value in (failure.cause, repr(failure), repr(failure.to_body())):
+                        self.assertNotIn("http://store.example.invalid", value or "")
 
     async def test_reads_enforce_each_store_bound(self) -> None:
         cancelled = asyncio.Event()
@@ -171,7 +176,9 @@ class Servable(unittest.IsolatedAsyncioTestCase):
 
         async with self.client(httpx.MockTransport(unexpected)) as client:
             for leg in ("dense", "lexical"):
-                for content in (b" \n", b"\xff", None):
+                for content, cause in (
+                    (b" \n", CREDENTIAL_EMPTY), (b"\xff", UnicodeDecodeError.__name__), (None, FileNotFoundError.__name__),
+                ):
                     with self.subTest(leg=leg, content=content):
                         path = self.credentials[leg]
                         if content is None:
@@ -181,6 +188,7 @@ class Servable(unittest.IsolatedAsyncioTestCase):
                         with self.assertRaises(TurnFailure) as raised:
                             await self.read(leg, client)
                         self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_UNAVAILABLE, leg))
+                        self.assertEqual(raised.exception.cause, cause)
 
     async def test_check_overlaps_the_reads_and_returns_dense_span_first(self) -> None:
         lexical_replied = asyncio.Event()
@@ -223,5 +231,8 @@ class Servable(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(servable.for_pin(missing, self.pin), missing)
                 refusal = servable.for_pin(missing, named)
                 self.assertEqual((refusal.state, refusal.word), (State.GENERATION_NOT_READABLE, word))
-        unavailable = TurnFailure(State.STORE_UNAVAILABLE, "dense")
+                self.assertIsNone(refusal.cause)
+        unavailable = store_failure("dense", error=httpx.ConnectError(_DIAGNOSTIC))
+        self.assertIs(servable.for_pin(unavailable, self.pin), unavailable)
         self.assertIs(servable.for_pin(unavailable, named), unavailable)
+        self.assertEqual(servable.for_pin(unavailable, named).cause, httpx.ConnectError.__name__)

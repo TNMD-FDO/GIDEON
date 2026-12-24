@@ -11,8 +11,9 @@ from gideon.turn.citation import (
     NAMED_SECTIONS,
     build_citation_parts,
     render_citation,
-    shown_section_attribution,
     source_party,
+    writing_attribution,
+    writing_label,
 )
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ class Chip:
     risk_parenthetical: str | None = field(repr=False)
     badge_keys: tuple[str, ...] = field(repr=False)
     bare_citation: str = field(repr=False)
+    writing_label: str | None = field(repr=False)
     treatment_panel: Panel | None = field(repr=False)
 
 
@@ -55,11 +57,10 @@ def render_name(hit: CitationHit) -> str:
 def _writing(hit: CitationHit) -> str:
     """Identify the writing within the case using its displayed attribution."""
 
-    section = hit.section_type
+    section, author = writing_attribution(hit)
     if section in HOLDING_SECTIONS:
         return "majority"
     if section in NAMED_SECTIONS:
-        _, author = shown_section_attribution(hit)
         return f"{section}:author:{author}" if author is not None else f"{section}:document:{hit.doc_id}"
     return section
 
@@ -99,6 +100,7 @@ def build_chips(
             risk_parenthetical=parts.risk,
             badge_keys=parts.badge_keys,
             bare_citation=parts.bare,
+            writing_label=writing_label(citation_hit),
             treatment_panel=treatment_panel,
         ))
     return tuple(chips)

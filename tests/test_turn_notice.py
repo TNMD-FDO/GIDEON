@@ -363,6 +363,7 @@ class TurnNotice(unittest.TestCase):
             "tag_resolution": "source_not_found", "quote_verbatim": "quote_not_in_passage",
             "user_fact": "detail_not_in_question", "free_citation": "citation_written_out",
             "nested_citation": "case_only_mentioned", "details": "figure_not_in_passage",
+            "web_link": "web_address_written",
         }
         self.assertEqual({check.id for check in CHECKS}, expected.keys())
         mapped = set()
@@ -391,6 +392,7 @@ class TurnNotice(unittest.TestCase):
             ("citation_written_out", "wrote out a citation itself instead of pointing to a passage"),
             ("case_only_mentioned", "named a case that the cited opinion only mentions"),
             ("figure_not_in_passage", "gave a date or number that is not in the passage it cited"),
+            ("web_address_written", "gave a web address that is not in your question or in a passage it quoted"),
             ("leaned_on_removed", "depended on a sentence Legal removed"),
         )
         words = tuple(word for word, _ in wordings)

@@ -357,7 +357,7 @@ def _preconditions(
     if group is None or not group.hosts:
         return failed(
             "the archive egress group is absent or empty",
-            "Restore config/egress.yaml from the release checkout, then retry.",
+            f"{egress.ALLOWLIST_FIX} Then run {report.command('archive push')} again.",
         )
     models_result = models.load_models_lock(checkout / "models.lock", host=io)
     issue = _load_failure(models_result.errors)

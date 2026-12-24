@@ -78,6 +78,7 @@ from gideon.evaluation import (
     slices,
     span_grounding,
     stacks,
+    treeconfig,
 )
 from gideon.evaluation.assessments import (
     ASSESSMENTS_FIX,
@@ -1916,7 +1917,9 @@ class ResearchPreparation(unittest.TestCase):
                 site_path=self.site_path, stack_name=CI_STACK,
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
-        config_hash.assert_called_once_with(None, reranker=self.production_reranker, thinking_budget=None, sampling=None)
+        config_hash.assert_called_once_with(
+            None, reranker=self.production_reranker, thinking_budget=None, sampling=None, reader=treeconfig.IN_PROCESS,
+        )
         context, = contexts
         self.assertEqual(context.expected_config_hash, expected_hash)
         self.assertEqual(context.turn_generation, row["gen_id"])
@@ -2068,18 +2071,20 @@ class ResearchPreparation(unittest.TestCase):
         def refuse_part_merge(
             name: str, arm: Mapping[str, JSONValue] | None, requirements: Mapping[str, JSONValue], *,
             retry_without: Callable[[str], str] | None = None,
+            reader: treeconfig.Reader = treeconfig.IN_PROCESS,
         ) -> Mapping[str, JSONValue] | None | report.Problem:
             if name == EXISTENCE and retry_without is None:
                 return merge_refusal
-            return merge(name, arm, requirements, retry_without=retry_without)
+            return merge(name, arm, requirements, retry_without=retry_without, reader=reader)
 
         def refuse_part_hash(
             overrides: Mapping[str, object] | None, *, reranker: bool, thinking_budget: ThinkingArm = None,
-            sampling: str | None = None,
+            sampling: str | None = None, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
         ) -> str | report.Problem:
             if overrides == required:
                 return hash_refusal
-            return config_hash(overrides, reranker=reranker, thinking_budget=thinking_budget, sampling=sampling)
+            return config_hash(overrides, reranker=reranker, thinking_budget=thinking_budget, sampling=sampling,
+                               reader=reader)
 
         for function, replacement, refusal in (
             ("merge_required_overrides", refuse_part_merge, merge_refusal),
@@ -2122,7 +2127,9 @@ class ResearchPreparation(unittest.TestCase):
                     site_path=path, stack_name=stack_name, generation_name=row["gen_id"],
                 )
                 self.assertEqual((code, stderr), (0, ""), stdout)
-                config_hash.assert_called_once_with(None, reranker=False, thinking_budget=None, sampling=None)
+                config_hash.assert_called_once_with(
+                    None, reranker=False, thinking_budget=None, sampling=None, reader=treeconfig.IN_PROCESS,
+                )
                 context, = contexts
                 self.assertEqual(context.expected_config_hash, expected_hash)
 
@@ -2206,7 +2213,7 @@ class ResearchPreparation(unittest.TestCase):
                 code, stdout, stderr = self.run_judgments(host, *flags)
                 expected_hash.assert_called_once_with(
                     None if baseline is None else baselines.BASELINES[baseline], reranker=self.production_reranker,
-                    thinking_budget=None, sampling=None,
+                    thinking_budget=None, sampling=None, reader=treeconfig.IN_PROCESS,
                 )
                 probe.assert_not_called()
                 self.assertEqual((code, stderr), (1, ""), stdout)
@@ -2293,11 +2300,15 @@ class ResearchPreparation(unittest.TestCase):
                 checks.append("Research marker")
             return False
 
-        def config_hash(turn_overrides: object, *, reranker: bool, thinking_budget: object, sampling: object) -> str:
+        def config_hash(
+            turn_overrides: object, *, reranker: bool, thinking_budget: object, sampling: object,
+            reader: treeconfig.Reader = treeconfig.IN_PROCESS,
+        ) -> str:
             self.assertIsNone(turn_overrides)
             self.assertIsNone(thinking_budget)
             self.assertIsNone(sampling)
             self.assertIs(reranker, self.production_reranker)
+            self.assertIs(reader, treeconfig.IN_PROCESS)
             self.assertIn(backuplock.ENGINE_LOCK.path, host.locks)
             checks.append("config hash")
             return shipped_hash
@@ -2369,6 +2380,7 @@ class ResearchPreparation(unittest.TestCase):
                 if refusal == "hash":
                     expected_hash.assert_called_once_with(
                         baselines.BASELINES["off"], reranker=self.production_reranker, thinking_budget=None, sampling=None,
+                        reader=treeconfig.IN_PROCESS,
                     )
                 self.assertEqual(research_probe.call_count, int(refusal == "probe"))
                 self.assertFalse(any(argv[0] == "git" or sql == "SELECT 1;\n" for argv, sql in host.calls))

@@ -18,22 +18,28 @@ from gideon.evaluation import (
     span_grounding,
 )
 from gideon.guardrail.writer import TRIP_CHAT_ID_PATTERN
-from gideon.host import keptturns, models, tablesread
+from gideon.host import keptturns, models, owuitables, report, tablesread
 from gideon.host.index import header, sample
-from gideon.host.render import worker
+from gideon.host.render import api, worker
 from gideon.host.secrets import read_secret
 from gideon.host.stack import exec_argv, logs_fix
 from gideon.host.stores import (
+    _LARGE_OBJECT_CONSTRUCTORS,
     _PASSWORDLESS_VALID_UNTIL,
     DATABASE_SPECS,
+    OWUI_READER_IDLE_TRANSACTION_TIMEOUT_SECONDS,
+    OWUI_READER_ROLE,
+    OWUI_READER_STATEMENT_TIMEOUT_SECONDS,
+    OWUI_READER_TRANSACTION_TIMEOUT_SECONDS,
     ROLE_SPECS,
     converge,
+    converge_owui_reader,
 )
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import keptfeedback
 from gideon.parse.allowlist import RECHECKED_REASONS, REFUSAL_REASONS
 from gideon.parse.limits import BOUND_REASONS
-from gideon.worker import latercopies, sectionauthors, sheets, upload
+from gideon.worker import binding, latercopies, room, sectionauthors, sheets, upload
 
 ROOT = Path(__file__).resolve().parent.parent
 RENDERED = "/etc/gideon/rendered"
@@ -48,6 +54,7 @@ SECRETS = {
     "/etc/gideon/secrets/postgres_gideon_keeper_password": "fixture-keeper-pw\n",
     "/etc/gideon/secrets/postgres_gideon_upload_password": "fixture-upload-pw\n",
     "/etc/gideon/secrets/postgres_gideon_ro_sibling_password": "fixture-sibling-reader-pw\n",
+    "/etc/gideon/secrets/postgres_gideon_ro_owui_password": "fixture-frontend-reader-pw\n",
 }
 MIGRATIONS = {
     f"{ROOT}/migrations/0001_audit_log.sql": (ROOT / "migrations/0001_audit_log.sql").read_text(),
@@ -129,6 +136,14 @@ MIGRATIONS = {
     f"{ROOT}/migrations/0064_sibling_reader.sql": (ROOT / "migrations/0064_sibling_reader.sql").read_text(),
     f"{ROOT}/migrations/0065_matter_bindings.sql": (ROOT / "migrations/0065_matter_bindings.sql").read_text(),
     f"{ROOT}/migrations/0066_sheet_rows.sql": (ROOT / "migrations/0066_sheet_rows.sql").read_text(),
+    f"{ROOT}/migrations/0067_search_room.sql": (ROOT / "migrations/0067_search_room.sql").read_text(),
+    f"{ROOT}/migrations/0068_operational_partition_drop.sql": (
+        ROOT / "migrations/0068_operational_partition_drop.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0069_kept_turns_review_columns.sql": (
+        ROOT / "migrations/0069_kept_turns_review_columns.sql"
+    ).read_text(),
+    f"{ROOT}/migrations/0070_turn_log_failure_cause.sql": (ROOT / "migrations/0070_turn_log_failure_cause.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -145,11 +160,15 @@ MIGRATION = ("-v", "ON_ERROR_STOP=1", "--single-transaction")
 SESSION_PASSWORD_RESET = (
     f"ALTER ROLE gideon_ro_session PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
 )
+RETENTION_PASSWORD_RESET = (
+    f"ALTER ROLE gideon_retention PASSWORD NULL VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"
+)
 CONNECT_GRANT = (
     "GRANT CONNECT ON DATABASE gideon TO gideon_audit, gideon_ro_metrics, "
     "gideon_eval, gideon_worker, gideon_ro_turn, gideon_ro_session, gideon_keeper, gideon_upload, "
-    "gideon_ro_sibling;\n"
+    "gideon_ro_sibling, gideon_retention;\n"
 )
+OWUI_CONNECT_GRANT = f"GRANT CONNECT ON DATABASE openwebui TO {OWUI_READER_ROLE};\n"
 TEMPORARY_GRANT = "GRANT TEMPORARY ON DATABASE gideon TO gideon_worker;\n"
 PUBLIC_DATABASE_REVOKE = (
     "DO $$\n"
@@ -164,6 +183,11 @@ PUBLIC_DATABASE_REVOKE = (
 LARGE_OBJECT_REVOKE = (
     "REVOKE EXECUTE ON FUNCTION pg_catalog.lo_create(oid), pg_catalog.lo_creat(integer), "
     "pg_catalog.lo_from_bytea(oid, bytea) FROM PUBLIC;\n"
+)
+OWUI_LARGE_OBJECT_FENCE = (
+    "BEGIN;\n" + LARGE_OBJECT_REVOKE
+    + LARGE_OBJECT_REVOKE.replace("REVOKE", "GRANT").replace("FROM PUBLIC", "TO openwebui")
+    + "COMMIT;\n"
 )
 
 
@@ -265,6 +289,16 @@ class DatabaseAccess(unittest.TestCase):
             with self.subTest(database=database.name):
                 self.assertLessEqual(set(database.temporary_roles), set(database.connect_roles))
 
+    def test_frontend_reader_is_created_without_login_and_connects_only_to_frontend(self) -> None:
+        reader, = (spec for spec in ROLE_SPECS if spec.name == OWUI_READER_ROLE)
+        self.assertEqual(reader.secret_name, "postgres_gideon_ro_owui_password")
+        self.assertEqual(reader.memberships, ())
+        self.assertEqual([spec.name for spec in ROLE_SPECS if spec.no_login], [OWUI_READER_ROLE])
+        frontend, = (spec for spec in DATABASE_SPECS if spec.name == "openwebui")
+        self.assertEqual(frontend.owner, "openwebui")
+        self.assertEqual(frontend.connect_roles, (OWUI_READER_ROLE,))
+        self.assertEqual(frontend.temporary_roles, ())
+
     def test_only_the_duplicate_clustering_module_creates_temporary_tables(self) -> None:
         create_temp = re.compile(r"\bCREATE\s+TEMP(?:ORARY)?\s+TABLE\b", re.IGNORECASE)
         callers = set()
@@ -290,7 +324,7 @@ class Converge(unittest.TestCase):
             (
                 "openwebui", "gideon", "gideon_audit", "gideon_ro_metrics", "gideon_eval",
                 "gideon_worker", "gideon_ro_turn", "gideon_ro_session", "gideon_keeper", "gideon_upload",
-                "gideon_ro_sibling",
+                "gideon_ro_sibling", "gideon_retention", OWUI_READER_ROLE,
             ),
         )
         self.assertEqual(report.created_databases, ("openwebui", "gideon"))
@@ -356,6 +390,10 @@ class Converge(unittest.TestCase):
                 "0064_sibling_reader",
                 "0065_matter_bindings",
                 "0066_sheet_rows",
+                "0067_search_room",
+                "0068_operational_partition_drop",
+                "0069_kept_turns_review_columns",
+                "0070_turn_log_failure_cause",
             ),
         )
 
@@ -376,8 +414,16 @@ class Converge(unittest.TestCase):
         self.assertIn("\\set pw 'gid''eon-pw'\n", gideon_sql)
         self.assertIn("CREATE ROLE gideon LOGIN PASSWORD :'pw';", gideon_sql)
         self.assertEqual(
-            role_statements[-1],
+            role_statements[-3],
             (admin_statement, "\\set pw 'fixture-sibling-reader-pw'\nCREATE ROLE gideon_ro_sibling LOGIN PASSWORD :'pw';\n"),
+        )
+        self.assertEqual(
+            role_statements[-2],
+            (admin_statement, f"CREATE ROLE gideon_retention LOGIN VALID UNTIL '{_PASSWORDLESS_VALID_UNTIL}';\n"),
+        )
+        self.assertEqual(
+            role_statements[-1],
+            (admin_statement, f"\\set pw 'fixture-frontend-reader-pw'\nCREATE ROLE {OWUI_READER_ROLE} NOLOGIN PASSWORD :'pw';\n"),
         )
         for command, _ in host.calls:
             joined = " ".join(command)
@@ -391,14 +437,18 @@ class Converge(unittest.TestCase):
             self.assertNotIn("fixture-keeper-pw", joined)
             self.assertNotIn("fixture-upload-pw", joined)
             self.assertNotIn("fixture-sibling-reader-pw", joined)
+            self.assertNotIn("fixture-frontend-reader-pw", joined)
         last_role = host.calls.index(role_statements[-1])
         migration_setup = argvs.index(psql("gideon", "gideon", *STATEMENT))
         self.assertEqual(host.calls[last_role + 1:migration_setup], [
             (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
             (admin_statement, SESSION_PASSWORD_RESET),
+            (admin_statement, RETENTION_PASSWORD_RESET),
             (psql("postgres", "postgres", *QUERY), "SELECT datname FROM pg_database ORDER BY datname;\n"),
             (admin_statement, "CREATE DATABASE openwebui OWNER openwebui;\n"),
             (admin_statement, "CREATE DATABASE gideon OWNER gideon;\n"),
+            (psql("postgres", "openwebui", *STATEMENT), OWUI_LARGE_OBJECT_FENCE),
+            (admin_statement, OWUI_CONNECT_GRANT),
             (admin_statement, CONNECT_GRANT),
             (admin_statement, TEMPORARY_GRANT),
             (admin_statement, PUBLIC_DATABASE_REVOKE),
@@ -441,7 +491,10 @@ class Converge(unittest.TestCase):
             (admin_query, "SELECT rolname FROM pg_roles ORDER BY rolname;\n"),
             (admin_statement, "GRANT pg_monitor TO gideon_ro_metrics;\n"),
             (admin_statement, SESSION_PASSWORD_RESET),
+            (admin_statement, RETENTION_PASSWORD_RESET),
             (admin_query, "SELECT datname FROM pg_database ORDER BY datname;\n"),
+            (psql("postgres", "openwebui", *STATEMENT), OWUI_LARGE_OBJECT_FENCE),
+            (admin_statement, OWUI_CONNECT_GRANT),
             (admin_statement, CONNECT_GRANT),
             (admin_statement, TEMPORARY_GRANT),
             (admin_statement, PUBLIC_DATABASE_REVOKE),
@@ -456,7 +509,8 @@ class Converge(unittest.TestCase):
         server = FreshServer()
         server.roles.extend((
             "gideon", "gideon_ro_metrics", "gideon_eval", "gideon_worker", "gideon_ro_turn",
-            "gideon_ro_session", "gideon_keeper", "gideon_upload", "gideon_ro_sibling",
+            "gideon_ro_session", "gideon_keeper", "gideon_upload", "gideon_ro_sibling", "gideon_retention",
+            OWUI_READER_ROLE,
         ))
         host = FakeHost(server, {**SECRETS, **MIGRATIONS})
         report = converge(host, RENDERED, root=ROOT)
@@ -464,13 +518,16 @@ class Converge(unittest.TestCase):
         self.assertEqual(report.created_roles, ("openwebui", "gideon_audit"))
         self.assertEqual(
             [sql for _, sql in host.calls if sql and sql.startswith("ALTER ROLE")],
-            [SESSION_PASSWORD_RESET],
+            [SESSION_PASSWORD_RESET, RETENTION_PASSWORD_RESET],
         )
 
     def test_passwordless_role_and_database_access_failures_stop_before_migrations(self) -> None:
         for sql_prefix, action in (
             ("CREATE ROLE gideon_ro_session", "CREATE ROLE gideon_ro_session"),
             ("ALTER ROLE gideon_ro_session", "ALTER ROLE gideon_ro_session"),
+            ("CREATE ROLE gideon_retention", "CREATE ROLE gideon_retention"),
+            ("ALTER ROLE gideon_retention", "ALTER ROLE gideon_retention"),
+            (OWUI_CONNECT_GRANT, OWUI_CONNECT_GRANT.removesuffix(";\n")),
             (CONNECT_GRANT, CONNECT_GRANT.removesuffix(";\n")),
             (TEMPORARY_GRANT, TEMPORARY_GRANT.removesuffix(";\n")),
             (PUBLIC_DATABASE_REVOKE, "REVOKE CONNECT, TEMPORARY ON every database FROM PUBLIC"),
@@ -515,6 +572,24 @@ class Converge(unittest.TestCase):
         self.assertEqual(report.fix, logs_fix(RENDERED, "postgres"))
         self.assertEqual(report.applied_migrations, ())
         self.assertEqual(host.calls[-1], (psql("postgres", "gideon", *STATEMENT), LARGE_OBJECT_REVOKE))
+
+    def test_frontend_large_object_fence_failure_stops_before_connect_grants(self) -> None:
+        server = FreshServer()
+
+        def respond(command: tuple[str, ...], stdin: str | None) -> subprocess.CompletedProcess[str]:
+            if stdin == OWUI_LARGE_OBJECT_FENCE:
+                return fail(command, "fixture statement failure")
+            return server(command, stdin)
+
+        host = FakeHost(respond, {**SECRETS, **MIGRATIONS})
+        result = converge(host, RENDERED, root=ROOT)
+        self.assertFalse(result.ok)
+        self.assertIn("large-object constructors", result.problem or "")
+        self.assertEqual(result.fix, logs_fix(RENDERED, "postgres"))
+        self.assertEqual(result.created_databases, ("openwebui", "gideon"))
+        self.assertEqual(result.applied_migrations, ())
+        self.assertEqual(host.calls[-1], (psql("postgres", "openwebui", *STATEMENT), OWUI_LARGE_OBJECT_FENCE))
+        self.assertNotIn(OWUI_CONNECT_GRANT, [sql for _, sql in host.calls])
 
     def test_missing_role_secret_refuses_before_any_statement(self) -> None:
         files = {**SECRETS, **MIGRATIONS}
@@ -661,6 +736,10 @@ class Converge(unittest.TestCase):
                 "0064_sibling_reader",
                 "0065_matter_bindings",
                 "0066_sheet_rows",
+                "0067_search_room",
+                "0068_operational_partition_drop",
+                "0069_kept_turns_review_columns",
+                "0070_turn_log_failure_cause",
             ),
         )
 
@@ -668,6 +747,168 @@ class Converge(unittest.TestCase):
         report = converge(FakeHost(FreshServer(), SECRETS), RENDERED, root=ROOT)
         self.assertFalse(report.ok)
         self.assertIn("migrations", report.problem or "")
+
+
+class OwuiReaderConvergence(unittest.TestCase):
+    @staticmethod
+    def host(*replies: str | int | Exception) -> FakeHost:
+        answers = iter(replies)
+
+        def respond(command: tuple[str, ...], stdin: str | None) -> subprocess.CompletedProcess[str]:
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            if isinstance(answer, int):
+                return subprocess.CompletedProcess(list(command), answer, "invented row text", "invented diagnostic text")
+            return ok(command, answer)
+
+        return FakeHost(respond, {})
+
+    NOLOGIN = f"ALTER ROLE {OWUI_READER_ROLE} NOLOGIN;\n"
+
+    def assert_refusal(self, result: str | report.Problem, expected: str, *, service: str = "open-webui") -> None:
+        self.assertIsInstance(result, report.Problem)
+        assert isinstance(result, report.Problem)
+        self.assertIn(expected, result.problem)
+        self.assertEqual(result.fix, logs_fix(RENDERED, service))
+        self.assertNotIn("invented row text", result.problem)
+        self.assertNotIn("invented diagnostic text", result.problem)
+
+    def assert_login_taken_and_sessions_ended(self, host: FakeHost, *, login_tried: bool = False) -> None:
+        (disable_argv, disable_sql), (end_argv, end_sql) = host.calls[-2:]
+        self.assertEqual((disable_argv, disable_sql), (psql("postgres", "openwebui", *STATEMENT), self.NOLOGIN))
+        self.assertEqual(end_argv, psql("postgres", "openwebui", "-tA", *STATEMENT))
+        self.assertIn(f"usename = '{OWUI_READER_ROLE}'", end_sql or "")
+        self.assertIn("pg_catalog.pg_terminate_backend(pid, ", end_sql or "")
+        logins = [sql for _, sql in host.calls].count(f"ALTER ROLE {OWUI_READER_ROLE} LOGIN;\n")
+        self.assertEqual(logins, int(login_tried))
+
+    def test_catalog_grants_read_only_readback_and_login_in_order(self) -> None:
+        host = self.host("", "", "", "", "")
+        result = converge_owui_reader(host, RENDERED)
+        self.assertEqual(result, "frontend reader grants are current")
+        query = psql("postgres", "openwebui", "-tA", *STATEMENT)
+        statement = psql("postgres", "openwebui", *STATEMENT)
+        self.assertEqual([argv for argv, _ in host.calls], [query, statement, statement, query, statement])
+        catalog, grants, settings, privileges, login = (sql or "" for _, sql in host.calls)
+
+        # The expected catalog and privilege list, as well as the GRANTs,
+        # come from the same column definitions the reader's statements use.
+        expected_grants = [
+            "BEGIN;", f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {OWUI_READER_ROLE};",
+            f"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {OWUI_READER_ROLE};",
+            f"REVOKE CREATE ON SCHEMA public FROM {OWUI_READER_ROLE};",
+            f"REVOKE CREATE, TEMPORARY ON DATABASE openwebui FROM {OWUI_READER_ROLE};",
+        ]
+        for table, columns in owuitables.TABLE_COLUMNS.items():
+            for column in columns:
+                expected = f"('{table}', '{column.name}', '{column.data_type}')"
+                self.assertIn(expected, catalog)
+                self.assertIn(expected, privileges)
+            names = ", ".join(column.name for column in columns)
+            expected_grants.append(f"GRANT SELECT ({names}) ON TABLE {table} TO {OWUI_READER_ROLE};")
+        self.assertEqual(grants.splitlines(), [*expected_grants, "COMMIT;"])
+        self.assertIn("information_schema.columns", catalog)
+        self.assertIn("t.table_type = 'BASE TABLE'", catalog)
+        self.assertIn("c.data_type = e.data_type", catalog)
+        for marker in owuitables.SOFT_DELETE_MARKERS:
+            self.assertIn(f"'{marker}'", catalog)
+        self.assertEqual(settings.splitlines(), [
+            "BEGIN;",
+            f"ALTER ROLE {OWUI_READER_ROLE} SET default_transaction_read_only = on;",
+            f"ALTER ROLE {OWUI_READER_ROLE} SET statement_timeout = '{OWUI_READER_STATEMENT_TIMEOUT_SECONDS}s';",
+            f"ALTER ROLE {OWUI_READER_ROLE} SET idle_in_transaction_session_timeout = '{OWUI_READER_IDLE_TRANSACTION_TIMEOUT_SECONDS}s';",
+            f"ALTER ROLE {OWUI_READER_ROLE} SET transaction_timeout = '{OWUI_READER_TRANSACTION_TIMEOUT_SECONDS}s';",
+            "COMMIT;",
+        ])
+        self.assertIn("SELECT table_name, column_name FROM expected EXCEPT SELECT * FROM readable", privileges)
+        self.assertIn("SELECT * FROM readable EXCEPT SELECT table_name, column_name FROM expected", privileges)
+        self.assertIn("n.nspname = 'public'", privileges)
+        self.assertIn(f"has_table_privilege('{OWUI_READER_ROLE}'", privileges)
+        self.assertIn(f"has_column_privilege('{OWUI_READER_ROLE}'", privileges)
+        self.assertIn("SELECT WITH GRANT OPTION", privileges)
+        self.assertIn(f"has_function_privilege('{OWUI_READER_ROLE}'", privileges)
+        self.assertIn(f"has_sequence_privilege('{OWUI_READER_ROLE}', oid, 'USAGE, SELECT, UPDATE')", privileges)
+        self.assertIn(f"has_schema_privilege('{OWUI_READER_ROLE}', n.oid, 'CREATE')", privileges)
+        self.assertIn(
+            f"has_database_privilege('{OWUI_READER_ROLE}', pg_catalog.current_database(), 'CREATE, TEMPORARY')",
+            privileges,
+        )
+        for constructor in _LARGE_OBJECT_CONSTRUCTORS:
+            self.assertIn(f"('{constructor}')", privileges)
+        self.assertEqual(login, f"ALTER ROLE {OWUI_READER_ROLE} LOGIN;\n")
+
+    def test_catalog_refusal_changes_only_login(self) -> None:
+        table, columns = next(iter(owuitables.TABLE_COLUMNS.items()))
+        for column in (columns[0].name, columns[-1].name, *owuitables.SOFT_DELETE_MARKERS):
+            name = f"{table}.{column}"
+            with self.subTest(name=name):
+                host = self.host(f"{name}\n", "", "0")
+                result = converge_owui_reader(host, RENDERED)
+                self.assert_refusal(result, name)
+                self.assertEqual(len(host.calls), 3)
+                self.assert_login_taken_and_sessions_ended(host)
+                self.assertNotIn("GRANT", host.calls[0][1] or "")
+
+    def test_readback_refusal_takes_login_away(self) -> None:
+        for name in (
+            next(iter(owuitables.TABLE_COLUMNS)), "public.fixture_other", "public.fixture_sequence",
+            "schema public", "database openwebui", "pg_catalog.lo_create(oid)",
+        ):
+            with self.subTest(name=name):
+                host = self.host("", "", "", f"{name}\n", "", "0")
+                result = converge_owui_reader(host, RENDERED)
+                self.assert_refusal(result, name)
+                self.assertEqual(len(host.calls), 6)
+                self.assert_login_taken_and_sessions_ended(host)
+
+    def test_every_failed_call_refuses_and_disables_login_without_diagnostics(self) -> None:
+        for step, action in enumerate((
+            "frontend catalog query", "converge frontend reader grants", "set frontend reader defaults",
+            "frontend privilege query", "enable frontend reader login",
+        )):
+            for failure in (1, 127, OSError("invented diagnostic text"), subprocess.SubprocessError("invented diagnostic text")):
+                with self.subTest(step=step, failure=type(failure).__name__):
+                    host = self.host(*([""] * step), failure, "", "0")
+                    result = converge_owui_reader(host, RENDERED)
+                    self.assert_refusal(result, action, service="postgres")
+                    self.assertEqual(len(host.calls), step + 3)
+                    self.assert_login_taken_and_sessions_ended(host, login_tried=step == 4)
+
+    def test_failed_login_removal_still_ends_sessions_and_is_reported(self) -> None:
+        host = self.host(1, 127, "0")
+        result = converge_owui_reader(host, RENDERED)
+        self.assert_refusal(result, "disable frontend reader login failed: exit 127", service="postgres")
+        self.assertEqual(len(host.calls), 3)
+        self.assert_login_taken_and_sessions_ended(host)
+
+    def test_a_session_left_open_or_an_unread_end_is_reported(self) -> None:
+        for answer, expected in (
+            ("1", "a frontend reader session did not end"), (2, "end frontend reader sessions failed: exit 2"),
+        ):
+            with self.subTest(answer=answer):
+                host = self.host("public.chat.id\n", "", answer)
+                result = converge_owui_reader(host, RENDERED)
+                self.assertIsInstance(result, report.Problem)
+                assert isinstance(result, report.Problem)
+                self.assertIn("public.chat.id", result.problem)
+                self.assertIn(expected, result.problem)
+                self.assertNotIn("invented", result.problem)
+                # The catalog's fix keeps its frontend logs, joined by the
+                # database server's for the follow-up that went wrong.
+                self.assertEqual(result.fix, f"{logs_fix(RENDERED, 'open-webui')}; {logs_fix(RENDERED, 'postgres')}")
+                self.assert_login_taken_and_sessions_ended(host)
+
+    def test_a_session_that_left_on_its_own_is_not_reported(self) -> None:
+        # The terminate call answers false for a session already gone; only
+        # the fresh count of survivors decides.
+        host = self.host("public.chat.id\n", "", "1\n0")
+        result = converge_owui_reader(host, RENDERED)
+        self.assert_refusal(result, "public.chat.id")
+        self.assertNotIn("did not end", result.problem if isinstance(result, report.Problem) else "")
+        (_, end_sql) = host.calls[-1]
+        self.assertIn("count(pg_catalog.pg_terminate_backend(pid, ", end_sql or "")
+        self.assertEqual((end_sql or "").count("FROM pg_catalog.pg_stat_activity"), 2)
 
 
 class Migration0001(unittest.TestCase):
@@ -1504,7 +1745,7 @@ class Migration0052(unittest.TestCase):
         sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
         self.assertEqual(
             sql,
-            f"GRANT SELECT ({', '.join(keptfeedback.GRANTED_COLUMNS)}) "
+            f"GRANT SELECT ({', '.join(keptfeedback.RATING_COLUMNS)}) "
             f"ON TABLE {keptturns.KEPT_TURNS_TABLE} TO {record.METRICS_ROLE};",
         )
 
@@ -1966,7 +2207,6 @@ class Migration0063(unittest.TestCase):
         ddl = text.split("CREATE OR REPLACE FUNCTION", 1)[0]
         reasons = _widened_failure_reasons(ddl)
         self.assertCountEqual(reasons, [*old_reasons, *(REFUSAL_REASONS - set(old_reasons))])
-        self.assertLessEqual(upload.ROW_FAILURE_REASONS, set(reasons))
 
     def test_upload_open_changes_only_the_reopen_condition(self) -> None:
         previous = MIGRATIONS[f"{ROOT}/migrations/0060_upload_documents.sql"]
@@ -2407,3 +2647,561 @@ class Migration0066(unittest.TestCase):
                 assert match is not None
                 values = re.findall(r"'([^']+)'", match[1])
                 self.assertEqual(values, [*previous, *sheets.UPLOAD_SECTION_TYPES])
+
+
+class Migration0067(unittest.TestCase):
+    """The search room, held reservations, and guarded upload and binding transitions."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0067_search_room.sql"]
+        self.assertIn(
+            "Lock order: tenant registry row, document row, binding row, room row last.",
+            text,
+        )
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.functions = dict(re.findall(
+            r"CREATE OR REPLACE FUNCTION public\.(\w+)(\(.*?\$function\$;)", self.sql,
+        ))
+
+    def test_singleton_starts_unread_and_preserves_the_counter_on_a_rerun(self) -> None:
+        table = self.sql.split("CREATE OR REPLACE FUNCTION", 1)[0]
+        for clause in (
+            "CREATE TABLE IF NOT EXISTS search_room (",
+            "id smallint PRIMARY KEY DEFAULT 1 CHECK (id = 1)",
+            "ceiling_chunks bigint CHECK (ceiling_chunks >= 0)",
+            "margin_chunks bigint CHECK (margin_chunks >= 0 AND margin_chunks <= ceiling_chunks)",
+            "matters_points bigint CHECK (matters_points >= 0)",
+            "other_points bigint CHECK (other_points >= 0)",
+            "read_at timestamptz, valid_until timestamptz",
+            "reserved_chunks bigint NOT NULL DEFAULT 0 CHECK (reserved_chunks >= 0)",
+            "INSERT INTO public.search_room (id) VALUES (1) ON CONFLICT (id) DO NOTHING;",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, table)
+
+    def test_room_left_uses_the_larger_matter_holding_and_requires_a_reading(self) -> None:
+        self.assertIn(
+            "SELECT CASE WHEN (p_room).read_at IS NOT NULL THEN "
+            "(p_room).ceiling_chunks - (p_room).margin_chunks - (p_room).other_points "
+            "- greatest((p_room).reserved_chunks, (p_room).matters_points) END;",
+            self.functions["room_left"],
+        )
+
+    def test_room_read_validates_all_figures_and_updates_only_the_reading(self) -> None:
+        function = self.functions["room_read"]
+        self.assertIn(
+            "IF (p_ceiling_chunks >= 0 AND p_margin_chunks >= 0 "
+            "AND p_margin_chunks <= p_ceiling_chunks AND p_matters_points >= 0 "
+            "AND p_other_points >= 0 AND p_valid_seconds > 0) IS NOT TRUE THEN "
+            "RAISE EXCEPTION 'invalid search room reading'; END IF;",
+            function,
+        )
+        self.assertIn("v_read_at timestamptz := clock_timestamp();", function)
+        self.assertIn(
+            "UPDATE public.search_room SET ceiling_chunks = p_ceiling_chunks, "
+            "margin_chunks = p_margin_chunks, matters_points = p_matters_points, "
+            "other_points = p_other_points, read_at = v_read_at, "
+            "valid_until = v_read_at + make_interval(secs => p_valid_seconds) WHERE id = 1;",
+            function,
+        )
+        self.assertNotIn("reserved_chunks", function)
+
+    def test_only_the_worker_can_read_and_write_a_reading(self) -> None:
+        for name, types in (
+            ("room_left", "public.search_room"),
+            ("room_read", "bigint, bigint, bigint, bigint, integer"),
+        ):
+            with self.subTest(function=name):
+                signature = f"public.{name}({types})"
+                self.assertIn(
+                    "SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp",
+                    self.functions[name],
+                )
+                self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+                self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"GRANT [^;]+(?:room_left|room_read|search_room)[^;]*;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION public.room_read(bigint, bigint, bigint, bigint, integer) TO {worker.WORKER_ROLE};",
+            f"GRANT SELECT ON TABLE public.search_room TO {worker.WORKER_ROLE};",
+        ])
+
+    def test_document_size_is_nullable_and_reserved_only_for_processing_or_ready_matters(self) -> None:
+        self.assertIn(
+            "ALTER TABLE documents ADD COLUMN IF NOT EXISTS room_chunks bigint, "
+            "DROP CONSTRAINT IF EXISTS documents_room_chunks_check, "
+            "ADD CONSTRAINT documents_room_chunks_check CHECK ( room_chunks IS NULL OR ( "
+            "profile = 'matter' AND status IN ('processing', 'ready') AND room_chunks >= 0 ) ),",
+            self.sql,
+        )
+
+    def test_failure_reason_constraint_preserves_every_reason_and_admits_room(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0063_upload_type_refusals.sql"]
+        old_reasons = _widened_failure_reasons(previous.split("CREATE OR REPLACE FUNCTION", 1)[0])
+        widened = re.search(
+            r"DROP CONSTRAINT IF EXISTS documents_failure_reason_check, "
+            r"ADD CONSTRAINT documents_failure_reason_check CHECK \(failure_reason IN \(([^)]+)\)\);",
+            self.sql,
+        )
+        assert widened is not None
+        reasons = re.findall(r"'([^']+)'", widened[1])
+        self.assertEqual(reasons, [*old_reasons, room.ROOM_REASON])
+        self.assertLessEqual(upload.ROW_FAILURE_REASONS, set(reasons))
+
+    def test_upload_definers_keep_their_signatures_and_named_grants(self) -> None:
+        signatures = {
+            "upload_reserve": ("text, bigint, bigint", worker.WORKER_ROLE),
+            "upload_settle": ("text, bigint", worker.WORKER_ROLE),
+            "upload_finish_ready": ("text, bigint, text, text, timestamptz", worker.WORKER_ROLE),
+            "upload_open": ("text, integer", api.UPLOAD_ROLE),
+        }
+        grants = []
+        for name, (types, role) in signatures.items():
+            with self.subTest(function=name):
+                function = self.functions[name]
+                parameters = function[1:function.index(")")].split(",")
+                self.assertEqual(", ".join(parameter.split()[-1] for parameter in parameters), types)
+                self.assertIn("SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp", function)
+                signature = f"public.{name}({types})"
+                self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+                self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+                grants.append(f"GRANT EXECUTE ON FUNCTION {signature} TO {role};")
+        self.assertEqual(re.findall(r"GRANT [^;]+public\.upload_[^;]+;", self.sql), grants)
+
+    def test_reserve_locks_the_current_attempt_before_the_room_and_refuses_unread(self) -> None:
+        function = self.functions["upload_reserve"]
+        document = (
+            "SELECT d.room_chunks INTO v_previous FROM public.documents AS d "
+            "WHERE d.doc_id = p_doc_id AND d.profile = 'matter' "
+            "AND d.status = 'processing' AND d.job_id = p_job_id FOR UPDATE; "
+            "IF NOT FOUND THEN RETURN 'skip'; END IF;"
+        )
+        reading = (
+            "SELECT r.* INTO v_room FROM public.search_room AS r WHERE r.id = 1 FOR UPDATE; "
+            "IF NOT FOUND OR v_room.valid_until IS NULL OR v_room.valid_until <= clock_timestamp() "
+            "THEN RETURN 'unread'; END IF; v_left := public.room_left(v_room); "
+            "IF v_left IS NULL THEN RETURN 'unread'; END IF;"
+        )
+        self.assertIn(document, function)
+        self.assertIn(
+            "IF p_chunks IS NULL OR p_chunks < 0 THEN RAISE EXCEPTION 'invalid upload chunk count'; END IF;",
+            function,
+        )
+        self.assertIn(reading, function)
+        self.assertLess(function.index(document), function.index(reading))
+        self.assertEqual(function.count("FOR UPDATE"), 2)
+        self.assertLess(function.index(reading), function.index("UPDATE public.documents"))
+
+    def test_reserve_compares_only_the_change_in_holding_before_either_write(self) -> None:
+        function = self.functions["upload_reserve"]
+        judgment = (
+            "SELECT greatest(1, count(*)) INTO v_copies FROM public.kb_documents AS b WHERE b.doc_id = p_doc_id; "
+            "v_delta := (p_chunks - coalesce(v_previous, 0)) * v_copies; "
+            f"IF v_delta > 0 AND v_delta > v_left THEN RETURN '{room.ROOM_REASON}'; END IF;"
+        )
+        self.assertIn(judgment, function)
+        self.assertNotRegex(function[:function.index(judgment)], r"\b(?:INSERT INTO|UPDATE public\.|DELETE FROM)\b")
+        self.assertTrue(function.endswith(
+            "UPDATE public.documents AS d SET room_chunks = p_chunks "
+            "WHERE d.doc_id = p_doc_id AND d.room_chunks IS DISTINCT FROM p_chunks; "
+            "UPDATE public.search_room AS r SET reserved_chunks = r.reserved_chunks + v_delta "
+            "WHERE r.id = 1 AND v_delta <> 0; RETURN 'reserved'; END; $function$;"
+        ))
+        self.assertEqual(set(re.findall(r"RETURN '([^']+)';", function)), {
+            "reserved", room.ROOM_REASON, "unread", "skip",
+        })
+
+    def test_settle_checks_the_ready_attempt_against_the_bind_jobs_chunk_predicate(self) -> None:
+        function = self.functions["upload_settle"]
+        self.assertIn(
+            "SELECT d.room_chunks INTO v_chunks FROM public.documents AS d "
+            "WHERE d.doc_id = p_doc_id AND d.profile = 'matter' "
+            "AND d.status = 'ready' AND d.job_id = p_job_id FOR UPDATE;",
+            function,
+        )
+        count = re.search(r"SELECT count\(\*\) FROM public\.(\w+) AS c WHERE ([^)]+)", function)
+        assert count is not None
+        bound = binding.CHUNKS_SQL.split(" FROM ", 1)[1].rsplit(" ORDER BY ", 1)[0]
+        self.assertEqual(f"{count[1]} WHERE {count[2].replace('c.', '').replace('p_doc_id', '%s').strip()}", bound)
+        self.assertIn(
+            f"IF NOT FOUND OR v_chunks IS DISTINCT FROM ( {count[0].strip()} ) "
+            "THEN RAISE EXCEPTION 'upload settlement refused'; END IF;",
+            function,
+        )
+        self.assertNotRegex(function, r"\b(?:INSERT INTO|UPDATE public\.|DELETE FROM)\b")
+
+    def test_finish_ready_adds_the_reservation_to_the_existing_attempt_guard(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0060_upload_documents.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", previous).split())
+        old = re.search(r"CREATE FUNCTION upload_finish_ready(\(.*?\$function\$;)", sql)
+        assert old is not None
+        self.assertEqual(
+            self.functions["upload_finish_ready"],
+            old[1].replace(
+                "AND d.status = 'processing' AND d.job_id = p_job_id FOR UPDATE;",
+                "AND d.status = 'processing' AND d.job_id = p_job_id AND d.room_chunks IS NOT NULL FOR UPDATE;",
+            ),
+        )
+
+    def test_open_checks_room_before_inserting_or_deferring_and_rejoins_existing_attempts(self) -> None:
+        function = self.functions["upload_open"]
+        lookup = (
+            "LOOP SELECT d.* INTO v_document FROM public.documents AS d "
+            "WHERE d.doc_id = v_doc_id FOR UPDATE; v_exists := FOUND; IF v_exists THEN "
+            "IF v_document.profile <> 'matter' OR v_document.status = 'withdrawn' "
+            "THEN RAISE EXCEPTION 'upload document unavailable'; END IF;"
+        )
+        existing = (
+            "RETURN QUERY SELECT v_doc_id, v_document.status, v_document.failure_reason, "
+            "v_document.canonical_text_sha256, "
+            "CASE WHEN v_document.status = 'processing' THEN v_document.deadline_at END; RETURN; END IF; END IF;"
+        )
+        refusal = (
+            "SELECT r.* INTO v_room FROM public.search_room AS r WHERE r.id = 1; "
+            "IF v_room.valid_until > clock_timestamp() AND public.room_left(v_room) <= 0 THEN "
+            f"RETURN QUERY SELECT v_doc_id, 'failed'::text, '{room.ROOM_REASON}'::text, "
+            "NULL::text, NULL::timestamptz; RETURN; END IF;"
+        )
+        insert = (
+            "EXIT WHEN v_exists; INSERT INTO public.documents (doc_id, profile, status, attempts, begun_at) "
+            "VALUES (v_doc_id, 'matter', 'processing', 0, clock_timestamp()) "
+            "ON CONFLICT ON CONSTRAINT documents_pkey DO NOTHING; EXIT WHEN FOUND; END LOOP;"
+        )
+        for clause in (lookup, existing, refusal, insert):
+            self.assertIn(clause, function)
+        self.assertIn("IF v_document.status <> 'failed' OR v_document.failure_reason NOT IN (", function)
+        self.assertEqual(function.count("FOR UPDATE"), 1)
+        self.assertLess(function.index(lookup), function.index(existing))
+        self.assertLess(function.index(existing), function.index(refusal))
+        self.assertLess(function.index(refusal), function.index(insert))
+        self.assertLess(function.index(insert), function.index("public.procrastinate_defer_jobs_v1"))
+        self.assertNotRegex(function[:function.index(insert)], r"\b(?:INSERT INTO|UPDATE public\.|DELETE FROM)\b")
+
+    def test_open_preserves_the_previous_signature_identity_and_defer_and_reopens_room(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0063_upload_type_refusals.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", previous).split())
+        old = re.search(r"CREATE OR REPLACE FUNCTION upload_open(\(.*?\$function\$;)", sql)
+        assert old is not None
+        function = self.functions["upload_open"]
+        self.assertEqual(function.split("DECLARE", 1)[0], old[1].split("DECLARE", 1)[0])
+        self.assertEqual(
+            function.split("BEGIN ", 1)[1].split(" LOOP ", 1)[0],
+            old[1].split("BEGIN ", 1)[1].split(" INSERT INTO ", 1)[0],
+        )
+        condition = r"v_document\.failure_reason NOT IN \(([^)]+)\)"
+        old_reopened = re.search(condition, old[1])
+        new_reopened = re.search(condition, function)
+        assert old_reopened is not None and new_reopened is not None
+        self.assertEqual(
+            re.findall(r"'([^']+)'", new_reopened[1]),
+            [*re.findall(r"'([^']+)'", old_reopened[1]), room.ROOM_REASON],
+        )
+        self.assertEqual(
+            function.split("v_now := clock_timestamp();", 1)[1],
+            old[1].split("v_now := clock_timestamp();", 1)[1],
+        )
+
+    def test_backfill_rebuilds_ready_matter_sizes_and_all_reserved_holdings(self) -> None:
+        self.assertIn(
+            "UPDATE public.documents AS d "
+            "SET room_chunks = (SELECT count(*) FROM public.chunks AS c WHERE c.doc_id = d.doc_id) "
+            "WHERE d.profile = 'matter' AND d.status = 'ready';",
+            self.sql,
+        )
+        self.assertIn(
+            "UPDATE public.search_room AS r SET reserved_chunks = coalesce(( "
+            "SELECT sum(d.room_chunks * greatest(1, ( SELECT count(*) FROM public.kb_documents AS b "
+            "WHERE b.doc_id = d.doc_id ))) FROM public.documents AS d WHERE d.room_chunks IS NOT NULL "
+            "), 0) WHERE r.id = 1;",
+            self.sql,
+        )
+
+    def test_binding_open_locks_registry_document_binding_then_room_before_inserting(self) -> None:
+        function = self.functions["binding_open"]
+        registry = "PERFORM 1 FROM public.kb_registry AS k WHERE k.kb_id = p_kb_id FOR UPDATE;"
+        document = (
+            "SELECT d.room_chunks INTO v_chunks FROM public.documents AS d "
+            "WHERE d.doc_id = p_doc_id AND d.profile = 'matter' FOR UPDATE; "
+            "IF NOT FOUND THEN RAISE EXCEPTION 'binding document unavailable'; END IF;"
+        )
+        binding_row = (
+            "SELECT b.state INTO v_state FROM public.kb_documents AS b "
+            "WHERE b.kb_id = p_kb_id AND b.doc_id = p_doc_id FOR UPDATE; IF NOT FOUND THEN"
+        )
+        reading = "SELECT r.* INTO v_room FROM public.search_room AS r WHERE r.id = 1 FOR UPDATE;"
+        insert = (
+            "INSERT INTO public.kb_documents (kb_id, doc_id, added_by, state) "
+            f"VALUES (p_kb_id, p_doc_id, p_added_by, '{worker.BINDING_STATES[0]}') RETURNING state INTO v_state;"
+        )
+        for clause in (registry, document, binding_row, reading, insert):
+            self.assertIn(clause, function)
+        positions = [function.index(clause) for clause in (registry, document, binding_row, reading, insert)]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(function.count("FOR UPDATE"), 4)
+        self.assertNotRegex(function, r"\bDELETE\b")
+
+    def test_binding_open_rolls_back_the_registry_insert_on_a_room_refusal(self) -> None:
+        function = self.functions["binding_open"]
+        registry = (
+            "BEGIN INSERT INTO public.kb_registry (kb_id, profile, retention_class, created_by) "
+            "VALUES (p_kb_id, 'matter', CASE WHEN p_kb_id LIKE 'session:%' THEN 'session' ELSE 'matter' END, p_added_by) "
+            "ON CONFLICT (kb_id) DO NOTHING; "
+            "PERFORM 1 FROM public.kb_registry AS k WHERE k.kb_id = p_kb_id FOR UPDATE;"
+        )
+        refusal = re.search(r"RAISE EXCEPTION SQLSTATE '([^']+)' USING MESSAGE = 'binding room refused';", function)
+        assert refusal is not None
+        handler = f"EXCEPTION WHEN SQLSTATE '{refusal[1]}' THEN RETURN '{room.ROOM_REASON}'; END;"
+        self.assertIn(registry, function)
+        self.assertIn(handler, function)
+        self.assertLess(function.index(registry), refusal.start())
+        self.assertLess(refusal.start(), function.index("INSERT INTO public.kb_documents"))
+        self.assertLess(function.index("INSERT INTO public.kb_documents"), function.index(handler))
+        self.assertLess(function.index(handler), function.index("public.procrastinate_defer_jobs_v1"))
+        self.assertNotIn("UPDATE public.kb_registry", function)
+
+    def test_only_further_bindings_with_recorded_sizes_judge_and_move_room(self) -> None:
+        function = self.functions["binding_open"]
+        admission = (
+            "IF NOT FOUND THEN SELECT r.* INTO v_room FROM public.search_room AS r WHERE r.id = 1 FOR UPDATE; "
+            "IF NOT FOUND THEN RAISE EXCEPTION 'binding room unread'; END IF; "
+            "IF v_chunks IS NOT NULL AND EXISTS ( "
+            "SELECT 1 FROM public.kb_documents AS b WHERE b.doc_id = p_doc_id ) THEN "
+            "v_left := public.room_left(v_room); "
+            "IF v_room.valid_until IS NULL OR v_room.valid_until <= clock_timestamp() OR v_left IS NULL "
+            "THEN RAISE EXCEPTION 'binding room unread'; END IF; "
+            "IF v_chunks > 0 AND v_chunks > v_left THEN"
+        )
+        self.assertIn(admission, function)
+        self.assertIn(
+            "UPDATE public.search_room AS r SET reserved_chunks = r.reserved_chunks + v_chunks "
+            "WHERE r.id = 1 AND v_chunks <> 0; END IF; INSERT INTO public.kb_documents",
+            function,
+        )
+        self.assertEqual(function.count("UPDATE public.search_room"), 1)
+        self.assertLess(function.index(admission), function.index("UPDATE public.search_room"))
+        self.assertLess(function.index("UPDATE public.search_room"), function.index("INSERT INTO public.kb_documents"))
+
+    def test_binding_open_preserves_the_existing_identity_state_and_defer(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0065_matter_bindings.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", previous).split())
+        old = re.search(r"CREATE OR REPLACE FUNCTION public\.binding_open(\(.*?\$function\$;)", sql)
+        assert old is not None
+        function = self.functions["binding_open"]
+        self.assertEqual(function.split("DECLARE", 1)[0], old[1].split("DECLARE", 1)[0])
+        self.assertEqual(
+            function.split("BEGIN ", 1)[1].split(" BEGIN ", 1)[0],
+            old[1].split("BEGIN ", 1)[1].split(" IF NOT EXISTS ", 1)[0],
+        )
+        removing = f"IF v_state = '{worker.BINDING_STATES[2]}' THEN"
+        self.assertEqual(function.split(removing, 1)[1], old[1].split(removing, 1)[1])
+
+    def test_document_release_clears_size_only_on_the_named_transitions_or_releases_on_delete(self) -> None:
+        function = self.functions["document_room_release"]
+        transition = (
+            "IF TG_OP = 'UPDATE' THEN IF NOT ( "
+            "(OLD.status IN ('processing', 'ready') AND NEW.status NOT IN ('processing', 'ready')) "
+            "OR (OLD.status = 'failed' AND NEW.status = 'processing') ) THEN RETURN NEW; END IF; "
+            "NEW.room_chunks := NULL; END IF;"
+        )
+        holding = (
+            "IF OLD.room_chunks IS NOT NULL THEN "
+            "IF TG_OP = 'DELETE' THEN PERFORM 1 FROM public.kb_documents AS b "
+            "WHERE b.doc_id = OLD.doc_id FOR KEY SHARE; END IF; "
+            "PERFORM 1 FROM public.search_room AS r WHERE r.id = 1 FOR UPDATE; "
+            "IF NOT FOUND THEN RAISE EXCEPTION 'search room unavailable'; END IF; "
+            "SELECT greatest(1, count(*)) INTO v_copies FROM public.kb_documents AS b WHERE b.doc_id = OLD.doc_id; "
+            "UPDATE public.search_room AS r SET reserved_chunks = r.reserved_chunks - OLD.room_chunks * v_copies "
+            "WHERE r.id = 1; END IF;"
+        )
+        self.assertIn(transition, function)
+        self.assertIn(holding, function)
+        self.assertLess(function.index(transition), function.index(holding))
+        self.assertEqual(function.count("FOR UPDATE"), 1)
+        self.assertEqual(function.count("FOR KEY SHARE"), 1)
+        self.assertLess(function.index("FOR KEY SHARE"), function.index("FOR UPDATE"))
+        self.assertNotRegex(function, r"\bFOR (?:NO KEY UPDATE|SHARE)\b")
+        self.assertTrue(function.endswith("IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END; $function$;"))
+
+    def test_document_release_covers_expiry_failed_finishes_and_reopens_but_preserves_a_reserve_rerun(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0060_upload_documents.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", previous).split())
+        functions = dict(re.findall(r"CREATE FUNCTION (upload_\w+)(\(.*?\$function\$;)", sql))
+        for name in ("upload_expire", "upload_start", "upload_finish_failed"):
+            with self.subTest(function=name):
+                function = functions[name]
+                self.assertIn("AND d.profile = 'matter'", function)
+                self.assertIn("FOR UPDATE;", function)
+                self.assertIn("SET status = 'failed'", function)
+        self.assertIn("SET status = 'processing'", self.functions["upload_open"])
+        self.assertIn("SET status = 'ready'", self.functions["upload_finish_ready"])
+        self.assertIn(
+            "UPDATE public.documents AS d SET room_chunks = p_chunks "
+            "WHERE d.doc_id = p_doc_id AND d.room_chunks IS DISTINCT FROM p_chunks;",
+            self.functions["upload_reserve"],
+        )
+        self.assertNotIn("SET status", self.functions["upload_reserve"])
+        # A failed row has no reservation. The reopen clears the nullable size,
+        # and the reserve's size-only update bypasses the release branch.
+        self.assertIn(
+            "(OLD.status = 'failed' AND NEW.status = 'processing') ) THEN RETURN NEW; END IF; "
+            "NEW.room_chunks := NULL; END IF; IF OLD.room_chunks IS NOT NULL THEN",
+            self.functions["document_room_release"],
+        )
+
+    def test_binding_delete_releases_only_the_departing_copies_above_the_unbound_holding(self) -> None:
+        function = self.functions["binding_room_release"]
+        lock = (
+            "IF NOT EXISTS (SELECT 1 FROM removed_bindings) THEN RETURN NULL; END IF; "
+            "PERFORM 1 FROM public.search_room AS r WHERE r.id = 1 FOR UPDATE; "
+            "IF NOT FOUND THEN RAISE EXCEPTION 'search room unavailable'; END IF;"
+        )
+        released = (
+            "SELECT coalesce(sum(d.room_chunks * (removed.copies - CASE WHEN EXISTS ( "
+            "SELECT 1 FROM public.kb_documents AS b WHERE b.doc_id = d.doc_id "
+            ") THEN 0 ELSE 1 END)), 0) INTO v_released FROM public.documents AS d "
+            "JOIN ( SELECT doc_id, count(*) AS copies FROM removed_bindings GROUP BY doc_id "
+            ") AS removed ON removed.doc_id = d.doc_id WHERE d.room_chunks IS NOT NULL;"
+        )
+        decrement = (
+            "UPDATE public.search_room AS r SET reserved_chunks = r.reserved_chunks - v_released "
+            "WHERE r.id = 1 AND v_released <> 0;"
+        )
+        for clause in (lock, released, decrement):
+            self.assertIn(clause, function)
+        self.assertLess(function.index(lock), function.index(released))
+        self.assertLess(function.index(released), function.index(decrement))
+        self.assertEqual(function.count("FOR UPDATE"), 1)
+        self.assertNotRegex(function, r"\bFOR (?:NO KEY UPDATE|SHARE|KEY SHARE)\b")
+
+    def test_release_triggers_are_rerunnable_and_have_no_direct_execute_grants(self) -> None:
+        self.assertIn(
+            "DROP TRIGGER IF EXISTS document_room_release ON public.documents; "
+            "CREATE TRIGGER document_room_release BEFORE UPDATE OR DELETE ON public.documents "
+            "FOR EACH ROW EXECUTE FUNCTION public.document_room_release();",
+            self.sql,
+        )
+        self.assertIn(
+            "DROP TRIGGER IF EXISTS binding_room_release ON public.kb_documents; "
+            "CREATE TRIGGER binding_room_release AFTER DELETE ON public.kb_documents "
+            "REFERENCING OLD TABLE AS removed_bindings FOR EACH STATEMENT "
+            "EXECUTE FUNCTION public.binding_room_release();",
+            self.sql,
+        )
+        for name, types in (
+            ("binding_open", "text, text, text"),
+            ("document_room_release", ""),
+            ("binding_room_release", ""),
+        ):
+            with self.subTest(function=name):
+                signature = f"public.{name}({types})"
+                self.assertIn("SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp", self.functions[name])
+                self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+                self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"GRANT [^;]+public\.(?:binding_open|document_room_release|binding_room_release)[^;]*;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION public.binding_open(text, text, text) TO {worker.WORKER_ROLE};",
+        ])
+
+
+class Migration0068(unittest.TestCase):
+    """The retention role drops expired partitions through the audited function alone."""
+
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0068_operational_partition_drop.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_function_is_owned_by_gideon_and_executable_only_by_the_passwordless_retention_role(self) -> None:
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.operational_partition_drop( "
+            "p_table text, p_partition text, p_run_id uuid, p_release text ) "
+            "RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp "
+            "SET lock_timeout = '1ms' AS $function$",
+            self.sql,
+        )
+        signature = "public.operational_partition_drop(text, text, uuid, text)"
+        self.assertIn(f"ALTER FUNCTION {signature} OWNER TO gideon;", self.sql)
+        self.assertIn(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC;", self.sql)
+        self.assertEqual(re.findall(r"\bGRANT [^;]+;", self.sql), [
+            f"GRANT EXECUTE ON FUNCTION {signature} TO gideon_retention;",
+            "GRANT USAGE ON SCHEMA public TO gideon_retention;",
+        ])
+        role, = (spec for spec in ROLE_SPECS if spec.name == "gideon_retention")
+        self.assertIsNone(role.secret_name)
+        self.assertFalse(role.no_login)
+        self.assertEqual(role.memberships, ())
+
+    def test_one_block_takes_every_lock_and_rolls_back_each_answer_but_dropped(self) -> None:
+        clauses = (
+            "RETURN 'not-listed'; END IF; BEGIN",
+            "EXECUTE format('LOCK TABLE ONLY public.%I IN ACCESS EXCLUSIVE MODE NOWAIT', p_table);",
+            "FROM pg_inherits AS inheritance",
+            "parent_schema.nspname = 'public' AND parent.relname = p_table AND parent.relkind = 'p'",
+            "child_schema.nspname = 'public' AND child.relname = p_partition AND child.relkind = 'r'",
+            "IF NOT FOUND THEN v_outcome := 'not-a-partition'; RAISE SQLSTATE 'GR001';",
+            "EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE NOWAIT', p_partition);",
+            "SELECT pg_get_expr(child.relpartbound, child.oid) INTO v_bound",
+            "IF v_upper > now() - interval '8760 hours' THEN v_outcome := 'not-past'; RAISE SQLSTATE 'GR001';",
+            "EXECUTE format('DROP TABLE public.%I', p_partition);",
+            "INSERT INTO public.audit_log (run_id, kind, release, detail) "
+            "VALUES (p_run_id, 'partition_dropped', p_release, "
+            "jsonb_build_object('table', p_table, 'partition', p_partition));",
+            "EXCEPTION WHEN lock_not_available THEN RETURN 'busy'; "
+            "WHEN undefined_table THEN RETURN 'not-a-partition'; "
+            "WHEN SQLSTATE 'GR001' THEN RETURN v_outcome; END; RETURN 'dropped';",
+        )
+        previous = -1
+        for clause in clauses:
+            with self.subTest(clause=clause):
+                self.assertIn(clause, self.sql)
+                position = self.sql.index(clause)
+                self.assertGreater(position, previous)
+                previous = position
+        self.assertNotIn("CASCADE", self.sql)
+        self.assertNotIn("audit_log_ensure_partition", self.sql)
+
+    def test_migrations_preserve_the_drop_function_grants_and_partition_ownership(self) -> None:
+        allowed_grants = {
+            "grant execute on function public.operational_partition_drop(text, text, uuid, text) to gideon_retention;",
+            "grant usage on schema public to gideon_retention;",
+        }
+        tables = re.search(r"\bARRAY\[(.*?)\]", self.sql)
+        assert tables is not None
+        parents = set(re.findall(r"'([^']+)'", tables[1]))
+        for path in sorted((ROOT / "migrations").glob("*.sql")):
+            with self.subTest(migration=path.name):
+                sql = re.sub(r"--[^\n]*|/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
+                sql = " ".join(sql.replace('"', "").lower().split())
+                for grant in re.findall(r"\bgrant [^;]+;", sql):
+                    if re.search(r"\b(?:operational_partition_drop|gideon_retention)\b", grant):
+                        self.assertIn(grant, allowed_grants, f"{path.name}: {grant}")
+                    self.assertNotRegex(grant, r"\bon all functions in schema public\b")
+                for table in re.findall(r"\balter table (?:if exists )?(?:only )?(?:public\.)?(\w+) owner to", sql):
+                    self.assertNotIn(table, parents, f"{path.name}: {table}")
+        for spec in ROLE_SPECS:
+            self.assertNotIn("gideon", spec.memberships, spec.name)
+
+
+class Migration0069(unittest.TestCase):
+    def test_grants_only_select_on_the_review_columns(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0069_kept_turns_review_columns.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(
+            sql,
+            f"GRANT SELECT ({', '.join(keptfeedback.REVIEW_COLUMNS)}) "
+            f"ON TABLE {keptturns.KEPT_TURNS_TABLE} TO {record.METRICS_ROLE};",
+        )
+
+
+class Migration0070(unittest.TestCase):
+    def test_only_adds_a_nullable_rerunnable_cause_column(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0070_turn_log_failure_cause.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+        self.assertEqual(sql, "ALTER TABLE turn_log ADD COLUMN IF NOT EXISTS failure_cause text;")
+
+    def test_existing_reader_grants_cover_the_whole_table(self) -> None:
+        for migration, role in (
+            ("0034_turn_log", "gideon_ro_metrics"),
+            ("0035_session_reader", "gideon_ro_session"),
+            ("0059_turn_reader_turn_log", "gideon_ro_turn"),
+        ):
+            with self.subTest(role=role):
+                text = MIGRATIONS[f"{ROOT}/migrations/{migration}.sql"]
+                grants = re.findall(r"GRANT SELECT ON TABLE\s+([^;]+?)\s+TO " + role + ";", text)
+                self.assertIn("turn_log", [table.strip() for grant in grants for table in grant.split(",")])

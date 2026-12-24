@@ -139,7 +139,7 @@ class ReaderHost(FakeHost):
 def _invoke(
     host: ReaderHost, checkout: Path, *, tested_id: str | tuple[str, ...] = TESTED_ID,
     comparand_id: str | tuple[str, ...] = COMPARAND_ID,
-    assessed: Path | None = None,
+    assessed: str | Path | None = None,
 ) -> tuple[int, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
     run_pair = pair_command.run_pair
@@ -362,6 +362,27 @@ class PairCommand(unittest.TestCase):
                 self.assertTrue(lines[pooled_start + 3].startswith(f"pooled_ndcg_at_10 vs {right.run_id}:"), stdout)
                 self.assertTrue(lines[pooled_start + 3].endswith(f": {verdict}\n"), stdout)
                 self.assertNotIn(assessed.name, stdout + stderr)
+
+    def test_assessed_standard_input_and_content_free_refusal(self) -> None:
+        tested = self.tested
+        comparand = replace(self.comparand, generation_id=tested.generation_id)
+        gold = self.loaded.judgments[0]
+        _, data = _assessed_file(str(self.checkout.parent), (
+            (gold.query_id, coordinates(gold), gold.grade),
+            *((judgment.query_id, HOLE, judgment.grade) for judgment in self.loaded.judgments),
+        ))
+        host = self._host(tested, comparand)
+        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data))):
+            code, stdout, stderr = _invoke(host, self.checkout, assessed="-")
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn(hashlib.sha256(data).hexdigest(), stdout)
+        sentinel = "fictitious private passage"
+        host = self._host(tested, comparand)
+        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data + (sentinel + "\n").encode()))):
+            code, stdout, stderr = _invoke(host, self.checkout, assessed="-")
+        self.assertEqual(code, 1)
+        self.assertNotIn(sentinel, stdout + stderr)
+        self.assertEqual(host.calls, [])
 
     def test_assessed_file_refusal_reports_all_findings_before_reading_runs(self) -> None:
         inactive = f"judgments-{len(self.case_ids) + 1:03d}"

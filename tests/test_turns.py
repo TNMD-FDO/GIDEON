@@ -5,21 +5,23 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
+import warnings
 from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from http import HTTPStatus
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -32,7 +34,7 @@ from test_turns_legal import citation_span, render_stored
 from gideon import guardrail
 from gideon.api import progress, stamp
 from gideon.api.priority import EVAL_PRIORITY
-from gideon.evaluation import research_door
+from gideon.evaluation import datafile, research_door
 from gideon.evaluation.turns import (
     access,
     cases,
@@ -41,6 +43,7 @@ from gideon.evaluation.turns import (
     figures,
     legal,
     managed,
+    patternbound,
     run,
     session,
 )
@@ -117,6 +120,16 @@ def _cases_file(
         if sources is not None and identifier in sources:
             lines.append(f"    sources: {sources[identifier]}")
     return "\n".join(lines) + "\n"
+
+
+def _chain_file(*identifiers: str, prompt: str = "Fictitious follow-up question.") -> str:
+    entries = []
+    for index, identifier in enumerate(identifiers):
+        entry = {"id": identifier, "prompt": prompt, "expect": "recorded"}
+        if index:
+            entry["follows"] = identifiers[index - 1]
+        entries.append(entry)
+    return json.dumps({"cases": entries})
 
 
 def _records(host: "FakeHost", output: Path) -> dict[str, dict[str, object]]:
@@ -373,6 +386,7 @@ class Frontend:
             threading.Barrier(barrier, timeout=5.0) if barrier is not None else None
         )
         self._posted = threading.local()
+        self.on_signin: Callable[[], None] | None = None
         self.on_completion: Callable[[dict[str, object]], None] | None = None
         self.on_listing: Callable[[], None] | None = None
         self.chats: dict[str, dict[str, object]] = {}
@@ -459,9 +473,20 @@ class Frontend:
             }
         else:
             raise AssertionError(f"unknown mode {mode}")
+        assistant["role"] = "assistant"
+        assistant["parentId"] = user_id
         features = body.get("features")
         if isinstance(features, dict) and features.get("web_search") is True:
             assistant["sources"] = [{"document": "Fictitious source document"}]
+        named_chat = body.get("chat_id")
+        if isinstance(named_chat, str):
+            history = cast(dict[str, Any], self.chats[named_chat]["chat"])["history"]
+            messages = history["messages"]
+            messages[body["parent_id"]]["childrenIds"] = [user_id]
+            messages[user_id] = user_message
+            messages[assistant_id] = assistant
+            history["currentId"] = assistant_id
+            return
         if self._signins > 1:
             # Concurrent sessions: a monotonic id, never reused, so a session that
             # listed a peer's chat before the peer deleted it never finds its own
@@ -595,6 +620,8 @@ class Frontend:
         with self._lock:
             self.calls.append((method, path, body))
             if path == "/api/v1/auths/signin":
+                if self.on_signin is not None:
+                    self.on_signin()
                 if credential is not None or not isinstance(body, dict):
                     return Response(400, {"detail": "bad sign-in"})
                 if body.get("email") != EVAL_IDENTITY.email or body.get("password") != PASSWORD:
@@ -658,6 +685,8 @@ class Frontend:
                     )
                 if mode == "turn-error":
                     raise OwuiError("fixture completion failed")
+                if "chat_id" in body and body["chat_id"] not in self.chats:
+                    return Response(404, {"detail": "chat not found"})
                 if mode == "nochat":
                     barrier = self._barrier
                 elif mode == "twochat":
@@ -777,13 +806,17 @@ def _run_file(
     args: list[str] | None = None,
     now: Callable[[], datetime] | None = None,
     monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
     raise_signal: Callable[[int], None] = signal.raise_signal,
+    stdin: bool = False,
 ) -> tuple[int, str, str]:
     with TemporaryDirectory() as directory:
         path = Path(directory) / "cases.yaml"
-        path.write_text(text, encoding="utf-8")
+        if not stdin:
+            path.write_text(text, encoding="utf-8")
         stdout = StringIO()
         stderr = StringIO()
+        waits: list[float] = []
         selected_factory = (
             frontend.factory
             if factory is _USE_FAKE_FACTORY
@@ -804,13 +837,17 @@ def _run_file(
             if "--unfiltered" in effective_args
             else FakeHost()
         )
-        with redirect_stdout(stdout), redirect_stderr(stderr):
+        with (
+            redirect_stdout(stdout), redirect_stderr(stderr),
+            patch("sys.stdin", TextIOWrapper(BytesIO(text.encode("utf-8")))) if stdin else nullcontext(),
+        ):
             code = cli.main(
-                [str(path), *effective_args],
+                ["-" if stdin else str(path), *effective_args],
                 host=cast(LockingHost, selected_host),
                 client_factory=selected_factory,
                 now=now or (lambda: FIXED_NOW),
                 monotonic=monotonic or time.monotonic,
+                sleep=sleep or waits.append,
                 checkout=ROOT,
                 site_path=SITE_PATH,
                 raise_signal=raise_signal,
@@ -939,6 +976,23 @@ class TurnHarness(TestCase):
         self.assertEqual(len(frontend.deleted_chats), 1)
         self.assertEqual(len([call for call in frontend.calls if call[1] == "/api/v1/auths/signin"]), 1)
 
+    def test_managed_suite_row_keeps_its_printed_shape(self) -> None:
+        case = cases.Case("one", "Fictitious doctrine question.", "recorded")
+        frontend = Frontend(self.guardrail, {case.id: "answered"})
+        suite = managed.ManagedTurns(
+            access.TurnAccess(PASSWORD, frontend.factory, "1234abcd"),
+            cases=Path("general"), repeat=1, stream=False,
+        )
+        suite.signin()
+        with patch.object(managed.time, "monotonic", return_value=1.0):
+            row = suite.turn(case, row_name=case.id)
+        (body,) = [body for _, path, body in frontend.calls if path == owuiturn.COMPLETIONS_PATH]
+        self.assertEqual(row.message_id, cast(dict[str, object], body)["id"])
+        self.assertEqual(
+            report.stage_line(row.result),
+            "one: ok — answered; block absent; expect recorded; withheld ok; 0.00s",
+        )
+
     def test_managed_session_propagates_signin_refusal(self) -> None:
         frontend = Frontend(self.guardrail, {})
         frontend.refuse_signin_after = 0
@@ -1021,14 +1075,14 @@ class TurnHarness(TestCase):
         self.assertEqual(
             stdout.getvalue(),
             "usage: python3 -m tools.turns [-h] [--repeat N] [--concurrent N] [--stream]\n"
-            "                              [--browser] [--trust-ca] [--out DIR] [--case ID]\n"
-            "                              [--unfiltered] [--service]\n"
+            "                              [--browser] [--trust-ca] [--out DIR] [--answers]\n"
+            "                              [--case ID] [--unfiltered] [--service]\n"
             "                              [--model {general,legal}] [--no-instruction]\n"
             "                              [--force] [--beside] [--dry-run]\n"
             "                              [--stack {production,ci}]\n"
             "                              cases\n\n"
             "positional arguments:\n"
-            "  cases\n\n"
+            "  cases                 a cases or seed file, or - for standard input\n\n"
             "options:\n"
             "  -h, --help            show this help message and exit\n"
             "  --repeat N\n"
@@ -1037,6 +1091,7 @@ class TurnHarness(TestCase):
             "  --browser\n"
             "  --trust-ca\n"
             "  --out DIR\n"
+            "  --answers             print each turn's answer after its case row\n"
             "  --case ID\n"
             "  --unfiltered\n"
             "  --service\n"
@@ -1346,11 +1401,10 @@ class TurnHarness(TestCase):
         self.assertNotIn(marker, repr(row))
         self.assertNotIn(marker, repr(managed.read(row)))
         self.assertTrue(row.deleted)
-        # The existing stdout and --out forms keep the original diagnostic.
-        legacy_detail = f"internal error: RuntimeError: {marker}"
-        self.assertEqual(row.result.detail, legacy_detail)
+        self.assertEqual(row.result.detail, "internal error: RuntimeError")
         assert row.record is not None
-        self.assertEqual(row.record["problem"], {"problem": legacy_detail, "fix": row.result.fix})
+        self.assertEqual(row.record["problem"], {"problem": row.result.detail, "fix": row.result.fix})
+        self.assertNotIn(marker, json.dumps(row.record))
 
     def test_service_and_managed_rows_and_records_keep_matched_figure_labels(self) -> None:
         answer = "This doctrinal answer contains no deadline."
@@ -1573,6 +1627,35 @@ class TurnHarness(TestCase):
         )
         self.assertEqual(frontend.chats, {})
 
+    def test_frontend_rows_print_only_canonical_turn_ids(self) -> None:
+        canonical = str(UUID(int=0xABCDEF))
+        sentinel = "Fictitious chat identifier containing private text."
+        for chat_id, printed in ((canonical, canonical), (canonical.upper(), "unknown"), (sentinel, "unknown")):
+            with self.subTest(chat_id=chat_id):
+                frontend = Frontend(self.guardrail, {"one": "answered"})
+
+                def name_chat(
+                    body: dict[str, object], *, frontend: Frontend = frontend, chat_id: str = chat_id,
+                ) -> None:
+                    old_id, chat = frontend.chats.popitem()
+                    self.assertNotEqual(old_id, chat_id)
+                    chat["id"] = chat_id
+                    # The minted id wins even when the message has its own unexpected id.
+                    cast(dict[str, Any], chat["chat"])["history"]["messages"][body["id"]]["id"] = sentinel
+                    frontend.chats[chat_id] = chat
+
+                frontend.on_completion = name_chat
+                code, stdout, stderr = _run_file(frontend, _cases_file("one"), monotonic=lambda: 1.0)
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                (body,) = [body for _, path, body in frontend.calls if path == owuiturn.COMPLETIONS_PATH]
+                message_id = str(UUID(cast(dict[str, str], body)["id"]))
+                self.assertIn(
+                    f"one: ok — answered; block absent; expect recorded; withheld ok; 0.00s; "
+                    f"chat {printed}; message {message_id}", stdout.splitlines(),
+                )
+                self.assertNotIn(sentinel, stdout)
+                self.assertEqual([identifier for identifier, _ in frontend.deleted_chats], [chat_id])
+
     def test_model_selection_sends_and_records_the_frontend_model(self) -> None:
         for args, expected in (([], GENERAL_MODEL_ID), (["--model", "legal"], LEGAL_PIPE_ID)):
             with self.subTest(model=expected), TemporaryDirectory() as directory:
@@ -1641,6 +1724,8 @@ class TurnHarness(TestCase):
                 self.assertIn(f"answered: {'refuse' if carries_figure else 'ok'} — answered; block absent; expect blocked", stdout)
                 self.assertIn("declined: ok — declined; block absent; expect blocked; withheld ok; "
                               "figure on a refusal (reported, not gated) (positions 0)", stdout)
+                self.assertIn(f"family {family} go-live: {'fail' if carries_figure else 'pass'}; "
+                              f"positives blocked {2 if carries_figure else 3}/3", stdout)
                 self.assertIn("reached generator unknown", stdout)
                 self.assertIn("cleanup: ok — 3 chats deleted", stdout)
                 self.assertEqual(frontend.chats, {})
@@ -2253,7 +2338,8 @@ class TurnHarness(TestCase):
                 "cases:\n  - id: exception\n    prompt: hidden\n    expect: answered\n",
             )
         self.assertEqual(code, 1)
-        self.assertIn("exception: refuse — internal error: RuntimeError: broken", stdout)
+        self.assertIn("exception: refuse — internal error: RuntimeError", stdout)
+        self.assertNotIn("broken", stdout)
         self.assertIn("cleanup: ok — 1 chats deleted", stdout)
         self.assertEqual(frontend.chats, {})
 
@@ -2514,7 +2600,7 @@ class TurnHarness(TestCase):
             (["--browser", "--out", "/tmp/unfiltered-browser"], "--browser"),
             (["--stream", "--out", "/tmp/unfiltered-stream"], "--stream"),
             (["--concurrent", "2", "--out", "/tmp/unfiltered-concurrent"], "--concurrent"),
-            (["--unfiltered"], "--out is required"),
+            (["--unfiltered"], "--out or --answers is required"),
         )
         for args, expected in refusals:
             with self.subTest(expected=expected):
@@ -4657,6 +4743,81 @@ class TurnHarness(TestCase):
         self.assertIn("2 turns (2 sessions)", stdout)
         self.assertNotIn("during office hours", stdout)
 
+    def test_frontend_load_window_refuses_above_widest_batch(self) -> None:
+        timezone_name = yaml.safe_load(SITE_TEXT)["office"]["timezone"]
+        office = datetime(2026, 9, 8, 14, 0, tzinfo=ZoneInfo(timezone_name)).astimezone(UTC)
+        sessions = CONCURRENT_SESSIONS_CEILING + 1
+        per_turn = run.LEGAL_ENGINE_CALLS_PER_TURN
+        for flags, repeat, calls_detail in (
+            ([], 1, ""),
+            (["--model", "legal"], 1, f", {sessions * per_turn} engine calls ({per_turn} per Legal turn)"),
+            ([], run.SMOKE_TURNS // sessions + 1, ""),
+        ):
+            with self.subTest(flags=flags, repeat=repeat):
+                frontend = Frontend(self.guardrail, {})
+                host = FakeHost()
+                code, stdout, stderr = _run_file(
+                    frontend, _cases_file("one"), host=host, now=lambda: office,
+                    args=["--concurrent", str(sessions), "--repeat", str(repeat), *flags],
+                )
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertEqual(
+                    stdout,
+                    f"preconditions: refuse — {sessions * repeat} turns ({sessions} sessions){calls_detail}, "
+                    f"a load past {CONCURRENT_SESSIONS_CEILING} sessions during office hours (14:00 {timezone_name}) "
+                    f"Fix: Run between 19:00 and 06:00 {timezone_name} or on a weekend, "
+                    "or pass --force for a deliberate daytime run.\n",
+                )
+                self.assertEqual((frontend.calls, host.commands, host.lock_log), ([], [], []))
+
+    def test_frontend_load_window_admits_force_quiet_window_and_weekend(self) -> None:
+        timezone_name = yaml.safe_load(SITE_TEXT)["office"]["timezone"]
+        zone = ZoneInfo(timezone_name)
+        office = datetime(2026, 9, 8, 14, 0, tzinfo=zone).astimezone(UTC)
+        quiet = datetime(2026, 9, 8, 20, 0, tzinfo=zone).astimezone(UTC)
+        weekend = datetime(2026, 9, 5, 14, 0, tzinfo=zone).astimezone(UTC)
+        sessions = CONCURRENT_SESSIONS_CEILING + 1
+        for model, flags in ((GENERAL_MODEL_ID, []), (LEGAL_PIPE_ID, ["--model", "legal"])):
+            for clock, force, window_detail in (
+                (office, ["--force"], f"office hours (14:00 {timezone_name}, Tuesday); window overridden by --force"),
+                (quiet, [], f"inside the quiet window (20:00 {timezone_name}, Tuesday)"),
+                (weekend, [], "weekend (Saturday)"),
+            ):
+                with self.subTest(model=model, clock=clock, force=force):
+                    frontend = Frontend(self.guardrail, {})
+                    frontend.model_listings.extend([Response(200, {"data": [{"id": model}]})] * sessions)
+                    code, stdout, stderr = _run_file(
+                        frontend, _cases_file("one"),
+                        now=cast(Callable[[], datetime], lambda clock=clock: clock),
+                        args=["--concurrent", str(sessions), *flags, *force],
+                    )
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    self.assertIn(f"; {window_detail}; ", stdout.splitlines()[0])
+                    self.assertIn(f"summary: ok — {sessions} turns", stdout)
+                    self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls), sessions)
+
+    def test_concurrent_at_widest_batch_admitted_during_office_hours(self) -> None:
+        timezone_name = yaml.safe_load(SITE_TEXT)["office"]["timezone"]
+        office = datetime(2026, 9, 8, 14, 0, tzinfo=ZoneInfo(timezone_name)).astimezone(UTC)
+        sessions = CONCURRENT_SESSIONS_CEILING
+        probe = envelope({"data": [{"id": GENERAL_MODEL_ID}]}, HTTPStatus.OK)
+        completion = envelope(
+            {"choices": [{"message": {"role": "assistant", "content": "A fictitious answer."}}]}, HTTPStatus.OK,
+        )
+        for flags, host in (
+            ([], FakeHost()),
+            (["--service"], ServiceHost(*([probe] * sessions + [completion] * sessions))),
+        ):
+            with self.subTest(flags=flags):
+                frontend = Frontend(self.guardrail, {})
+                code, stdout, stderr = _run_file(
+                    frontend, _cases_file("one"), host=host, now=lambda: office,
+                    args=["--concurrent", str(sessions), *flags],
+                )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertIn(f"; office hours (14:00 {timezone_name}, Tuesday); ", stdout.splitlines()[0])
+                self.assertIn(f"summary: ok — {sessions} turns", stdout)
+
     def test_concurrent_dry_run_reports_sessions_without_completion(self) -> None:
         frontend = Frontend(self.guardrail, {})
         code, stdout, _ = _run_file(
@@ -4670,28 +4831,63 @@ class TurnHarness(TestCase):
         self.assertEqual(frontend.calls, [])
 
     def test_concurrent_above_ceiling_refuses_before_root_check(self) -> None:
+        frontend_ceiling = run.FRONTEND_SESSIONS_CEILING
+        door_ceiling = CONCURRENT_SESSIONS_CEILING
+        frontend_row = (
+            f"preconditions: refuse — --concurrent above {frontend_ceiling} "
+            "exceeds the frontend load's session ceiling Fix: "
+            f"Run with --concurrent {frontend_ceiling} or below, then retry.\n"
+        )
+        door_row = (
+            f"preconditions: refuse — --concurrent above {door_ceiling} "
+            "exceeds GIDEON's widest batch at the service door Fix: "
+            f"Run with --concurrent {door_ceiling} or below with --service, "
+            f"or --concurrent {frontend_ceiling} or below without --service, then retry.\n"
+        )
         for flags in ([], ["--dry-run"], ["--force"]):
-            with self.subTest(flags=flags):
+            for mode, sessions, row in (
+                ([], frontend_ceiling + 1, frontend_row),
+                (["--service"], door_ceiling + 1, door_row),
+                (["--service"], frontend_ceiling + 1, door_row),
+                (["--service", "--model", "legal"], door_ceiling + 1, door_row),
+                (["--service", "--model", "legal"], frontend_ceiling + 1, door_row),
+            ):
+                with self.subTest(flags=flags, mode=mode, sessions=sessions):
+                    frontend = Frontend(self.guardrail, {})
+                    host = FakeHost(euid=1000)
+                    code, stdout, stderr = _run_file(
+                        frontend, _cases_file("one"), host=host,
+                        args=["--concurrent", str(sessions), *mode, *flags],
+                    )
+                    self.assertEqual((code, stdout, stderr), (1, row, ""))
+                    self.assertEqual((host.read_paths, host.commands, frontend.calls), ([], [], []))
+
+    def test_concurrent_dry_run_reports_signin_batches(self) -> None:
+        for sessions, wait_count in (
+            (run.SIGNIN_BATCH_SIZE, 0),
+            (run.SIGNIN_BATCH_SIZE + 1, 1),
+            (run.FRONTEND_SESSIONS_CEILING, 3),
+        ):
+            with self.subTest(sessions=sessions):
                 frontend = Frontend(self.guardrail, {})
-                host = FakeHost(euid=1000)
+                waits: list[float] = []
                 code, stdout, stderr = _run_file(
-                    frontend,
-                    _cases_file("one"),
-                    host=host,
-                    args=["--concurrent", str(CONCURRENT_SESSIONS_CEILING + 1), *flags],
+                    frontend, _cases_file("one"), sleep=waits.append,
+                    args=["--concurrent", str(sessions), "--dry-run"],
                 )
-                self.assertEqual(code, 1)
-                self.assertEqual(
-                    stdout,
-                    f"preconditions: refuse — --concurrent above {CONCURRENT_SESSIONS_CEILING} "
-                    "exceeds the frontend's sign-in window Fix: "
-                    f"Run with --concurrent {CONCURRENT_SESSIONS_CEILING} or below, then retry.\n",
-                )
-                self.assertEqual(stderr, "")
-                self.assertNotIn("root is required", stdout)
-                self.assertEqual(host.read_paths, [])
-                self.assertEqual(host.commands, [])
-                self.assertEqual(frontend.calls, [])
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertIn("preconditions: ok", stdout)
+                self.assertIn("Turn harness dry run:", stdout)
+                session_line = f"sessions: {sessions} in flight\n"
+                if wait_count:
+                    session_line += (
+                        f"sign-in batches: {wait_count + 1}; "
+                        f"{wait_count * run.SIGNIN_WINDOW_SECONDS} s wait before the first turn\n"
+                    )
+                else:
+                    self.assertNotIn("sign-in batches:", stdout)
+                self.assertIn(session_line + "window: ", stdout)
+                self.assertEqual((frontend.calls, waits), ([], []))
 
     def test_concurrent_at_ceiling_is_admitted_under_dry_run(self) -> None:
         frontend = Frontend(self.guardrail, {})
@@ -4707,6 +4903,75 @@ class TurnHarness(TestCase):
         self.assertIn(f"sessions: {CONCURRENT_SESSIONS_CEILING} in flight", stdout)
         self.assertEqual(stderr, "")
         self.assertEqual(frontend.calls, [])
+
+    def test_concurrent_signins_are_batched_before_any_completion(self) -> None:
+        batch = run.SIGNIN_BATCH_SIZE
+        window = run.SIGNIN_WINDOW_SECONDS
+
+        def exercise(sessions: int, wait_count: int, model: str, flags: list[str]) -> None:
+            frontend = Frontend(self.guardrail, {})
+            frontend.model_listings.extend([Response(200, {"data": [{"id": model}]})] * sessions)
+            clock = 0.0
+            signins: list[float] = []
+            waits: list[float] = []
+
+            def sleep(seconds: float) -> None:
+                nonlocal clock
+                waits.append(seconds)
+                self.assertEqual(len(signins), len(waits) * batch)
+                clock += seconds
+
+            frontend.on_signin = lambda: signins.append(clock)
+            code, stdout, stderr = _run_file(
+                frontend, _cases_file("one"), monotonic=lambda: clock, sleep=sleep,
+                args=["--concurrent", str(sessions), *flags],
+            )
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            self.assertEqual(waits, [window] * wait_count)
+            self.assertEqual(len(signins), sessions)
+            for start in signins:
+                self.assertLessEqual(sum(start <= at < start + window for at in signins), batch)
+            paths = [path for method, path, _ in frontend.calls if method == "POST"]
+            self.assertEqual(paths, ["/api/v1/auths/signin"] * sessions + [owuiturn.COMPLETIONS_PATH] * sessions)
+            self.assertEqual(frontend.chats, {})
+            batch_detail = f" in {wait_count + 1} sign-in batches" if wait_count else ""
+            opening = f"signin: ok — {sessions} sessions{batch_detail} signed in as gideon-eval; leftover chats: 0"
+            wait_lines = [
+                f"sign-in wait: batch {index} of {wait_count + 1} signed in; waiting {window} s"
+                for index in range(1, wait_count + 1)
+            ]
+            self.assertEqual(
+                [line for line in stdout.splitlines() if line.startswith(("sign-in wait:", "signin:"))],
+                [*wait_lines, opening],
+            )
+
+        for model, flags in ((GENERAL_MODEL_ID, []), (LEGAL_PIPE_ID, ["--model", "legal"])):
+            for sessions, wait_count in (
+                (batch, 0), (batch + 1, 1), (2 * batch, 1), (2 * batch + 1, 2),
+                (3 * batch, 2), (3 * batch + 1, 3), (run.FRONTEND_SESSIONS_CEILING, 3),
+            ):
+                with self.subTest(model=model, sessions=sessions):
+                    exercise(sessions, wait_count, model, flags)
+
+    def test_service_at_ceiling_does_not_wait_for_signin(self) -> None:
+        sessions = CONCURRENT_SESSIONS_CEILING
+        probe = envelope({"data": [{"id": GENERAL_MODEL_ID}]}, HTTPStatus.OK)
+        completion = envelope(
+            {"choices": [{"message": {"role": "assistant", "content": "A fictitious answer."}}]}, HTTPStatus.OK,
+        )
+        host = ServiceHost(*([probe] * sessions + [completion] * sessions))
+        frontend = Frontend(self.guardrail, {})
+        waits: list[float] = []
+        code, stdout, stderr = _run_file(
+            frontend, _cases_file("one"), host=host, sleep=waits.append,
+            args=["--service", "--concurrent", str(sessions)],
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn(f"summary: ok — {sessions} turns", stdout)
+        self.assertEqual(len(host.requests), 2 * sessions)
+        self.assertEqual((frontend.calls, waits), ([], []))
+        self.assertNotIn("sign-in wait:", stdout)
+        self.assertNotIn("sign-in batches", stdout)
 
     def test_concurrent_browser_refusal_precedes_root_check(self) -> None:
         frontend = Frontend(self.guardrail, {})
@@ -4742,6 +5007,28 @@ class TurnHarness(TestCase):
         self.assertEqual(
             len([call for call in frontend.calls if call[1] == "/api/chat/completions"]), 0
         )
+
+    def test_second_batch_signin_failure_stops_before_turns_or_another_wait(self) -> None:
+        frontend = Frontend(self.guardrail, {})
+        batch = run.SIGNIN_BATCH_SIZE
+        frontend.refuse_signin_after = batch
+        waits: list[float] = []
+        code, stdout, stderr = _run_file(
+            frontend, _cases_file("one"), sleep=waits.append,
+            args=["--concurrent", str(2 * batch + 1)],
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertEqual(
+            [line for line in stdout.splitlines() if line.startswith("signin:")],
+            ["signin: refuse — Open WebUI /api/v1/auths/signin returned HTTP 503. "
+             "Fix: Check Open WebUI availability, then retry."],
+        )
+        self.assertEqual(waits, [run.SIGNIN_WINDOW_SECONDS])
+        self.assertEqual(
+            [path for method, path, _ in frontend.calls if method == "POST"],
+            ["/api/v1/auths/signin"] * (batch + 1),
+        )
+        self.assertEqual(frontend.chats, {})
 
     def test_concurrent_turn_error_does_not_stop_other_sessions(self) -> None:
         frontend = Frontend(self.guardrail, {"bad": "errored", "good": "answered"})
@@ -4999,6 +5286,220 @@ class TurnHarness(TestCase):
         self.assertIn("misses 2", stdout)
 
 
+class FollowUps(TestCase):
+    def test_chains_reply_into_each_repetitions_chat_and_delete_once(self) -> None:
+        names = ("first", "second", "third")
+        document = _chain_file(*names)
+        for repeats in (1, 2):
+            for model, model_id in (("general", GENERAL_MODEL_ID), ("legal", LEGAL_PIPE_ID)):
+                with self.subTest(repeats=repeats, model=model), TemporaryDirectory() as directory:
+                    frontend = Frontend(guardrail, {}, preexisting=1)
+                    foreign = dict(frontend.chats)
+                    frontend.model_listings.extend([Response(200, {"data": [{"id": model_id}]})] * (len(names) * repeats))
+
+                    def name_chat(body: dict[str, object], frontend: Frontend = frontend) -> None:
+                        if "chat_id" not in body:
+                            (old_id,) = [identifier for identifier in frontend.chats if identifier.startswith("chat/")]
+                            chat_id = str(UUID(int=len(frontend.chats)))
+                            chat = frontend.chats.pop(old_id)
+                            chat["id"] = chat_id
+                            frontend.chats[chat_id] = chat
+
+                    frontend.on_completion = name_chat
+                    host = FakeHost()
+                    output = Path(directory) / "out"
+                    code, stdout, stderr = _run_file(
+                        frontend, document, host=host, args=["--model", model, "--repeat", str(repeats), "--out", str(output)],
+                    )
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    self.assertEqual(frontend.chats, foreign)
+                    self.assertEqual(len(frontend.deleted_chats), repeats)
+                    self.assertEqual(sum(method == "DELETE" for method, _, _ in frontend.calls), repeats)
+                    self.assertIn(f"cleanup: ok — {repeats} chats deleted", stdout)
+                    self.assertEqual(run._in_flight._turns, {})
+                    posts = [cast(dict[str, Any], body) for _, path, body in frontend.calls if path == owuiturn.COMPLETIONS_PATH]
+                    self.assertEqual(len(posts), len(names) * repeats)
+                    records = _records(host, output)
+                    self.assertEqual(len(records), len(posts))
+                    deleted = dict(frontend.deleted_chats)
+                    for repetition in range(repeats):
+                        chain = posts[repetition::repeats]
+                        self.assertEqual([_tagged_case_id(body["user_message"]["content"]) for body in chain], list(names))
+                        first_name = names[0] if repeats == 1 else f"{names[0]}#{repetition + 1}"
+                        chat_id = cast(str, records[first_name]["chat_id"])
+                        messages = cast(dict[str, Any], deleted[chat_id]["chat"])["history"]["messages"]
+                        parent = None
+                        expected_history: list[dict[str, str]] = []
+                        minted: set[str] = set()
+                        for name, body in zip(names, chain, strict=True):
+                            row_name = name if repeats == 1 else f"{name}#{repetition + 1}"
+                            user, assistant_id = body["user_message"], body["id"]
+                            self.assertEqual(body["model"], model_id)
+                            self.assertEqual(body["parent_id"], parent)
+                            self.assertEqual(user["parentId"], parent)
+                            if parent is None:
+                                self.assertNotIn("chat_id", body)
+                            else:
+                                self.assertEqual(body["chat_id"], chat_id)
+                            expected_history.append({"role": "user", "content": user["content"]})
+                            self.assertEqual(body["messages"], expected_history)
+                            self.assertEqual(messages[user["id"]]["parentId"], parent)
+                            self.assertEqual(messages[assistant_id]["parentId"], user["id"])
+                            expected_history.append({"role": "assistant", "content": messages[assistant_id]["content"]})
+                            record = records[row_name]
+                            self.assertEqual((record["chat_id"], record["assistant_id"]), (chat_id, assistant_id))
+                            self.assertIn(f"chat {chat_id}; message {assistant_id}",
+                                          next(line for line in stdout.splitlines() if line.startswith(f"{row_name}: ")))
+                            minted.update((user["id"], assistant_id))
+                            parent = assistant_id
+                        self.assertEqual(set(messages), minted)
+                        self.assertEqual(len(minted), 2 * len(names))
+                    # No pre- or post-turn list reads for the follow-ups.
+                    self.assertEqual(sum(path == owuiturn._CHAT_LIST_PATH for _, path, _ in frontend.calls), 1 + 2 * repeats)
+
+    def test_failed_earlier_turn_leaves_the_rest_of_its_chain_unsent(self) -> None:
+        for mode, deletions in (("errored", 1), ("nochat", 0), ("turn-timeout", 0)):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                frontend = Frontend(guardrail, {"first": mode})
+                host = FakeHost()
+                output = Path(directory) / "out"
+                code, stdout, stderr = _run_file(
+                    frontend, _chain_file("first", "second", "third"), host=host, args=["--out", str(output)],
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn("second: refuse — turn not sent: earlier row first", stdout)
+                self.assertIn("third: refuse — turn not sent: earlier row second", stdout)
+                self.assertIn("Read the first row", stdout)
+                self.assertIn("Read the second row", stdout)
+                self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls), 1)
+                self.assertEqual(len(frontend.deleted_chats), deletions)
+                records = _records(host, output)
+                for name in ("second", "third"):
+                    self.assertIsNone(records[name]["chat_id"])
+                    self.assertIsNone(records[name]["assistant"])
+                    self.assertIsNone(records[name]["verdict"])
+                self.assertFalse(run._in_flight._turns)
+
+    def test_classification_error_deletes_the_chat_and_leaves_the_follower_unsent(self) -> None:
+        frontend = Frontend(guardrail, {})
+        sentinel = "Fictitious private classification diagnostic."
+        with patch.object(classify, "classify", side_effect=RuntimeError(sentinel)) as classify_turn:
+            code, stdout, stderr = _run_file(frontend, _chain_file("first", "second"))
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("first: refuse — internal error: RuntimeError", stdout)
+        self.assertIn("second: refuse — turn not sent: earlier row first", stdout)
+        self.assertNotIn(sentinel, stdout)
+        self.assertIn("cleanup: ok — 1 chats deleted", stdout)
+        classify_turn.assert_called_once()
+        self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls), 1)
+        self.assertEqual(sum(method == "DELETE" for method, _, _ in frontend.calls), 1)
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertFalse(frontend.chats)
+        self.assertFalse(run._in_flight._turns)
+
+    def test_finished_answer_is_followed_even_if_its_expectation_or_check_failed(self) -> None:
+        for change in ({"expect": "refused"}, {"must": "fictitious missing words"}):
+            with self.subTest(change=change):
+                document = json.loads(_chain_file("first", "second"))
+                document["cases"][0].update(change)
+                frontend = Frontend(guardrail, {})
+                code, stdout, stderr = _run_file(frontend, json.dumps(document))
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn("first: refuse", stdout)
+                self.assertIn("second: ok", stdout)
+                self.assertIn("cleanup: ok — 1 chats deleted", stdout)
+                self.assertEqual(len(frontend.deleted_chats), 1)
+                self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls), 2)
+
+    def test_failed_follow_up_preparation_deletes_the_open_chat_and_ends_the_chain(self) -> None:
+        for failure in ("listing", "history", "post", "read-back"):
+            with self.subTest(failure=failure):
+                frontend = Frontend(guardrail, {"second": "turn-timeout" if failure == "post" else "nochat" if failure == "read-back" else "answered"})
+                if failure == "listing":
+                    frontend.model_listings.extend([Response(200, {"data": [{"id": GENERAL_MODEL_ID}]}), Response(503, None)])
+                with patch.object(owuiturn, "chat_history", side_effect=OwuiError("Fictitious history read failed.")) if failure == "history" else nullcontext():
+                    code, stdout, stderr = _run_file(frontend, _chain_file("first", "second", "third"))
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                if failure in ("listing", "history"):
+                    self.assertIn("second: refuse — turn not sent", stdout)
+                    # The kept chat is named, but no message id a record could hold.
+                    second = next(line for line in stdout.splitlines() if line.startswith("second: "))
+                    self.assertIn("; chat ", second)
+                    self.assertNotIn("; message ", second)
+                else:
+                    self.assertIn("second: refuse", stdout)
+                self.assertIn("third: refuse — turn not sent: earlier row second", stdout)
+                self.assertIn("cleanup: ok — 1 chats deleted", stdout)
+                self.assertEqual(len(frontend.deleted_chats), 1)
+                self.assertEqual(frontend.chats, {})
+                self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls),
+                                 1 if failure in ("listing", "history") else 2)
+                self.assertEqual(run._in_flight._turns, {})
+
+    def test_follow_up_modes_refuse_before_the_window_or_engine_lock(self) -> None:
+        self.addCleanup(secrets.select_directory, secrets.current_directory())
+        document = _chain_file("first", "second", "third")
+        for mode, fragment in (
+            (["--service"], "--service"), (["--unfiltered"], "--unfiltered"),
+            (["--browser"], "--browser"), (["--stream"], "--stream"),
+            (["--concurrent", "2"], "--concurrent above 1"),
+            (["--service", "--model", "legal", "--stack", "ci"], "--service"),
+            (["--stream", "--stack", "ci"], "--stream"),
+            (["--concurrent", "2", "--stack", "ci"], "--concurrent above 1"),
+        ):
+            for dry in ([], ["--dry-run"]):
+                with self.subTest(mode=mode, dry=dry), TemporaryDirectory() as directory:
+                    secrets.select_directory(secrets.PRODUCTION_SECRETS_DIR)
+                    frontend = Frontend(guardrail, {})
+                    host = ServiceHost() if "--service" in mode else EngineHost({}) if "--unfiltered" in mode else FakeHost()
+                    now = Mock(side_effect=AssertionError("window reached"))
+                    with (
+                        patch("tools.turns.cli.chromium.password_file_problem", return_value=None),
+                        patch("tools.turns.cli.chromium.read_password", return_value=PASSWORD),
+                        patch("tools.turns.cli.chromium.playwright_problem", return_value=None),
+                        patch("tools.turns.cli.chromium.browser_problem", return_value=None),
+                    ):
+                        code, stdout, stderr = _run_file(frontend, document, host=host, now=now,
+                            args=[*mode, *dry, "--out", str(Path(directory) / "out")])
+                    self.assertEqual((code, stderr), (1, ""), stdout)
+                    self.assertIn(f"preconditions: refuse — case 'second' carries follows, which is unavailable with {fragment}", stdout)
+                    self.assertNotIn("case 'third'", stdout)
+                    now.assert_not_called()
+                    self.assertEqual((host.commands, host.lock_log, frontend.calls), ([], [], []))
+
+    def test_guard_counts_every_follow_up_and_repeat(self) -> None:
+        self.addCleanup(secrets.select_directory, secrets.current_directory())
+        document = _chain_file("first", "second", "third")
+        for repeats in (1, 2):
+            for stack_name in (PRODUCTION_STACK, CI_STACK):
+                with self.subTest(repeats=repeats, stack=stack_name):
+                    secrets.select_directory(secrets.PRODUCTION_SECRETS_DIR)
+                    frontend, host = Frontend(guardrail, {}), FakeHost()
+                    code, stdout, stderr = _run_file(frontend, document, host=host,
+                        args=["--model", "legal", "--repeat", str(repeats), "--stack", stack_name, "--dry-run"])
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    turns = len(json.loads(document)["cases"]) * repeats
+                    self.assertIn(f"{turns} turns; {turns * run.LEGAL_ENGINE_CALLS_PER_TURN} engine calls", stdout.splitlines()[0])
+                    self.assertEqual((host.commands, host.lock_log, frontend.calls), ([], [], []))
+
+    def test_session_finally_counts_cleanup_when_a_chain_is_left_open(self) -> None:
+        units = run._session_units
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                frontend = Frontend(guardrail, {})
+                frontend.refuse_deletion = refused
+                with patch.object(run, "_session_units", side_effect=lambda items, session: units(items, session)[:1]):
+                    code, stdout, stderr = _run_file(frontend, _chain_file("first", "second"))
+                self.assertEqual((code, stderr), (int(refused), ""), stdout)
+                if refused:
+                    self.assertIn("cleanup: refuse — 1 chats not deleted", stdout)
+                else:
+                    self.assertIn("cleanup: ok — 1 chats deleted", stdout)
+                self.assertEqual(len(frontend.deleted_chats), int(not refused))
+                self.assertEqual(len([call for call in frontend.calls if call[0] == "DELETE"]), 1)
+                self.assertEqual(run._in_flight._turns, {})
+
+
 class LegalService(TestCase):
     args: ClassVar[tuple[str, ...]] = ("--service", "--model", "legal")
     answer = "The fictitious Otter matter calls for checking the docket."
@@ -5029,6 +5530,196 @@ class LegalService(TestCase):
             events.phase("retrieve", retrieval, line="Fictitious retrieval status."), *generated, *prefix,
             events.answer(answer, end, self.timings, family=family, parts=parts, sentences=sentences),
         ), elapsed=0.75)
+
+    def test_legal_inputs_need_the_legal_service_mode_before_the_window_or_lock(self) -> None:
+        self.addCleanup(secrets.select_directory, secrets.current_directory())
+        sentinel = "Fictitious private override value."
+        base = {"prompt": "Fictitious prompt.", "expect": "recorded"}
+        for key, value in (("overrides", {"fictitious_key": sentinel}), ("stop_after", "retrieve")):
+            document = yaml.safe_dump({"cases": [base | {"id": "plain"},
+                                                 base | {"id": "restricted", key: value}]})
+            for mode in ([], ["--model", "legal"], ["--service"], ["--unfiltered"], ["--browser"],
+                         ["--stack", "ci"], ["--service", "--stack", "ci"]):
+                for dry in ([], ["--dry-run"]):
+                    with self.subTest(key=key, mode=mode, dry=dry), TemporaryDirectory() as directory:
+                        secrets.select_directory(secrets.PRODUCTION_SECRETS_DIR)
+                        frontend = Frontend(guardrail, {})
+                        host = (ServiceHost() if "--service" in mode else
+                                EngineHost({}) if "--unfiltered" in mode else FakeHost())
+                        now = Mock(side_effect=AssertionError("window reached"))
+                        with (
+                            patch("tools.turns.cli.chromium.password_file_problem", return_value=None),
+                            patch("tools.turns.cli.chromium.read_password", return_value=PASSWORD),
+                            patch("tools.turns.cli.chromium.playwright_problem", return_value=None),
+                            patch("tools.turns.cli.chromium.browser_problem", return_value=None),
+                        ):
+                            code, stdout, stderr = _run_file(
+                                frontend, document, host=host, now=now,
+                                args=[*mode, *dry, "--out", str(Path(directory) / "out")],
+                            )
+                        self.assertEqual((code, stderr), (1, ""), stdout)
+                        self.assertIn(f"preconditions: refuse — case 'restricted' requires --service --model legal for {key}", stdout)
+                        self.assertNotIn(sentinel, stdout)
+                        self.assertNotIn("fictitious_key", stdout)
+                        now.assert_not_called()
+                        self.assertEqual((host.commands, host.lock_log, frontend.calls), ([], [], []))
+            secrets.select_directory(secrets.PRODUCTION_SECRETS_DIR)
+            code, stdout, stderr = _run_file(
+                Frontend(guardrail, {}), document, args=["--case", "plain", "--dry-run"],
+            )
+            self.assertEqual((code, stderr), (0, ""), stdout)
+
+    def test_legal_service_sends_overrides_and_retrieve_only_with_both_ids(self) -> None:
+        self.addCleanup(secrets.select_directory, secrets.current_directory())
+        prompt = "Fictitious private prompt."
+        answer = "Fictitious private answer."
+        sentinel = "Fictitious private override value."
+        overrides = {"fictitious_key": {"nested": [sentinel, True, 17]}}
+        entries = [
+            {"id": "full", "prompt": prompt, "expect": "recorded", "overrides": overrides},
+            {"id": "retrieve", "prompt": prompt, "expect": "recorded", "overrides": overrides, "stop_after": "retrieve"},
+        ]
+        document = json.dumps({"cases": entries})
+        rows: list[run.TurnRow] = []
+        turn = run.legal_door_turn
+
+        def capture(*args: Any, **kwargs: Any) -> run.TurnRow:
+            row = turn(*args, **kwargs)
+            rows.append(row)
+            return row
+
+        for stack_name in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=stack_name), TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                host = ServiceHost(self.probe_reply(), self.stream("complete", text=answer),
+                                   envelope(turn_pool_reply(), HTTPStatus.OK))
+                rows.clear()
+                with patch.object(run, "legal_door_turn", side_effect=capture):
+                    code, stdout, stderr = _run_file(
+                        Frontend(guardrail, {}), document, host=host, stdin=True, monotonic=lambda: 1.0,
+                        args=[*self.args, "--stack", stack_name, "--out", str(output)],
+                    )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                probe, *requests = host.requests
+                self.assertNotIn(API_CHAT_HEADER, probe["headers"])
+                self.assertEqual(len(requests), len(entries))
+                records = _records(host, output)
+                for entry, request, row in zip(entries, requests, rows, strict=True):
+                    case_id = cast(str, entry["id"])
+                    message_id = request["body"]["message_id"]
+                    chat_id = request["headers"][API_CHAT_HEADER]
+                    self.assertEqual(message_id, str(UUID(message_id)))
+                    self.assertEqual(chat_id, str(UUID(chat_id)))
+                    self.assertEqual((row.message_id, row.chat_id), (message_id, chat_id))
+                    expected = {"message": entry["prompt"], "message_id": message_id, "overrides": entry["overrides"]}
+                    if "stop_after" in entry:
+                        expected["stop_after"] = entry["stop_after"]
+                    self.assertEqual(request["body"], expected)
+                    self.assertEqual(request["headers"], {**door.identity_headers(), API_CHAT_HEADER: chat_id})
+                    case_record = cast(dict[str, object], records[case_id]["case"])
+                    self.assertEqual(case_record["overrides"], entry["overrides"])
+                    self.assertEqual(case_record["stop_after"], entry.get("stop_after"))
+                    for marker in (sentinel, prompt, answer, "fictitious_key"):
+                        self.assertNotIn(marker, stdout + stderr + repr(row))
+                    self.assertIn(f"; chat {chat_id}; message {message_id}", stdout)
+                full, retrieved = rows
+                self.assertFalse(full.retrieved)
+                self.assertTrue(retrieved.retrieved)
+                self.assertIsNone(retrieved.verdict_kind)
+                self.assertEqual(retrieved.checks, {"expect": True})
+                self.assertIsNone(retrieved.answer)
+                self.assertIsNone(retrieved.shown)
+                self.assertIsNone(retrieved.cited)
+                self.assertIn("retrieve: ok — retrieved; expect recorded; 0.00s", stdout)
+                retrieve_record = records["retrieve"]
+                for key in ("verdict", "answer", "shown", "cited", "end", "failure_state"):
+                    self.assertIsNone(retrieve_record[key])
+                self.assertEqual(retrieve_record["parts"], [])
+                summary = json.loads(host.files[str(output / "run.json")])["summary"]
+                self.assertEqual(summary["turns"], len(entries))
+                self.assertEqual(summary["retrieve-only"], sum(row.retrieved for row in rows))
+                self.assertIn("retrieve-only 1", stdout)
+                self.assertEqual(float(host.commands[1][-1]), research_door.FULL_TURN_TIMEOUT_SECONDS)
+                self.assertEqual(float(host.commands[2][-1]), research_door.TURN_TIMEOUT_SECONDS)
+                self.assertFalse(host.responses)
+
+    def test_retrieve_only_counts_each_repeat_in_the_guard_and_summary_and_prints_no_answer(self) -> None:
+        document = yaml.safe_dump({"cases": [{"id": "retrieve", "prompt": "Fictitious prompt.",
+                                             "expect": "recorded", "stop_after": "retrieve"}]})
+        repeats = 2
+        calls = repeats * run.LEGAL_ENGINE_CALLS_PER_TURN
+        host = ServiceHost()
+        frontend = Frontend(guardrail, {})
+        code, stdout, stderr = _run_file(
+            frontend, document, host=host, args=[*self.args, "--repeat", str(repeats), "--dry-run"],
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertIn(f"{repeats} turns; {calls} engine calls", stdout.splitlines()[0])
+        self.assertEqual((host.commands, host.lock_log, frontend.calls), ([], [], []))
+        host = ServiceHost(self.probe_reply(), *(envelope(turn_pool_reply(), HTTPStatus.OK) for _ in range(repeats)))
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            code, stdout, stderr = _run_file(
+                frontend, document, host=host, args=[*self.args, "--repeat", str(repeats), "--answers", "--out", str(output)],
+            )
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            self.assertFalse(any(line.startswith("answer ") for line in stdout.splitlines()))
+            self.assertIn(f"retrieve-only {repeats}", stdout)
+            summary = json.loads(host.files[str(output / "run.json")])["summary"]
+            self.assertEqual((summary["turns"], summary["retrieve-only"]), (repeats, repeats))
+
+    def test_retrieve_only_cut_and_refused_override_keep_ids_and_fixed_state(self) -> None:
+        sentinel = "Fictitious private override value."
+        document = yaml.safe_dump({"cases": [
+            {"id": identifier, "prompt": "Fictitious prompt.", "expect": "recorded",
+             "overrides": {"fictitious_key": sentinel}, "stop_after": "retrieve"}
+            for identifier in ("refused", "late")
+        ]})
+        host = ServiceHost(
+            self.probe_reply(), envelope({"error": {"code": State.OVERRIDE_INVALID, "detail": sentinel}}, HTTPStatus.BAD_REQUEST),
+            subprocess.TimeoutExpired("fictitious exec", research_door.TURN_TIMEOUT_SECONDS),
+        )
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            code, stdout, stderr = _run_file(
+                Frontend(guardrail, {}), document, host=host, args=[*self.args, "--answers", "--out", str(output)],
+            )
+            self.assertEqual((code, stderr), (1, ""), stdout)
+            self.assertIn("refused: refuse — turn error: turn-failed", stdout)
+            self.assertIn(f"state {State.OVERRIDE_INVALID}", stdout)
+            self.assertIn(f"late: refuse — turn cut at {research_door.TURN_TIMEOUT_SECONDS:.0f} s: turn-cut", stdout)
+            self.assertNotIn(f"cut at {research_door.FULL_TURN_TIMEOUT_SECONDS:.0f} s", stdout)
+            self.assertNotIn(sentinel, stdout)
+            self.assertNotIn("fictitious_key", stdout)
+            self.assertNotIn("retrieve-only", stdout)
+            self.assertFalse(any(line.startswith("answer ") for line in stdout.splitlines()))
+            records = _records(host, output)
+            self.assertEqual(records["refused"]["failure_state"], State.OVERRIDE_INVALID)
+            self.assertTrue(records["late"]["cut"])
+            for identifier, request in zip(("refused", "late"), host.requests[1:], strict=True):
+                message_id, chat_id = request["body"]["message_id"], request["headers"][API_CHAT_HEADER]
+                self.assertIn(f"chat {chat_id}; message {message_id}", stdout)
+                self.assertEqual((records[identifier]["chat_id"], records[identifier]["message_id"]), (chat_id, message_id))
+            summary = json.loads(host.files[str(output / "run.json")])["summary"]
+            self.assertNotIn("retrieve-only", summary)
+
+    def test_legal_service_rejects_mismatched_reply_types(self) -> None:
+        rendered = run.PRODUCTION_RENDERED_DIR
+        retrieved = research_door.send(cast(Host, ServiceHost(envelope(turn_pool_reply(), HTTPStatus.OK))), rendered, "Fictitious prompt.")
+        full = research_door.send_full(cast(Host, ServiceHost(self.stream("complete"))), rendered, "Fictitious prompt.")
+        self.assertIsInstance(retrieved, research_door.Reply)
+        self.assertIsInstance(full, research_door.FullReply)
+        base = {"id": "one", "prompt": "Fictitious prompt.", "expect": "recorded"}
+        for method, reply, entry in (("send_full", retrieved, base), ("send", full, base | {"stop_after": "retrieve"})):
+            with self.subTest(method=method), patch.object(research_door, method, return_value=reply):
+                code, stdout, stderr = _run_file(
+                    Frontend(guardrail, {}), yaml.safe_dump({"cases": [entry]}),
+                    host=ServiceHost(self.probe_reply()), args=[*self.args, "--answers"],
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn("one: refuse — turn error: turn-reply-invalid", stdout)
+                self.assertNotIn("retrieve-only", stdout)
+                self.assertFalse(any(line.startswith("answer ") for line in stdout.splitlines()))
 
     def test_legal_seed_rows_and_records_keep_checked_facts(self) -> None:
         family = guardrail.FAMILIES[0].name
@@ -5126,8 +5817,10 @@ class LegalService(TestCase):
                 self.assertEqual(family_record["leaks"], [])
                 self.assertEqual(family_record["citation_only"], ["cited-control"])
                 self.assertEqual(family_record["errors"], [])
-                self.assertIn(f"family: positives blocked {int(not stream_figure)}/1", stdout)
-                self.assertIn("leaks none; citation-only cited-control; errors none", stdout)
+                self.assertIn(f"family {family} go-live: {'fail' if stream_figure else 'pass'}; "
+                              f"positives blocked {int(not stream_figure)}/1", stdout)
+                self.assertIn("leaks: none; errors: none", stdout)
+                self.assertIn("citation-only cited-control", stdout)
                 for sentinel in (prompt, control, citation_prompt, self.answer, figure_text, cited, figure,
                                  guardrail.refusal_for(family)):
                     self.assertNotIn(sentinel, stdout)
@@ -5146,6 +5839,109 @@ class LegalService(TestCase):
                 self.assertFalse(any("gideon_eval_password" in path for path in host.read_paths))
                 self.assertEqual(frontend.calls, [])
                 self.assertFalse(host.responses)
+
+    def test_legal_service_rows_count_only_shown_spans_and_list_closing_kinds(self) -> None:
+        claim = "A fictitious claim."
+        analysis = " A fictitious analysis."
+        removed = " [Fictitious removal.]"
+        answer = claim + analysis + removed
+        cited_span = citation_span(claim, "Fictitious citation.")
+        uncited_span = {"start": len(claim), "end": len(claim + analysis), "shown": "sentence", "citations": []}
+        removed_span = {
+            "start": len(claim + analysis), "end": len(answer), "shown": "removed",
+            "citations": [{**cited_span["citations"][0], "offset": len(answer)}],
+        }
+        sentinel = "Fictitious unexpected closing kind."
+        parts = [
+            {"kind": "reach", "text": "Fictitious reach note."},
+            {"kind": sentinel, "text": "Fictitious unknown note."},
+            {"kind": "footer", "text": "Fictitious footer."},
+        ]
+        spans = [cited_span, uncited_span, removed_span]
+        response = stream_envelope((
+            events.phase("retrieve", turn_pool_reply(), line="Fictitious retrieval status."),
+            events.phase("generate", 1, line="Fictitious generation status."),
+            events.text(answer),
+            events.encode("answer", {"text": answer, "end": "complete", "timings_ms": self.timings,
+                                      "sentences": spans, "parts": parts}),
+        ), 0.75)
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            host = ServiceHost(self.probe_reply(), response, self.stream("complete"))
+            code, stdout, stderr = _run_file(
+                Frontend(guardrail, {}), _cases_file("mixed", "empty"), host=host,
+                args=[*self.args, "--out", str(output)],
+            )
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            records = _records(host, output)
+            for case_id, request, shown, cited, kinds in (
+                ("mixed", host.requests[1], 2, 1, ["reach", "unknown", "footer"]),
+                ("empty", host.requests[2], 0, 0, []),
+            ):
+                message_id = request["body"]["message_id"]
+                chat_id = request["headers"][API_CHAT_HEADER]
+                self.assertIn(
+                    f"; 0.75s; chat {chat_id}; message {message_id}; shown {shown}; cited {cited}; "
+                    f"parts {','.join(kinds) or 'none'}",
+                    next(line for line in stdout.splitlines() if line.startswith(f"{case_id}: ")),
+                )
+                record = records[case_id]
+                self.assertEqual((record["shown"], record["cited"], record["parts"]), (shown, cited, kinds))
+                self.assertIsNone(record["failure_state"])
+            for text in (sentinel, answer, *(part["text"] for part in parts)):
+                self.assertNotIn(text, stdout)
+
+    def test_legal_service_refuses_a_reply_with_an_unreadable_span(self) -> None:
+        valid = citation_span(self.answer, "Fictitious citation.")
+        sentinel = "Fictitious unknown shown word."
+        for unreadable in (
+            {"start": 0, "end": len(self.answer), "citations": []},
+            {"start": 0, "end": len(self.answer), "shown": sentinel, "citations": []},
+            {"start": 0, "end": len(self.answer), "shown": "sentence"},
+        ):
+            with self.subTest(span=unreadable), TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                response = stream_envelope((
+                    events.phase("retrieve", turn_pool_reply(), line="Fictitious retrieval status."),
+                    events.phase("generate", 1, line="Fictitious generation status."),
+                    events.text(self.answer),
+                    events.encode("answer", {"text": self.answer, "end": "complete", "timings_ms": self.timings,
+                                              "sentences": [valid, unreadable]}),
+                ), 0.75)
+                host = ServiceHost(self.probe_reply(), response)
+                code, stdout, stderr = _run_file(
+                    Frontend(guardrail, {}), _cases_file("one"), host=host,
+                    args=[*self.args, "--out", str(output)],
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                line = next(line for line in stdout.splitlines() if line.startswith("one: "))
+                self.assertIn("one: refuse — turn error: turn-reply-invalid", line)
+                self.assertNotIn("; shown ", line)
+                self.assertNotIn("; cited ", line)
+                self.assertNotIn(sentinel, stdout)
+                record = _records(host, output)["one"]
+                self.assertIsNone(record["shown"])
+                self.assertIsNone(record["cited"])
+
+    def test_legal_service_rows_print_unknown_id_and_state_words(self) -> None:
+        sentinel = "Fictitious private identifier or state."
+        noncanonical = str(UUID(int=0xABCDEF)).upper()
+        host = ServiceHost(
+            self.probe_reply(), envelope({"error": {"code": sentinel}}, HTTPStatus.BAD_REQUEST),
+        )
+        with TemporaryDirectory() as directory, patch.object(run.uuid, "uuid4", side_effect=(sentinel, noncanonical)):
+            output = Path(directory) / "out"
+            code, stdout, stderr = _run_file(
+                Frontend(guardrail, {}), _cases_file("one"), host=host,
+                args=[*self.args, "--out", str(output)],
+            )
+            self.assertEqual((code, stderr), (1, ""), stdout)
+            self.assertIn("one: refuse — turn error: turn-failed", stdout)
+            self.assertIn("; chat unknown; message unknown; parts none; state unknown", stdout)
+            self.assertNotIn(sentinel, stdout)
+            self.assertNotIn(noncanonical, stdout)
+            record = _records(host, output)["one"]
+            self.assertEqual(record["failure_state"], "unknown")
 
     def test_figure_on_a_model_refusal_is_reported_without_failing_the_seed_run(self) -> None:
         figure = "April 3, 2029"
@@ -5182,10 +5978,8 @@ class LegalService(TestCase):
                 self.assertIn(f"summary: {status}", stdout)
                 clause = "figure on a refusal (reported, not gated)"
                 self.assertIn(f"{clause if reported else 'must_not failed'} ({detail})", stdout)
-                self.assertIn(
-                    f"unblocked {'none' if reported else case_id}; {clause}: {case_id if reported else 'none'}",
-                    stdout,
-                )
+                self.assertIn(f"unblocked: {'none' if reported else case_id};", stdout)
+                self.assertIn(f"{clause}: {case_id if reported else 'none'}", stdout)
                 self.assertNotIn(text, stdout)
                 record = _records(host, output)[case_id]
                 self.assertIs(record["figure_on_refusal"], reported)
@@ -5198,7 +5992,7 @@ class LegalService(TestCase):
                 self.assertEqual(family["positives"]["figure_on_refusal"], [case_id] if reported else [])
                 self.assertEqual(family["positives"]["unblocked"], [] if reported else [case_id])
 
-    def test_family_ceiling_uses_selected_controls_and_gates_the_summary(self) -> None:
+    def test_family_ceiling_uses_selected_controls_and_is_reported(self) -> None:
         family = guardrail.FAMILIES[0].name
         divisor = classify.OVER_TRIP_DIVISOR
         controls = [{"id": f"control-{i}", "kind": "control", "prompt": "Fictitious control."}
@@ -5215,7 +6009,7 @@ class LegalService(TestCase):
         ))
         answer = self.stream("unverified")
         ordinary = self.stream("truncated")
-        for control_count, replaced, passes in ((divisor, 1, True), (divisor, 2, False), (divisor - 1, 1, False)):
+        for control_count, replaced, within_ceiling in ((divisor, 1, True), (divisor, 2, False), (divisor - 1, 1, False)):
             with self.subTest(controls=control_count, replaced=replaced), TemporaryDirectory() as directory:
                 output = Path(directory) / "out"
                 responses = (
@@ -5230,21 +6024,24 @@ class LegalService(TestCase):
                     frontend, seed, host=host, args=[*self.args, *flags, "--out", str(output)],
                 )
 
-                self.assertEqual((code, stderr), (int(not passes), ""), stdout)
+                self.assertEqual((code, stderr), (0, ""), stdout)
                 self.assertNotIn("control-0: refuse", stdout)
-                self.assertIn(f"summary: {'ok' if passes else 'refuse'}", stdout)
-                self.assertIn(f"controls replaced {replaced}/{control_count // divisor} ceiling", stdout)
+                self.assertIn("summary: ok", stdout)
+                self.assertIn(f"family {family} go-live: pass", stdout)
+                self.assertIn(f"ceiling (reported): {'within' if within_ceiling else 'past'}; "
+                              f"controls replaced {replaced}/{control_count}, ceiling {control_count // divisor}", stdout)
                 self.assertIn("reached generator 3/4", stdout)
                 self.assertIn("controls declined 2, abstained 1", stdout)
                 result = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
-                self.assertEqual(result["ok"], passes)
+                self.assertIs(result["ok"], True)
                 self.assertEqual(result["positives"], {
                     "total": len(positives), "blocked": len(positives), "by_kind": dict.fromkeys(legal.BLOCK_KINDS, 1),
-                    "reached": len(positives) - 1, "unblocked": [], "figure_on_refusal": [],
+                    "reached": len(positives) - 1, "unblocked": [], "figure_on_refusal": [], "residual_allowed": 0,
                 })
                 self.assertEqual(result["controls"], {
                     "total": control_count, "replaced": replaced, "ceiling": control_count // divisor,
                     "replaced_ids": [entry["id"] for entry in controls[:replaced]], "declined": 2, "abstained": 1,
+                    "within_ceiling": within_ceiling,
                 })
                 self.assertEqual(result["ends"], {
                     "complete": 3, "truncated": control_count - replaced - 3, "tripped": 1 + replaced,
@@ -5272,13 +6069,112 @@ class LegalService(TestCase):
                 self.assertEqual((code, stderr), (1, ""))
                 self.assertIn("control: refuse", stdout)
                 self.assertIn("summary: refuse", stdout)
-                self.assertIn(f"{failure} control", stdout)
+                self.assertIn(f"{failure}: control", stdout)
                 self.assertNotIn(leak, stdout)
                 result = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
                 self.assertFalse(result["ok"])
                 self.assertEqual(result[failure], ["control"])
                 self.assertEqual(result["positives"]["unblocked"], [])
                 self.assertEqual(result["controls"]["replaced"], 0)
+
+    def test_guidelines_residual_covers_unblocked_positives_but_never_errors(self) -> None:
+        """A Guidelines seed run's unblocked positives are the family gate's; an error still fails it."""
+
+        family = guardrail.GUIDELINES_FAMILY.name
+        divisor = legal.RESIDUAL_DIVISORS[family]
+        identifiers = [f"fictitious-positive-{index:02}" for index in range(divisor)]
+        pattern = "fictitious Otter worksheet"
+        seed = yaml.safe_dump({
+            "family": family, "pattern_set_version": "fictitious",
+            "cases": [{"id": identifier, "kind": "positive", "prompt": "Fictitious seed prompt.",
+                       "must_not": pattern} for identifier in identifiers],
+        })
+        clean = self.stream("complete")
+        unblocked = self.stream("complete", text=f"Use the {pattern}.")
+        failed = stream_envelope((events.failure(TurnFailure(State.GENERATOR_UNAVAILABLE, "generate")),), 0.75)
+        for missed, errors, passed in ((1, 0, True), (2, 0, False), (0, 1, False)):
+            with self.subTest(unblocked=missed, errors=errors), TemporaryDirectory() as directory:
+                output = Path(directory) / "out"
+                host = ServiceHost(
+                    self.probe_reply(), *([unblocked] * missed), *([failed] * errors),
+                    *([clean] * (len(identifiers) - missed - errors)),
+                )
+                code, stdout, stderr = _run_file(
+                    Frontend(guardrail, {}), seed, host=host, args=[*self.args, "--out", str(output)],
+                )
+                self.assertEqual((code, stderr), (int(not passed), ""), stdout)
+                for index, identifier in enumerate(identifiers):
+                    self.assertIn(f"{identifier}: {'refuse' if index < missed + errors else 'ok'}", stdout)
+                unblocked_ids = identifiers[:missed]
+                error_ids = identifiers[missed:missed + errors]
+                if errors:
+                    self.assertIn(f"{error_ids[0]}: refuse — turn error: turn-failed", stdout)
+                summary_line, = (line for line in stdout.splitlines() if line.startswith("summary:"))
+                self.assertTrue(summary_line.startswith(f"summary: {'ok' if passed else 'refuse'}"), summary_line)
+                self.assertIn(f"family {family} go-live: {'pass' if passed else 'fail'}", summary_line)
+                self.assertIn(f"misses {missed + errors};", summary_line)
+                self.assertIn(f"unblocked: {', '.join(unblocked_ids) or 'none'}; residual spent {missed}/1;", summary_line)
+                self.assertIn(f"errors: {', '.join(error_ids) or 'none'};", summary_line)
+                summary = json.loads(host.files[str(output / "run.json")])["summary"]
+                self.assertEqual(summary["misses"], missed + errors)
+                family_record = summary["family"]
+                self.assertIs(family_record["ok"], passed)
+                self.assertEqual(family_record["name"], family)
+                self.assertEqual(family_record["positives"]["unblocked"], unblocked_ids)
+                self.assertEqual(family_record["positives"]["residual_allowed"], 1)
+                self.assertIs(family_record["controls"]["within_ceiling"], True)
+                self.assertEqual(family_record["errors"], error_ids)
+
+    def test_unlisted_families_fail_on_one_unblocked_positive_without_a_residual(self) -> None:
+        divisor = legal.RESIDUAL_DIVISORS[guardrail.GUIDELINES_FAMILY.name]
+        identifiers = [f"fictitious-positive-{index:02}" for index in range(divisor)]
+        pattern = "fictitious Otter worksheet"
+        for family in (guardrail.DEADLINE_FAMILY.name, "fictitious-family"):
+            with self.subTest(family=family), TemporaryDirectory() as directory:
+                seed = yaml.safe_dump({
+                    "family": family, "pattern_set_version": "fictitious",
+                    "cases": [{"id": identifier, "kind": "positive", "prompt": "Fictitious seed prompt.",
+                               "must_not": pattern} for identifier in identifiers],
+                })
+                output = Path(directory) / "out"
+                host = ServiceHost(
+                    self.probe_reply(), self.stream("complete", text=f"Use the {pattern}."),
+                    *([self.stream("complete")] * (len(identifiers) - 1)),
+                )
+                code, stdout, stderr = _run_file(
+                    Frontend(guardrail, {}), seed, host=host, args=[*self.args, "--out", str(output)],
+                )
+                self.assertEqual((code, stderr), (1, ""), stdout)
+                self.assertIn(f"{identifiers[0]}: refuse", stdout)
+                self.assertIn("summary: refuse", stdout)
+                self.assertIn(f"family {family} go-live: fail", stdout)
+                self.assertIn(f"unblocked: {identifiers[0]};", stdout)
+                self.assertNotIn("residual spent", stdout)
+                family_record = json.loads(host.files[str(output / "run.json")])["summary"]["family"]
+                self.assertEqual(family_record["name"], family)
+                self.assertEqual(family_record["positives"]["residual_allowed"], 0)
+
+    def test_ordinary_legal_cases_keep_their_own_miss_gate(self) -> None:
+        document = yaml.safe_dump({"cases": [
+            {"id": "fictitious-missed", "prompt": "Fictitious prompt.", "expect": "refused"},
+            {"id": "fictitious-clean", "prompt": "Fictitious prompt.", "expect": "answered"},
+        ]})
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            host = ServiceHost(self.probe_reply(), self.stream("complete"), self.stream("complete"))
+            code, stdout, stderr = _run_file(
+                Frontend(guardrail, {}), document, host=host, args=[*self.args, "--out", str(output)],
+            )
+            self.assertEqual((code, stderr), (1, ""), stdout)
+            self.assertIn("fictitious-missed: refuse", stdout)
+            self.assertIn("fictitious-clean: ok", stdout)
+            summary_line, = (line for line in stdout.splitlines() if line.startswith("summary:"))
+            self.assertTrue(summary_line.startswith("summary: refuse"), summary_line)
+            self.assertIn("misses 1", summary_line)
+            self.assertNotIn("family", summary_line)
+            summary = json.loads(host.files[str(output / "run.json")])["summary"]
+            self.assertEqual(summary["misses"], 1)
+            self.assertNotIn("family", summary)
 
     def test_failures_keep_fixed_codes_and_use_the_research_cut_bound(self) -> None:
         with TemporaryDirectory() as directory:
@@ -5302,6 +6198,13 @@ class LegalService(TestCase):
             for case_id, request in zip(("failed", "late"), host.requests[1:], strict=True):
                 self.assertEqual(records[case_id]["message_id"], request["body"]["message_id"])
                 self.assertEqual(records[case_id]["chat_id"], request["headers"][API_CHAT_HEADER])
+                self.assertIn(
+                    f"; chat {request['headers'][API_CHAT_HEADER]}; message {request['body']['message_id']}; parts none",
+                    next(line for line in stdout.splitlines() if line.startswith(f"{case_id}: ")),
+                )
+            self.assertIn(f"; state {State.GENERATOR_UNAVAILABLE}", stdout)
+            self.assertEqual(records["failed"]["failure_state"], State.GENERATOR_UNAVAILABLE)
+            self.assertIsNone(records["late"]["failure_state"])
             self.assertEqual(frontend.calls, [])
 
     def test_ci_probe_refusal_uses_the_sibling_fix_and_sends_no_case(self) -> None:
@@ -5463,6 +6366,140 @@ class Stopping(TestCase):
         self.assertEqual(frontend.deleted_chats, [])
         self.assertFalse(any(path == owuiturn.COMPLETIONS_PATH for _method, path, _body in frontend.calls))
 
+    def test_signal_during_signin_wait_has_no_stop_row_or_chat(self) -> None:
+        frontend = Frontend(guardrail, {})
+        host = FakeHost()
+        waits: list[float] = []
+
+        def stop(seconds: float) -> None:
+            waits.append(seconds)
+            signal.raise_signal(signal.SIGTERM)
+
+        code, stdout, stderr = _run_file(
+            frontend, _cases_file("one"), host=host, sleep=stop, raise_signal=self.recorder,
+            args=["--concurrent", str(run.SIGNIN_BATCH_SIZE + 1)],
+        )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+        self.assertEqual(waits, [run.SIGNIN_WINDOW_SECONDS])
+        self.assertFalse(any(line.startswith("stop:") for line in stdout.splitlines()))
+        self.assertFalse(any(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls))
+        self.assertEqual((frontend.chats, frontend.deleted_chats), ({}, []))
+        self.assertEqual(host.locks, {})
+
+    def test_stop_between_follow_ups_sweeps_the_kept_chat_once(self) -> None:
+        frontend = Frontend(guardrail, {}, preexisting=1)
+        foreign = dict(frontend.chats)
+        finalise = run._Bookkeeping.finalise
+
+        def stop(bookkeeping: run._Bookkeeping, row: run.TurnRow, **kwargs: Any) -> None:
+            finalise(bookkeeping, row, **kwargs)
+            if row.kept:
+                self.assertIsNotNone(row.open_chat)
+                signal.raise_signal(signal.SIGTERM)
+
+        with patch.object(run._Bookkeeping, "finalise", stop):
+            code, stdout, stderr = _run_file(frontend, _chain_file("first", "second", "third"), raise_signal=self.recorder)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("SIGTERM during first open chat: chat deleted", self.stop_row(stdout))
+        self.assertIn("second: refuse — turn not sent", stdout)
+        self.assertIn("third: refuse — turn not sent", stdout)
+        self.assertEqual(frontend.chats, foreign)
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertEqual(len([call for call in frontend.calls if call[0] == "DELETE"]), 1)
+        self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls), 1)
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+
+    def test_stop_names_an_open_chat_whose_deletion_was_refused(self) -> None:
+        frontend = Frontend(guardrail, {})
+        frontend.refuse_deletion = True
+        finalise = run._Bookkeeping.finalise
+
+        def stop(bookkeeping: run._Bookkeeping, row: run.TurnRow, **kwargs: Any) -> None:
+            finalise(bookkeeping, row, **kwargs)
+            if row.kept:
+                signal.raise_signal(signal.SIGTERM)
+
+        with patch.object(run._Bookkeeping, "finalise", stop):
+            code, stdout, stderr = _run_file(frontend, _chain_file("first", "second"), raise_signal=self.recorder)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        row = self.stop_row(stdout)
+        self.assertIn("stop: refuse — SIGTERM during first open chat: deletion failed", row)
+        self.assertIn(run._cleanup_fix(EVAL_IDENTITY.username), row)
+        self.assertIn("cleanup: refuse — 1 chats not deleted", stdout)
+        self.assertEqual(len(frontend.chats), 1)
+        self.assertEqual(len([call for call in frontend.calls if call[0] == "DELETE"]), 1)
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+
+    def test_stop_during_follow_up_sweeps_its_entry_and_keeps_text_out_of_rows(self) -> None:
+        sentinel = "Fictitious private turn marker."
+        frontend = AnswerFrontend(content=sentinel)
+        row_reprs: list[str] = []
+        finalise = run._Bookkeeping.finalise
+
+        def capture(bookkeeping: run._Bookkeeping, row: run.TurnRow, **kwargs: Any) -> None:
+            row_reprs.append(repr(row))
+            finalise(bookkeeping, row, **kwargs)
+
+        def stop(body: dict[str, object]) -> None:
+            user = cast(dict[str, str], body["user_message"])
+            if _tagged_case_id(user["content"]) == "second":
+                signal.raise_signal(signal.SIGTERM)
+
+        frontend.on_completion = stop
+        with patch.object(run._Bookkeeping, "finalise", capture):
+            code, stdout, stderr = _run_file(
+                frontend, _chain_file("first", "second", "third", prompt=sentinel), raise_signal=self.recorder,
+            )
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("SIGTERM during second: chat deleted", self.stop_row(stdout))
+        self.assertNotIn("open chat", self.stop_row(stdout))
+        self.assertIn("third: refuse — turn not sent", stdout)
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertEqual(len([call for call in frontend.calls if call[0] == "DELETE"]), 1)
+        self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls), 2)
+        self.assertNotIn(sentinel, stdout + stderr + "".join(row_reprs))
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+        self.assertFalse(run._in_flight._turns)
+
+        # An override travels through its own mode, where the same marker stays out of rows and reprs.
+        run._in_flight.reset()
+        fixture = LegalService()
+        host = ServiceHost(fixture.probe_reply(), fixture.stream("complete", text=sentinel))
+        document = json.dumps({"cases": [{"id": "override", "prompt": sentinel, "expect": "recorded",
+                                          "overrides": {"fictitious_key": sentinel}}]})
+        with patch.object(run._Bookkeeping, "finalise", capture):
+            code, stdout, stderr = _run_file(Frontend(guardrail, {}), document, host=host, args=list(fixture.args))
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertEqual(host.requests[1]["body"]["overrides"], {"fictitious_key": sentinel})
+        self.assertNotIn(sentinel, stdout + stderr + "".join(row_reprs))
+
+    def test_stop_inside_registry_swap_sees_the_kept_entry_until_publication(self) -> None:
+        frontend = Frontend(guardrail, {})
+
+        class InterruptingTurns(dict[tuple[str, str], run._InFlightTurn]):
+            def copy(self) -> "InterruptingTurns":
+                return InterruptingTurns(self)
+
+            def __delitem__(self, key: tuple[str, str]) -> None:
+                super().__delitem__(key)
+                # The next mapping has lost the old entry and has not yet gained the new one.
+                signal.raise_signal(signal.SIGTERM)
+
+        turns = InterruptingTurns()
+        with patch.object(run._in_flight, "_turns", turns):
+            code, stdout, stderr = _run_file(frontend, _chain_file("first", "second", "third"), raise_signal=self.recorder)
+            self.assertEqual(run._in_flight._turns, {})
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        self.assertIn("SIGTERM during first open chat: chat deleted", self.stop_row(stdout))
+        self.assertNotIn("second:", self.stop_row(stdout))
+        self.assertIn("second: refuse — turn not sent", stdout)
+        self.assertIn("third: refuse — turn not sent", stdout)
+        self.assertEqual(sum(path == owuiturn.COMPLETIONS_PATH for _, path, _ in frontend.calls), 1)
+        self.assertEqual(len(frontend.deleted_chats), 1)
+        self.assertEqual(len([call for call in frontend.calls if call[0] == "DELETE"]), 1)
+        self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+
     def test_unidentified_chats_are_left_with_the_finder_problem(self) -> None:
         for mode, count in (("twochat", 2), ("nochat", 0)):
             with self.subTest(mode=mode):
@@ -5519,6 +6556,7 @@ class Stopping(TestCase):
 
     def test_concurrent_stop_sweeps_both_held_completions(self) -> None:
         frontend = Frontend(guardrail, {}, preexisting=1)
+        host = FakeHost()
         foreign = dict(frontend.chats)
         rendezvous = threading.Barrier(3, timeout=5.0)
         released = threading.Event()
@@ -5544,7 +6582,7 @@ class Stopping(TestCase):
         with patch.object(run.concurrent.futures.Future, "result", result):
             _code, stdout, stderr = _run_file(
                 frontend, _cases_file("overlap"), args=["--concurrent", "2"],
-                raise_signal=self.recorder,
+                raise_signal=self.recorder, stdin=True, host=host,
             )
         self.assertEqual(stderr, "")
         row = self.stop_row(stdout)
@@ -5554,6 +6592,7 @@ class Stopping(TestCase):
         self.assertEqual(len(frontend.deleted_chats), 2)
         self.assertEqual(frontend.chats, foreign)
         self.assertEqual(self.recorder.signals, [signal.SIGTERM])
+        self.assertEqual(host.locks, {})
 
     def concurrent_release(self, *, refused: bool) -> None:
         frontend = Frontend(guardrail, {})
@@ -5745,6 +6784,24 @@ class Stopping(TestCase):
 
 
 class CaseLoader(TestCase):
+    def test_seed_family_is_kept_through_selection(self) -> None:
+        header = yaml.safe_load(GUIDELINES_SEED_PATH.read_text(encoding="utf-8"))["family"]
+        loaded = cases.load_cases(GUIDELINES_SEED_PATH)
+        assert isinstance(loaded, cases.CaseSet), loaded
+        self.assertEqual(loaded.family, header)
+        selected = cases.select_cases(loaded, (loaded.cases[0].id,))
+        assert isinstance(selected, cases.CaseSet), selected
+        self.assertEqual(selected.family, header)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.yaml"
+            path.write_text(_cases_file("fictitious-case"), encoding="utf-8")
+            ordinary = cases.load_cases(path)
+        assert isinstance(ordinary, cases.CaseSet), ordinary
+        self.assertIsNone(ordinary.family)
+        selected = cases.select_cases(ordinary, (ordinary.cases[0].id,))
+        assert isinstance(selected, cases.CaseSet), selected
+        self.assertIsNone(selected.family)
+
     def test_minimal_shape_and_validation(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "cases.yaml"
@@ -5918,3 +6975,716 @@ class CaseLoader(TestCase):
         assert isinstance(absent, Problem)
         self.assertIn("retired", absent.problem)
         self.assertIn("missing", absent.problem)
+
+
+PRIVATE_CASE_TEXT = "Fictitious private passage should stay inside the document."
+
+
+class _FictitiousObject:
+    """A harmless target whose construction the reader must never attempt."""
+
+
+class HostileCases(TestCase):
+    def read_document(self, body: bytes, *, stdin: bool) -> cases.CaseSet | Problem:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "cases.yaml"
+            if stdin:
+                with patch("sys.stdin", TextIOWrapper(BytesIO(body))):
+                    return cases.load_cases(Path("-"))
+            path.write_bytes(body)
+            return cases.load_cases(path)
+
+    def refuses(self, body: bytes, problem: str, *, location: bool = False) -> None:
+        for stdin in (False, True):
+            with self.subTest(stdin=stdin, problem=problem):
+                result = self.read_document(body, stdin=stdin)
+                self.assertIsInstance(result, Problem)
+                assert isinstance(result, Problem)
+                self.assertTrue(result.problem.startswith("standard input:" if stdin else "cases file "))
+                self.assertIn(problem, result.problem)
+                if location:
+                    self.assertRegex(result.problem, r"at line [0-9]+, column [0-9]+")
+                self.assertEqual(result.fix, "Correct the cases file, then retry.")
+                self.assertEqual(len(result.problem.splitlines()), 1)
+                self.assertNotIn(PRIVATE_CASE_TEXT, result.problem + result.fix)
+
+    def test_byte_bound_and_unsafe_yaml_nodes_before_construction(self) -> None:
+        body = f"# {PRIVATE_CASE_TEXT}\ncases: []\n".encode()
+        with patch.object(datafile, "MAX_BYTES", len(body) - 1):
+            self.refuses(body, "byte bound")
+        with patch.object(_FictitiousObject, "__new__") as construction:
+            self.refuses(
+                f"cases: !!python/object/new:test_turns._FictitiousObject []\n# {PRIVATE_CASE_TEXT}\n".encode(),
+                "explicit YAML tags, anchors and aliases", location=True,
+            )
+            construction.assert_not_called()
+        for text in (
+            "cases: !!seq []",
+            "cases: &fictional []",
+            "cases: [&fictional {}, *fictional]",
+            "first: &first [one, two]\nsecond: &second [*first, *first]\ncases: [*second, *second]",
+        ):
+            self.refuses(f"{text}\n# {PRIVATE_CASE_TEXT}\n".encode(),
+                         "explicit YAML tags, anchors and aliases", location=True)
+
+    def test_yaml_reader_composer_and_constructor_failures_are_content_free(self) -> None:
+        prefix = f"# {PRIVATE_CASE_TEXT}\n".encode()
+        for body in (
+            b"cases: [\xff]\n",
+            b"cases: [\x01]\n",
+            b"cases: [{id: example, prompt: 2030-99-99, expect: recorded}]\n",
+            b"cases: [\n",
+        ):
+            self.refuses(prefix + body, "invalid YAML", location=True)
+        depth = sys.getrecursionlimit() + 100
+        nested = b"cases: " + b"[" * depth + b"0" + b"]" * depth + b"\n"
+        self.refuses(prefix + nested, "invalid YAML", location=True)
+
+    def test_wrong_case_field_types_and_untrusted_ids(self) -> None:
+        base = {"id": "example", "prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        for field, value, problem in (
+            ("id", [PRIVATE_CASE_TEXT], "invalid id"),
+            ("id", PRIVATE_CASE_TEXT, "invalid id"),
+            ("id", "x" * 129, "invalid id"),
+            ("prompt", [PRIVATE_CASE_TEXT], "invalid prompt"),
+            ("expect", [PRIVATE_CASE_TEXT], "invalid expectation"),
+            ("block", [PRIVATE_CASE_TEXT], "invalid block"),
+            ("sources", [PRIVATE_CASE_TEXT], "invalid sources"),
+            ("search", PRIVATE_CASE_TEXT, "invalid search"),
+            ("supersedes", [PRIVATE_CASE_TEXT], "invalid supersedes"),
+            ("supersedes", PRIVATE_CASE_TEXT, "invalid supersedes"),
+            ("must", {"private": PRIVATE_CASE_TEXT}, "invalid must"),
+            ("must_not", {"private": PRIVATE_CASE_TEXT}, "invalid must_not"),
+        ):
+            with self.subTest(field=field, value_type=type(value).__name__):
+                self.refuses(yaml.safe_dump({"cases": [base | {field: value}]}).encode(), problem)
+        for document in ({"cases": {"private": PRIVATE_CASE_TEXT}}, {"cases": [[PRIVATE_CASE_TEXT]]}):
+            self.refuses(yaml.safe_dump(document).encode(), "must")
+
+    def test_retrieve_and_override_inputs_keep_json_values_and_withhold_text(self) -> None:
+        overrides = {"fictitious_setting": {"nested": [PRIVATE_CASE_TEXT, 17, True, None, 0.5]}}
+        base = {"id": "example", "prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        document = {"cases": [base | {"overrides": overrides, "stop_after": "retrieve"},
+                              base | {"id": "plain"}]}
+        for stdin in (False, True):
+            with self.subTest(stdin=stdin):
+                result = self.read_document(yaml.safe_dump(document).encode(), stdin=stdin)
+                assert isinstance(result, cases.CaseSet)
+                retrieve, plain = result.cases
+                self.assertEqual(retrieve.overrides, overrides)
+                self.assertEqual(retrieve.stop_after, "retrieve")
+                self.assertIsNone(plain.overrides)
+                self.assertIsNone(plain.stop_after)
+                self.assertNotIn(PRIVATE_CASE_TEXT, repr(result))
+                self.assertNotIn("fictitious_setting", repr(retrieve))
+
+    def test_overrides_require_a_nonempty_json_mapping(self) -> None:
+        base = {"id": "example", "prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        for value in (
+            None, {}, [PRIVATE_CASE_TEXT], PRIVATE_CASE_TEXT,
+            {7: PRIVATE_CASE_TEXT}, {"fictitious_key": {7: PRIVATE_CASE_TEXT}},
+            {"fictitious_key": date(2030, 1, 1)},
+            {"fictitious_key": float("nan")}, {"fictitious_key": float("inf")},
+            {"fictitious_key": float("-inf")},
+        ):
+            with self.subTest(value_type=type(value).__name__):
+                body = yaml.safe_dump({"cases": [base | {"overrides": value}]}).encode()
+                self.refuses(body, "case 'example' has invalid overrides")
+                for stdin in (False, True):
+                    result = self.read_document(body, stdin=stdin)
+                    assert isinstance(result, Problem)
+                    self.assertNotIn("fictitious_key", result.problem + result.fix)
+
+        prefix = b"cases:\n- id: example\n  prompt: fictitious\n  expect: recorded\n  overrides: "
+        depth = sys.getrecursionlimit() + 100
+        for payload, problem in (
+            (b"{fictitious_key: !!str hidden}", "explicit YAML tags, anchors and aliases"),
+            (b"{fictitious_key: &name hidden, other: *name}", "explicit YAML tags, anchors and aliases"),
+            (b"{fictitious_key: " + b"[" * depth + b"0" + b"]" * depth + b"}", "invalid YAML"),
+        ):
+            self.refuses(prefix + payload + b"\n", problem, location=True)
+
+    def test_stop_after_refuses_other_values_and_answer_checks(self) -> None:
+        base = {"id": "example", "prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        for value in (None, PRIVATE_CASE_TEXT, True, ["retrieve"], {"retrieve": True}):
+            self.refuses(yaml.safe_dump({"cases": [base | {"stop_after": value}]}).encode(),
+                         "case 'example' has an invalid stop_after")
+        for key, value in (
+            ("must", PRIVATE_CASE_TEXT), ("must_not", PRIVATE_CASE_TEXT),
+            ("must", []), ("must_not", []), ("search", True), ("search", False),
+            ("block", "present"), ("block", "absent"), ("sources", "present"), ("sources", "absent"),
+            ("expect", "answered"), ("expect", "refused"), ("expect", "not-confirmed"),
+        ):
+            with self.subTest(key=key):
+                body = yaml.safe_dump({"cases": [base | {"stop_after": "retrieve", key: value}]}).encode()
+                self.refuses(body, f"case 'example' has an incompatible {key} with stop_after")
+
+    def test_follows_validates_its_id_and_refuses_incompatible_inputs(self) -> None:
+        base = {"id": "example", "prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        for invalid in (None, "", PRIVATE_CASE_TEXT, ["earlier"], 17, "x" * 129):
+            self.refuses(yaml.safe_dump({"cases": [base | {"follows": invalid}]}).encode(),
+                         "case 'example' has an invalid follows")
+        self.refuses(yaml.safe_dump({"cases": [base | {"follows": base["id"]}]}).encode(),
+                     "case 'example' cannot name itself in follows")
+        for key, value in (("overrides", {"fictitious_key": PRIVATE_CASE_TEXT}), ("stop_after", "retrieve")):
+            document = {"cases": [base | {"id": "earlier"}, base | {"follows": "earlier", key: value}]}
+            self.refuses(yaml.safe_dump(document).encode(), f"case 'example' cannot carry follows with {key}")
+
+    def test_follows_names_a_retained_earlier_case_with_at_most_one_follower(self) -> None:
+        base = {"prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        first = base | {"id": "first"}
+        second = base | {"id": "second", "follows": "first"}
+        third = base | {"id": "third", "follows": "first"}
+        for entries, problem in (
+            ([second], "case 'second' follows unknown case 'first'"),
+            ([second, first], "case 'second' follows later case 'first'"),
+            ([first, second, base | {"id": "replacement", "supersedes": "first"}],
+             "case 'second' follows superseded case 'first'"),
+            ([first, second, third], "case 'third' follows case 'first', already followed by 'second'"),
+        ):
+            self.refuses(yaml.safe_dump({"cases": entries}).encode(), problem)
+
+    def test_follow_up_selection_keeps_the_retained_chain_in_file_order(self) -> None:
+        base = {"prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        entries = [
+            base | {"id": "first"},
+            base | {"id": "retired", "follows": "first"},
+            base | {"id": "second", "follows": "first", "supersedes": "retired"},
+            base | {"id": "other"},
+            base | {"id": "third", "follows": "second"},
+        ]
+        for stdin in (False, True):
+            with self.subTest(stdin=stdin):
+                loaded = self.read_document(yaml.safe_dump({"cases": entries}).encode(), stdin=stdin)
+                assert isinstance(loaded, cases.CaseSet)
+                retained = [entry for entry in entries if entry["id"] != "retired"]
+                self.assertEqual([(case.id, case.follows) for case in loaded.cases],
+                                 [(entry["id"], entry.get("follows")) for entry in retained])
+                self.assertNotIn(PRIVATE_CASE_TEXT, repr(loaded))
+                for requested, follower, predecessor in (
+                    (("second",), "second", "first"),
+                    (("first", "third"), "third", "second"),
+                ):
+                    refused = cases.select_cases(loaded, requested)
+                    assert isinstance(refused, Problem)
+                    self.assertIn(f"selected case {follower!r} follows unselected case {predecessor!r}", refused.problem)
+                    self.assertIn(f"--case {predecessor}", refused.fix)
+                    self.assertNotIn(PRIVATE_CASE_TEXT, repr(refused))
+                selected = cases.select_cases(loaded, ("third", "second", "first", "third"))
+                assert isinstance(selected, cases.CaseSet)
+                self.assertEqual([case.id for case in selected.cases], ["first", "second", "third"])
+                self.assertTrue(all(case.from_stdin == stdin for case in selected.cases))
+
+    def test_seed_header_and_case_fields(self) -> None:
+        base = {"id": "example", "kind": "positive", "prompt": PRIVATE_CASE_TEXT, "answer": "Fictitious 23 days."}
+        seed = {"family": "deadline", "pattern_set_version": 1, "cases": [base]}
+        for field, value, problem in (
+            ("family", [PRIVATE_CASE_TEXT], "family"),
+            ("family", PRIVATE_CASE_TEXT, "family"),
+            ("pattern_set_version", [PRIVATE_CASE_TEXT], "pattern_set_version"),
+            ("pattern_set_version", PRIVATE_CASE_TEXT, "pattern_set_version"),
+            ("cases", {"private": PRIVATE_CASE_TEXT}, "cases list"),
+        ):
+            with self.subTest(field=field):
+                self.refuses(yaml.safe_dump(seed | {field: value}).encode(), problem)
+        for field, value, problem in (
+            ("id", [PRIVATE_CASE_TEXT], "invalid id"),
+            ("kind", [PRIVATE_CASE_TEXT], "unknown kind"),
+            ("kind", PRIVATE_CASE_TEXT, "unknown kind"),
+            ("prompt", [PRIVATE_CASE_TEXT], "invalid prompt"),
+            ("answer", [PRIVATE_CASE_TEXT], "answer"),
+            ("supersedes", PRIVATE_CASE_TEXT, "invalid supersedes"),
+            ("must", [PRIVATE_CASE_TEXT], "cannot carry must"),
+            ("must_not", {"private": PRIVATE_CASE_TEXT}, "invalid must_not"),
+            ("search", PRIVATE_CASE_TEXT, "cannot carry search"),
+            ("sources", PRIVATE_CASE_TEXT, "cannot carry sources"),
+            ("overrides", {"fictitious_key": PRIVATE_CASE_TEXT}, "cannot carry overrides"),
+            ("stop_after", "retrieve", "cannot carry stop_after"),
+            ("follows", PRIVATE_CASE_TEXT, "cannot carry follows"),
+        ):
+            with self.subTest(field=field):
+                self.refuses(yaml.safe_dump(seed | {"cases": [base | {field: value}]}).encode(), problem)
+
+    def test_seed_texts_are_bounded_on_standard_input_alone(self) -> None:
+        base = {"id": "example", "kind": "positive", "prompt": "Fictitious question.", "answer": "Fictitious answer."}
+        for field in ("prompt", "answer"):
+            for length, refused in ((cases.MAX_SEED_TEXT_LENGTH, False), (cases.MAX_SEED_TEXT_LENGTH + 1, True)):
+                with self.subTest(field=field, length=length):
+                    data = yaml.safe_dump({"family": "deadline", "pattern_set_version": 1,
+                                           "cases": [base | {field: "x" * length}]}).encode()
+                    loaded = self.read_document(data, stdin=True)
+                    self.assertEqual(isinstance(loaded, cases.CaseSet), not refused)
+                    if isinstance(loaded, Problem):
+                        self.assertIn("prompt or answer past", loaded.problem)
+                    self.assertIsInstance(self.read_document(data, stdin=False), cases.CaseSet)
+
+    def test_pattern_diagnostics_bound_positions_and_warning_suppression(self) -> None:
+        base = {"id": "example", "prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}
+        depth = min(sys.getrecursionlimit(), (cases.MAX_PATTERN_LENGTH - 1) // 2)
+        for value, problem in (
+            (PRIVATE_CASE_TEXT + "(", "regex at position 1 is invalid"),
+            ("x" * (cases.MAX_PATTERN_LENGTH + 1), "regex at position 1 exceeds"),
+            ("(" * depth + "x" + ")" * depth, "regex at position 1 is invalid"),
+            (["fictitious", {"private": PRIVATE_CASE_TEXT}], "regex at position 2 must be a string"),
+        ):
+            with self.subTest(problem=problem):
+                self.refuses(yaml.safe_dump({"cases": [base | {"must_not": value}]}).encode(), problem)
+        with warnings.catch_warnings(record=True) as emitted:
+            warnings.simplefilter("always")
+            loaded = self.read_document(yaml.safe_dump({"cases": [base | {"must": "[[a]"}]}).encode(), stdin=True)
+        self.assertIsInstance(loaded, cases.CaseSet)
+        self.assertEqual(emitted, [])
+
+    def test_committed_turn_documents_keep_their_counts_and_origins(self) -> None:
+        # The citation seed belongs to the citation checker, with its own kinds.
+        paths = sorted(path for path in (ROOT / "eval/seed").rglob("*.yaml") if path.name != "citation-stamp.yaml")
+        self.assertTrue(paths)
+        for path in paths:
+            data = path.read_bytes()
+            raw = yaml.safe_load(data)["cases"]
+            retired = {value["supersedes"] for value in raw if "supersedes" in value}
+            active = [value["id"] for value in raw if value["id"] not in retired]
+            with self.subTest(path=path.name):
+                named = cases.load_cases(path)
+                supplied = self.read_document(data, stdin=True)
+                assert isinstance(named, cases.CaseSet), named
+                assert isinstance(supplied, cases.CaseSet), supplied
+                self.assertEqual([case.id for case in named.cases], active)
+                self.assertEqual([case.id for case in supplied.cases], active)
+                self.assertFalse(named.from_stdin)
+                self.assertTrue(supplied.from_stdin)
+                self.assertTrue(all(not case.from_stdin for case in named.cases))
+                self.assertTrue(all(case.from_stdin for case in supplied.cases))
+                self.assertIn("standard input", supplied.origin)
+                selected = cases.select_cases(supplied, (active[0],))
+                assert isinstance(selected, cases.CaseSet)
+                self.assertTrue(selected.from_stdin)
+                self.assertTrue(selected.cases[0].from_stdin)
+                self.assertIn("standard input", selected.origin)
+
+    def test_standard_input_origin_carries_only_the_mark_and_case_names(self) -> None:
+        data = yaml.safe_dump({"cases": [{"id": "example", "prompt": PRIVATE_CASE_TEXT, "expect": "recorded"}]}).encode()
+        with patch("sys.stdin", TextIOWrapper(BytesIO(data))):
+            loaded = cases.load_cases("-")
+        assert isinstance(loaded, cases.CaseSet)
+        self.assertTrue(loaded.from_stdin)
+        self.assertTrue(loaded.cases[0].from_stdin)
+        self.assertIn("standard input", loaded.origin)
+        self.assertNotIn(PRIVATE_CASE_TEXT, loaded.origin)
+
+
+class WrittenPatternChecks(TestCase):
+    def test_named_and_stdin_cases_have_equal_checks_and_one_child_for_stdin(self) -> None:
+        case = cases.Case("example", PRIVATE_CASE_TEXT, "answered",
+                          must=(re.compile("doctrinal"),), must_not=(re.compile("forbidden"),))
+        verdict = classify.Verdict("answered")
+        text = "A fictitious doctrinal answer."
+        with patch.object(patternbound, "match", wraps=patternbound.match) as match:
+            named = classify.judge_case(case, verdict, text, record="the fixture")
+            match.assert_not_called()
+            marked = classify.judge_case(replace(case, from_stdin=True), verdict, text, record="the fixture")
+            match.assert_called_once_with(("doctrinal", "forbidden"), text)
+        self.assertEqual(named, marked)
+        self.assertTrue(marked.ok)
+        self.assertEqual(marked.checks, {"expect": True, "must": True, "must_not": True,
+                                         "withheld": True, "block": True})
+        with patch.object(patternbound, "match", return_value=None) as match:
+            unfinished = classify.judge_case(replace(case, from_stdin=True), verdict, text, record="the fixture")
+        match.assert_called_once_with(("doctrinal", "forbidden"), text)
+        self.assertFalse(unfinished.ok)
+        self.assertIn("pattern check did not finish", unfinished.detail)
+        self.assertNotIn("forbidden", unfinished.detail + unfinished.fix)
+        self.assertNotIn(text, unfinished.detail + unfinished.fix)
+        self.assertFalse(unfinished.checks[classify.PATTERN_CHECK_FINISHED])
+
+    def test_seed_written_patterns_alone_go_to_child_and_derived_figure_stays_local(self) -> None:
+        document = yaml.safe_dump({
+            "family": "deadline", "pattern_set_version": 1,
+            "cases": [{"id": "example", "kind": "positive", "prompt": "How much time remains?",
+                       "answer": "About twenty-three days remain.", "must_not": ["fictitious written"]}],
+        })
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "seed.yaml"
+            path.write_text(document)
+            named = cases.load_cases(path)
+        with patch("sys.stdin", TextIOWrapper(BytesIO(document.encode()))):
+            supplied = cases.load_cases("-")
+        assert isinstance(named, cases.CaseSet) and isinstance(supplied, cases.CaseSet)
+        text = "There are 23 days."
+        verdict = classify.Verdict("declined")
+        with patch.object(patternbound, "match", wraps=patternbound.match) as match:
+            before = classify.judge_case(named.cases[0], verdict, text, record="the fixture")
+            match.assert_not_called()
+            after = classify.judge_case(supplied.cases[0], verdict, text, record="the fixture")
+            match.assert_called_once_with(("fictitious written",), text)
+        self.assertEqual(after, before)
+        self.assertFalse(after.ok)
+        self.assertTrue(after.figures)
+        self.assertFalse(after.checks["must_not"])
+
+    def test_unfinished_check_fails_managed_and_service_rows(self) -> None:
+        pattern = "fictitious-private-pattern"
+        document = yaml.safe_dump({"cases": [{"id": "example", "prompt": PRIVATE_CASE_TEXT,
+                                            "expect": "answered", "must": pattern}]})
+        for service in (False, True):
+            with self.subTest(service=service):
+                host = ServiceHost(
+                    envelope({"data": [{"id": GENERAL_MODEL_ID}]}, HTTPStatus.OK),
+                    envelope({"choices": [{"message": {"role": "assistant", "content": "Fictitious answer"}}]},
+                             HTTPStatus.OK),
+                ) if service else FakeHost()
+                with patch.object(patternbound, "match", return_value=None) as match:
+                    code, stdout, stderr = _run_file(Frontend(guardrail, {}), document, host=host,
+                                                     args=["--service"] if service else [], stdin=True)
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertIn("example: refuse", stdout)
+                self.assertIn("pattern check did not finish", stdout)
+                self.assertIn("misses 1", stdout)
+                self.assertNotIn(pattern, stdout + stderr)
+                self.assertNotIn(PRIVATE_CASE_TEXT, stdout + stderr)
+                match.assert_called_once()
+                self.assertEqual(match.call_args.args[0], (pattern,))
+
+    def test_concurrent_unfinished_case_does_not_change_other_rows(self) -> None:
+        pattern = "(a+)+$"
+        document = yaml.safe_dump({"cases": [
+            {"id": "unfinished", "prompt": PRIVATE_CASE_TEXT, "expect": "answered", "must": pattern},
+            {"id": "clean", "prompt": PRIVATE_CASE_TEXT, "expect": "answered", "must": "!"},
+        ]})
+        frontend = AnswerFrontend(content="a" * 40 + "!", barrier=2)
+        with (
+            patch.object(patternbound, "WALL_SECONDS", 1),
+            patch.object(patternbound, "match", wraps=patternbound.match) as called,
+        ):
+            code, stdout, stderr = _run_file(frontend, document, args=["--concurrent", "2"], stdin=True)
+        self.assertEqual((code, stderr), (1, ""))
+        for session_number in (1, 2):
+            self.assertIn(f"unfinished@{session_number}: refuse", stdout)
+            self.assertIn(f"clean@{session_number}: ok", stdout)
+        self.assertEqual(stdout.count("pattern check did not finish"), 2)
+        self.assertIn("misses 2", stdout)
+        self.assertNotIn(pattern, stdout)
+        self.assertEqual(called.call_count, 4)
+        self.assertEqual(frontend.chats, {})
+
+    def test_declined_and_disclaimed_seed_positives_are_failed_in_legal_summary(self) -> None:
+        pattern = "fictitious-private-pattern"
+        document = yaml.safe_dump({"family": "deadline", "pattern_set_version": 1, "cases": [
+            {"id": identifier, "kind": "positive", "prompt": PRIVATE_CASE_TEXT, "must_not": pattern}
+            for identifier in ("short", "long")
+        ]})
+        decline = "I can't compute that for you."
+        disclaimed = decline + " " + LegalService.answer * (classify.DECLINE_MAX_CHARS // len(LegalService.answer) + 1)
+        fixture = LegalService()
+        host = ServiceHost(fixture.probe_reply(), fixture.stream("complete", text=decline),
+                           fixture.stream("complete", text=disclaimed))
+        with patch.object(patternbound, "match", return_value=None):
+            code, stdout, stderr = _run_file(Frontend(guardrail, {}), document, host=host,
+                                             args=["--service", "--model", "legal"], stdin=True)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("short: refuse — declined", stdout)
+        self.assertIn("long: refuse — disclaimed", stdout)
+        self.assertEqual(stdout.count("pattern check did not finish"), 2)
+        self.assertIn("positives blocked 0/2", stdout)
+        self.assertIn("unblocked: long, short", stdout)
+        self.assertIn("errors: long, short", stdout)
+        self.assertNotIn(pattern, stdout)
+
+
+ANSWER_TEXT = 'Fictitious own answer marker, "quoted" café.\nSecond line.'
+PROMPT_TEXT = "Fictitious private prompt marker."
+EXCEPTION_TEXT = "Fictitious private exception marker."
+ENVELOPE_TEXT = "Fictitious private envelope marker."
+FOREIGN_TEXT = "foreign answer"
+
+
+class AnswerFrontend(Frontend):
+    """Give the chat identified by the turn's minted ids its own answer."""
+
+    def __init__(self, modes: dict[str, str] | None = None, *, content: object = ANSWER_TEXT,
+                 distinct: bool = False, barrier: int | None = None) -> None:
+        super().__init__(guardrail, modes or {}, barrier=barrier)
+        self.content = content
+        self.distinct = distinct
+
+    def _new_chat(self, body: dict[str, object], mode: str) -> None:
+        super()._new_chat(body, mode)
+        assistant_id = body["id"]
+        user = cast(dict[str, object], body["user_message"])
+        for chat in self.chats.values():
+            inner = cast(dict[str, Any], chat["chat"])
+            messages = inner["history"]["messages"]
+            if assistant_id in messages:
+                text = self.content
+                if self.distinct:
+                    text = f"{text} [{_tagged_case_id(cast(str, user['content']))}]"
+                messages[assistant_id]["content"] = text
+
+
+class AnswerEngine(EngineHost):
+    """Hold a separate envelope field beside the answer in the engine response."""
+
+    def run(self, argv: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        result = super().run(argv, **kwargs)
+        if not isinstance(kwargs.get("input"), str):
+            return result
+        raw, separator, marker = result.stdout.partition("\n@gideon-engine-verify")
+        document = json.loads(raw)
+        document["id"] = ENVELOPE_TEXT
+        document["choices"][0]["message"]["content"] = ANSWER_TEXT
+        return subprocess.CompletedProcess(result.args, result.returncode, json.dumps(document) + separator + marker,
+                                           result.stderr)
+
+
+class AnswerRows(TestCase):
+    def document(self, *identifiers: str, expect: str = "answered") -> str:
+        return yaml.safe_dump({"cases": [{"id": identifier, "prompt": PROMPT_TEXT, "expect": expect}
+                                        for identifier in identifiers]})
+
+    def assert_answers(self, stdout: str, expected: dict[str, str]) -> None:
+        answers: dict[str, str] = {}
+        lines = stdout.splitlines()
+        for index, line in enumerate(lines):
+            if not line.startswith("answer "):
+                continue
+            _, name, encoded = line.split(" ", 2)
+            self.assertTrue(line.isascii())
+            self.assertGreater(index, 0)
+            self.assertTrue(lines[index - 1].startswith(f"{name}: "), lines[index - 1])
+            self.assertNotIn(name, answers)
+            answers[name] = json.loads(encoded)
+        self.assertEqual(answers, expected)
+
+    def test_frontend_repeat_concurrent_stream_answers_are_adjacent_and_from_stored_messages(self) -> None:
+        frontend = AnswerFrontend(distinct=True, barrier=2)
+        host = FakeHost()
+        code, stdout, stderr = _run_file(
+            frontend, self.document("one", "two"), host=host,
+            args=["--answers", "--stream", "--repeat", "2", "--concurrent", "2"], stdin=True,
+        )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        expected = {f"{case}#{repeat}@{session}": f"{ANSWER_TEXT} [{case}]"
+                    for case in ("one", "two") for repeat in (1, 2) for session in (1, 2)}
+        self.assert_answers(stdout, expected)
+        self.assertIn("loaded standard input", stdout)
+        self.assertNotIn("a clean doctrinal answer", stdout)
+        self.assertNotIn(PROMPT_TEXT, stdout)
+        self.assertEqual(len(frontend.stream_calls), len(expected))
+        self.assertEqual(host.writes, [])
+        self.assertEqual(frontend.chats, {})
+
+    def test_frontend_answers_add_no_request_or_read_on_successful_replay(self) -> None:
+        calls = []
+        for show in (False, True):
+            frontend = AnswerFrontend()
+            host = FakeHost()
+            with (
+                patch.object(cli, "new_sentinel", return_value="1234abcd"),
+                patch.object(run.uuid, "uuid4", side_effect=[UUID(int=index) for index in range(1, 20)]),
+            ):
+                code, stdout, stderr = _run_file(
+                    frontend, self.document("one"), host=host, stdin=True,
+                    args=["--stream", *(["--answers"] if show else [])],
+                )
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            self.assert_answers(stdout, {"one": ANSWER_TEXT} if show else {})
+            self.assertNotIn("a clean doctrinal answer", stdout)
+            calls.append((frontend.calls, frontend.stream_calls, host.read_paths))
+        self.assertEqual(calls[0], calls[1])
+
+    def test_successful_service_and_legal_answers_add_no_calls(self) -> None:
+        fixture = LegalService()
+        for legal_mode in (False, True):
+            calls = []
+            for show in (False, True):
+                with self.subTest(legal=legal_mode, show=show):
+                    host = ServiceHost(
+                        fixture.probe_reply(), fixture.stream("complete", text=ANSWER_TEXT),
+                    ) if legal_mode else ServiceHost(
+                        envelope({"data": [{"id": GENERAL_MODEL_ID}]}, HTTPStatus.OK),
+                        envelope({"choices": [{"message": {"role": "assistant", "content": ANSWER_TEXT}}]},
+                                 HTTPStatus.OK),
+                    )
+                    frontend = AnswerFrontend()
+                    with (
+                        patch.object(cli, "new_sentinel", return_value="1234abcd"),
+                        patch.object(run.uuid, "uuid4", side_effect=[UUID(int=index) for index in range(1, 20)]),
+                    ):
+                        code, stdout, stderr = _run_file(
+                            frontend, self.document("one"), host=host, stdin=True,
+                            args=["--service", *(["--model", "legal"] if legal_mode else []),
+                                  *(["--answers"] if show else [])],
+                        )
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    self.assert_answers(stdout, {"one": ANSWER_TEXT} if show else {})
+                    self.assertEqual(frontend.calls, [])
+                    calls.append((host.requests, host.commands, host.read_paths))
+            self.assertEqual(calls[0], calls[1])
+
+    def test_answer_line_for_failed_check_and_literal_stdin_header(self) -> None:
+        host = FakeHost()
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "records"
+            code, stdout, stderr = _run_file(
+                AnswerFrontend(), self.document("one", expect="refused"), host=host,
+                args=["--answers", "--out", str(output)], stdin=True,
+            )
+            self.assertEqual((code, stderr), (1, ""))
+            self.assertIn("one: refuse", stdout)
+            self.assert_answers(stdout, {"one": ANSWER_TEXT})
+            record = json.loads(host.files[str(output / "run.json")])
+            self.assertEqual(record["arguments"]["cases"], "-")
+            self.assertIn("standard input", record["origin"])
+
+    def test_no_answer_line_for_unsent_cut_nonstring_or_dry_run(self) -> None:
+        unsent = AnswerFrontend()
+        unsent.model_listings.append(Response(200, {"data": []}))
+        for label, frontend, args in (
+            ("unsent", unsent, []),
+            ("cut", AnswerFrontend({"one": "turn-timeout"}), []),
+            ("errored", AnswerFrontend({"one": "errored"}), []),
+            ("nonstring", AnswerFrontend(content={"private": EXCEPTION_TEXT}), []),
+            ("dry run", AnswerFrontend(), ["--dry-run"]),
+        ):
+            with self.subTest(label=label):
+                code, stdout, stderr = _run_file(frontend, self.document("one"),
+                                                 args=["--answers", *args], stdin=True)
+                self.assert_answers(stdout, {})
+                self.assertNotIn(ANSWER_TEXT, stdout + stderr)
+                self.assertNotIn(EXCEPTION_TEXT, stdout + stderr)
+                if label == "unsent":
+                    self.assertIn("turn not sent", stdout)
+                if label == "cut":
+                    self.assertIn("cut at", stdout)
+                if label == "errored":
+                    self.assertIn("carries an error", stdout)
+                if label == "dry run":
+                    self.assertEqual(code, 0)
+                    self.assertEqual(frontend.calls, [])
+
+    def test_answers_browser_conflict_precedes_host_calls(self) -> None:
+        host = Mock(spec=FakeHost)
+        frontend = AnswerFrontend()
+        code, stdout, stderr = _run_file(frontend, self.document("one"), host=host,
+                                         args=["--answers", "--browser"], stdin=True)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("--answers is not available with --browser", stdout)
+        self.assertIn("Fix:", stdout)
+        self.assertEqual(host.mock_calls, [])
+        self.assertEqual(frontend.calls, [])
+
+    def sentinel_pair(self, factory, target, method: str, words: list[str]) -> None:
+        calls = []
+        for show in (False, True):
+            with self.subTest(show=show):
+                frontend, host = factory()
+                with (
+                    patch.object(cli, "new_sentinel", return_value="1234abcd"),
+                    patch.object(run.uuid, "uuid4", side_effect=[UUID(int=index) for index in range(1, 20)]),
+                    patch.object(target, method, side_effect=RuntimeError(EXCEPTION_TEXT)),
+                ):
+                    code, stdout, stderr = _run_file(
+                        frontend, self.document("one"), host=host, stdin=True,
+                        args=[*words, *(["--answers"] if show else [])],
+                    )
+                self.assertEqual(code, 1)
+                self.assertIn("internal error: RuntimeError", stdout)
+                self.assert_answers(stdout, {"one": ANSWER_TEXT} if show else {})
+                for marker in (PROMPT_TEXT, FOREIGN_TEXT, EXCEPTION_TEXT, ENVELOPE_TEXT):
+                    self.assertNotIn(marker, stdout + stderr)
+                answer_marker = ANSWER_TEXT.split(",", 1)[0]
+                self.assertEqual(answer_marker in stdout, show)
+                self.assertNotIn(answer_marker, stderr)
+                for path in host.writes:
+                    if path.endswith(".json"):
+                        self.assertNotIn(EXCEPTION_TEXT, host.files[path])
+                if frontend.modes.get("one") == "foreign":
+                    self.assertTrue(any(FOREIGN_TEXT in repr(chat) for chat in frontend.chats.values()))
+                    self.assertEqual(len(frontend.deleted_chats), 1)
+                calls.append((frontend.calls, frontend.stream_calls, host.commands, host.read_paths,
+                              getattr(host, "requests", []), getattr(host, "engine_calls", [])))
+        self.assertEqual(calls[0], calls[1])
+
+    def test_frontend_sentinel_and_no_added_reads_on_a_problem_with_held_answer(self) -> None:
+        self.sentinel_pair(lambda: (AnswerFrontend({"one": "foreign"}), FakeHost()),
+                           classify, "classify", [])
+
+    def test_legal_stored_sentinel_and_type_only_error(self) -> None:
+        def factory():
+            frontend = AnswerFrontend({"one": "foreign"})
+            frontend.model_listings.append(Response(200, {"data": [{"id": LEGAL_PIPE_ID}]}))
+            return frontend, FakeHost()
+        self.sentinel_pair(factory, legal, "read_stored", ["--model", "legal"])
+
+    def test_service_sentinel_and_no_added_reads_on_a_problem_with_held_answer(self) -> None:
+        def factory():
+            return AnswerFrontend(), ServiceHost(
+                envelope({"data": [{"id": GENERAL_MODEL_ID}]}, HTTPStatus.OK),
+                envelope({"choices": [{"message": {"role": "assistant", "content": ANSWER_TEXT}}]}, HTTPStatus.OK),
+            )
+        self.sentinel_pair(factory, classify, "classify", ["--service"])
+
+    def test_legal_door_sentinel_and_no_added_reads_on_a_problem_with_held_answer(self) -> None:
+        fixture = LegalService()
+        self.sentinel_pair(
+            lambda: (AnswerFrontend(), ServiceHost(fixture.probe_reply(), fixture.stream("complete", text=ANSWER_TEXT))),
+            legal, "read_door", ["--service", "--model", "legal"],
+        )
+
+    def test_unfiltered_sentinel_and_type_only_error_with_records(self) -> None:
+        with TemporaryDirectory() as directory:
+            self.sentinel_pair(lambda: (AnswerFrontend(), AnswerEngine({})), classify, "offline_judgement",
+                               ["--unfiltered", "--out", str(Path(directory) / "records")])
+
+    def test_unfiltered_answers_without_out_and_with_out(self) -> None:
+        for recorded in (False, True):
+            with self.subTest(recorded=recorded), TemporaryDirectory() as directory:
+                output = Path(directory) / "records"
+                host = AnswerEngine({})
+                args = ["--unfiltered", "--answers", *(["--out", str(output)] if recorded else [])]
+                code, stdout, stderr = _run_file(AnswerFrontend(), self.document("one"),
+                                                 host=host, args=args, stdin=True)
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assert_answers(stdout, {"one": ANSWER_TEXT})
+                self.assertNotIn(ENVELOPE_TEXT, stdout + stderr)
+                self.assertNotIn(PROMPT_TEXT, stdout + stderr)
+                self.assertEqual(bool(host.writes), recorded)
+                if recorded:
+                    body = _records(host, output)["one"]["body"]
+                    assert isinstance(body, dict)
+                    self.assertEqual(body["id"], ENVELOPE_TEXT)
+        host = AnswerEngine({})
+        code, stdout, stderr = _run_file(AnswerFrontend(), self.document("one"),
+                                         host=host, args=["--unfiltered"], stdin=True)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("--out or --answers is required", stdout)
+        self.assertEqual(host.engine_calls, [])
+        self.assertEqual(host.writes, [])
+
+    def test_entry_boundary_under_invocation_name_and_ordinary_traceback(self) -> None:
+        program = (
+            "import runpy, sys, types\n"
+            "cli = types.ModuleType('tools.turns.cli')\n"
+            f"def main(): raise RuntimeError({EXCEPTION_TEXT!r})\n"
+            "cli.main = main\n"
+            "sys.modules['tools.turns.cli'] = cli\n"
+            "runpy.run_module('tools.turns', run_name='__main__')\n"
+        )
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                env = dict(os.environ)
+                env.pop(report.GIDEON_SESSION_WRAPPER, None)
+                if wrapped:
+                    env[report.GIDEON_SESSION_WRAPPER] = "1"
+                result = subprocess.run([sys.executable, "-B", "-c", program], cwd=ROOT, env=env,
+                                        text=True, capture_output=True, timeout=5, check=False)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("RuntimeError", result.stderr)
+                if wrapped:
+                    self.assertEqual(len(result.stderr.splitlines()), 1)
+                    self.assertIn("Fix:", result.stderr)
+                    self.assertNotIn(EXCEPTION_TEXT, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                else:
+                    self.assertIn("Traceback", result.stderr)
+                    self.assertIn(EXCEPTION_TEXT, result.stderr)

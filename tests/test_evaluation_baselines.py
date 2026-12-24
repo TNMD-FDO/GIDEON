@@ -7,10 +7,11 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import Mock
 
 from test_host_import_boundary import absolute_targets, iter_imports, resolve_internal
 
-from gideon.evaluation import baselines
+from gideon.evaluation import baselines, treeconfig
 from gideon.evaluation.results import JSONValue
 from gideon.host.report import Problem
 from gideon.turn.config import RETRIEVAL_CONFIG, OverrideRefusal, effective_config
@@ -304,4 +305,41 @@ class Baselines(unittest.TestCase):
                 self.assertNotIn(sentinel, repr(problem))
 
     def test_imports_stay_within_the_turn_configs_and_shared_problem_type(self) -> None:
-        assert_import_boundary(self, baselines, {"gideon.turn.config", "gideon.turn.research", "gideon.host.report"})
+        assert_import_boundary(self, baselines, {"gideon.evaluation.treeconfig", "gideon.turn.research", "gideon.host.report"})
+
+    def test_the_reader_owns_the_whitelist_plan_and_hash(self) -> None:
+        reader = Mock(spec=treeconfig.Reader)
+        digest = turn_hash({"fictitious-tree-key": "on"})
+        reader.read.return_value = treeconfig.Answer(digest, "on")
+        overrides = {_UNKNOWN_KEY: "on"}
+        required = {"another-fictitious-key": "off"}
+        self.assertEqual(baselines.merge_overrides(None, tuple(overrides.items()), reader=reader), overrides)
+        reader.read.assert_called_with(treeconfig.Request(overrides, True))
+        self.assertEqual(baselines.merge_required_overrides("fictitious-slice", overrides, required, reader=reader),
+                         {**overrides, **required})
+        reader.read.assert_called_with(treeconfig.Request({**overrides, **required}, True))
+        self.assertTrue(baselines.query_plan_on(overrides, reader=reader))
+        self.assertEqual(baselines.expected_config_hash(overrides, reranker=False, thinking_budget=2,
+                                                        sampling=SAMPLING_IDS[0], reader=reader), digest)
+        reader.read.assert_called_with(treeconfig.Request(overrides, False, 2, SAMPLING_IDS[0]))
+        reader.read.reset_mock()
+        self.assertIsInstance(baselines.merge_overrides(None, (*overrides.items(), *overrides.items()), reader=reader), Problem)
+        self.assertIsInstance(baselines.merge_overrides("plan-off", (("query_plan", "on"),), reader=reader), Problem)
+        self.assertIsInstance(baselines.merge_required_overrides("fictitious-slice", overrides,
+                                                                {_UNKNOWN_KEY: "off"}, reader=reader), Problem)
+        reader.read.assert_not_called()
+
+    def test_reader_failures_and_refusals_retain_their_meaning(self) -> None:
+        reader = Mock(spec=treeconfig.Reader)
+        overrides = {_UNKNOWN_KEY: "on"}
+        problem = Problem("fictitious read failure", "Converge the sibling.")
+        reader.read.return_value = problem
+        self.assertEqual(baselines.merge_overrides("plan-off", (), reader=reader), problem)
+        self.assertEqual(baselines.merge_overrides(None, tuple(overrides.items()), reader=reader), problem)
+        self.assertEqual(baselines.merge_required_overrides("fictitious-slice", None, overrides, reader=reader), problem)
+        self.assertEqual(baselines.query_plan_on(overrides, reader=reader), problem)
+        self.assertEqual(baselines.expected_config_hash(overrides, reranker=True, reader=reader), problem)
+        reader.read.return_value = "override_not_allowed"
+        self.assertEqual(baselines.merge_overrides(None, tuple(overrides.items()), reader=reader), OVERRIDE_REFUSALS[-1][2])
+        self.assertEqual(baselines.expected_config_hash(overrides, reranker=True, reader=reader), OVERRIDE_REFUSALS[-1][2])
+        self.assertFalse(baselines.query_plan_on(overrides, reader=reader))

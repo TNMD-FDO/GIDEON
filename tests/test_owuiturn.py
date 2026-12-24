@@ -340,6 +340,49 @@ class ManagedTurnTests(unittest.TestCase):
             },
         )
 
+    def test_managed_turn_sends_the_exact_follow_up_body(self) -> None:
+        client = FakeClient({("POST", owuiturn.COMPLETIONS_PATH): Response(200, None)})
+        parent_id = "fictitious-previous-assistant"
+        previous = [
+            {"role": "user", "content": "Fictitious first prompt."},
+            {"role": "assistant", "content": "Fictitious stored answer."},
+        ]
+        prompt = "Fictitious follow-up prompt."
+        problem = owuiturn.managed_turn(
+            client, listed_model=self.listed_model, prompt=prompt, user_id=USER_ID, assistant_id=ASSISTANT_ID,
+            timestamp=123456, chat_id=CHAT_ID, parent_message_id=parent_id, history_messages=previous,
+            features={"web_search": True},
+        )
+        self.assertIsNone(problem)
+        self.assertEqual(client.requests, [("POST", owuiturn.COMPLETIONS_PATH, {
+            "model": self.listed_model.id,
+            "stream": True,
+            "chat_id": CHAT_ID,
+            "messages": [*previous, {"role": "user", "content": prompt}],
+            "parent_id": parent_id,
+            "user_message": {
+                "id": USER_ID, "role": "user", "content": prompt, "parentId": parent_id,
+                "childrenIds": [ASSISTANT_ID], "timestamp": 123456, "models": [self.listed_model.id],
+            },
+            "id": ASSISTANT_ID,
+            "features": {"web_search": True},
+        })])
+        self.assertEqual(len(previous), 2)
+
+    def test_managed_turn_requires_the_follow_up_ids_together_before_posting(self) -> None:
+        for chat_id, parent_id in ((CHAT_ID, None), (None, ASSISTANT_ID)):
+            with self.subTest(chat_id=chat_id, parent_id=parent_id):
+                client = FakeClient()
+                prompt = "Fictitious private prompt."
+                with self.assertRaises(ValueError) as raised:
+                    owuiturn.managed_turn(
+                        client, listed_model=self.listed_model, prompt=prompt, user_id=USER_ID,
+                        assistant_id=ASSISTANT_ID, timestamp=123456, chat_id=chat_id, parent_message_id=parent_id,
+                    )
+                self.assertIn("both chat id and parent message id", str(raised.exception))
+                self.assertNotIn(prompt, repr(raised.exception))
+                self.assertEqual(client.requests, [])
+
 
 class FinderTests(unittest.TestCase):
     def client_for(
@@ -567,6 +610,92 @@ class FinderTests(unittest.TestCase):
 class StoredTurnTests(unittest.TestCase):
     def client_for(self, response: object) -> FakeClient:
         return FakeClient({("GET", f"{owuiturn._CHAT_PATH}{CHAT_ID}"): response})
+
+    def test_read_turn_chat_reads_only_the_named_chat_and_applies_the_stored_rules(self) -> None:
+        for response, problem in (
+            (history(), None),
+            (history(assistant={"error": "fixture error"}), "carries an error"),
+            (history(assistant={"done": False}), "is unfinished"),
+            (history(assistant_id="fictitious-other-assistant"), "is missing"),
+            (history(user_id="fictitious-other-user"), None),
+        ):
+            with self.subTest(problem=problem):
+                client = self.client_for(response)
+                found = owuiturn.read_turn_chat(client, CHAT_ID, user_id=USER_ID, assistant_id=ASSISTANT_ID)
+                self.assertEqual(client.requests, [("GET", owuiturn._chat_path(CHAT_ID), None)])
+                self.assertEqual((found.chat_id, found.candidates, found.problem), (CHAT_ID, 1, None))
+                assert found.stored is not None
+                messages = cast(dict[str, Any], response.body)["chat"]["history"]["messages"]
+                self.assertEqual(found.stored.user, messages.get(USER_ID))
+                self.assertEqual(found.stored.assistant, messages.get(ASSISTANT_ID))
+                if problem is None:
+                    self.assertIsNone(found.stored.problem)
+                else:
+                    assert found.stored.problem is not None
+                    self.assertIn(problem, found.stored.problem.problem)
+                    self.assertTrue(found.stored.problem.fix)
+                self.assertNotIn("fixture prompt", repr(found))
+                self.assertNotIn("fixture answer", repr(found))
+                self.assertNotIn("fixture error", repr(found))
+
+    def test_read_turn_chat_refuses_a_gone_chat_or_neither_minted_id(self) -> None:
+        for response, problem in (
+            (Response(401, "Fictitious private response."), "was not found"),
+            (Response(404, "Fictitious private response."), "was not found"),
+            (history(user_id="fictitious-other-user", assistant_id="fictitious-other-assistant"), "does not hold"),
+        ):
+            with self.subTest(problem=problem):
+                client = self.client_for(response)
+                found = owuiturn.read_turn_chat(client, CHAT_ID, user_id=USER_ID, assistant_id=ASSISTANT_ID)
+                self.assertEqual((found.chat_id, found.stored, found.candidates), (None, None, 1))
+                self.assertIn(problem, found.refusal().problem)
+                self.assertEqual(found.refusal().fix, owuiturn._FIND_FIX)
+                self.assertNotIn("Fictitious private response.", repr(found))
+                self.assertEqual(client.requests, [("GET", owuiturn._chat_path(CHAT_ID), None)])
+
+    def test_read_turn_chat_raises_on_a_malformed_record_or_other_http_error(self) -> None:
+        for response, fragment in ((Response(200, {}), "invalid response"), (Response(500, None), "HTTP 500")):
+            with self.subTest(fragment=fragment):
+                with self.assertRaises(OwuiError) as raised:
+                    owuiturn.read_turn_chat(self.client_for(response), CHAT_ID, user_id=USER_ID, assistant_id=ASSISTANT_ID)
+                self.assertIn(fragment, raised.exception.problem)
+                self.assertTrue(raised.exception.fix)
+
+    def test_chat_history_walks_parents_to_the_named_assistant_in_root_order(self) -> None:
+        messages: dict[str, dict[str, str | None]] = {
+            ASSISTANT_ID: {"role": "assistant", "content": "Fictitious second answer.", "parentId": USER_ID},
+            "foreign": {"role": "assistant", "content": "Fictitious other branch.", "parentId": "first-user"},
+            "first-user": {"role": "user", "content": "Fictitious first question.", "parentId": None},
+            USER_ID: {"role": "user", "content": "Fictitious second question.", "parentId": "first-assistant"},
+            "first-assistant": {"role": "assistant", "content": "Fictitious first answer.", "parentId": "first-user"},
+        }
+        client = self.client_for(Response(200, {"chat": {"history": {"currentId": "foreign", "messages": messages}}}))
+        actual = owuiturn.chat_history(client, CHAT_ID, ASSISTANT_ID)
+        self.assertEqual(actual, [{"role": messages[key]["role"], "content": messages[key]["content"]}
+                                  for key in ("first-user", "first-assistant", USER_ID, ASSISTANT_ID)])
+        self.assertEqual(client.requests, [("GET", owuiturn._chat_path(CHAT_ID), None)])
+
+    def test_chat_history_refuses_missing_links_cycles_bad_roles_and_bad_content(self) -> None:
+        sentinel = "Fictitious private history content."
+        user = {"role": "user", "content": sentinel, "parentId": None}
+        assistant = {"role": "assistant", "content": sentinel, "parentId": USER_ID}
+        for messages, target in (
+            ({USER_ID: user}, ASSISTANT_ID),
+            ({ASSISTANT_ID: assistant}, ASSISTANT_ID),
+            ({USER_ID: user | {"parentId": ASSISTANT_ID}, ASSISTANT_ID: assistant}, ASSISTANT_ID),
+            ({USER_ID: user | {"role": "system"}, ASSISTANT_ID: assistant}, ASSISTANT_ID),
+            ({USER_ID: user | {"content": [sentinel]}, ASSISTANT_ID: assistant}, ASSISTANT_ID),
+            ({USER_ID: {"role": "user", "content": sentinel}, ASSISTANT_ID: assistant}, ASSISTANT_ID),
+            ({USER_ID: user | {"parentId": 42}, ASSISTANT_ID: assistant}, ASSISTANT_ID),
+            ({USER_ID: user | {"parentId": ""}, ASSISTANT_ID: assistant}, ASSISTANT_ID),
+            ({USER_ID: user, ASSISTANT_ID: assistant}, USER_ID),
+        ):
+            client = self.client_for(Response(200, {"chat": {"history": {"messages": messages}}}))
+            with self.assertRaises(OwuiError) as raised:
+                owuiturn.chat_history(client, CHAT_ID, target)
+            self.assertEqual(raised.exception.problem, f"Open WebUI returned an invalid response for {owuiturn._chat_path(CHAT_ID)}.")
+            self.assertTrue(raised.exception.fix)
+            self.assertNotIn(sentinel, repr(raised.exception))
 
     def test_stored_current_uses_current_and_parent_ids(self) -> None:
         stored = owuiturn.stored_current(self.client_for(history()), CHAT_ID)

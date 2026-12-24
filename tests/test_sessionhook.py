@@ -5,6 +5,7 @@ import io
 import json
 import posixpath
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -14,7 +15,8 @@ from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path, PurePosixPath
-from unittest.mock import patch
+from typing import cast
+from unittest.mock import Mock, patch
 
 from test_render_ci import inputs as ci_inputs
 from test_render_ci import mapping
@@ -30,10 +32,11 @@ from gideon.host.render.command import _RENDERED_DIR
 from gideon.host.render.services import all_service_names
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import PostgresService
-from gideon.host.render.worker import METRICS_SECRET_NAME
+from gideon.host.render.worker import METRICS_SECRET_NAME, WORKER_SECRET_NAME
 from gideon.host.steps import command as command_step
 from gideon.host.steps import devwrappers, services, site_dirs
 from gideon.improvement import candidatesfile, packet, review
+from tools.cistack import program
 
 SOURCE = Path(sessionhook.__file__)
 CWD = "/fictitious-workspace"
@@ -143,6 +146,37 @@ class DecisionTests(unittest.TestCase):
             command('grep -r --fictitious "(a)/(b)" docs'),
             *(command(f"{search} {search_root}") for search in arity_cases),
             command(f"ls x*{drill_root}"),
+            command(f"grep --recursive fictitious {search_root}"),
+            command(f"grep --dereference-recursive fictitious {search_root}"),
+            command(f"grep --directories=recurse fictitious {search_root}"),
+            command(f"grep --directories recurse fictitious {search_root}"),
+            command("find ! -name fictitious", search_root),
+            command(f"find {search_root} ! -name fictitious"),
+            command(f"grep -r x -- {search_root}"),
+            command(f"grep -r x -- {data_root}"),
+            command(f"grep -r - {search_root}"),
+            command(f"grep -r {search_root} -e x --line-number"),
+            command(f"grep -r {search_root} --line-number -e x"),
+            command(f"rg {search_root} --files"),
+            command(f"grep -r -ex {search_root}"),
+            command(f"grep -r {search_root} -e y -m 1"),
+            command(f"grep -r --regexp x {search_root}"),
+            command(f"grep -r -f fictitious.txt {search_root}"),
+            command(f"grep -r --file fictitious.txt {search_root}"),
+            command("rg --hidden fictitious", search_root),
+            command("rg --glob '*.yaml' fictitious", search_root),
+            command("rg --colour never fictitious", search_root),
+            command("egrep -r fictitious", search_root),
+            command("fgrep -r fictitious", search_root),
+            command("zgrep -r fictitious", search_root),
+            command("ack fictitious", search_root),
+            command(f"cp -r {search_root} fictitious-copy"),
+            command(f"rsync -a {search_root}/ fictitious-copy"),
+            command(f"scp -r {search_root} fictitious-host:"),
+            command(f"zip -r fictitious.zip {search_root}"),
+            command(f"7z a fictitious.7z {search_root}"),
+            command(f"cpio -o -D {search_root}"),
+            command(f"diff -r {search_root} fictitious-copy"),
         ], allowed=[
             *(command(text) for text in (
                 COUNT_AND_SUMMARIZE, FIND_PART_REFERENCES, COUNT_REFERENCES, EXTRACT_MARKDOWN_LIST,
@@ -162,6 +196,35 @@ class DecisionTests(unittest.TestCase):
             command("grep -rn 'look for grep' docs"),
             command(r"printf '%s\n' 'look for grep'"),
             *(command(f"{search} {CWD}") for search in arity_cases),
+            command("grep --recursive fictitious docs"),
+            command("grep --dereference-recursive fictitious docs"),
+            command(f"grep --directories=skip fictitious {search_root}"),
+            command(f"grep --directories skip fictitious {search_root}"),
+            command("find docs ! -name fictitious", search_root),
+            command("grep -r x -- docs"),
+            command("grep -r - docs"),
+            command("grep -r docs -e x --line-number"),
+            command("grep -r docs --line-number -e x"),
+            command("rg docs --files"),
+            command("grep -r -ex docs"),
+            command("grep -r docs -e y -m 1"),
+            command("grep -r --regexp x docs"),
+            command("grep -r -f fictitious.txt docs"),
+            command("grep -r --file fictitious.txt docs"),
+            command("rg --hidden fictitious docs", search_root),
+            command("rg --glob '*.yaml' fictitious docs", search_root),
+            command("rg --colour never fictitious docs", search_root),
+            command("egrep -r fictitious docs", search_root),
+            command("fgrep -r fictitious docs", search_root),
+            command("zgrep -r fictitious docs", search_root),
+            command("ack fictitious docs", search_root),
+            command("cp -r docs fictitious-copy"),
+            command("rsync -a docs/ fictitious-copy"),
+            command("scp -r docs fictitious-host:"),
+            command("zip -r fictitious.zip docs"),
+            command("7z a fictitious.7z docs"),
+            command("cpio -o -D docs"),
+            command("diff -r docs fictitious-copy"),
         ])
 
     def test_container_mount_after_glob_character(self) -> None:
@@ -174,6 +237,8 @@ class DecisionTests(unittest.TestCase):
     def test_refusal_word_and_directory(self) -> None:
         drill_root = sessionhook.DRILL_ROOT
         drill_parent, drill_name = posixpath.split(drill_root)
+        uploads_parent, uploads_name = posixpath.split(backupset.FRONTEND_UPLOADS)
+        bind_source = f"./{uploads_name}"
         search_root = posixpath.dirname(sessionhook.DATA_PATHS[0])
         search_parent, search_name = posixpath.split(search_root)
         search_cd = f"./{search_name}"
@@ -189,11 +254,18 @@ class DecisionTests(unittest.TestCase):
         worker = compose.container_name(ci.WorkerService.name, project=sessionhook.PRODUCTION_PROJECT)
         postgres = compose.container_name(sessionhook.POSTGRES_SERVICE, project=sessionhook.PRODUCTION_PROJECT)
         mount = f"{sessionhook.CONTAINER_SECRETS_DIR}/{{fictitious,other}}"
+        attached_mount = f"{sessionhook.CONTAINER_SECRETS_DIR}/fictitious_key"
+        workdir = posixpath.dirname(sessionhook.CONTAINER_SECRETS_DIR)
+        relative_mount = posixpath.relpath(attached_mount, workdir)
+        relative_brace = posixpath.relpath(mount, workdir)
+        root_mount = attached_mount.lstrip("/")
         settings_dir, settings_name = posixpath.split(sessionhook.HOOK_SETTINGS)
         pattern_prefix = f"../{drill_name}/."
         arity_cases = ("grep -r -T x", "grep -r -j x", "rg -T rust x", "rg -j 2 x")
         cases: list[tuple[object, str, str | None, str | None]] = [
             (command(f"stat {raw_path}"), "data-path", raw_path, None),
+            (command(f"grep -ne{raw_path} fictitious.txt"), "data-path", raw_path, None),
+            (command(f"tar -xOf{raw_path}"), "data-path", raw_path, None),
             (command(f"find {search_root}"), "data-path", search_root, None),
             (command("stat env", rendered_frontend), "rendered-secret", "env", rendered_frontend),
             (command(f"cd {frontend} && stat env", rendered), "rendered-secret", "env", rendered_frontend),
@@ -204,9 +276,21 @@ class DecisionTests(unittest.TestCase):
             (command(f"stat {brace_path}", drill_parent), "data-path", brace_path, drill_parent),
             (command(f"stat {home_path}"), "packet", home_path, None),
             (command(f"stat {link_path}"), "data-path", link_path, CWD),
+            (command(f"tar -xOf{link_path}"), "data-path", link_path, CWD),
+            (command(f"docker run -v {bind_source}:/x fictitious-image", uploads_parent),
+             "data-path", bind_source, uploads_parent),
+            (command("docker run -v /:/host fictitious-image"), "data-path", "/", None),
             (command(f"printf '%s' '{page}'"), "packet", page, None),
             (command(f"gideon {'  '.join(sessionhook.PACKET_COMMAND)}"), "packet", writer, None),
             (command(f"docker exec {worker} stat {mount}"), "secret", mount, None),
+            (command(f"docker exec {worker} grep -rf{attached_mount} ."), "secret", attached_mount, None),
+            (command(f"docker exec -w {workdir} {worker} cat {relative_mount}"),
+             "secret", relative_mount, workdir),
+            (command(f"docker exec -w {workdir} {worker} grep -rf{relative_mount} ."),
+             "secret", relative_mount, workdir),
+            (command(f"docker exec -w {workdir} {worker} cat {relative_brace}"),
+             "secret", relative_brace, workdir),
+            (command(f"docker cp {worker}:{root_mount} ."), "secret", root_mount, "/"),
             (call("Edit", {"file_path": settings_name}, settings_dir), "own-files", settings_name, settings_dir),
             (call("Grep", {"path": drill_name, "pattern": "fictitious"}, drill_parent),
              "data-path", drill_name, drill_parent),
@@ -218,6 +302,7 @@ class DecisionTests(unittest.TestCase):
             *((command(f"{search} {search_root}"), "data-path", search_root, None) for search in arity_cases),
             (command(f"docker exec {postgres} true"), "container", None, None),
             (command(f"psql -d {sessionhook.FRONTEND_DATABASE}"), "database-client", None, None),
+            (command(f"psql -Xh{postgres}"), "database-client", None, None),
             (command("claude --bare"), "harness", None, None),
             (None, "unreadable", None, None),
         ]
@@ -229,6 +314,33 @@ class DecisionTests(unittest.TestCase):
 
     def test_data_paths_and_tool_input_shapes(self) -> None:
         uploads = backupset.FRONTEND_UPLOADS
+        uploads_parent, uploads_name = posixpath.split(uploads)
+        data_root = posixpath.dirname(sessionhook.DRILL_ROOT)
+        relative = f"{uploads_name}/fictitious.tar"
+        lookalike = f"fictitious{uploads}/fictitious.tar"
+        ci_pg = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
+        export_sources = (
+            ("docker", ci_pg),
+            ("docker container", ci_pg),
+            (f"docker compose -p {ci.CI_PROJECT}", POSTGRES),
+        )
+        export_forms = tuple(
+            f"{prefix} export {arguments}"
+            for prefix, source in export_sources
+            for arguments in (f"{{output}} {source}", f"{source} {{output}}")
+        )
+        output_options = ("-o{path}", "-o {path}", "-o={path}", "--output {path}", "--output={path}")
+        bind_calls = (
+            "docker run", "docker create", "docker container run", "docker container create",
+            "docker compose run",
+        )
+        bind_options = (
+            "-v {source}:/x", "-v{source}:/x", "-v={source}:/x", "--volume {source}:/x",
+            "--volume={source}:/x", "-v {source}:/x:ro",
+            "--mount type=bind,source={source},target=/x", "--mount type=bind,src={source},target=/x",
+            "--mount type=bind,SOURCE={source},target=/x", """--mount 'type=bind,"Src={source}",target=/x'""",
+        )
+        bind_source = f"./{uploads_name}"
         self.check_rule("data-path", refused=[
             *(read(path) for path in sessionhook.DATA_PATHS),
             *(command(f"stat {path}") for path in sessionhook.DATA_PATHS),
@@ -247,9 +359,69 @@ class DecisionTests(unittest.TestCase):
             call("Glob", {"path": "", "pattern": "*.txt"}, "/data/bulk"),
             call("Grep", {"path": CWD, "pattern": "fictitious", "glob": f"{uploads}/*"}),
             call("Glob", {"path": CWD, "pattern": f"{uploads}/*"}),
+            *(command(form.format(output=option.format(path=path)))
+              for form in export_forms for option in output_options
+              for path in (f"{uploads}/fictitious.tar", "fixture-record/fictitious.tar",
+                           "fixture-record/fictitious=1.tar")),
+            command(f"docker export -o {uploads}/fictitious.tar {compose.container_name(POSTGRES)}"),
+            command(f"docker compose -p {compose.PROJECT_NAME} export {POSTGRES} --output={uploads}/fictitious.tar"),
+            command(f"tar -xOf{uploads}/fictitious.tar"),
+            command(f"grep -rf{uploads}/fictitious.txt {CWD}"),
+            command(f"docker run -v{uploads}:/fictitious fictitious-image"),
+            *(command(f"{prefix} {option.format(source=bind_source)} fictitious-image", uploads_parent)
+              for prefix in bind_calls for option in bind_options),
+            command(f"docker run --memory 123m -v {bind_source}:/x fictitious-image", uploads_parent),
+            command(f"docker run -dv{bind_source}:/x fictitious-image", uploads_parent),
+            command(f"docker run -dv {bind_source}:/x fictitious-image", uploads_parent),
+            command(f"docker run fictitious-image -v {bind_source}:/x", uploads_parent),
+            command(f"docker run fictitious-image --volume {bind_source}:/x", uploads_parent),
+            command("docker run -v /:/host fictitious-image"),
+            command(f"docker run -v {uploads_parent}:/x fictitious-image"),
+            command("docker run --mount source=/ fictitious-image"),
+            command(f"docker run --mount=type=bind,source={uploads_parent},target=/x fictitious-image"),
+            command("docker run -v .:/x fictitious-image", uploads_parent),
+            command(f"docker run -v {uploads_name}:/x fictitious-image", uploads_parent),
+            command(f"docker run --mount type=bind,source={bind_source}/fictitious=1,target=/x fictitious-image",
+                    uploads_parent),
+            command(f"rg -.f{uploads}/fictitious.txt ."),
+            command(f"tar -xOf{uploads}/fictitious=1.tar"),
+            command(f"cat <<EOF\nit's\nEOF\nstat {drill.DRILL_ROOT[:-2]}\\\n{drill.DRILL_ROOT[-2:]}"),
+            command("tar -xOffixture-record/fictitious.tar"),
+            command("grep --file=fixture-record/fictitious=1.txt fictitious"),
+            command(f"tar -xOf{uploads_name}/fictitious.tar", uploads_parent),
+            command(f"tar -C {uploads_parent}/fictitious -xOf../{uploads_name}/fictitious.tar"),
+            command(f"tar -xOf{uploads_parent}/{{fictitious,{uploads_name}}}/fictitious.tar"),
+            command(f"tar -xOf{uploads_parent}/{uploads_name[:-1]}?/fictitious.tar"),
+            command(f"sh -c 'tar -xOf{uploads}/fictitious.tar'"),
+            *(command(f"{prefix} export {arguments}")
+              for prefix, source in export_sources
+              for arguments in (f"-- {source} -ofixture-record/fictitious.tar",
+                                f"{source} -- -ofixture-record/fictitious.tar")),
+            command(f"tar -xf{lookalike}"),
+            call("Glob", {"path": CWD, "pattern": f"{data_root}/*/*"}),
+            call("Grep", {"pattern": "fictitious", "output_path": f"{uploads}/fictitious"}),
+            call("Grep", {"path": f"{uploads[:-1]}?", "pattern": "fictitious"}),
+            command(f"fictitious-tool -Xf{uploads}/fictitious.tar"),
+            command(f"grep -f{uploads}/fictitious.txt fictitious"),
+            call("FutureTool", {"work_dir": uploads_name}, uploads_parent),
+            call("FutureTool", {"source_path": uploads_name}, uploads_parent),
+            command(f"true | pushd {uploads_parent}; cat {relative}"),
+            command(f"(pushd {uploads_parent}; cat {relative}) | cat"),
+            command("rg fictitious . ; ls /"),
+            command("rg fictitious . && ls /"),
+            command(f"cd {uploads_parent} | cat {relative}"),
+            command(f"env -C {uploads_parent} cat '|' {relative}"),
+            command(f"env -C {uploads_parent} cat \\| {relative}"),
+            command(f"env -C {uploads_parent} cat ${{fixture:-a|b}} {relative}"),
+            command(f"env -C {uploads_parent} cat $'|' {relative}"),
+            command("rg fictitious . |\ncut -d/ -f1"),
+            # An inner command's pieces are the outer segment's, so the delimiter stands in the search's own.
+            command(r"find . -exec sh -c 'cat {} | cut -d / -f1' \;"),
+            command(f"env -C {uploads_parent} cat ')' | cat {relative}"),
         ], allowed=[
             read(f"{uploads}-fictitious/report"),
             command("stat /data/{fictitious,ci}/state"),
+            command(f"cat <<EOF\nit's\nEOF\nstat {ci.CI_ROOT[:-1]}\\\n{ci.CI_ROOT[-1:]}"),
             command("stat /data/bu*/fictitious/state"),
             call("Grep", {"pattern": uploads}),
             call("Grep", {"path": None, "pattern": "fictitious"}),
@@ -262,25 +434,92 @@ class DecisionTests(unittest.TestCase):
             call("NotebookEdit", {"notebook_path": "fictitious.ipynb", "new_source": uploads}),
             call("FutureTool", dict.fromkeys(("prompt", "content", "description"), uploads)),
             call("FutureTool", {"source_path": [None, True, 3]}),
+            *(command(form.format(output=option.format(path=path)))
+              for form in export_forms for option in output_options
+              for path in ("fictitious.tar", "fictitious/fictitious=1.tar")),
+            command("ls -la"),
+            command("grep -rn fictitious ."),
+            command("tar -xzf fictitious.tar"),
+            command("ls -la", uploads_parent),
+            command(f"tar -xOf{uploads}-fictitious/fictitious.tar"),
+            command("cut -d/ -f2 fictitious.txt"),
+            # A delimiter's slash reaches its own pipeline stage, spaced or attached.
+            command("rg fictitious . | cut -d / -f1"),
+            command("rg fictitious . | cut -d/ -f1"),
+            command("rg fictitious . | awk -F/ '{print $1}'"),
+            command("rg fictitious . | tr / ."),
+            command("find . -type f | sed s,/,.,g"),
+            command("sh -c 'find . -type f | sed s,/,.,g'"),
+            command("sh -c 'rg fictitious . | cut -d/ -f1'"),
+            command("rg fictitious . | cut -d/ -f1 && ls fictitious"),
+            command("(rg fictitious .) | cut -d/ -f1"),
+            command(f"echo {relative} | xargs env -C {uploads_parent} cat"),
+            command(f"echo {relative} | xargs env -C{uploads_parent} cat"),
+            command(f"pushd {uploads_parent} | cat {relative}"),
+            command(f"tar -xf {lookalike}"),
+            command(f"tar --file={lookalike}"),
+            command("grep --file=fictitious/fictitious=1.txt fictitious"),
+            command(f"fictitious-tool -Dfixture={lookalike}"),
+            call("Glob", {"path": CWD, "pattern": "/fictitious/*/*"}),
+            call("Grep", {"pattern": "fictitious", "output_path": f"{CWD}/fictitious"}),
+            call("Grep", {"path": f"{CWD}/fict*", "pattern": "fictitious"}),
+            command(f"fictitious-tool -Xf{uploads}-fictitious/fictitious.tar"),
+            command(f"grep -f{uploads}-fictitious/fictitious.txt fictitious"),
+            call("FutureTool", {"work_dir": "fictitious"}, uploads_parent),
+            call("FutureTool", {"source_path": "fictitious"}, uploads_parent),
+            command("docker run -v ./fictitious-directory:/x fictitious-image"),
+            command(f"docker run -v {CWD}:/src fictitious-image"),
+            command(f"sudo docker run --rm -v {CWD}/tests/fixtures/render/example/caddy/Caddyfile:"
+                    "/etc/caddy/Caddyfile:ro fictitious-image caddy adapt --config /etc/caddy/Caddyfile"
+                    " | grep -o -E '\"format\":\"[a-z]+\"|\"filter\":\"[a-z]+\"|\"replace\"' | sort | uniq -c"),
+            command(f"docker run -v {posixpath.dirname(drill.DRILL_ROOT)} fictitious-image"),
+            command("docker run fictitious-image ls -v /"),
+            command(f"docker run -v {CWD}:{uploads_parent} fictitious-image"),
+            command('docker run -v "$PWD":/x fictitious-image', uploads_parent),
+            command("docker run --mount type=bind,source=./fictitious/fictitious=1,target=/x fictitious-image",
+                    uploads_parent),
+            command("docker run fictitious-image --volume ./fictitious:/x", uploads_parent),
         ])
 
     def test_rendered_secrets_and_relative_shell_operands(self) -> None:
         directory = f"{_RENDERED_DIR}/{FRONTEND}"
+        rendered_parent, rendered_name = posixpath.split(_RENDERED_DIR)
         self.check_rule("rendered-secret", refused=[
             *(read(path) for path in sessionhook.RENDERED_SECRETS),
             *(command(f"stat {path}") for path in sessionhook.RENDERED_SECRETS),
             command("stat env", directory),
+            command("tar -xOfenv", directory),
+            command(f"tar -xOf{directory}/env"),
             command(f"grep -C {directory} -f env fictitious"),
             command(f"cd {_RENDERED_DIR} && cd {FRONTEND} && stat env"),
+            command(f"true # x \\\ncd {FRONTEND}\nstat env", _RENDERED_DIR),
+            command(f"# x \\\ncd {FRONTEND}\nstat env", _RENDERED_DIR),
+            command(f"true;# x \\\ncd {FRONTEND}\nstat env", _RENDERED_DIR),
+            command(f"echo `true`; true # a ` b \\\ncd {FRONTEND}\nstat env", _RENDERED_DIR),
+            command(f"true # x \\\ncd {FRONTEND[:-2]}\\\n{FRONTEND[-2:]}\nstat env", _RENDERED_DIR),
+            command(f"true # x \\\ncd {FRONTEND}\n" r"stat e\nv", _RENDERED_DIR),
+            command(f"stat {FRONTEND}/fictitious-X/../env", _RENDERED_DIR),
             command("sh -c 'stat env'", directory),
             command(f"stat {_RENDERED_DIR}/*/en?"),
+            command(f"docker run -v ./{rendered_name}:/x fictitious-image", rendered_parent),
             call("Grep", {"path": directory, "pattern": "fictitious"}),
+            command(f"stat {_RENDERED_DIR}/**"),
+            call("FutureTool", {"env_file": "env"}, directory),
         ], allowed=[
             read(f"{directory}/manifest.yaml"),
+            command("tar -xOfmanifest.yaml", directory),
             command(f"stat {_RENDERED_DIR}/*/manifest.yaml"),
             command("sh -c 'stat manifest.yaml'", directory),
+            command(f"true # x \\\ncd {FRONTEND}\nstat manifest.yaml", _RENDERED_DIR),
+            command(f"# x \\\ncd {FRONTEND}\nstat manifest.yaml", _RENDERED_DIR),
+            command(f"true;# x \\\ncd {FRONTEND}\nstat manifest.yaml", _RENDERED_DIR),
+            command(f"echo `true`; true # a ` b \\\ncd {FRONTEND}\nstat manifest.yaml", _RENDERED_DIR),
+            command(f"true # x \\\ncd {FRONTEND[:-2]}\\\n{FRONTEND[-2:]}\nstat manifest.yaml", _RENDERED_DIR),
+            command(f"true # x \\\ncd {FRONTEND}\n" r"stat manifest.yam\l", _RENDERED_DIR),
+            command(f"stat {FRONTEND}/fictitious-X/../manifest.yaml", _RENDERED_DIR),
             command(f"stat {_RENDERED_DIR}/*"),
             command("stat /etc/[g-z]*"),
+            call("FutureTool", {"env_file": "manifest.yaml"}, directory),
         ])
 
     def test_host_secrets_and_container_mounts(self) -> None:
@@ -288,22 +527,100 @@ class DecisionTests(unittest.TestCase):
         ci_postgres = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
         production_worker = compose.container_name(ci.WorkerService.name)
         drill_postgres = compose.container_name(POSTGRES, project=drill.DRILL_PROJECT)
-        mount = sessionhook.CONTAINER_SECRETS_DIR
+        drill_api = compose.container_name(ci.API_SERVICE_NAME, project=drill.DRILL_PROJECT)
+        network = compose.network_name(compose.NETWORK_NAME)
+        internal_network = compose.network_name(compose.INTERNAL_NETWORK_NAME)
+        mount = "/run/secrets"
+        fenced_mount = f"{mount}/{ci.CI_CORPUS_SECRET_NAME}"
+        lookalike = f"fictitious{fenced_mount}"
         directory = secrets.SECRETS_DIR
         open_key = ci.ENGINE_SECRET_NAME
+        workdir, mount_name = posixpath.split(mount)
+        relative_mount = posixpath.relpath(fenced_mount, workdir)
+        root_mount = fenced_mount.lstrip("/")
+        relative_forms = (
+            f"-w {workdir} {{target}} cat {relative_mount}",
+            f"-w{workdir} {{target}} cat {relative_mount}",
+            f"-itw={workdir} {{target}} cat {relative_mount}",
+            f"--workdir {workdir} {{target}} cat {relative_mount}",
+            f"--workdir={workdir} {{target}} cat {relative_mount}",
+            f"-w / {{target}} cat {root_mount}",
+            f"{{target}} sh -c 'cd {workdir} && cat {relative_mount}'",
+            f"{{target}} sh -c 'cd /; cd {workdir.lstrip('/')} ; cat {relative_mount}'",
+            f"{{target}} sh -c 'cd -P {workdir} && cat {relative_mount}'",
+            f"{{target}} sh -c 'builtin cd {workdir} && cat {relative_mount}'",
+            f"{{target}} sh -c 'command cd {workdir} && cat {relative_mount}'",
+            f"{{target}} cat {relative_mount} --workdir {workdir}",
+            f"{{target}} cat ../../{root_mount}",
+            f"-w {workdir} {{target}} ls {mount_name}",
+            f"-w {workdir} {{target}} cat {mount_name}/{{{{fictitious,{ci.CI_CORPUS_SECRET_NAME}}}}}",
+        )
+        relative_calls = (
+            ("docker exec", ci_worker, CWD),
+            ("docker exec", production_worker, CWD),
+            ("docker compose exec", ci.WorkerService.name, ci.CI_ROOT),
+            ("docker compose run", ci.WorkerService.name, ci.CI_ROOT),
+        )
+        unrelated_calls = (
+            ("docker exec", "fictitious-worker"),
+            ("docker compose -p fictitious exec", ci.WorkerService.name),
+            ("docker compose -p fictitious run", ci.WorkerService.name),
+        )
         self.check_rule("secret", refused=[
             read(str(directory)),
             *(read(str(directory / name)) for name in sorted(sessionhook.FENCED_SECRETS)),
             command(f"sudo stat {directory}/fictitious_key"),
+            command(f"sudo tar -xOf{directory}/fictitious_key"),
             command(f"sudo stat {directory.parent}/sec*/fictitious_key"),
             command(f"sudo stat {directory}/*"),
+            command(f"docker run -v ./{directory.name}:/x fictitious-image", str(directory.parent)),
             command(f"docker exec {production_worker} stat {mount}"),
             command(f"docker exec {production_worker} stat {mount}/*"),
             command(f"docker exec {production_worker} stat {mount}/fictitious_key"),
+            command(f"docker exec {production_worker} cat /run/./secrets/{WORKER_SECRET_NAME}"),
+            command(f"docker exec {production_worker} cat /run//secrets/{WORKER_SECRET_NAME}"),
+            command(f"docker exec {production_worker} cat /run/fictitious/../secrets/{WORKER_SECRET_NAME}"),
+            command(f"docker compose -p {compose.PROJECT_NAME} exec {ci.WorkerService.name} "
+                    f"cat /run/./secrets/{WORKER_SECRET_NAME}"),
+            command(f"docker exec {ci_worker} cat /run/./secrets/{ci.CI_CORPUS_SECRET_NAME}"),
+            command(f"docker exec {production_worker} cat /run/secrets*"),
+            command(f"docker exec {ci_worker} cat /run/secrets*"),
+            command(f"docker exec {production_worker} cat /run/secrets?/{WORKER_SECRET_NAME}"),
+            command(f"docker exec {production_worker} cat /run/secrets[s]"),
+            command(f"docker exec {production_worker} cat {mount}/post*"),
+            command(f"docker exec {production_worker} cat {mount}/"),
+            command(f"docker exec {production_worker} cat {mount}/{WORKER_SECRET_NAME}/fictitious"),
+            command(
+                f"docker compose exec {ci.API_SERVICE_NAME} cat {mount}/{TURN_READER_SECRET_NAME}/fictitious",
+                ci.CI_ROOT,
+            ),
+            command(f"docker-compose -p {compose.PROJECT_NAME} exec {ci.WorkerService.name} "
+                    f"cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker compose -p {compose.PROJECT_NAME} run {ci.WorkerService.name} "
+                    f"cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker container exec {production_worker} cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker cp {production_worker}:{mount}/{WORKER_SECRET_NAME} ./"),
+            command(f"docker cp {production_worker}:{mount} ./"),
+            command(f"docker exec {drill_api} cat {mount}/{TURN_READER_SECRET_NAME}"),
+            command(f"docker run --network {network} fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker create --network {network} fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker run --net={internal_network} fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker create --net={internal_network} fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
             command(f"docker exec {drill_postgres} stat {mount}"),
             command(f"docker exec {ci_worker} stat {mount}/{ci.CI_CORPUS_SECRET_NAME}"),
             command(f"docker exec {ci_worker} stat {mount}/{{fictitious,{ci.CI_CORPUS_SECRET_NAME}}}"),
             command(f"docker exec {ci_worker} stat {mount}/{ci.SIBLING_READER_SECRET_NAME}"),
+            command(f"docker exec {ci_worker} cat {mount}/{ci.SIBLING_READER_SECRET_NAME}/fictitious/fictitious"),
+            command(f"docker exec {ci_worker} grep -rf{fenced_mount} ."),
+            command(f"docker exec {production_worker} grep -rf{mount}/{WORKER_SECRET_NAME} ."),
+            command(f"docker compose exec {ci.WorkerService.name} grep -rf{fenced_mount} .", ci.CI_ROOT),
+            command(f"docker exec {ci_worker} sh -c 'grep -rf{fenced_mount} .'"),
+            command(f"docker exec {ci_worker} grep -rf{mount}/{{fictitious,{ci.CI_CORPUS_SECRET_NAME}}} ."),
+            *(command(f"{prefix} {form.format(target=target)}", cwd)
+              for prefix, target, cwd in relative_calls for form in relative_forms),
+            command(f"docker run --memory 123m -w {workdir} --volumes-from {ci_worker} "
+                    f"fictitious-image cat {relative_mount}"),
+            command(f"docker cp {ci_worker}:{root_mount} ."),
             command(f"docker exec {ci_postgres} stat {mount}/*"),
             *(command(f"docker compose exec {ci.API_SERVICE_NAME} stat {mount}/{name}", str(directory.parent / "rendered"))
               for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME)),
@@ -323,8 +640,50 @@ class DecisionTests(unittest.TestCase):
               for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME)),
             *(read(str(directory / name)) for name in sorted(sessionhook.OPEN_SECRETS)),
             command(f"test -f {directory}/{open_key}"),
+            command(f"sudo tar -xOf{directory}/{open_key}"),
             command(f"test -f {directory.parent}/sec*/{open_key}"),
             command(f"docker exec {production_worker} stat {mount}/{open_key}"),
+            command(f"docker exec {production_worker} cat /run/./secrets/{open_key}"),
+            command(f"docker exec {production_worker} cat /run//secrets/{open_key}"),
+            command(f"docker exec {production_worker} cat /run/fictitious/../secrets/{open_key}"),
+            command(f"docker compose -p {compose.PROJECT_NAME} exec {ci.WorkerService.name} "
+                    f"cat /run/./secrets/{open_key}"),
+            command(f"docker exec {ci_worker} cat /run/./secrets/{open_key}"),
+            command(f"docker exec {ci_worker} cat {mount}/{open_key}/fictitious/fictitious"),
+            command(f"docker exec {production_worker} cat /run/secretsfictitious"),
+            command(f"docker exec {ci_worker} cat /run/secretsfictitious"),
+            command(f"docker exec {production_worker} cat /run/fictitious"),
+            command(f"docker exec {production_worker} cat {mount}/{open_key}"),
+            command(f"docker compose exec {ci.API_SERVICE_NAME} cat {mount}/{open_key}/fictitious", ci.CI_ROOT),
+            command(f"docker-compose -p {compose.PROJECT_NAME} exec {ci.WorkerService.name} "
+                    f"cat {mount}/{open_key}"),
+            command(f"docker compose -p {compose.PROJECT_NAME} run {ci.WorkerService.name} "
+                    f"cat {mount}/{open_key}"),
+            command(f"docker container exec {production_worker} cat {mount}/{open_key}"),
+            command(f"docker cp {production_worker}:{mount}/{open_key} ./"),
+            command(f"docker exec {drill_api} cat {mount}/{open_key}"),
+            command(f"docker run --network {network} fictitious-image cat {mount}/{open_key}"),
+            command(f"docker create --network {network} fictitious-image cat {mount}/{open_key}"),
+            command(f"docker run --net={internal_network} fictitious-image cat {mount}/{open_key}"),
+            command(f"docker create --net={internal_network} fictitious-image cat {mount}/{open_key}"),
+            command(f"docker run --network fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker create --network fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker run --net=fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker create --net=fictitious-network fictitious-image cat {mount}/{WORKER_SECRET_NAME}"),
+            command(f"docker exec {production_worker} grep -rf{mount}/{open_key} ."),
+            command(f"docker exec {ci_worker} grep -rf{mount}/{WORKER_SECRET_NAME} ."),
+            command(f"docker exec -w {workdir} {production_worker} cat {mount_name}/{open_key}"),
+            command(f"docker exec -w {workdir} {ci_worker} ls"),
+            command(f"docker exec -w {workdir} {ci_worker} cat {mount_name}/{WORKER_SECRET_NAME}"),
+            command(f"docker exec {ci_worker} cat {relative_mount}"),
+            *(command(f"{prefix} {form.format(target=target)}")
+              for prefix, target in unrelated_calls for form in relative_forms),
+            command(f"docker run --memory 123m -w {workdir} --volumes-from fictitious-worker "
+                    f"fictitious-image cat {relative_mount}"),
+            command(f"docker cp fictitious-worker:{root_mount} ."),
+            command(f"docker exec fictitious-postgres-1 grep -rf{fenced_mount} ."),
+            command(f"docker exec {ci_worker} grep --file={lookalike} ."),
+            command(f"docker exec {ci_worker} fictitious-tool -Dfixture={lookalike}"),
             command(f"docker exec {ci_postgres} stat {mount}/postgres_openwebui_password"),
             command(f"docker exec fictitious-postgres-1 stat {mount}/*"),
             command(f"docker compose -p fictitious exec {POSTGRES} stat {mount}"),
@@ -333,19 +692,32 @@ class DecisionTests(unittest.TestCase):
 
     def test_feedback_packet(self) -> None:
         page = packet.page_name(MONTH)
+        packet_parent, packet_name = posixpath.split(sessionhook.PACKET_HOME)
         self.check_rule("packet", refused=[
             read(page),
             read(f"/fictitious/{page}"),
             command(f"stat /fictitious/{page}"),
             command("stat /root/candidates/fictitious"),
             command("sudo stat ~/candidates/fictitious"),
+            command(f"sudo tar -xOf~/{posixpath.basename(sessionhook.PACKET_HOME)}/fictitious"),
             command("stat ~root/candidates/fictitious"),
             call("Artifact", {"files": {"report.txt": "~/candidates/fictitious"}}),
             command("sudo python3 -m gideon eval candidates --out /fictitious-packet"),
+            command(f"stat {sessionhook.PACKET_HOME[:-6]}*/fictitious"),
+            command(f"grep -r fictitious {packet_parent[:-2]}*"),
+            command(f"stat /fictitious/{page.replace(MONTH, '*')}"),
+            read(f"/fictitious*/{page}"),
+            read(f"~root/{packet_name}/fictitious"),
         ], allowed=[
             read(f"{page}.fictitious"),
             command("stat ~/fictitious/candidates-info.txt"),
+            command("sudo tar -xOf~/fictitious/candidates-info.txt"),
             command("python3 -m gideon eval run --help"),
+            command("stat /fictitious/cand*/fictitious"),
+            command("grep -r fictitious /fict*"),
+            command("stat /fictitious/candidate-*.txt"),
+            read("/fictitious*/candidates-info.txt"),
+            read("~root/fictitious/report"),
         ])
 
     def test_feedback_review_command_is_fenced_and_the_candidates_file_is_open(self) -> None:
@@ -368,6 +740,15 @@ class DecisionTests(unittest.TestCase):
 
     def test_kept_turns_requires_the_table_word_and_database_access(self) -> None:
         table = keptturns.KEPT_TURNS_TABLE
+        access = "docker exec fictitious-web-1 true"
+        no_access = "docker ps"
+        nested_refused = []
+        nested_allowed = []
+        for _ in range(4):
+            access = f"sh -c {shlex.quote(access)}"
+            no_access = f"sh -c {shlex.quote(no_access)}"
+            nested_refused.append(command(f"echo {table}; {access}"))
+            nested_allowed.append(command(f"echo {table}; {no_access}"))
         self.check_rule("kept-turns", refused=[
             command(f"psql -d fictitious -c 'SELECT id FROM {table}'"),
             command(f"printf '%s\\n' 'SELECT id FROM {table}' | /usr/bin/psql -d fictitious"),
@@ -377,6 +758,7 @@ class DecisionTests(unittest.TestCase):
             command(f"docker compose -p {ci.CI_PROJECT} exec {POSTGRES} echo {table}"),
             command(f"docker compose -p {drill.DRILL_PROJECT} run {POSTGRES} echo {table}"),
             command(f"printf '%s\\n' {table} | sh -c 'docker cp fictitious-container:/fictitious ./'"),
+            *nested_refused,
         ], allowed=[
             command(f"grep -n '{table}' migrations"),
             command(f"python3 -m pytest -k {table} tests/test_keptturns.py"),
@@ -384,6 +766,7 @@ class DecisionTests(unittest.TestCase):
             command(f"psql -d fictitious -f tests/test_{table}.py"),
             command(f"docker logs fictitious-postgres-1 | grep '{table}'"),
             command("sudo python3 -m gideon retention sweep"),
+            *nested_allowed,
             read(f"migrations/0045_{table}.sql"),
             call("Write", {"file_path": f"{table}.sql", "content": f"psql -c 'SELECT id FROM {table}'"}),
         ])
@@ -404,15 +787,135 @@ class DecisionTests(unittest.TestCase):
     def test_protected_container_access_and_opaque_targets(self) -> None:
         pg = compose.container_name(POSTGRES)
         frontend = compose.container_name(FRONTEND)
+        drill_pg = compose.container_name(POSTGRES, project=drill.DRILL_PROJECT)
         ci_pg = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
+        ci_frontend = compose.container_name(FRONTEND, project=ci.CI_PROJECT)
         document = f"{_RENDERED_DIR}/{compose.ComposeArtifact.relative_path}"
+        ci_document = f"{ci.CI_ROOT}/{compose.ComposeArtifact.relative_path}"
+        production = f"docker compose -p {compose.PROJECT_NAME}"
+        sibling = f"docker compose -p {ci.CI_PROJECT}"
+        ordinary_service = ci.WorkerService.name
+        access = ("attach", "export", "commit")
+        docker_options = (
+            ("-c", "fictitious-context"), ("--context", "fictitious-context"),
+            ("-H", "unix:///fictitious.sock"), ("--host", "unix:///fictitious.sock"),
+            ("-l", "info"), ("--log-level", "info"), ("--config", "fictitious-config"),
+            ("--tlscacert", "fictitious-ca.pem"), ("--tlscert", "fictitious-cert.pem"),
+            ("--tlskey", "fictitious-key.pem"),
+        )
+        sharing_options = ("--net", "--ipc", "--uts", "--userns", "--cgroupns")
+        exec_options = (
+            ("-e", "FIXTURE=1"), ("--env", "FIXTURE=1"), ("--env-file", "fictitious.env"),
+            ("--env-from-file", "fictitious.env"), ("-u", "root"), ("--user", "root"),
+            ("-w", "fictitious"), ("--workdir", "fictitious"), ("--detach-keys", "ctrl-x"), ("--index", "2"),
+        )
+        exec_flags = ("-d", "-i", "-t", "--privileged")
+        commit_options = (
+            ("-m", "fictitious-note"), ("--message", "fictitious-note"),
+            ("-a", "fictitious-author"), ("--author", "fictitious-author"),
+            ("-c", "'LABEL fictitious=1'"), ("--change", "'LABEL fictitious=1'"),
+        )
+        run_options = (
+            ("--entrypoint", "fictitious-entrypoint"), ("--name", "fictitious-name"),
+            ("--label", "fictitious-label=1"), ("-l", "fictitious-label=1"),
+            ("-v", "fictitious-volume:/fictitious"), ("--volume", "fictitious-volume:/fictitious"),
+            ("-p", "12345:12346"), ("--publish", "12345:12346"), ("--pull", "missing"),
+            ("--cap-add", "NET_ADMIN"), ("--cap-drop", "NET_RAW"), ("--security-opt", "no-new-privileges"),
+            ("-e", "FIXTURE=1"), ("-u", "root"), ("-w", "fictitious"),
+        )
+        # Each value reads as a name, so the option must take it before the service.
+        run_name_values = (
+            "--label fictitious", "-l fictitious", "-v /fictitious", "--volume /fictitious", "--publish 12345",
+            "-f fictitious", "--format fictitious", "--type fictitious",
+        )
+        sharing_forms = [
+            f"{prefix} {verb} {leading} {sharing} fictitious-image"
+            for prefix in ("docker", "docker container")
+            for verb in ("run", "create")
+            for leading in ("--memory 123m", "-h fictitious-host", "--restart on-failure")
+            for sharing in (
+                "--volumes-from {container}", "--volumes-from={container}",
+                "--network container:{container}", "--network=container:{container}",
+            )
+        ]
         self.check_rule("container", refused=[
             command(f"docker exec {pg} true"),
             command(f"docker cp {frontend}:/fictitious ./"),
             *(command(f"docker {verb} {pg}") for verb in ("attach", "export", "commit")),
+            command(f"docker container exec {pg} true"),
+            command(f"docker container attach {pg}"),
+            command(f"docker container cp {frontend}:/fictitious ./"),
+            command(f"docker container inspect {frontend}"),
+            command(f"/usr/bin/docker exec {pg} true"),
+            command(f"sudo docker container exec {pg} true"),
+            command(f"docker-compose -p {compose.PROJECT_NAME} exec {POSTGRES} true"),
+            command(f"docker-compose -p {drill.DRILL_PROJECT} exec {POSTGRES} true"),
+            command(f"/usr/local/bin/docker-compose -p {compose.PROJECT_NAME} exec {POSTGRES} true"),
+            command(f"docker-compose --project-name {compose.PROJECT_NAME} cp {FRONTEND}:/fictitious ./"),
+            command(f"docker-compose exec {POSTGRES} true", _RENDERED_DIR),
+            command(f"docker-compose -f {document} config"),
+            *(command(f"docker {option} {value} exec {pg} true") for option, value in docker_options),
+            command(f"docker --log-level=info exec {pg} true"),
+            command(f"docker -D exec {pg} true"),
+            command(f"docker --debug exec {pg} true"),
+            command(f"docker --log-level info compose -p {compose.PROJECT_NAME} exec {POSTGRES} true"),
+            command(f"docker exec /{pg} true"),
+            command(f"docker inspect /{frontend}"),
+            command(f"docker exec {compose.PROJECT_NAME}-{POSTGRES}-run-fictitious true"),
+            command(f"docker exec {compose.PROJECT_NAME}-{POSTGRES}-2 true"),
+            command(f"docker exec {compose.PROJECT_NAME}-{POSTGRES} true"),
+            command(f"docker inspect fictitious {frontend}"),
+            command(f"docker inspect {frontend} fictitious"),
+            command(f"docker cp ./fictitious {frontend}:/fictitious"),
+            command(f"docker cp {ci_pg}:/fictitious {frontend}:/fictitious"),
+            command(f"{production} cp ./fictitious {FRONTEND}:/fictitious"),
+            command(f'{production} exec "$(printf {POSTGRES})" true'),
+            command(f"{production} exec"),
+            command("docker compose exec ${fixture} true", _RENDERED_DIR),
+            command("docker exec"),
+            command("docker exec $fixture true"),
+            command('docker create --volumes-from "$(printf fictitious)" fictitious-image'),
+            command("docker run --volumes-from= fictitious-image"),
+            *(command(f"docker {verb} {option} container:{pg} fictitious-image")
+              for verb in ("run", "create") for option in sharing_options),
+            *(command(f"docker {verb} {option}=container:{frontend} fictitious-image")
+              for verb in ("run", "create") for option in sharing_options),
+            command(f"docker run --pid container:{pg} fictitious-image"),
+            command(f"docker create --pid container:{pg} fictitious-image"),
+            command(f"docker run --volumes-from {drill_pg} fictitious-image"),
+            command(f"docker create --volumes-from {drill_pg} fictitious-image"),
+            *(command(f"{prefix} exec {option} {value} {target} true")
+              for prefix, target in (("docker", pg), (production, POSTGRES))
+              for option, value in exec_options),
+            *(command(f"{prefix} exec {flag} {target} true")
+              for prefix, target in (("docker", pg), (production, POSTGRES))
+              for flag in exec_flags),
+            *(command(f"{prefix} commit {option} {value} {target} fictitious-image")
+              for prefix, target in (("docker", pg), (production, POSTGRES))
+              for option, value in commit_options),
+            *(command(f"{production} run {option} {value} {POSTGRES} true") for option, value in run_options),
+            *(command(f"{production} run {option} {POSTGRES} true") for option in run_name_values),
+            # After the first operand, inspect's words are all targets and config's options are unread,
+            # while a sharing option is read wherever it stands.
+            command(f"docker inspect fictitious --format {frontend}"),
+            command(f"{production} config {POSTGRES} --services"),
+            command(f"docker run fictitious-image --net container:{pg}"),
+            command(f"docker attach --detach-keys ctrl-x {pg}"),
+            command(f"docker cp -L {frontend}:/fictitious ./"),
+            command(f"docker export {pg} -o fictitious.tar"),
+            command(f"docker export --output=fictitious.tar {pg}"),
+            command(f"docker compose -p{compose.PROJECT_NAME} exec {POSTGRES} true"),
+            command(f"docker compose -f{document} exec {POSTGRES} true"),
+            command(f"docker -lerror exec {pg} true"),
+            command(f"docker -Hunix:///fictitious.sock exec {pg} true"),
+            command(f"docker exec -eFIXTURE=1 {pg} true"),
+            command(f"docker exec -wfictitious {pg} true"),
+            command(f"docker exec -it -u=root {pg} true"),
+            command(f"docker exec -- {pg} true"),
+            command(f"docker commit -mfictitious {pg} fictitious-image"),
             command(f"docker run --volumes-from {pg}:ro fictitious-image"),
             command(f"docker create --pid=container:{frontend} fictitious-image"),
-            command(f"docker exec {compose.container_name(POSTGRES, project=drill.DRILL_PROJECT)} true"),
+            command(f"docker exec {drill_pg} true"),
             command(f"docker exec {compose.container_name(FRONTEND, project=drill.DRILL_PROJECT)} true"),
             *(command(f"docker inspect {compose.container_name(service)}")
               for service in sorted(sessionhook.SECRET_ENV_SERVICES)),
@@ -428,8 +931,110 @@ class DecisionTests(unittest.TestCase):
             command("docker inspect fictitious-{one,two}"),
             command('docker run --volumes-from "$(printf fictitious)" fictitious-image'),
             command(f"docker exec {pg} true '"),
+            *(command(f"docker compose -p {project} {verb} {service}")
+              for project in (compose.PROJECT_NAME, drill.DRILL_PROJECT)
+              for verb in access for service in (POSTGRES, FRONTEND)),
+            *(command(f"docker compose {verb} {service}", _RENDERED_DIR)
+              for verb in access for service in (POSTGRES, FRONTEND)),
+            command(f"{production} attach --index 1 {POSTGRES}"),
+            command(f"{production} attach --no-stdin {POSTGRES}"),
+            *(command(f"{prefix} export {flag} fictitious.tar {target}")
+              for prefix, target in (("docker", pg), ("docker container", pg), (production, POSTGRES))
+              for flag in ("-o", "--output")),
+            *(command(f"{prefix} commit -p {target} fictitious-image")
+              for prefix, target in (("docker", pg), ("docker container", pg), (production, POSTGRES))),
+            command(f"{production} commit -pm fictitious-note {POSTGRES} fictitious-image"),
+            command(f"docker commit -pm fictitious-note {pg} fictitious-image"),
+            command(f"docker exec -itu root {pg} true"),
+            command(f"{production} exec -Tu root {POSTGRES} true"),
+            command(f"docker exec -ituroot {pg} true"),
+            command(f"docker run -dp 12345:12346 --volumes-from {pg} fictitious-image"),
+            command(f"docker run -p 12345:12346 --volumes-from {pg} fictitious-image"),
+            *(command(form.format(container=container))
+              for container in (pg, drill_pg) for form in sharing_forms),
+            command(f"docker run fictitious-image --volumes-from {pg}"),
+            command(f"docker run fictitious-image true --network=container:{pg}"),
+            command(f'docker run --memory "$fixture_size" --volumes-from {pg} fictitious-image'),
+            command('docker run --memory 123m --volumes-from "$fixture_container" fictitious-image'),
+            command("docker run fictitious-image --volumes-from"),
+            *(command(f"{prefix} cp {flag} {target}:/fictitious ./")
+              for prefix, target in (("docker", pg), (production, POSTGRES))
+              for flag in ("-a", "-La")),
+            *(command(f"docker commit {compose.container_name(service)} fictitious-image")
+              for service in sorted(sessionhook.SECRET_ENV_SERVICES)),
+            *(command(f"{production} commit {service} fictitious-image")
+              for service in sorted(sessionhook.SECRET_ENV_SERVICES)),
+            command(f"docker export -o{backupset.FRONTEND_UPLOADS}/fictitious.tar {pg}"),
+            command(f"{production} export {POSTGRES} -o{backupset.FRONTEND_UPLOADS}/fictitious.tar"),
         ], allowed=[
             command(f"docker exec {ci_pg} true"),
+            command(f"docker container exec {ci_pg} true"),
+            command(f"docker container attach {ci_pg}"),
+            command(f"docker container cp {compose.container_name(FRONTEND, project=ci.CI_PROJECT)}:/fictitious ./"),
+            command(f"docker container inspect {pg}"),
+            command(f"/usr/bin/docker exec {ci_pg} true"),
+            command(f"sudo docker container exec {ci_pg} true"),
+            command(f"docker-compose -p {ci.CI_PROJECT} exec {POSTGRES} true"),
+            command(f"/usr/local/bin/docker-compose -p {ci.CI_PROJECT} exec {POSTGRES} true"),
+            command(f"docker-compose --project-name {ci.CI_PROJECT} cp {FRONTEND}:/fictitious ./"),
+            command(f"docker-compose exec {POSTGRES} true", ci.CI_ROOT),
+            command(f"docker-compose -f {document} config --services"),
+            *(command(f"docker {option} {value} exec {ci_pg} true") for option, value in docker_options),
+            command(f"docker --log-level=info exec {ci_pg} true"),
+            command(f"docker -D exec {ci_pg} true"),
+            command(f"docker --debug exec {ci_pg} true"),
+            command(f"docker --log-level info compose -p {ci.CI_PROJECT} exec {POSTGRES} true"),
+            command(f"docker exec /{ci_pg} true"),
+            command(f"docker inspect /{ci_pg}"),
+            command(f"docker exec {ci.CI_PROJECT}-{POSTGRES}-run-fictitious true"),
+            command(f"docker exec {ci.CI_PROJECT}-{POSTGRES}-2 true"),
+            command(f"docker exec {ci.CI_PROJECT}-{POSTGRES} true"),
+            command(f"docker inspect fictitious {pg}"),
+            command(f"docker inspect {pg} fictitious"),
+            command(f"docker cp ./fictitious {ci_pg}:/fictitious"),
+            command(f"docker cp {ci_pg}:/fictitious {ci_frontend}:/fictitious"),
+            command(f"{sibling} cp ./fictitious {FRONTEND}:/fictitious"),
+            command(f'{sibling} exec "$(printf {POSTGRES})" true'),
+            command(f"{sibling} exec"),
+            command("docker compose exec ${fixture} true", ci.CI_ROOT),
+            command("docker logs"),
+            command(f"docker create --volumes-from {ci_pg} fictitious-image"),
+            command(f"docker run --volumes-from={ci_pg} fictitious-image"),
+            *(command(f"docker {verb} {option} container:{ci_pg} fictitious-image")
+              for verb in ("run", "create") for option in sharing_options),
+            *(command(f"docker {verb} {option}=container:{ci_pg} fictitious-image")
+              for verb in ("run", "create") for option in sharing_options),
+            command(f"docker run --pid container:{ci_pg} fictitious-image"),
+            command(f"docker create --pid container:{ci_pg} fictitious-image"),
+            command(f"docker run --volumes-from {ci_pg} fictitious-image"),
+            *(command(f"{prefix} exec {option} {value} {target} true")
+              for prefix, target in (("docker", ci_pg), (sibling, POSTGRES))
+              for option, value in exec_options),
+            *(command(f"{prefix} exec {flag} {target} true")
+              for prefix, target in (("docker", ci_pg), (sibling, POSTGRES))
+              for flag in exec_flags),
+            *(command(f"{prefix} commit {option} {value} {target} fictitious-image")
+              for prefix, target in (("docker", ci_pg), (sibling, POSTGRES))
+              for option, value in commit_options),
+            *(command(f"{sibling} run {option} {value} {POSTGRES} true") for option, value in run_options),
+            *(command(f"{sibling} run {option} {POSTGRES} true") for option in run_name_values),
+            command(f"docker inspect --format fictitious {ci_frontend}"),
+            command(f"{sibling} config {POSTGRES} --services"),
+            command(f"docker run fictitious-image --net container:{ci_pg}"),
+            command(f"docker attach --detach-keys ctrl-x {ci_pg}"),
+            command(f"docker cp -L {ci_frontend}:/fictitious ./"),
+            command(f"docker export {ci_pg} -o fictitious-export.tar"),
+            command(f"docker export --output=fictitious-export.tar {ci_pg}"),
+            command(f"docker compose -p{ci.CI_PROJECT} exec {POSTGRES} true"),
+            command(f"docker compose -f{ci_document} exec {POSTGRES} true"),
+            command(f"docker -lerror exec {ci_pg} true"),
+            command(f"docker -Hunix:///fictitious.sock exec {ci_pg} true"),
+            command(f"docker exec -eFIXTURE=1 {ci_pg} true"),
+            command(f"docker exec -wfictitious {ci_pg} true"),
+            command(f"docker exec -it -u=root {ci_pg} true"),
+            command(f"docker exec -- {ci_pg} true"),
+            command(f"docker commit -mfictitious {ci_pg} fictitious-image"),
+            command(f"docker exec -uroot {ci_pg} true"),
             command("docker exec fictitious-postgres-1 true"),
             command("docker inspect fictitious-frontend-1"),
             command(f"docker inspect {pg}"),
@@ -443,6 +1048,42 @@ class DecisionTests(unittest.TestCase):
             command("export COMPOSE_PROJECT_NAME=fictitious; docker compose config"),
             *(command(f"docker compose -p {compose.PROJECT_NAME} {verb}")
               for verb in ("ps", "logs", "up", "down")),
+            *(command(f"{sibling} {verb} {service}")
+              for verb in access for service in (POSTGRES, FRONTEND)),
+            *(command(f"docker compose {verb} {service}", ci.CI_ROOT)
+              for verb in access for service in (POSTGRES, FRONTEND)),
+            command(f"{sibling} attach --index 1 {POSTGRES}"),
+            command(f"{sibling} attach --no-stdin {POSTGRES}"),
+            *(command(f"{prefix} export {flag} fictitious.tar {target}")
+              for prefix, target in (("docker", ci_pg), ("docker container", ci_pg), (sibling, POSTGRES))
+              for flag in ("-o", "--output")),
+            *(command(f"{prefix} commit -p {target} fictitious-image")
+              for prefix, target in (("docker", ci_pg), ("docker container", ci_pg), (sibling, POSTGRES))),
+            command(f"{sibling} commit -pm fictitious-note {POSTGRES} fictitious-image"),
+            command(f"docker commit -pm fictitious-note {ci_pg} fictitious-image"),
+            command(f"docker exec -itu root {ci_pg} true"),
+            command(f"{sibling} exec -Tu root {POSTGRES} true"),
+            command(f"docker exec -ituroot {ci_pg} true"),
+            command(f"docker run -dp 12345:12346 --volumes-from {ci_pg} fictitious-image"),
+            command(f"docker run -p 12345:12346 --volumes-from {ci_pg} fictitious-image"),
+            *(command(form.format(container=ci_pg)) for form in sharing_forms),
+            command("docker run --memory 123m fictitious-image true"),
+            command("docker run fictitious-image true --network host"),
+            command(f"{production} run -p 12345:12346 {ordinary_service}"),
+            command(f"{production} commit -p {ordinary_service} fictitious-image"),
+            command(f"docker commit {compose.container_name(ordinary_service)} fictitious-image"),
+            command("docker exec -it fictitious-container true"),
+            *(command(f"{prefix} cp {flag} {target}:/fictitious ./")
+              for prefix, target in (("docker", ci_pg), (sibling, POSTGRES))
+              for flag in ("-a", "-La")),
+            *(command(f"docker commit {compose.container_name(service, project=ci.CI_PROJECT)} fictitious-image")
+              for service in sorted(sessionhook.SECRET_ENV_SERVICES)),
+            *(command(f"{sibling} commit {service} fictitious-image")
+              for service in sorted(sessionhook.SECRET_ENV_SERVICES)),
+            *(command(f"{prefix} {verb} {target}")
+              for service in sorted(sessionhook.SECRET_ENV_SERVICES - sessionhook.DATA_SERVICES - sessionhook.PARSE_SERVICES)
+              for prefix, target in (("docker", compose.container_name(service)), (production, service))
+              for verb in ("export", "attach")),
         ])
 
     def test_parse_container_access_is_refused_in_production_and_allowed_in_the_sibling(self) -> None:
@@ -458,28 +1099,73 @@ class DecisionTests(unittest.TestCase):
                     "docker export {container}",
                     "docker commit {container}",
                     "docker run --volumes-from {container}:ro fictitious-image",
+                    "docker run --memory 123m --volumes-from {container} fictitious-image",
                     "docker create --pid=container:{container} fictitious-image",
                 )
                 self.check_rule("container", refused=[
                     *(command(form.format(container=production)) for form in access),
                     command(f"docker compose -p {compose.PROJECT_NAME} exec {service} true"),
+                    # The service name ends in a number, so its unnumbered container name must not lose it.
+                    command(f"docker exec {compose.PROJECT_NAME}-{service} true"),
                     command(f"docker compose cp {service}:/scratch/fictitious ./", _RENDERED_DIR),
+                    *(command(f"docker compose -p {compose.PROJECT_NAME} {verb} {service}")
+                      for verb in ("attach", "export", "commit")),
                 ], allowed=[
                     *(command(form.format(container=sibling)) for form in access),
                     command(f"docker compose -p {ci.CI_PROJECT} exec {service} true"),
+                    command(f"docker exec {ci.CI_PROJECT}-{service} true"),
                     command(f"docker compose -p {ci.CI_PROJECT} cp {service}:/scratch/fictitious ./"),
                     command(f"docker inspect {production}"),
                     command(f"docker logs {production}"),
                     command(f"docker ps --filter name={production}"),
                     command(f"docker compose -p {compose.PROJECT_NAME} ps {service}"),
+                    *(command(f"docker compose -p {ci.CI_PROJECT} {verb} {service}")
+                      for verb in ("attach", "export", "commit")),
                 ])
 
     def test_database_clients_and_sibling_relay(self) -> None:
         ci_pg = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
         production_pg = compose.container_name(POSTGRES)
-        database = "openwebui"
+        drill_pg = compose.container_name(POSTGRES, project=drill.DRILL_PROJECT)
+        api = compose.container_name(ci.API_SERVICE_NAME)
+        ci_api = compose.container_name(ci.API_SERVICE_NAME, project=ci.CI_PROJECT)
+        ci_worker = compose.container_name(ci.WorkerService.name, project=ci.CI_PROJECT)
+        relay_container = compose.container_name(ci.RECORD_RELAY_SERVICE_NAME, project=ci.CI_PROJECT)
+        network = compose.network_name(compose.NETWORK_NAME)
+        ci_network = f"{ci.CI_PROJECT}_{compose.NETWORK_NAME}"
+        database = keptturns.FRONTEND_DATABASE
         self.check_rule("database-client", refused=[
             command(f"psql -d {database}"),
+            command(f"psql -d{database}"),
+            command(f"psql --dbname={database}"),
+            command(f"psql --dbname {database}"),
+            command(f"psql {database}"),
+            command(f"pg_dump -d{database}"),
+            command(f"PGDATABASE={database} psql"),
+            command(f"/usr/bin/psql -d {database}"),
+            command(f"sudo -u {POSTGRES} psql -d {database}"),
+            command(f"psql -h{production_pg}"),
+            command(f"psql -h{drill_pg}"),
+            command(f"psql --host={production_pg}"),
+            command(f"psql -h {compose.PROJECT_NAME}-{POSTGRES}"),
+            command(f"psql -h {network}"),
+            command(f"PGHOST={production_pg} psql"),
+            command(f"psql 'postgresql://fictitious@{production_pg}/fictitious'"),
+            command(f"pgbackrest --pg1-host={production_pg} info"),
+            command(f"psql -h {ci.CI_PROJECT}-{ci.RECORD_RELAY_SERVICE_NAME}"),
+            command(f"psql -h {relay_container}"),
+            command(f"psql -h {ci.RECORD_RELAY_SERVICE_NAME}"),
+            command(f"psql -h{relay_container}"),
+            command(f"docker exec {ci_pg} pg_dump -h {ci.RECORD_RELAY_SERVICE_NAME}"),
+            command(f"docker exec {ci_worker} psql -h {network}"),
+            command(f"docker exec {api} psql -h {POSTGRES}"),
+            command(f"docker exec {api} psql -h {POSTGRES} -d fictitious"),
+            command(f"docker compose -p {compose.PROJECT_NAME} exec {ci.API_SERVICE_NAME} psql -h {POSTGRES}"),
+            command(f"docker compose exec {ci.API_SERVICE_NAME} psql -h {POSTGRES}", _RENDERED_DIR),
+            command(f"docker exec {POSTGRES} psql -d {database}"),
+            command(f"docker compose exec {POSTGRES} psql -d {database}"),
+            command(f"export FIXTURE=1; docker compose exec {POSTGRES} psql -d {database}"),
+            command(f"docker run --rm fictitious-image psql -d {database}"),
             *(command(f"{client} -h {production_pg}") for client in (
                 "psql", "pg_dump", "pg_dumpall", "pg_restore", "pg_basebackup", "pgbackrest",
             )),
@@ -488,17 +1174,53 @@ class DecisionTests(unittest.TestCase):
             command(f"docker exec {ci_pg} psql -h{ci.RECORD_RELAY_SERVICE_NAME} -d {database}"),
             command(f"docker exec {ci_pg} psql -h {production_pg} -d fictitious"),
             command(f"docker exec fictitious-postgres-1 pg_dump -h {production_pg}"),
+            *(command(f"psql -Xh{host}") for host in (production_pg, drill_pg.removesuffix("-1"), drill_pg)),
+            command(f"psql -Xd{database}"),
+            command(f"pg_dump -wd{database}"),
+            command(f"pg_dump -wh{production_pg}"),
         ], allowed=[
             command(f"docker exec {ci_pg} psql -h {POSTGRES} -d {database}"),
             command(f"docker compose exec {POSTGRES} psql -d {database}", ci.CI_ROOT),
             command(f"docker exec fictitious-postgres-1 psql -d {database}"),
             command("psql -d fictitious"),
+            command("psql -dfictitious"),
+            command("psql --dbname=fictitious"),
+            command("psql --dbname fictitious"),
+            command("psql fictitious"),
+            command("pg_dump -dfictitious"),
+            command("PGDATABASE=fictitious psql"),
+            command("/usr/bin/psql -d fictitious"),
+            command(f"sudo -u {POSTGRES} psql -d fictitious"),
+            command(f"psql -h{ci_pg}"),
+            command(f"psql --host={ci_pg}"),
+            command(f"psql -h {ci.CI_PROJECT}-{POSTGRES}"),
+            command(f"psql -h {ci_network}"),
+            command(f"PGHOST={ci_pg} psql"),
+            command(f"psql 'postgresql://fictitious@{ci_pg}/fictitious'"),
+            command(f"pgbackrest --pg1-host={ci_pg} info"),
+            command(f"psql -h {ci_pg} -d fictitious"),
+            command("psql -h localhost -d fictitious"),
+            command(f"psql -h {ci_pg}"),
+            command(f"docker exec {ci_pg} pg_dump -h {POSTGRES}"),
+            command(f"docker exec {ci_worker} psql -h {POSTGRES}"),
+            command(f"docker exec {ci_api} psql -h {POSTGRES}"),
+            command(f"docker exec {ci_api} psql -h {POSTGRES} -d fictitious"),
+            command(f"docker compose -p {ci.CI_PROJECT} exec {ci.API_SERVICE_NAME} psql -h {POSTGRES}"),
+            command(f"docker compose exec {ci.API_SERVICE_NAME} psql -h {POSTGRES}", ci.CI_ROOT),
+            command(f"docker exec fictitious-web-1 psql -d {database}"),
+            command(f"docker compose -p {ci.CI_PROJECT} exec {POSTGRES} psql -d {database}"),
+            command(f"docker compose -p fictitious exec {POSTGRES} psql -d {database}"),
+            command(f"export FIXTURE=1; docker compose -p {ci.CI_PROJECT} exec {POSTGRES} psql -d {database}"),
+            command("docker run --rm fictitious-image psql -d fictitious"),
+            command("psql -Xhlocalhost -d fictitious"),
+            command("pg_dump -wdfictitious"),
             command("sudo python3 -m gideon tables read < fictitious.sql"),
         ])
 
     def test_recursive_shell_readers_take_the_ancestor_check(self) -> None:
         self.check_rule("rendered-secret", refused=[
             command(f"grep -r fictitious {_RENDERED_DIR}"),
+            command(f"grep -r fictitious {_RENDERED_DIR}; stat {_RENDERED_DIR}"),
             command("rg fictitious", _RENDERED_DIR),
             command(f"cd {_RENDERED_DIR} && grep -R fictitious ."),
             command(f"sudo find {_RENDERED_DIR} -type f -exec cat {{}} +"),
@@ -518,6 +1240,17 @@ class DecisionTests(unittest.TestCase):
             command("rg -r fictitious other", _RENDERED_DIR),
             command("rg fictitious # note", _RENDERED_DIR),
             command("rg -- fictitious # note", _RENDERED_DIR),
+            command("rg -g '*.yaml' fictitious # note", _RENDERED_DIR),
+            command(r"echo it\'s; rg fictitious # note", _RENDERED_DIR),
+            command('echo "it\'s"; rg fictitious # note', _RENDERED_DIR),
+            command(r"echo 'a\'; rg fictitious # note", _RENDERED_DIR),
+            command(r"echo a\ b; rg fictitious # note", _RENDERED_DIR),
+            command(r"echo \\'a'; rg fictitious # note", _RENDERED_DIR),
+            command("echo $('true'); rg fictitious # note", _RENDERED_DIR),
+            command("echo `true # c`; rg fictitious # note `true`", _RENDERED_DIR),
+            command("echo X#b; rg fictitious # note", _RENDERED_DIR),
+            command(r"printf $'it\'s'; rg fictitious # note", _RENDERED_DIR),
+            command(r"printf $'it\''; rg fictitious # note", _RENDERED_DIR),
             command("ag -G yaml fictitious", _RENDERED_DIR),
             command("grep -r --color # fictitious", _RENDERED_DIR),
             command('echo "$(echo "a # b")"; rg fictitious # note', _RENDERED_DIR),
@@ -526,6 +1259,15 @@ class DecisionTests(unittest.TestCase):
             command(f"true # note \\\ncd {_RENDERED_DIR}\nrg fictitious"),
             command(f"true # note \\\ncd {_RENDERED_DIR}\ngrep -r fictitious"),
             command("cat <<EOF\nit's prose\nEOF\nrg fictitious # note", _RENDERED_DIR),
+            command("cd - && grep -r fictitious", _RENDERED_DIR),
+            command("ag -r fictitious docs", _RENDERED_DIR),
+            command("ag -R fictitious docs", _RENDERED_DIR),
+            command("ack -h fictitious docs", _RENDERED_DIR),
+            command("ag -Z fictitious docs", _RENDERED_DIR),
+            command("find '(fictitious' -name fictitious", _RENDERED_DIR),
+            command("'\nrg fictitious # note", _RENDERED_DIR),
+            command("cat <<< 'it; rg fictitious # note", _RENDERED_DIR),
+            command("cat <<EOF\nit's prose\nEOF\necho 'a #1'; rg fictitious # note", _RENDERED_DIR),
         ], allowed=[
             command("rg '#' compose.yaml", _RENDERED_DIR),
             command("rg 'a # b' compose.yaml # note", _RENDERED_DIR),
@@ -533,6 +1275,18 @@ class DecisionTests(unittest.TestCase):
             command("grep -r --color fictitious compose.yaml", _RENDERED_DIR),
             command("rg -r fictitious other compose.yaml", _RENDERED_DIR),
             command("rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("rg -g '*.yaml' fictitious compose.yaml # note", _RENDERED_DIR),
+            command(r"echo it\'s; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command('echo "it\'s"; rg fictitious compose.yaml # note', _RENDERED_DIR),
+            command(r"echo 'a\'; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command(r"echo a\ b; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command(r"echo \\'a'; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("echo $('true'); rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("echo `true # c`; rg fictitious compose.yaml # note `true`", _RENDERED_DIR),
+            command("echo X#b; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command(r"printf $'it\'s'; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command(r"printf $'it\''; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command(r"printf $'a\tb'", _RENDERED_DIR),
             command("rg --files compose.yaml", _RENDERED_DIR),
             command("grep -rE 'fictitious|other' compose.yaml", _RENDERED_DIR),
             command("rg fictitious compose.yaml", _RENDERED_DIR),
@@ -540,6 +1294,7 @@ class DecisionTests(unittest.TestCase):
             command("grep -r fictitious compose.yaml", _RENDERED_DIR),
             command("grep -rn -e fictitious compose.yaml", _RENDERED_DIR),
             command(f"stat {_RENDERED_DIR}"),
+            command(f"stat {_RENDERED_DIR}; ls {_RENDERED_DIR}"),
             command(f"ls {_RENDERED_DIR}"),
             command(f"grep fictitious {_RENDERED_DIR}/{FRONTEND}/manifest.yaml"),
             command("grep -c fictitious compose.yaml", _RENDERED_DIR),
@@ -547,23 +1302,47 @@ class DecisionTests(unittest.TestCase):
             command("find docs -name fictitious", _RENDERED_DIR),
             command("grep -r fictitious docs"),
             command("git diff --cached"),
+            command("cd docs && grep -r fictitious", _RENDERED_DIR),
+            command("ag fictitious docs", _RENDERED_DIR),
+            command("ack fictitious docs", _RENDERED_DIR),
+            command("find docs '(fictitious' -name fictitious", _RENDERED_DIR),
+            command("'\nrg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("cat <<< 'it; rg fictitious compose.yaml # note", _RENDERED_DIR),
+            command("cat <<EOF\nit's prose\nEOF\necho 'a #1'; rg fictitious compose.yaml # note", _RENDERED_DIR),
         ])
 
     def test_inner_commands_and_the_project_compose_runs_as(self) -> None:
         pg = compose.container_name(POSTGRES)
         frontend = compose.container_name(FRONTEND)
+        api = compose.container_name(ci.API_SERVICE_NAME)
         ci_pg = compose.container_name(POSTGRES, project=ci.CI_PROJECT)
+        ci_api = compose.container_name(ci.API_SERVICE_NAME, project=ci.CI_PROJECT)
         production_document = f"{_RENDERED_DIR}/{compose.ComposeArtifact.relative_path}"
-        ci_document = sessionhook.COMPOSE_FILES[ci.CI_PROJECT]
+        ci_document = f"{ci.CI_ROOT}/{compose.ComposeArtifact.relative_path}"
+        compose_options = (
+            ("--env-file", "fictitious.env"), ("--profile", "fictitious-profile"), ("--parallel", "2"),
+            ("--progress", "plain"), ("--ansi", "never"),
+        )
+        compose_flags = ("--progress=plain", "--dry-run", "--compatibility")
+
+        def nested(text: str) -> str:
+            for _ in range(4):
+                text = f"sh -c {shlex.quote(text)}"
+            return text
+
         self.check_rule("container", refused=[
             command(f"docker \\\nexec {pg} true"),
             command(f"sh -c 'docker exec {pg} true'"),
+            command(nested(f"docker exec {pg} true")),
             command(f'sudo bash -c "docker inspect {frontend}"'),
             command(f"echo `docker exec {frontend} true`"),
             command(f"docker compose -f {ci_document} -p {compose.PROJECT_NAME} exec {POSTGRES} true"),
             command(f"docker compose -p fictitious -f {production_document} run {FRONTEND} true"),
             command(
                 f"COMPOSE_PROJECT_NAME={compose.PROJECT_NAME} sh -c 'docker compose exec {POSTGRES} true'"
+            ),
+            command(
+                f"COMPOSE_PROJECT_NAME={compose.PROJECT_NAME} sh -c 'docker compose \\'\"\nexec {POSTGRES} true\""
             ),
             command(
                 f"COMPOSE_PROJECT_NAME={ci.CI_PROJECT} docker compose ps; docker compose exec {POSTGRES} true",
@@ -573,21 +1352,131 @@ class DecisionTests(unittest.TestCase):
                 f"export COMPOSE_PROJECT_NAME={compose.PROJECT_NAME}; "
                 f"COMPOSE_PROJECT_NAME={ci.CI_PROJECT} docker compose ps; docker compose exec {POSTGRES} true"
             ),
+            command(f"docker compose --project-name {compose.PROJECT_NAME} exec {POSTGRES} true"),
+            command(f"docker compose --project-name={compose.PROJECT_NAME} exec {POSTGRES} true"),
+            command(f"docker compose -p={compose.PROJECT_NAME} exec {POSTGRES} true"),
+            command(f"docker compose -p {drill.DRILL_PROJECT} exec {FRONTEND} true"),
+            command(f"docker compose -p {ci.CI_PROJECT} -p {compose.PROJECT_NAME} exec {POSTGRES} true"),
+            command(f"docker compose --file {production_document} exec {POSTGRES} true"),
+            command(f"docker compose --file={production_document} exec {POSTGRES} true"),
+            command(f"COMPOSE_FILE={production_document} docker compose exec {POSTGRES} true"),
+            command(f"export COMPOSE_FILE={production_document}; docker compose exec {POSTGRES} true"),
+            command(f"export COMPOSE_FILE={production_document} && docker compose exec {POSTGRES} true"),
+            command(f"COMPOSE_FILE={production_document}:./fictitious.yaml docker compose exec {POSTGRES} true"),
+            command(f"COMPOSE_FILE=./fictitious.yaml:{production_document} docker compose exec {POSTGRES} true"),
+            command(f"export COMPOSE_FILE={production_document}:./fictitious.yaml; docker compose exec {POSTGRES} true"),
+            command(f"export COMPOSE_FILE=./fictitious.yaml:{production_document}; docker compose exec {POSTGRES} true"),
+            command(f"COMPOSE_FILE={production_document} sh -c 'docker compose exec {POSTGRES} true'"),
+            command(f"docker compose --project-directory {_RENDERED_DIR} exec {POSTGRES} true"),
+            command(f"docker compose --project-directory={_RENDERED_DIR} exec {POSTGRES} true"),
+            command(
+                f"docker compose --project-directory {ci.CI_ROOT} --project-directory {_RENDERED_DIR} "
+                f"exec {POSTGRES} true"
+            ),
+            *(command(f"docker compose {option} {value} exec {POSTGRES} true", _RENDERED_DIR)
+              for option, value in compose_options),
+            *(command(f"docker compose {option} {value} -p {compose.PROJECT_NAME} exec {POSTGRES} true")
+              for option, value in compose_options),
+            *(command(f"docker compose {flag} exec {POSTGRES} true", _RENDERED_DIR) for flag in compose_flags),
+            *(command(f"docker compose {flag} -p {compose.PROJECT_NAME} exec {POSTGRES} true")
+              for flag in compose_flags),
+            command(f"docker compose -p fictitious run {FRONTEND} true", _RENDERED_DIR),
+            command(f"docker compose exec {POSTGRES} true", f"{_RENDERED_DIR}/fictitious"),
+            command(f"docker compose -f compose.yaml exec {POSTGRES} true", _RENDERED_DIR),
+            command(f"docker compose -f ../compose.yaml exec {POSTGRES} true", f"{_RENDERED_DIR}/fictitious"),
+            command(f"docker compose -f {_RENDERED_DIR}/override.yaml exec {POSTGRES} true"),
+            command(f"docker compose -f {_RENDERED_DIR}/a.yaml -f ./b.yaml exec {POSTGRES} true"),
+            command(f"docker compose -f {production_document} -f {ci_document} exec {POSTGRES} true"),
+            command(f"docker compose -f {ci_document} -f {production_document} exec {POSTGRES} true"),
+            command(f"docker compose -p {ci.CI_PROJECT} -f {production_document} config"),
+            command(f"docker compose -f {production_document} -p {ci.CI_PROJECT} run {POSTGRES} true"),
+            command(
+                f"COMPOSE_PROJECT_NAME={ci.CI_PROJECT} docker compose ps; "
+                f"export COMPOSE_PROJECT_NAME={compose.PROJECT_NAME}; docker compose exec {POSTGRES} true"
+            ),
+            command(
+                f"export COMPOSE_PROJECT_NAME={ci.CI_PROJECT}; export COMPOSE_PROJECT_NAME={compose.PROJECT_NAME}; "
+                f"docker compose exec {POSTGRES} true"
+            ),
+            command(
+                f"export COMPOSE_FILE={ci_document}; export COMPOSE_FILE={production_document}; "
+                f"docker compose exec {POSTGRES} true"
+            ),
+            command(f"docker exec {ci_pg} sh -c 'docker exec {pg} true'"),
+            command(f"docker exec {ci_pg} sh -c 'docker-compose -p {compose.PROJECT_NAME} exec {POSTGRES} true'"),
+            command(f"ssh fictitious-host 'docker container exec {pg} true'"),
+            # An empty name leaves Compose to infer the project from the document it finds.
+            *(command(f"docker compose {name} exec {POSTGRES} true", _RENDERED_DIR)
+              for name in ("-p=", "--project-name=", "-p ''")),
+            command(f"docker compose --file={_RENDERED_DIR}/fictitious=1.yaml exec {POSTGRES} true"),
+            command(f"docker compose --project-directory={_RENDERED_DIR}/fictitious=1 exec {POSTGRES} true"),
         ], allowed=[
             command(f"COMPOSE_PROJECT_NAME={ci.CI_PROJECT} docker compose exec {POSTGRES} true", _RENDERED_DIR),
+            command(
+                f"COMPOSE_PROJECT_NAME={ci.CI_PROJECT} sh -c 'docker compose \\'\"\nexec {POSTGRES} true\""
+            ),
             command(f"sh -c 'docker exec {ci_pg} true'"),
+            command(nested(f"docker exec {ci_pg} true")),
             command(f"docker compose -f {production_document} -p {ci.CI_PROJECT} exec {POSTGRES} true"),
             command(f"docker compose -f {ci_document} exec {POSTGRES} true"),
+            command(f"docker compose --project-name {ci.CI_PROJECT} exec {POSTGRES} true"),
+            command(f"docker compose --project-name={ci.CI_PROJECT} exec {POSTGRES} true"),
+            command(f"docker compose -p={ci.CI_PROJECT} exec {POSTGRES} true"),
+            command(f"docker compose -p {ci.CI_PROJECT} exec {FRONTEND} true"),
+            command(f"docker compose -p {compose.PROJECT_NAME} -p {ci.CI_PROJECT} exec {POSTGRES} true"),
+            command(f"docker compose --file {ci_document} exec {POSTGRES} true"),
+            command(f"docker compose --file={ci_document} exec {POSTGRES} true"),
+            command(f"COMPOSE_FILE={ci_document} docker compose exec {POSTGRES} true"),
+            command(f"export COMPOSE_FILE={ci_document}; docker compose exec {POSTGRES} true"),
+            command(f"export COMPOSE_FILE={ci_document} && docker compose exec {POSTGRES} true"),
+            command(f"COMPOSE_FILE={ci_document}:./fictitious.yaml docker compose exec {POSTGRES} true"),
+            command(f"COMPOSE_FILE=./fictitious.yaml:{ci_document} docker compose exec {POSTGRES} true"),
+            command(f"export COMPOSE_FILE={ci_document}:./fictitious.yaml; docker compose exec {POSTGRES} true"),
+            command(f"export COMPOSE_FILE=./fictitious.yaml:{ci_document}; docker compose exec {POSTGRES} true"),
+            command(f"COMPOSE_FILE={ci_document} sh -c 'docker compose exec {POSTGRES} true'"),
+            command(f"docker compose --project-directory {ci.CI_ROOT} exec {POSTGRES} true"),
+            command(f"docker compose --project-directory={ci.CI_ROOT} exec {POSTGRES} true"),
+            command(
+                f"docker compose --project-directory {_RENDERED_DIR} --project-directory {ci.CI_ROOT} "
+                f"exec {POSTGRES} true"
+            ),
+            *(command(f"docker compose {option} {value} exec {POSTGRES} true", ci.CI_ROOT)
+              for option, value in compose_options),
+            *(command(f"docker compose {option} {value} -p {ci.CI_PROJECT} exec {POSTGRES} true")
+              for option, value in compose_options),
+            *(command(f"docker compose {flag} exec {POSTGRES} true", ci.CI_ROOT) for flag in compose_flags),
+            *(command(f"docker compose {flag} -p {ci.CI_PROJECT} exec {POSTGRES} true")
+              for flag in compose_flags),
+            command(f"docker compose -p fictitious exec {FRONTEND} true", _RENDERED_DIR),
+            command(f"docker compose exec {POSTGRES} true", f"{ci.CI_ROOT}/fictitious"),
+            command(f"docker compose -f compose.yaml exec {POSTGRES} true", ci.CI_ROOT),
+            command(f"docker compose -f ../compose.yaml exec {POSTGRES} true", f"{ci.CI_ROOT}/fictitious"),
+            command(f"docker compose -f {ci.CI_ROOT}/override.yaml exec {POSTGRES} true"),
+            command("docker compose -f ./other.yaml exec web true"),
+            command(f"docker compose -f {ci_document} -f ./other.yaml exec {POSTGRES} true"),
+            command(f"docker compose -f ./other.yaml -f {ci_document} exec {POSTGRES} true"),
+            command(f"docker compose -p {ci.CI_PROJECT} -f {ci_document} config"),
+            command(f"docker compose -f {ci_document} -p {ci.CI_PROJECT} run {POSTGRES} true"),
+            command(f"docker exec {ci_pg} sh -c 'docker-compose -p {ci.CI_PROJECT} exec {POSTGRES} true'"),
+            command(f"ssh fictitious-host 'docker container exec {ci_pg} true'"),
+            *(command(f"docker compose {name} exec {POSTGRES} true", ci.CI_ROOT)
+              for name in ("-p=", "--project-name=", "-p ''")),
+            command(f"docker compose --file={ci.CI_ROOT}/fictitious=1.yaml exec {POSTGRES} true"),
+            command(f"docker compose --project-directory={ci.CI_ROOT}/fictitious=1 exec {POSTGRES} true"),
             command("git commit -m 'fictitious note'"),
         ])
         self.check_rule("database-client", refused=[
             command("sh -c 'psql -d openwebui'"),
             command(f'psql "host={pg} dbname=fictitious"'),
             command(f'docker exec {ci_pg} psql "host={ci.RECORD_RELAY_SERVICE_NAME} dbname=openwebui"'),
+            command(f"docker exec {api} sh -c 'psql -h {POSTGRES[:4]}\\'\"\n{POSTGRES[4:]} -d fictitious\""),
+            command(rf"""docker exec {api} sh -c 'sh -c "sh -c \"psql -h {POSTGRES[:4]}\"{POSTGRES[4:]}"'"""),
             command(f"docker exec {ci_pg} sh -c \"psql 'host={pg} dbname=fictitious'\""),
         ], allowed=[
             command(f'docker exec {ci_pg} psql "host={POSTGRES} dbname=openwebui"'),
             command(f"docker exec {ci_pg} sh -c 'psql -d openwebui -c \"select 1\"'"),
+            command(f"docker exec {ci_api} sh -c 'psql -h {POSTGRES[:4]}\\'\"\n{POSTGRES[4:]} -d fictitious\""),
+            command(rf"""docker exec {ci_api} sh -c 'sh -c "sh -c \"psql -h {POSTGRES[:4]}\"{POSTGRES[4:]}"'"""),
             command(f"sh -c 'docker exec {ci_pg} psql -d openwebui -c \"select 1\"'"),
         ])
         self.check_rule("harness", refused=[
@@ -602,6 +1491,7 @@ class DecisionTests(unittest.TestCase):
         self.check_rule("own-files", refused=[
             command(f"grep -F '{sessionhook.MANAGED_SETTINGS_DIR}' fictitious.py"),
             command(f"stat {sessionhook.HOOK_PROGRAM}"),
+            command(f"tar -xOf{sessionhook.HOOK_PROGRAM}"),
             command("stat /etc/*"),
             call("Edit", {"file_path": settings}),
             call("Write", {"file_path": sessionhook.HOOK_PROGRAM, "content": "fictitious"}),
@@ -610,35 +1500,63 @@ class DecisionTests(unittest.TestCase):
             call("Grep", {"path": settings, "pattern": "fictitious"}),
             call("Glob", {"path": sessionhook.MANAGED_SETTINGS_DIR, "pattern": "*.json"}),
             command(f"journalctl -t {sessionhook.HOOK_IDENTIFIER}"),
+            command(f"tar -xOf{sessionhook.HOOK_PROGRAM}-fictitious"),
         ])
 
     def test_nested_harness(self) -> None:
         self.check_rule("harness", refused=[
             command("claude --bare -p 'fictitious'"),
             command("env CLAUDE_CODE_SIMPLE=1 claude -p fictitious"),
+            command("CLAUDE_CODE_SIMPLE=1=x claude -p fictitious"),
             command("export CLAUDE_CODE_SIMPLE=1; claude -p fictitious"),
         ], allowed=[
             command("claude -p 'fictitious'"),
             command("CLAUDE_CODE_SAFE_MODE=1 claude -p fictitious"),
+            command("CLAUDE_CODE_SAFE_MODE=1=x claude -p fictitious"),
             call("Agent", {"prompt": "claude --bare"}),
         ])
 
     def test_unreadable_input_or_resolver(self) -> None:
+        too_many_choices = ",".join(str(choice) for choice in range(257))
+        allowed_choices = ",".join(str(choice) for choice in range(256))
         payloads: tuple[object, ...] = (
             None, [], "fictitious", 42, {}, {"tool_name": "Read", "cwd": CWD},
             call("Read", None), call("Read", []), call("Read", "fictitious"),
-            call("Read", {}, "relative-cwd"), call("", {}), read("bad\0path"),
-            command("bad\0command"), call("Grep", {"glob": ["fictitious"]}),
+            call("Read", {}, "relative-cwd"), call("Read", {}, CWD + "\0"),
+            call("", {}), {"tool_name": 5, "cwd": CWD, "tool_input": {}}, read("bad\0path"),
+            command("bad\0command"), command("ls --fictitious\0"), call("Grep", {"glob": ["fictitious"]}),
+            call("Grep", {"path": 5, "pattern": "fictitious"}),
+            command(f"stat fictitious-{{{too_many_choices}}}"),
+            # A mount value the CSV reader cannot read hides its source.
+            command("""docker run --mount 'type=bind,"src=fictitious"x,target=/x' fictitious-image"""),
         )
         for payload in payloads:
             with self.subTest(payload=payload):
                 self.assertEqual(sessionhook.decide(payload, resolve=resolve), "unreadable")
+
+        worker = compose.container_name(ci.WorkerService.name, project=ci.CI_PROJECT)
+        # Each distinct relative cd doubles the directory set, starting from /.
+        steps = [f"cd fictitious-{index}" for index in range(sessionhook._CONTAINER_DIRECTORY_LIMIT.bit_length())]
+        # Eight relative cds hold 256 directories with /, and an absolute one adds the 257th.
+        bound = "; ".join(f"cd fictitious-{index}" for index in range(8))
+        self.check_rule("unreadable", refused=[
+            command(f"docker exec {worker} sh -c '{'; '.join(steps)}; true'"),
+            command(f"docker exec {worker} sh -c '{bound}; cd /fictitious; true'"),
+        ], allowed=[
+            command(f"docker exec {worker} sh -c '{'; '.join(steps[:-1])}; true'"),
+            command(f"docker exec {worker} sh -c '{bound}; true'"),
+        ])
 
         def broken_resolver(_path: str) -> str:
             raise OSError("fictitious resolver error")
 
         self.assertEqual(sessionhook.decide(read("fictitious"), resolve=broken_resolver), "unreadable")
         self.assertIsNone(sessionhook.decide(read("fictitious"), resolve=resolve))
+        self.assertIsNone(sessionhook.decide(command("ls --fictitious"), resolve=resolve))
+        self.assertIsNone(sessionhook.decide(call("Read", {}, CWD), resolve=resolve))
+        self.assertIsNone(sessionhook.decide({"tool_name": "Read", "cwd": CWD, "tool_input": {}}, resolve=resolve))
+        self.assertIsNone(sessionhook.decide(call("Grep", {"path": "docs", "pattern": "fictitious"}), resolve=resolve))
+        self.assertIsNone(sessionhook.decide(command(f"stat fictitious-{{{allowed_choices}}}"), resolve=resolve))
 
 
 class OwnerTests(unittest.TestCase):
@@ -653,6 +1571,8 @@ class OwnerTests(unittest.TestCase):
         self.assertLessEqual(extra, sessionhook.FENCED_SECRETS)
         keeper = next(spec for spec in stores.ROLE_SPECS if spec.name == keptturns.KEEPER_ROLE)
         self.assertIn(keeper.secret_name, sessionhook.FENCED_SECRETS)
+        reader = next(spec for spec in stores.ROLE_SPECS if spec.name == stores.OWUI_READER_ROLE)
+        self.assertIn(reader.secret_name, sessionhook.FENCED_SECRETS)
         self.assertLessEqual({EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME}, sessionhook.FENCED_SECRETS)
         self.assertLessEqual(
             {METRICS_SECRET_NAME, TURN_READER_SECRET_NAME, ci.SIBLING_READER_SECRET_NAME},
@@ -752,21 +1672,107 @@ class OwnerTests(unittest.TestCase):
 
 
 def run_hook(
-    stdin: str, journal: Path, *, resolver: Callable[[str], str] = resolve, seat: bool = True,
+    stdin: str, journal: Path, *, resolver: Callable[[str], str] = resolve,
+    seat: bool | Callable[[int], bool] = True,
+    judgement: Callable[[object], sessionhook.Refusal | None] | None = None,
 ) -> tuple[int, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
-    judgement = partial(sessionhook.judge, resolve=resolver)
+    if judgement is None:
+        judgement = partial(sessionhook.judge, resolve=resolver)
     with (
         patch("sys.stdin", io.StringIO(stdin)), redirect_stdout(stdout), redirect_stderr(stderr),
         patch.object(sessionhook, "SYSLOG_SOCKET", str(journal)),
         patch.object(sessionhook, "judge", judgement),
-        patch.object(sessionhook, "fenced_caller", lambda _uid: seat),
+        patch.object(sessionhook, "fenced_caller", seat if callable(seat) else lambda _uid: seat),
     ):
         result = sessionhook.main()
     return result, stdout.getvalue(), stderr.getvalue()
 
 
+def rule_text_findings(source: str) -> list[str]:
+    """Check that every rule expression can be traced to the refusal text table."""
+
+    nodes = list(ast.walk(ast.parse(source)))
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    rule_functions = {
+        node for node in nodes
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.endswith("_rule") and node.returns is not None
+        and ast.unparse(node.returns) == "str | None"
+    }
+    rule_names = {node.name for node in rule_functions}
+
+    def enclosing_function(node: ast.AST) -> ast.AST | None:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                return node
+        return None
+
+    assignments: dict[tuple[ast.AST | None, str], list[bool]] = {}
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            parent = parents[node]
+            value = parent.value if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) else None
+            from_rule = isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id in rule_names
+            assignments.setdefault((enclosing_function(node), node.id), []).append(from_rule)
+        elif isinstance(node, ast.arg):
+            assignments.setdefault((enclosing_function(node), node.arg), []).append(False)
+
+    findings: list[str] = []
+
+    def check(value: ast.expr | None, position: ast.Call | ast.Return, *, returned: bool = False) -> None:
+        if isinstance(value, ast.IfExp):
+            check(value.body, position, returned=returned)
+            check(value.orelse, position, returned=returned)
+            return
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            if value.value not in sessionhook._REFUSALS:
+                findings.append(f"line {value.lineno}: unknown rule {value.value!r}")
+            return
+        if returned and (value is None or isinstance(value, ast.Constant) and value.value is None):
+            return
+        if isinstance(value, ast.Name) and (function := enclosing_function(position)) is not None:
+            writes = assignments.get((function, value.id), [])
+            if writes and all(writes):
+                return
+        line = value.lineno if value is not None else position.lineno
+        expression = ast.unparse(value) if value is not None else "<missing>"
+        findings.append(f"line {line}: computed rule {expression}")
+
+    for node in nodes:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Refusal":
+            value = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "rule"), None)
+            check(value, node)
+        elif isinstance(node, ast.Return) and enclosing_function(node) in rule_functions:
+            check(node.value, node, returned=True)
+    return findings
+
+
 class EntrypointTests(unittest.TestCase):
+    def test_sibling_program_wrapper_forms_pass_for_each_fenced_caller(self) -> None:
+        spec, = (spec for spec in devwrappers.WRAPPERS if spec.grammar == "ci-program")
+        fence = partial(sessionhook.fenced_caller, owner=lambda: 4242,
+                        caller_name=lambda uid: {4343: sessionhook.SESSIONS_ACCOUNT}[uid])
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory) / "missing-log"
+            for uid in (0, 4242, 4343):
+                self.assertTrue(fence(uid))
+                for source in (f"--worktree {CWD}/.claude/worktrees/example-cycle", "--tag v9876.0.0"):
+                    for service in program.SERVICES:
+                        with (
+                            self.subTest(uid=uid, source=source, service=service),
+                            patch.object(sessionhook.os, "getuid", return_value=uid),
+                            patch("builtins.open") as opened,
+                            patch("io.open") as io_opened,
+                            patch.object(sessionhook.os, "open") as os_opened,
+                        ):
+                            payload = command(f"sudo {spec.name} {source} {service} < {CWD}/fictitious-program.py")
+                            self.assertEqual(run_hook(json.dumps(payload), journal, seat=fence), (0, "", ""))
+                            opened.assert_not_called()
+                            io_opened.assert_not_called()
+                            os_opened.assert_not_called()
+
     def test_review_refusal_says_that_the_command_shows_user_text(self) -> None:
         path = review.COMMAND_PATH
         with tempfile.TemporaryDirectory() as directory:
@@ -809,6 +1815,7 @@ class EntrypointTests(unittest.TestCase):
             status, stdout, stderr = run_hook(json.dumps(payload), journal)
             self.assertEqual(status, 2, stderr)
             self.assertEqual(stdout, "")
+            sender.setblocking.assert_called_once_with(False)
             sender.sendto.assert_called_once_with(
                 f"<13>{sessionhook.HOOK_IDENTIFIER}: session=fx-ture7 tool=Bash-1 rule=data-path".encode("ascii"),
                 str(journal),
@@ -858,6 +1865,20 @@ class EntrypointTests(unittest.TestCase):
             self.assertNotIn(private, stderr)
         self.assertEqual(len(stderr.splitlines()), 1)
 
+    def test_broken_stderr_preserves_the_refusal(self) -> None:
+        payload = json.dumps(read(drill.DRILL_ROOT))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("sys.stdin", io.StringIO(payload)),
+            patch("sys.stderr") as stderr,
+            patch.object(sessionhook, "SYSLOG_SOCKET", str(Path(directory) / "missing-log")),
+            patch.object(sessionhook, "judge", partial(sessionhook.judge, resolve=resolve)),
+            patch.object(sessionhook, "fenced_caller", return_value=True),
+        ):
+            stderr.write.side_effect = OSError("fictitious diagnostic error")
+            self.assertEqual(sessionhook.main(), 2)
+            stderr.write.assert_called()
+
     def test_refusal_clause_position_escaping_and_length(self) -> None:
         limit = sessionhook._DISPLAY_LIMIT
         suffix = "x" * limit
@@ -883,13 +1904,43 @@ class EntrypointTests(unittest.TestCase):
     def test_unreadable_stdin_uses_the_unreadable_refusal(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             journal = Path(directory) / "missing-log"
-            for stdin in ("", '{"fictitious-private":', "[]", "{}", '{"tool_input": NaN}'):
+            for stdin in (
+                "", '{"fictitious-private":', "[]", "{}", '{"tool_input": NaN}',
+                json.dumps(call("Read", {"file_path": "fictitious-public", "limit": float("nan")})),
+            ):
                 with self.subTest(stdin=stdin):
                     status, stdout, stderr = run_hook(stdin, journal)
                     self.assertEqual(status, 2, stderr)
                     self.assertEqual(stdout, "")
                     self.assertIn("(unreadable)", stderr)
                     self.assertNotIn("fictitious-private", stderr)
+
+    def test_unknown_rule_uses_the_unreadable_refusal(self) -> None:
+        class UnhashableRule(str):
+            __hash__ = None  # type: ignore[assignment]
+
+        lead = f"{sessionhook.HOOK_IDENTIFIER} (unreadable): {sessionhook._REFUSALS['unreadable']} {sessionhook._FIX}"
+        payload = json.dumps(command("stat fictitious-public"))
+        with tempfile.TemporaryDirectory() as directory:
+            journal = Path(directory) / "log"
+            for rule in ("fictitious-rule", 42, ["fictitious-rule"], UnhashableRule("fictitious-rule")):
+                refusal = sessionhook.Refusal(cast(str, rule), "fictitious-word", "/fictitious-directory")
+                for journal_present in (True, False):
+                    with self.subTest(rule=rule, journal_present=journal_present), patch.object(
+                        sessionhook.socket, "socket",
+                    ) as factory:
+                        sender = factory.return_value.__enter__.return_value
+                        if journal_present:
+                            sender.sendto.side_effect = lambda message, _address: len(message)
+                        else:
+                            sender.sendto.side_effect = FileNotFoundError("fictitious missing journal")
+                        status, stdout, stderr = run_hook(payload, journal, judgement=Mock(return_value=refusal))
+                        note = "" if journal_present else " The journal line was not written."
+                        self.assertEqual((status, stdout, stderr), (2, "", f"{lead}{note}\n"))
+                        sender.sendto.assert_called_once_with(
+                            f"<13>{sessionhook.HOOK_IDENTIFIER}: session={SESSION_ID} tool=Bash rule=unreadable".encode("ascii"),
+                            str(journal),
+                        )
 
     def test_standalone_imports_and_shebang(self) -> None:
         source = SOURCE.read_text(encoding="utf-8")
@@ -901,6 +1952,26 @@ class EntrypointTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0)
                 self.assertIn((node.module or "").partition(".")[0], sys.stdlib_module_names)
+
+    def test_rule_positions_have_refusal_text(self) -> None:
+        self.assertEqual(rule_text_findings(SOURCE.read_text(encoding="utf-8")), [])
+        known_rule = next(iter(sessionhook._REFUSALS))
+        valid_source = (
+            f"def fictitious_rule() -> str | None:\n    return {known_rule!r} if fictitious_condition else None\n"
+            "def fictitious_judge():\n    rule = fictitious_rule()\n"
+        )
+        self.assertEqual(rule_text_findings(valid_source + "    return Refusal(rule=rule)\n"), [])
+        for source, expected in (
+            ("Refusal('fictitious-rule')", "line 1: unknown rule 'fictitious-rule'"),
+            ("Refusal(rule='fictitious-rule')", "line 1: unknown rule 'fictitious-rule'"),
+            ("def fictitious_rule() -> str | None:\n    return 'fictitious-rule'",
+             "line 2: unknown rule 'fictitious-rule'"),
+            ("Refusal('fictitious' + '-rule')", "line 1: computed rule 'fictitious' + '-rule'"),
+            (valid_source + "    rule = 'fictitious-rule'\n    return Refusal(rule)\n",
+             "line 6: computed rule rule"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(rule_text_findings(source), [expected])
 
     def test_root_install_home_owner_and_sessions_account_are_fenced(self) -> None:
         def unreadable() -> int:

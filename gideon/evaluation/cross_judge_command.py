@@ -16,6 +16,7 @@ from gideon.evaluation import (
     keeping,
     kept_answers,
     record,
+    research_qa_slice,
     sampling,
     self_agreement,
     window,
@@ -131,7 +132,9 @@ def _grade(
             grading = judge.grade(
                 io, rendered_dir, served_model_name=served_model_name, prompt=prompt, retry=retry,
                 first_attempt=first_attempt,
-                slots=dict(zip(_SLOTS, (answer.question, answer.reference, answer.answer), strict=True)),
+                slots=dict(zip(_SLOTS, (
+                    answer.question, answer.reference, research_qa_slice.strip_closing_block(answer.answer),
+                ), strict=True)),
             )
             checkpoint()
             gradings[answer.case_id, answer.repeat] = grading
@@ -225,7 +228,9 @@ def run_cross_judge(
     source = cross_judge.read_source_run(io, rendered_dir, kept.header.run_id)
     if isinstance(source, Problem):
         return _stage_refusal("read", source)
-    if problem := cross_judge.hold_source_run(source, kept.header, kept.answers, kept.pin, rehearsal=args.rehearsal):
+    if problem := cross_judge.hold_source_run(
+        source, kept.header, kept.answers, kept.pin, rehearsal=args.rehearsal, grading=not args.close,
+    ):
         return _stage_refusal("read", problem)
     if source is None:
         read_detail = "source run unrecorded, admitted for rehearsal"
@@ -337,7 +342,11 @@ def run_cross_judge(
             )
             recorded = _record(io, rendered_dir, run, cross_judge.build_result_rows(run, kept.answers, gradings), engine_conditions)
         print_stage(recorded)
-        if decoding is None:
+        if source is None:
+            lines: tuple[str, ...] = (
+                "source run unrecorded: its definition is unverified, so no paired figure is printed",
+            )
+        elif decoding is None:
             lines = cross_judge.lines(cross_judge.compare_grades(kept.answers, gradings))
         else:
             lines = _self_agreement_lines(kept.answers, gradings)

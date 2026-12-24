@@ -540,8 +540,8 @@ def build_parser() -> menu.CommandParser:
     )
     eval_run.add_argument(
         "--ranked",
-        metavar="FILE",
-        help="ranked-list JSONL file to score in place of calling /turn",
+        metavar="FILE|-",
+        help="ranked-list JSONL file or - for standard input, to score in place of calling /turn",
     )
     eval_run.add_argument(
         "--baseline",
@@ -583,8 +583,8 @@ def build_parser() -> menu.CommandParser:
     )
     eval_run.add_argument(
         "--assessed",
-        metavar="FILE",
-        help="model assessor's grades file for the judgments report",
+        metavar="FILE|-",
+        help="model assessor's grades for the judgments report, from a file or - for standard input",
     )
     eval_run.add_argument(
         "--generation",
@@ -602,13 +602,16 @@ def build_parser() -> menu.CommandParser:
     )
     eval_run.set_defaults(handler=_run_eval, command_path="eval run")
     eval_reference = eval_sub.add_parser(
-        "reference", help="write a reference from a recorded run"
+        "reference", help="write or print a reference from a recorded run"
     )
     eval_reference.add_argument(
         "--run",
         required=True,
         metavar="ID",
         help="recorded evaluation run id",
+    )
+    eval_reference.add_argument(
+        "--print", action="store_true", help="print the reference files as JSON lines to standard output",
     )
     eval_reference.set_defaults(handler=_run_reference, command_path="eval reference")
     eval_pair = eval_sub.add_parser(
@@ -634,8 +637,9 @@ def build_parser() -> menu.CommandParser:
         help="comparand run id. Repeat for a synthesis arm.",
     )
     eval_pair.add_argument(
-        "--assessed", metavar="<file>",
-        help="judgments only. Combine a model assessor's grades file with the attorneys' grades for a second verdict.",
+        "--assessed", metavar="<file>|-",
+        help=("judgments only. Combine a model assessor's grades from a file or - for standard input "
+              "with the attorneys' grades for a second verdict."),
     )
     eval_pair.set_defaults(handler=_run_pair, command_path="eval pair")
     eval_cross_judge = eval_sub.add_parser(
@@ -856,8 +860,9 @@ def build_parser() -> menu.CommandParser:
             "and feedback rows past that interval or left on a swept chat. "
             "The next sweep also deletes feedback rows from a chat its user deleted. "
             "Write one audit row per swept chat. "
+            "The sweep also drops operational records older than a year and the frontend audit archives of that age. "
             "Bindings, index points, reference counts, the uploads-root walk, "
-            "the files of a chat its user deleted, and the partition drop remain for slice 6."
+            "and the files of a chat its user deleted remain for slice 6."
         ),
     )
     sweep.set_defaults(handler=host_cli.run_retention_sweep, command_path="retention sweep")

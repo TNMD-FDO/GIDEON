@@ -18,6 +18,7 @@ FIXED_SECRETS = {
     "embed_api_key": "embed-api-key",
     "rerank_2_api_key": "fictitious-reranker-key",
     "gideon_api_key": "gideon-api-key",
+    "owui_extraction_key": "fictitious-extraction-key",
     "searxng_secret_key": "searxng-secret-key",
     "qdrant_api_key": "qdrant-api-key",
     "qdrant_read_only_api_key": "qdrant-read-only-api-key",

@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import json
+import re
 import stat
 import subprocess
+import sys
 import time
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Final
+from typing import BinaryIO, Final, Protocol, cast
+from uuid import uuid4
+
+import yaml  # type: ignore[import-untyped]
 
 from gideon.evaluation import command as evaluation_command
+from gideon.evaluation import datafile
 from gideon.host import (
     apply,
     backuplock,
@@ -24,6 +30,7 @@ from gideon.host import (
     render,
     report,
     secrets,
+    siblingtree,
     site,
     stack,
     stages,
@@ -41,6 +48,7 @@ from gideon.host.render.api import (
     API_COURTS_PATH,
     API_HEALTH_PATH,
     API_INSTRUCTION_PATH,
+    API_MOUNT_TARGET,
     API_SERVICE_NAME,
 )
 from gideon.host.render.ci import (
@@ -70,7 +78,11 @@ from gideon.host.render.ci import (
     ci_production_secret_files,
     ci_relays,
 )
-from gideon.host.render.command import load_render_inputs
+from gideon.host.render.command import (
+    RENDERED_DIRECTORY_MODE,
+    load_render_inputs,
+    make_directories,
+)
 from gideon.host.render.compose import STORE_SERVICES, container_name, network_name
 from gideon.host.render.courts import ApiCourtsArtifact
 from gideon.host.render.egress import INTERNAL_NETWORK_NAME
@@ -99,8 +111,23 @@ from gideon.host.report import (
     command_detail,
     print_stage,
 )
+from gideon.host.siblingtree import PUSH_TREE_NAME, TREES_HOME
 from gideon.host.steps.command import INSTALL_HOME
-from gideon.host.sysio import Host, LockingHost, PathLike
+from gideon.host.sysio import (
+    BoundedOutputHost,
+    Host,
+    LockingHost,
+    LstatHost,
+    PathLike,
+    ReadBytesHost,
+)
+from tools.cistack.program import (
+    PROGRAM_FIX,
+    SERVICES,
+    TIMEOUT_SECONDS,
+    UP_FIX,
+    run_program,
+)
 
 CI_SERVICES: Final[tuple[str, ...]] = (
     "postgres",
@@ -124,6 +151,11 @@ _SMOKE_ROOT_FIX: Final = "Run sudo python3 -B -m tools.cistack smoke, then retry
 _SMOKE_FAILED_FIX: Final = "Read the eval run rows above, the gate's first, then retry."
 _NETWORK_ABSENT_MARK: Final = "network {} not found"
 _BACKUP_LOCK_READ_FIX: Final = "Repair access to the backup lock and the kernel lock table, then retry."
+_SIBLING_DOCUMENT_FIX: Final = "Restore read access to the sibling's rendered compose.yaml, then retry."
+# A source mount from a wrapper's tree copy, the slug its first group.
+_TREE_MOUNT: Final = re.compile(
+    rf"{re.escape(str(TREES_HOME))}/([A-Za-z0-9._-]+)/[0-9a-f]{{64}}/gideon:{re.escape(API_MOUNT_TARGET)}(?![\w/.-])"
+)
 _NOGPU_FIX: Final = (
     f"Remove {nogpu.NO_GPU_PATH} on a GPU host, then retry."
 )
@@ -157,17 +189,18 @@ _RENDERED_NAMES: Final[frozenset[str]] = frozenset(
         PurePosixPath(CI_OPENSEARCH_RENDERED_DIR).name,
     }
 )
+_DATA_ROOT_NAMES: Final = tuple(
+    PurePosixPath(root).name
+    for root in (CI_QDRANT_DATA_ROOT, CI_OPENSEARCH_DATA_ROOT, CI_WORK_ROOT, CI_CAS_ROOT, CI_CASELAW_CAS_ROOT)
+)
+_MAKING_SUFFIX: Final = ".making"
 _PERSISTENT_DIRECTORY_NAMES: Final[frozenset[str]] = frozenset(
     {
         "postgres",
         "openwebui",
         "secrets",
-        PurePosixPath(CI_WORK_ROOT).name,
         PurePosixPath(CI_SPOOL_ROOT).name,
-        PurePosixPath(CI_CAS_ROOT).name,
-        PurePosixPath(CI_CASELAW_CAS_ROOT).name,
-        PurePosixPath(CI_QDRANT_DATA_ROOT).name,
-        PurePosixPath(CI_OPENSEARCH_DATA_ROOT).name,
+        *_DATA_ROOT_NAMES,
     }
 )
 # Each rendered directory and the names the render stage writes inside it.
@@ -184,6 +217,13 @@ _RENDERED_DIRECTORY_NAMES: Final[Mapping[str, frozenset[str]]] = {
     },
 }
 _LOCK_ACCESS_FIX: Final = "Repair access to the engine lock, then retry."
+_MOUNT_FIX: Final = (
+    "Confirm no other session is using the sibling, converge it from this checkout, then retry."
+)
+
+
+class SiblingHost(LockingHost, LstatHost, Protocol):
+    """Host operations for locked convergence and inspection of unfinished roots."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +262,9 @@ def _error_row(name: str, errors: Sequence[object], fallback: str) -> StageResul
 def _root_row(io: Host, command: str) -> StageResult | None:
     if io.geteuid() == 0:
         return None
-    fix = {"up": _UP_FIX, "smoke": _SMOKE_ROOT_FIX}.get(command, _DOWN_ROOT_FIX)
+    fix = {"up": _UP_FIX, "smoke": _SMOKE_ROOT_FIX, "down": _DOWN_ROOT_FIX}.get(
+        command, f"Run sudo python3 -m tools.cistack {command}, then retry."
+    )
     return StageResult("preconditions", False, "root is required", fix)
 
 
@@ -351,11 +393,15 @@ def _release_engine_lock(io: LockingHost, outcome: backuplock.Outcome | None) ->
         backuplock.release(io, lock=backuplock.ENGINE_LOCK)
 
 
-def _backup_lock_skip(io: Host) -> StageResult | None:
-    """Describe a backup hold's skip or a failure to read the holder."""
+def _backup_lock_row(io: Host, *, skip: bool) -> StageResult | None:
+    """Describe a backup hold or a failure to read the holder."""
 
     try:
         holding = backuplock.held_by(io, lock=backuplock.BACKUP_LOCK)
+    except UnicodeError:
+        return StageResult(
+            "preconditions", False, "the backup lock could not be read", _BACKUP_LOCK_READ_FIX,
+        )
     except OSError as exc:
         return StageResult(
             "preconditions", False,
@@ -370,9 +416,43 @@ def _backup_lock_skip(io: Host) -> StageResult | None:
         else f"the backup lock is held by {record.command} since {record.started.isoformat()} "
         f"(pid {record.pid})"
     )
+    if not skip:
+        return StageResult("preconditions", False, detail, backuplock.BACKUP_LOCK.wait_fix)
     return StageResult(
         "skipped", True,
         f"{detail}; the box is held, the sibling untouched, nothing evaluated, nothing recorded",
+        "",
+    )
+
+
+def _worktree_mount_skip(ci_stack: CiStack, io: Host) -> StageResult | None:
+    """Describe a push smoke's skip while the sibling mounts a worktree's tree copy.
+
+    A cycle's sibling proof runs in locked stages with the engine lock free
+    between them, and a push's smoke cannot read the cycle's plan, so the
+    mount stands for the hold. Only the push's own copy skips this way; a
+    worktree's or a tag's smoke is its session's, under the lister's reads.
+    """
+
+    if not ci_stack.checkout.is_relative_to(TREES_HOME / PUSH_TREE_NAME):
+        return None
+    document = ci_stack.project_dir / "compose.yaml"
+    try:
+        if not io.exists(document):
+            return None
+        text = io.read_text(document)
+    except (OSError, UnicodeError) as exc:
+        return StageResult(
+            "preconditions", False,
+            f"the sibling's rendered document could not be read: {exc}", _SIBLING_DOCUMENT_FIX,
+        )
+    slugs = sorted({slug for slug in _TREE_MOUNT.findall(text) if slug != PUSH_TREE_NAME})
+    if not slugs:
+        return None
+    return StageResult(
+        "skipped", True,
+        f"the sibling mounts the tree copy of {', '.join(slugs)}, a cycle's sibling proof; "
+        "the sibling untouched, nothing evaluated, nothing recorded",
         "",
     )
 
@@ -384,6 +464,197 @@ def _live_index_job(ci_stack: CiStack, io: Host, verb: str) -> int | None | Stag
     if isinstance(job, Problem):
         return StageResult("preconditions", False, job.problem, job.fix)
     return job
+
+
+def _live_job_refusal(job: int | None | StageResult) -> StageResult | None:
+    if isinstance(job, StageResult):
+        return job
+    if job is None:
+        return None
+    return StageResult(
+        "preconditions", False,
+        f"a sample build is running on the sibling (job {job})",
+        "Wait for the build's job or rejoin it with "
+        f"{command('index build caselaw --sample')}, then retry.",
+    )
+
+
+def _mount_source(value: object) -> Path:
+    if not isinstance(value, str):
+        raise ValueError("missing bind source")
+    source = Path(value)
+    if (source.anchor != "/" or str(source) != value or ".." in source.parts
+            or source.name != "gideon" or any(char in value for char in "\r\n\0")):
+        raise ValueError("invalid bind source")
+    return source
+
+
+def _document_mounts(ci_stack: CiStack, io: Host) -> dict[str, Path] | None:
+    """Read the source bind of every service in the rendered document."""
+
+    try:
+        text = io.read_text(ci_stack.project_dir / "compose.yaml")
+    except FileNotFoundError:
+        return None
+    document = yaml.safe_load(text)
+    if not isinstance(document, Mapping) or not isinstance(document.get("services"), Mapping):
+        raise ValueError("invalid services map")
+    sources = {}
+    for name, service in document["services"].items():
+        if not isinstance(name, str) or not isinstance(service, Mapping):
+            raise ValueError("invalid service")
+        volumes = service.get("volumes", [])
+        if not isinstance(volumes, list):
+            raise ValueError("invalid volumes list")
+        for volume in volumes:
+            if isinstance(volume, str):
+                parts = volume.split(":")
+                if len(parts) == 1:
+                    if parts[0] == API_MOUNT_TARGET:
+                        raise ValueError("missing bind source")
+                    continue
+                if len(parts) not in {2, 3}:
+                    raise ValueError("invalid volume")
+                if parts[1] != API_MOUNT_TARGET:
+                    continue
+                source = _mount_source(parts[0])
+            elif isinstance(volume, Mapping):
+                if not isinstance(volume.get("target"), str):
+                    raise ValueError("invalid volume target")
+                if volume.get("target") != API_MOUNT_TARGET:
+                    continue
+                if volume.get("type") != "bind":
+                    raise ValueError("source mount is not a bind")
+                source = _mount_source(volume.get("source"))
+            else:
+                raise ValueError("invalid volume")
+            if name in sources:
+                raise ValueError("duplicate source mount")
+            sources[name] = source
+    if not sources:
+        raise ValueError("document has no source mounts")
+    return sources
+
+
+def _running_mounts(io: Host, document: Mapping[str, Path] | None) -> dict[str, set[Path]]:
+    """Inspect every running sibling container, independently of the document."""
+
+    listing = io.run(["docker", "ps", "--quiet", "--no-trunc", "--filter", f"label=com.docker.compose.project={CI_PROJECT}"])
+    if listing.returncode != 0:
+        raise ValueError("cannot list sibling containers")
+    ids = listing.stdout.split()
+    if not ids:
+        return {}
+    if any(re.fullmatch(r"[0-9a-f]{64}", container) is None for container in ids):
+        raise ValueError("invalid container listing")
+    result = io.run([
+        "docker", "container", "inspect", "--format",
+        '{{json (index .Config.Labels "com.docker.compose.service")}}\t{{json .Mounts}}', *ids,
+    ])
+    rows = result.stdout.splitlines()
+    if result.returncode != 0 or len(rows) != len(ids):
+        raise ValueError("cannot inspect sibling containers")
+    sources: dict[str, set[Path]] = {}
+    for row in rows:
+        service_json, separator, mounts_json = row.partition("\t")
+        if not separator:
+            raise ValueError("invalid container inspection")
+        service, mounts = json.loads(service_json), json.loads(mounts_json)
+        if not isinstance(service, str) or not isinstance(mounts, list):
+            raise ValueError("invalid container inspection")
+        mounted = set()
+        for mount in mounts:
+            if not isinstance(mount, Mapping) or not isinstance(mount.get("Destination"), str):
+                raise ValueError("invalid container mount")
+            if mount["Destination"] == API_MOUNT_TARGET:
+                if mount.get("Type") != "bind":
+                    raise ValueError("source mount is not a bind")
+                mounted.add(_mount_source(mount.get("Source")))
+        if document is not None and service in document and not mounted:
+            raise ValueError("running service lacks its source mount")
+        if mounted:
+            sources.setdefault(service, set()).update(mounted)
+    return sources
+
+
+def _worktree_slug(checkout: Path) -> str | None:
+    """Classify a standing checkout by its path, refusing unknown directories."""
+
+    if checkout.is_relative_to(siblingtree.TREES_HOME):
+        parts = checkout.relative_to(siblingtree.TREES_HOME).parts
+        if len(parts) != 2 or re.fullmatch(r"[0-9a-f]{64}", parts[1]) is None:
+            raise ValueError("invalid tree copy")
+        slug = parts[0]
+        if slug == siblingtree.PUSH_TREE_NAME:
+            return None
+    elif checkout.is_relative_to(siblingtree.TAGS_HOME):
+        parts = checkout.relative_to(siblingtree.TAGS_HOME).parts
+        if (len(parts) != 2 or siblingtree.TAG_RE.fullmatch(parts[0]) is None
+                or siblingtree.COMMIT_RE.fullmatch(parts[1]) is None):
+            raise ValueError("invalid tag copy")
+        return None
+    elif checkout == INSTALL_HOME:
+        return None
+    elif checkout.parent.parts[-2:] == siblingtree.WORKTREES.parts:
+        slug = checkout.name
+        if slug == siblingtree.PUSH_TREE_NAME:
+            raise ValueError("reserved push slug")
+    else:
+        raise ValueError("unknown checkout")
+    if siblingtree.SLUG_RE.fullmatch(slug) is None or slug in {".", ".."}:
+        raise ValueError("invalid worktree slug")
+    return slug
+
+
+def _mount_stage(
+    ci_stack: CiStack, io: Host, *, standing: bool = False, over: str | None = None,
+) -> StageResult:
+    """Read the standing, newly converged, or post-run source mounts."""
+
+    name = "preconditions" if standing else "mount"
+    expected = ci_stack.checkout / "gideon"
+    label = "/".join(ci_stack.checkout.parts[-2:])
+    try:
+        document = _document_mounts(ci_stack, io)
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        return StageResult(name, False, "the sibling's rendered source mounts could not be read", _MOUNT_FIX)
+    try:
+        running = _running_mounts(io, document)
+    except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
+        return StageResult(
+            name, False, "the sibling's running source mounts could not be read",
+            "Check access to the sibling's Docker container and mount listing. " + _MOUNT_FIX,
+        )
+    sources = set(document.values()) if document is not None else set()
+    sources.update(source for mounts in running.values() for source in mounts)
+    if not standing:
+        if sources != {expected}:
+            return StageResult(name, False, f"the sibling mounts another tree; expected {label}", _MOUNT_FIX)
+        if document is None or API_SERVICE_NAME not in document or API_SERVICE_NAME not in running:
+            return StageResult(
+                name, False, f"the sibling's document or running API source mount is absent; expected {label}", _MOUNT_FIX,
+            )
+        return StageResult(name, True, f"the sibling mounts {label}", "")
+    if not sources:
+        return StageResult(name, True, "the sibling has no source mount", "")
+    if len(sources) != 1:
+        return StageResult(name, False, "the sibling's source mounts disagree", _MOUNT_FIX)
+    mounted = next(iter(sources)).parent
+    try:
+        slug = _worktree_slug(mounted)
+    except ValueError:
+        return StageResult(name, False, "the sibling mounts an unknown checkout", _MOUNT_FIX)
+    try:
+        own_slug = _worktree_slug(ci_stack.checkout)
+    except ValueError:
+        own_slug = None
+    if (slug is None or mounted == ci_stack.checkout or over == slug
+            or (mounted.is_relative_to(siblingtree.TREES_HOME) and slug == own_slug)):
+        return StageResult(name, True, "the standing source mount is available", "")
+    return StageResult(
+        name, False, f"the sibling mounts worktree {slug}",
+        f"Confirm no other session is using the sibling, then retry with --over {slug}.",
+    )
 
 
 def _secrets_stage(
@@ -484,6 +755,9 @@ def _foreign_files(io: Host, project_dir: Path) -> tuple[str, ...]:
     for name in io.listdir(project_dir):
         if name in _RENDERED_NAMES or name in _PERSISTENT_DIRECTORY_NAMES:
             continue
+        root_name = name.removesuffix(_MAKING_SUFFIX)
+        if name.endswith(_MAKING_SUFFIX) and root_name in _DATA_ROOT_NAMES and not io.exists(project_dir / root_name):
+            continue
         foreign.append(str(project_dir / name))
     for directory, names in _RENDERED_DIRECTORY_NAMES.items():
         for name in _directory_files(io, project_dir / directory):
@@ -492,9 +766,21 @@ def _foreign_files(io: Host, project_dir: Path) -> tuple[str, ...]:
     return tuple(sorted(foreign))
 
 
+def _make_data_root(io: Host, root: Path, mode: int, uid: int, gid: int) -> None:
+    """Prepare the owner and mode before giving a new data root its final name."""
+
+    temporary = root.with_name(root.name + _MAKING_SUFFIX)
+    io.mkdir(temporary, mode=mode, exist_ok=True)
+    io.chown(temporary, uid, gid)
+    io.chmod(temporary, mode)
+    result = io.run(["mv", "-T", str(temporary), str(root)])
+    if result.returncode != 0:
+        raise OSError(f"mv -T {temporary} {root} exited {result.returncode}: {result.stderr.strip()}")
+
+
 def _render_stage(
     ci_stack: CiStack,
-    io: Host,
+    io: SiblingHost,
     inputs: render.RenderInputs,
 ) -> StageResult:
     try:
@@ -509,6 +795,24 @@ def _render_stage(
             _FOREIGN_FIX,
         )
     try:
+        for name in _DATA_ROOT_NAMES:
+            data_root = ci_stack.project_dir / name
+            if io.exists(data_root):
+                continue
+            temporary = data_root.with_name(data_root.name + _MAKING_SUFFIX)
+            try:
+                state = io.lstat(temporary)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(state.st_mode) and not io.listdir(temporary):
+                continue
+            return StageResult(
+                "render", False, f"CI data root temporary is not an empty directory: {temporary}",
+                f"Inspect and remove {temporary} as root, then run {_UP_COMMAND} again.",
+            )
+    except OSError as exc:
+        return StageResult("render", False, f"CI render directory is unreadable: {exc}", _RENDER_FIX)
+    try:
         compose_text = dump(ci_compose_document(inputs))
         env_text = ci_env_file(inputs)
         manifest_text = ci_manifest(inputs)
@@ -516,16 +820,15 @@ def _render_stage(
         court_file = ApiCourtsArtifact()
         courts_text = court_file.emit(inputs)
         open_webui = ci_stack.project_dir / "open-webui"
-        api_directory = ci_stack.project_dir / API_SERVICE_NAME
-        io.mkdir(open_webui, mode=0o755, parents=True, exist_ok=True)
-        io.mkdir(api_directory, mode=0o755, parents=True, exist_ok=True)
+        make_directories(
+            io, ci_stack.project_dir, map(PurePosixPath, _RENDERED_DIRECTORY_NAMES),
+            RENDERED_DIRECTORY_MODE, include_root=False,
+        )
         io.write_text(ci_stack.project_dir / "compose.yaml", compose_text, mode=0o644)
         io.write_text(open_webui / "env", env_text, mode=0o600)
         io.write_text(open_webui / "manifest.yaml", manifest_text, mode=0o644)
         io.write_text(ci_stack.project_dir / API_INSTRUCTION_PATH, instruction_text, mode=0o644)
         io.write_text(ci_stack.project_dir / court_file.relative_path, courts_text, mode=court_file.mode)
-        for directory in _OPENSEARCH_DIRECTORIES:
-            io.mkdir(ci_stack.project_dir / directory, mode=0o755, parents=True, exist_ok=True)
         for artifact in _OPENSEARCH_ARTIFACTS:
             io.write_text(
                 ci_stack.project_dir / artifact.relative_path,
@@ -537,12 +840,10 @@ def _render_stage(
             gid = secrets.service_group_gid(io)
             if gid is None:
                 return StageResult("render", False, secrets.SERVICE_GROUP_PROBLEM, _data_fix())
-            io.mkdir(qdrant_root, mode=0o750)
-            io.chown(qdrant_root, 0, gid)
+            _make_data_root(io, qdrant_root, 0o750, 0, gid)
         opensearch_root = ci_stack.project_dir / PurePosixPath(CI_OPENSEARCH_DATA_ROOT).name
         if not io.exists(opensearch_root):
-            io.mkdir(opensearch_root, mode=0o700)
-            io.chown(opensearch_root, OPENSEARCH_UID, OPENSEARCH_GID)
+            _make_data_root(io, opensearch_root, 0o700, OPENSEARCH_UID, OPENSEARCH_GID)
         for root, mode in (
             (CI_WORK_ROOT, DIR_MODE),
             (CI_CAS_ROOT, cas.DIRECTORY_MODE),
@@ -553,9 +854,7 @@ def _render_stage(
                 gid = secrets.service_group_gid(io)
                 if gid is None:
                     return StageResult("render", False, secrets.SERVICE_GROUP_PROBLEM, _data_fix())
-                io.mkdir(data_root, mode=mode)
-                io.chown(data_root, 0, gid)
-                io.chmod(data_root, mode)
+                _make_data_root(io, data_root, mode, 0, gid)
         spool_root = ci_stack.project_dir / PurePosixPath(CI_SPOOL_ROOT).name
         # Owner and mode are set on every converge, so one stopped between the
         # two is repaired by the next. Only root can replace an entry here.
@@ -652,6 +951,9 @@ def _manifest_stage(
             ready.problem or "Open WebUI is not ready",
             ready.fix or stack.logs_fix(ci_stack.project_dir, "open-webui"),
         )
+    reader = stores.converge_owui_reader(io, ci_stack.project_dir)
+    if isinstance(reader, report.Problem):
+        return StageResult("apply-manifest", False, reader.problem, reader.fix.replace(command("apply"), _UP_COMMAND))
     try:
         manifest = owui.load_manifest(io, ci_stack.project_dir / "open-webui" / "manifest.yaml")
         result = owui.bootstrap(
@@ -673,7 +975,7 @@ def _manifest_stage(
     detail = "frontend state matches the CI manifest"
     if changes:
         detail = "frontend manifest changes: " + ", ".join(changes)
-    return StageResult("apply-manifest", True, detail, "")
+    return StageResult("apply-manifest", True, f"{detail}; {reader}", "")
 
 
 def _verify_stage(
@@ -794,8 +1096,8 @@ def _verify_stage(
     return StageResult("verify", True, detail, "")
 
 
-def _sample_texts_stage(ci_stack: CiStack, io: Host) -> StageResult:
-    """Check the live samples' canonical texts by stat in the sibling's store."""
+def _sample_texts_stage(ci_stack: CiStack, io: Host, *, candidate: str | None = None) -> StageResult:
+    """Check canonical texts of live samples and the optional built candidate in the sibling's store."""
 
     refill = "index build caselaw --sample"
     up_command = "sudo python3 -m tools.cistack up"
@@ -805,11 +1107,16 @@ def _sample_texts_stage(ci_stack: CiStack, io: Host) -> StageResult:
     if isinstance(generations, Problem):
         return StageResult("sample-texts", False, generations.problem,
                            generations.fix.replace(command(refill), up_command))
+    if candidate is not None and not any(row.gen_id == candidate for row in generations):
+        return StageResult("sample-texts", False, f"{candidate}: generation is missing",
+                           f"Run {command(refill)}, then retry.")
 
     root = ci_stack.project_dir / PurePosixPath(CI_CASELAW_CAS_ROOT).name
     checked: list[str] = []
     for generation in generations:
-        if generation.state != "live" or not generation.gen_id.endswith(f"__{SAMPLE_SUFFIX}"):
+        if generation.gen_id != candidate and (
+            generation.state != "live" or not generation.gen_id.endswith(f"__{SAMPLE_SUFFIX}")
+        ):
             continue
         manifest = read_manifest_rows(io, ci_stack.project_dir, generation.gen_id, refill)
         if isinstance(manifest, Problem):
@@ -841,13 +1148,14 @@ def _sample_texts_stage(ci_stack: CiStack, io: Host) -> StageResult:
 
 def _up_stages(
     ci_stack: CiStack,
-    io: Host,
+    io: SiblingHost,
     *,
     site_path: PathLike,
     client_factory: Callable[..., owui.Client] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     lock_detail: str = "",
     inspect_networks: bool = True,
+    check_sample_texts: bool = True,
 ) -> int:
     """Run the CI stack's ordered convergence and verification stages."""
 
@@ -894,6 +1202,8 @@ def _up_stages(
     print_stage(verify_result)
     if not verify_result.ok:
         return 1
+    if not check_sample_texts:
+        return 0
     texts_result = _sample_texts_stage(ci_stack, io)
     print_stage(texts_result)
     return int(not texts_result.ok)
@@ -901,7 +1211,7 @@ def _up_stages(
 
 def up(
     ci_stack: CiStack,
-    io: LockingHost,
+    io: SiblingHost,
     *,
     site_path: PathLike,
     client_factory: Callable[..., owui.Client] | None = None,
@@ -922,17 +1232,9 @@ def up(
         print_stage(lock_row)
         return 1
     try:
-        job = _live_index_job(ci_stack, io, "up")
-        if isinstance(job, StageResult):
-            print_stage(job)
-            return 1
-        if job is not None:
-            print_stage(StageResult(
-                "preconditions", False,
-                f"a sample build is running on the sibling (job {job})",
-                "Wait for the build's job or rejoin it with "
-                f"{command('index build caselaw --sample')}, then retry.",
-            ))
+        refusal = _live_job_refusal(_live_index_job(ci_stack, io, "up"))
+        if refusal is not None:
+            print_stage(refusal)
             return 1
         return _up_stages(
             ci_stack,
@@ -948,7 +1250,7 @@ def up(
 
 def smoke(
     ci_stack: CiStack,
-    io: LockingHost,
+    io: SiblingHost,
     *,
     site_path: PathLike,
     client_factory: Callable[..., owui.Client] | None = None,
@@ -958,8 +1260,9 @@ def smoke(
     """Converge the sibling from the selected tree and run the push smoke on it.
 
     The engine lock is taken before anything of the sibling is touched and held
-    until the run ends. Four conditions skip in order: the engine lock held,
-    the backup lock held, a live sample job, and the production stack down.
+    until the run ends. Five conditions skip in order: the engine lock held,
+    the backup lock held, a push's smoke while the sibling mounts a
+    worktree's tree copy, a live sample job, and the production stack down.
     Each prints two ok rows and exits 0, the sibling untouched. The evaluation
     runs in-process under the same lock, which it passes as nested, and reads
     its cases, reference, and provenance from the selected checkout.
@@ -985,13 +1288,21 @@ def smoke(
         )
         return 0
     try:
-        backup_skip = _backup_lock_skip(io)
+        backup_skip = _backup_lock_row(io, skip=True)
         if backup_skip is not None and not backup_skip.ok:
             print_stage(backup_skip)
             return 1
         if backup_skip is not None:
             print_stage(StageResult("preconditions", True, lock_row.detail, ""))
             print_stage(backup_skip)
+            return 0
+        mount_skip = _worktree_mount_skip(ci_stack, io)
+        if mount_skip is not None and not mount_skip.ok:
+            print_stage(mount_skip)
+            return 1
+        if mount_skip is not None:
+            print_stage(StageResult("preconditions", True, lock_row.detail, ""))
+            print_stage(mount_skip)
             return 0
         job = _live_index_job(ci_stack, io, "smoke")
         if isinstance(job, StageResult):
@@ -1055,6 +1366,320 @@ def smoke(
         return code
     finally:
         _release_engine_lock(io, claim)
+
+
+def _skew_row(checkout: Path, io: ReadBytesHost) -> StageResult | None:
+    """Describe differing files of loaded product modules across the two trees."""
+
+    harness = Path(__file__).resolve().parents[2]
+    try:
+        same_tree = checkout.resolve() == harness
+    except (OSError, RuntimeError):
+        same_tree = False
+    if same_tree:
+        return None
+    paths = set()
+    for module in tuple(sys.modules.values()):
+        filename = getattr(module, "__file__", None)
+        if not isinstance(filename, str):
+            continue
+        try:
+            path = Path(filename).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if path.is_relative_to(harness / "gideon"):
+            paths.add(path.relative_to(harness))
+    differing = []
+    for relative in sorted(paths):
+        try:
+            matches = io.read_bytes(harness / relative) == io.read_bytes(checkout / relative)
+        except OSError:
+            matches = False
+        if not matches:
+            differing.append(relative.as_posix())
+    detail = f"{len(differing)} loaded gideon module files differ"
+    if differing:
+        detail += " — " + ", ".join(differing[:20])
+        if len(differing) > 20:
+            detail += f" ({len(differing) - 20} more)"
+    return StageResult("skew", True, detail, "")
+
+
+def _locked_run(
+    ci_stack: CiStack,
+    io: SiblingHost,
+    verb: str,
+    body: Callable[[list[str]], int],
+    *,
+    site_path: PathLike,
+    over: str | None = None,
+    client_factory: Callable[..., owui.Client] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Hold the engine lock from the standing mount read through the last read.
+
+    A body may append the names of its recorded runs or generations to the
+    list supplied by the frame, so a failed last read identifies those writes.
+    """
+
+    root = _root_row(io, verb)
+    if root is not None:
+        print_stage(root)
+        return 1
+    claim, lock_row = _engine_lock(io, f"tools.cistack {verb}")
+    if not lock_row.ok:
+        print_stage(lock_row)
+        return 1
+    try:
+        backup = _backup_lock_row(io, skip=False)
+        if backup is not None:
+            print_stage(backup)
+            return 1
+        networks = _inspect_networks(io)
+        if networks.refusal is not None:
+            print_stage(networks.refusal)
+            return 1
+        standing = _mount_stage(ci_stack, io, standing=True, over=over)
+        if not standing.ok:
+            print_stage(standing)
+            return 1
+        job = _live_index_job(ci_stack, io, verb)
+        refusal = _live_job_refusal(job)
+        rejoining = verb == "sample-build" and isinstance(job, int)
+        if refusal is not None and not rejoining:
+            print_stage(refusal)
+            return 1
+        if not rejoining:
+            result = _up_stages(
+                ci_stack, io, site_path=site_path, client_factory=client_factory, sleep=sleep,
+                lock_detail=lock_row.detail, inspect_networks=False, check_sample_texts=verb != "sample-build",
+            )
+            if result != 0:
+                return result
+        first = _mount_stage(ci_stack, io)
+        if rejoining:
+            if not first.ok:
+                assert refusal is not None
+                first = StageResult(first.name, False, f"{first.detail}; {refusal.detail}", refusal.fix)
+            else:
+                print_stage(StageResult("preconditions", True, f"{lock_row.detail}; rejoining index job {job}", ""))
+        print_stage(first)
+        if not first.ok:
+            return 1
+        recorded: list[str] = []
+        try:
+            code = body(recorded)
+        finally:
+            # A body that raises still leaves the sibling read and its writes named.
+            last = _mount_stage(ci_stack, io)
+            if not last.ok and recorded:
+                last = StageResult(last.name, False, f"{last.detail}; recorded {', '.join(recorded)}", last.fix)
+            print_stage(last)
+            skew = _skew_row(ci_stack.checkout, cast(ReadBytesHost, io))
+            if skew is not None:
+                print_stage(skew)
+        return code if last.ok else 1
+    finally:
+        _release_engine_lock(io, claim)
+
+
+def turns(
+    ci_stack: CiStack,
+    io: SiblingHost,
+    words: Sequence[str],
+    *,
+    site_path: PathLike,
+    over: str | None = None,
+    client_factory: Callable[..., owui.Client] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Converge the sibling and run the turn harness under one lock."""
+
+    from tools.turns import cli
+
+    arguments = words[:-1] if words and words[-1] == "-" else words
+    argv = [*arguments, "--stack", CI_STACK, "-"]
+    # A word the harness's parser refuses exits here, before the lock or the converge.
+    cli._parser().parse_args(argv)
+
+    def body(_recorded: list[str]) -> int:
+        return cli.main(argv, host=io, checkout=ci_stack.checkout)
+
+    return _locked_run(
+        ci_stack, io, "turns", body, site_path=site_path, over=over, client_factory=client_factory, sleep=sleep,
+    )
+
+
+def eval_run(
+    ci_stack: CiStack,
+    io: SiblingHost,
+    words: Sequence[str],
+    *,
+    site_path: PathLike,
+    over: str | None = None,
+    client_factory: Callable[..., owui.Client] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    run_eval: Callable[..., int] | None = None,
+) -> int:
+    """Converge the sibling and run the eval harness under one lock."""
+
+    from gideon.cli import build_parser
+    from gideon.evaluation.treeconfig import SiblingReader
+
+    # A word the product's parser refuses exits here, before the lock or the converge.
+    parser = build_parser()
+    options = parser.parse_args(["eval", "run", "--stack", CI_STACK, *words])
+    if options.stack != CI_STACK:
+        parser.error("eval-run requires the CI sibling")
+
+    def body(recorded: list[str]) -> int:
+        def new_run_id() -> str:
+            run_id = str(uuid4())
+            recorded.append(f"run {run_id}")
+            return run_id
+
+        evaluate = evaluation_command.run_eval if run_eval is None else run_eval
+        return evaluate(
+            options, host=io, checkout_root=ci_stack.checkout, run_id_factory=new_run_id,
+            reader=SiblingReader(cast(BoundedOutputHost, io), ci_stack.project_dir),
+        )
+
+    return _locked_run(
+        ci_stack, io, "eval-run", body, site_path=site_path, over=over, client_factory=client_factory, sleep=sleep,
+    )
+
+
+def sample_build(
+    ci_stack: CiStack,
+    io: SiblingHost,
+    words: Sequence[str],
+    *,
+    site_path: PathLike,
+    over: str | None = None,
+    client_factory: Callable[..., owui.Client] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    run_eval: Callable[..., int] | None = None,
+) -> int:
+    """Build and optionally promote a sample under the sibling's engine lock."""
+
+    from gideon.cli import build_parser
+    from gideon.evaluation.sample import run_sample_build
+    from gideon.evaluation.treeconfig import SiblingReader
+    from gideon.host.index.build import IndexHost
+    from gideon.host.index.promote import run_index_promote
+
+    # A word the product's parser refuses exits here, before the lock or the converge.
+    parser = build_parser()
+    build_words = [word for word in words if word != "--promote"]
+    options = parser.parse_args(["index", "build", "caselaw", "--sample", *build_words])
+
+    def body(recorded: list[str]) -> int:
+        generation: str | None = None
+
+        def report_generation(name: str) -> None:
+            nonlocal generation
+            generation = name
+            recorded.append(f"generation {name}")
+
+        code = run_sample_build(
+            options, checkout=ci_stack.checkout, host=cast(IndexHost, io), site_path=site_path,
+            report_generation=report_generation,
+        )
+        if code != 0:
+            return code
+        texts = _sample_texts_stage(ci_stack, io, candidate=generation)
+        print_stage(texts)
+        if not texts.ok or "--promote" not in words:
+            return int(not texts.ok)
+        if generation is None:
+            print_stage(StageResult(
+                "promote", False, "the build reported no computed generation; nothing was promoted",
+                "Read the build rows, then retry the sample build.",
+            ))
+            return 1
+
+        def run_gates(
+            options: Namespace, *, host: LockingHost, checkout_root: PathLike | None,
+            run_id_factory: Callable[[], str],
+        ) -> int:
+            def mint() -> str:
+                run_id = run_id_factory()
+                recorded.append(f"run {run_id}")
+                return run_id
+
+            evaluate = evaluation_command.run_eval if run_eval is None else run_eval
+            return evaluate(
+                options, host=host, checkout_root=checkout_root, run_id_factory=mint,
+                reader=SiblingReader(cast(BoundedOutputHost, host), ci_stack.project_dir),
+            )
+
+        return run_index_promote(
+            parser.parse_args(["index", "promote", generation]), host=io, checkout=ci_stack.checkout,
+            site_path=site_path, run_gates=run_gates,
+        )
+
+    return _locked_run(
+        ci_stack, io, "sample-build", body, site_path=site_path, over=over, client_factory=client_factory, sleep=sleep,
+    )
+
+
+def program(
+    ci_stack: CiStack, io: BoundedOutputHost, service: str, *, stdin: BinaryIO | None = None,
+) -> int:
+    """Run a program in the sibling over the exact selected checkout."""
+
+    root = _root_row(io, "program")
+    if root is not None:
+        print_stage(root)
+        return 1
+    if service not in SERVICES:
+        print_stage(StageResult("program", False, "unknown program service", f"Choose one of {', '.join(SERVICES)}."))
+        return 2
+    source = datafile.read("-", stdin=stdin)
+    if isinstance(source, str) or not source:
+        detail = source if isinstance(source, str) else "the program is empty"
+        print_stage(StageResult(
+            "program", False, f"{service}: {detail}", f"Supply a nonempty program of at most {datafile.MAX_BYTES} bytes.",
+        ))
+        return 2
+    first = _mount_stage(ci_stack, io)
+    if not first.ok:
+        print_stage(StageResult(first.name, False, first.detail, f"{first.fix} {UP_FIX}"))
+        return 1
+    print_stage(first)
+    try:
+        result, closing = run_program(io, ci_stack.checkout, service, source)
+        if isinstance(result, Problem):
+            print_stage(StageResult("program", False, f"{service}: {result.problem}; 0 bytes printed", result.fix))
+            code = 1
+        else:
+            if result.output:
+                sys.stdout.flush()
+                if hasattr(sys.stdout, "buffer"):
+                    sys.stdout.buffer.write(result.output)
+                    sys.stdout.buffer.flush()
+                else:
+                    sys.stdout.write(result.output.decode("utf-8", errors="replace"))
+                if not result.output.endswith(b"\n"):
+                    print()
+            code = result.status
+            fix = "" if code == 0 else PROGRAM_FIX
+            if code == 124:
+                fix = f"Finish the program within the {TIMEOUT_SECONDS}-second bound, then retry."
+            print_stage(StageResult("program", code == 0, f"{service}: status {code}; {len(result.output)} bytes", fix))
+        if closing is not None:
+            print_stage(closing)
+            # A session left running is a failed call even when the program succeeded.
+            if not closing.ok and code == 0:
+                code = 1
+    finally:
+        last = _mount_stage(ci_stack, io)
+        if not last.ok:
+            last = StageResult(
+                last.name, False, f"the sibling was converged during the program; {last.detail}", f"{last.fix} {UP_FIX}",
+            )
+        print_stage(last)
+    return code if last.ok else 1
 
 
 def _wipe(ci_stack: CiStack, io: Host) -> StageResult:

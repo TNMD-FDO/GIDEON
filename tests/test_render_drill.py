@@ -58,6 +58,7 @@ from gideon.host.render.services.api import ApiService
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService
 from gideon.host.render.services.postgres import (
+    POSTGRES_LOG_SETTINGS,
     POSTGRES_SERVER_SETTINGS,
     PostgresService,
 )
@@ -98,11 +99,12 @@ class Compose(unittest.TestCase):
                 document = drill_compose_document(rendered_inputs)
                 services = cast(Mapping[str, Mapping[str, object]], document["services"])
                 command = cast(list[str], services[PostgresService.name]["command"])
+                expected_settings = {**POSTGRES_LOG_SETTINGS, **POSTGRES_SERVER_SETTINGS}
                 self.assertEqual(command[0], "postgres")
-                self.assertEqual(command[1::2], ["-c"] * len(POSTGRES_SERVER_SETTINGS))
+                self.assertEqual(command[1::2], ["-c"] * len(expected_settings))
                 self.assertEqual(
                     command[2::2],
-                    [f"{name}={value}" for name, value in POSTGRES_SERVER_SETTINGS.items()],
+                    [f"{name}={value}" for name, value in expected_settings.items()],
                 )
                 cases = (
                     (QdrantService(), QDRANT_STORAGE_MOUNT, QDRANT_SNAPSHOTS_MOUNT),

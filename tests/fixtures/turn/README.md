@@ -1,8 +1,9 @@
 # Research turn fixtures
 
-- `answer-drawings.json` supplies fictitious turns split across text events, with each expected drawing and stored answer in both Legal Pipe looks.
-- `answer-looks.json` supplies fictitious cited and uncited turns with their passage, text, and answer events and expected whole-answer drawings at each text event, stored answers, and history text for each Legal Pipe look.
-- `answer-pastes.json` records the expected HTML and plain text for each stored answer in `answer-looks.json` and supplies fictitious paste pieces with their stored input and expected output.
+- `answer-drawings.json` supplies fictitious turns split across text events, with each expected drawing and stored answer in both Legal Pipe looks, including a single block quote over three lettered paragraphs.
+- `answer-looks.json` supplies fictitious cited and uncited turns with their passage, text, and answer events and expected whole-answer drawings at each text event, stored answers, and history text for each Legal Pipe look. The joined quotation case also records the typed answer read by the hold.
+- `answer-pastes.json` records the expected HTML and plain text for each stored answer in `answer-looks.json` and supplies fictitious paste pieces with their stored input and expected output, including the joined card quotation's paste.
+- The passage events in both answer fixtures carry `writing_label`. The `labelled-writings` case holds a majority, its named concurrence and that concurrence's footnote, an unnamed dissent, and a plurality without a case name. Its split drawings show the shared-name pill appearing and the footnote joining its parent's card. Its expected headers, table, history, and pastes follow the display rules.
 - `canonical-documents.json` supplies two fictitious canonical documents, keyed by document ID, whose chunk slices the endpoint's temporary content-addressed store serves as the hits' canonical spans.
 - `citation-pieces.json` records the expected form, bare citation, un-pinciteable line or null, and badge keys in order for each example in `rendered-citation.json`.
 - `cluster-treatment.json` records fictitious generation rows for pattern and list signals, citing counts and opinions, and a cluster with no row. The `rows` entries use the earlier pattern shape. The `current_rows` entries carry `actor_cluster`, and `actor_opinions` supplies the acting decisions held by the record.
@@ -14,19 +15,21 @@
 - `freeform-rule.json` records `FREEFORM_RULE`, fictitious user messages and answer lines, the folded finder's typed findings, and the expected free-form reading of each sentence.
 - `frozen-evidence.json` supplies the pincite turn's final passages in order, with the fixture lockfile label, opinion facts, canonical offsets, and reporter-page data.
 - `generator-astral.sse` supplies a fictitious generator stream with a character outside the Basic Multilingual Plane before a cited sentence in the same paragraph.
-- `kind-rule.json` records `KIND_RULE` and fictitious sentences with their expected kinds, matched spans, unmatched types, and quotation states.
+- `kind-rule.json` records `KIND_RULE` and fictitious sentences with their expected kinds, matched spans, unmatched types, and quotation states, including the sentence after a joined quotation and a reopening mark inside a carried quotation.
 - `lean-rule.json` records `LEAN_RULE` and fictitious answers with each sentence's line and paragraph positions and expected lean shape.
 - `legal-prompt.json` records a fictitious Legal turn with its citation-bearing history, expected name-only answer, evidence with court-file names and treatment signals, retrieval provenance, question, and assembled messages.
+- `link-escapes.json` records fictitious text and its escaped form, including typed backslashes and text with no link site, for the Pipe and its four readers.
+- `link-rule.json` records `LINK_RULE` and fictitious user messages and answer lines under `.invalid` hosts, with each line's quotation verdicts, expected link findings, the messages' addresses, and the check's outcome, including an address inside a joined quotation whose reopening marks the copy dropped.
 - `passages-mget.json` supplies passage text, section types, document IDs, and token counts for three chunks, plus one missing chunk.
 - `pincite-rule.json` records the rule version, page-fit window, and expected mention pincites for fictitious spans, anchors, and reporter cites.
 - `pincite-turn.json` records fictitious page rows and an endpoint answer with a pinned quotation, a paraphrase range, and a full citation with the unavailable-pincite line.
 - `plan-completion.json` supplies a non-streamed engine completion for the fictitious follow-up, with the plan encoded in the assistant message.
 - `query-plan.json` records the version, earlier user messages, and current message for a fictitious follow-up, along with the whole planner request.
-- `quote-rule.json` records the quotation rule version, bracket bound, and expected verdicts and document ranges for fictitious tagged sentences.
+- `quote-rule.json` records the quotation rule version, bracket bound, and expected verdicts and document ranges for fictitious tagged sentences, including four-paragraph copies with reopening marks kept, dropped, or mixed, altered text, nesting, missing closes, and tag placement.
 - `rendered-citation.json` records the citation format version, caselaw hit facts and their expected citations and source names, and the reserved authority and matter forms. Negative pattern examples include “by” forms for named actors and “— see” forms for citing opinions.
 - `repair-prompt.json` records the model's answer and the two repair messages appended to the fictitious attempt in `legal-prompt.json`.
 - `rerank-under-floor.json` scores the endpoint fixture's four candidates below the release abstention floor.
-- `sentence-rule.json` records the sentence rule version and fictitious tagged text with its expected sentences grouped by paragraph.
+- `sentence-rule.json` records the sentence rule version and fictitious tagged text with its expected sentences grouped by paragraph, including joined quotations across line endings, chained joins, and replays of untagged, unfinished, over-bound, and misplaced-tag quotations.
 - `status-line.json` records fictitious retrieval facts and the expected status lines for retrieval, generation, and repair.
 - `treatment-panel.json` records fictitious treatment facts with resolved court forms and the expected heading and paragraphs for each panel form.
-- `whole-quotation.json` records quoted words and whether each quotation contains a whole sentence or spans a sentence break for display.
+- `whole-quotation.json` records quoted words and whether each quotation contains a whole sentence, spans a sentence break, or holds an interior line end for display.

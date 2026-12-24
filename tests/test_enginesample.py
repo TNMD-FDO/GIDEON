@@ -1,6 +1,7 @@
 """Contracts for the engine-verification sample loader and artifact."""
 
 import hashlib
+import json
 import os
 import subprocess
 import unittest
@@ -11,7 +12,7 @@ from typing import ClassVar
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import report
+from gideon.host import models, report
 from gideon.host.enginesample import (
     EmbedLatencyCase,
     EmbedSection,
@@ -20,6 +21,7 @@ from gideon.host.enginesample import (
     FrontendCase,
     FrontendSection,
     NeedleCase,
+    PlanCase,
     RerankLatencyCase,
     RerankSection,
     RerankThroughputCase,
@@ -44,11 +46,23 @@ from gideon.host.enginesample import (
     validate,
 )
 from gideon.host.sysio import Command, PathLike
-from gideon.turn import frozen
+from gideon.turn import frozen, plan
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLE = ROOT / "eval/engine-verify/sample.yaml"
 SITE_EXAMPLE = ROOT / "config/site.example.yaml"
+PLAN_DIGEST_MODEL = "plan-digest-model"
+PLAN_REQUEST_DIGESTS = {
+    "plan-stop-and-consent": "64ab0e7d5f2c94957f48a9ed238843917aeb0eb6709f5ec5af8df30fc26bce8f",
+}
+
+
+def plan_request_digest(message: str) -> str:
+    """Fingerprint the plan request independently of the served model's name."""
+
+    body = plan.request_body(PLAN_DIGEST_MODEL, plan.plan_messages((), message)[0])
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class DictHost:
@@ -269,6 +283,37 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(len(result.sample.supporting.embed.vectors.texts), 3)
         self.assertEqual(result.sample.supporting.embed.throughput.inputs, throughput["inputs"])
 
+    def test_committed_plan_case_loads_and_names_profiles_in_the_lock(self) -> None:
+        text = SAMPLE.read_text()
+        result = load_sample(SAMPLE, host=DictHost({str(SAMPLE): text}))
+        assert result.sample is not None, render_errors(result.errors)
+        case = result.sample.plan
+        document = yaml.safe_load(text)["plan"]
+        self.assertEqual(case, PlanCase(document["id"], document["message"], document["sub_queries"]))
+        locked = models.load_models_lock(ROOT / "models.lock")
+        assert locked.lock is not None, locked.errors
+        self.assertTrue(case.sub_queries)
+        self.assertLessEqual(case.sub_queries.keys(), {profile.name for profile in locked.lock.profiles})
+
+    def test_plan_case_repr_omits_its_message(self) -> None:
+        result = load_sample(SAMPLE, host=DictHost({str(SAMPLE): SAMPLE.read_text()}))
+        assert result.sample is not None, render_errors(result.errors)
+        case = result.sample.plan
+        self.assertNotIn(case.message, repr(case))
+        self.assertIn(case.id, repr(case))
+
+    def test_committed_plan_request_matches_its_reading(self) -> None:
+        result = load_sample(SAMPLE, host=DictHost({str(SAMPLE): SAMPLE.read_text()}))
+        assert result.sample is not None, render_errors(result.errors)
+        case = result.sample.plan
+        self.assertEqual(
+            plan_request_digest(case.message), PLAN_REQUEST_DIGESTS.get(case.id),
+            "Fix: the plan request moved. Read the committed plan case's count again on the box with "
+            "`bash .scratch/slice-4-2/assets/33-on-box.sh reread`. On held, set this case's digest in "
+            "PLAN_REQUEST_DIGESTS; on moved, supersede the case under a new id after a held reread of "
+            "the successor; on mixed, fallback, or unread, do as the stage prints.",
+        )
+
     def test_committed_research_cases_preserve_order_and_pass_the_frozen_reader(self) -> None:
         text = SAMPLE.read_text()
         result = load_sample(SAMPLE, host=DictHost({str(SAMPLE): text}))
@@ -331,7 +376,10 @@ class RefusalTests(unittest.TestCase):
         self.assertIn(fragment, render_errors(result.errors))
         for error in result.errors:
             self.assertIsInstance(error, SampleError)
-            self.assertTrue(error.fix)
+            self.assertEqual(
+                error.fix,
+                f"Edit eval/engine-verify/sample.yaml, then re-run {report.command('engine verify')}.",
+            )
         rendered = render_errors(result.errors)
         self.assertEqual(len(rendered.splitlines()), len(result.errors))
         for line in rendered.splitlines():
@@ -358,6 +406,11 @@ class RefusalTests(unittest.TestCase):
                     "required": ["value"],
                     "additionalProperties": False,
                 },
+            },
+            "plan": {
+                "id": "fixture-plan",
+                "message": "An invented search question.",
+                "sub_queries": {"fixture-profile": plan.PLAN_MIN_SUB_QUERIES},
             },
             "smoke": {"id": "fixture", "prompt": "Say something.", "max_tokens": 1},
             "frontend": {
@@ -427,6 +480,60 @@ class RefusalTests(unittest.TestCase):
         assert isinstance(smoke, dict)
         smoke["extra"] = True
         self.assert_refuses(self.dump(document), "smoke.extra")
+
+    def test_plan_refuses_missing_or_bad_shapes_with_fix(self) -> None:
+        document = self.valid_document()
+        self.assertTrue(self.load_text(self.dump(document)).ok)
+        del document["plan"]
+        self.assert_refuses(self.dump(document), "Invalid value for 'plan': missing required key")
+
+        document = self.valid_document()
+        document["plan"] = []
+        self.assert_refuses(self.dump(document), "Invalid value for 'plan': expected a mapping")
+
+        for key, value, fragment in (
+            ("unexpected", True, "Unknown key 'plan.unexpected'"),
+            ("id", "Bad Id", "Invalid value for 'plan.id': expected lowercase letters, digits, and hyphens"),
+            ("id", "", "Invalid value for 'plan.id': expected a non-empty string"),
+            ("message", "", "Invalid value for 'plan.message': expected a non-empty string"),
+            ("message", "  ", "Invalid value for 'plan.message': expected a non-empty string"),
+            ("sub_queries", [], "Invalid value for 'plan.sub_queries': expected a non-empty mapping"),
+            ("sub_queries", {}, "Invalid value for 'plan.sub_queries': expected a non-empty mapping"),
+            ("sub_queries", {"": plan.PLAN_MIN_SUB_QUERIES}, "expected non-empty string profile names"),
+            ("sub_queries", {7: plan.PLAN_MIN_SUB_QUERIES}, "expected non-empty string profile names"),
+        ):
+            with self.subTest(key=key, value=value):
+                document = self.valid_document()
+                case = document["plan"]
+                assert isinstance(case, dict)
+                case[key] = value
+                self.assert_refuses(self.dump(document), fragment)
+
+        for key in ("id", "message", "sub_queries"):
+            with self.subTest(missing=key):
+                document = self.valid_document()
+                case = document["plan"]
+                assert isinstance(case, dict)
+                del case[key]
+                self.assert_refuses(self.dump(document), f"Invalid value for 'plan.{key}': missing required key")
+
+    def test_plan_refuses_non_integer_and_out_of_range_counts_with_fix(self) -> None:
+        minimum = plan.PLAN_MIN_SUB_QUERIES
+        maximum = plan.PLAN_MAX_SUB_QUERIES
+        for value, got in (
+            (True, "bool"), (str(minimum), "str"), (minimum - 1, str(minimum - 1)),
+            (maximum + 1, str(maximum + 1)),
+        ):
+            with self.subTest(value=value):
+                document = self.valid_document()
+                case = document["plan"]
+                assert isinstance(case, dict)
+                case["sub_queries"]["fixture-profile"] = value
+                self.assert_refuses(
+                    self.dump(document),
+                    f"Invalid value for 'plan.sub_queries.fixture-profile': expected an integer "
+                    f"from {minimum} to {maximum} (got {got})",
+                )
 
     def test_frontend_refuses_missing_or_bad_shapes(self) -> None:
         document = self.valid_document()

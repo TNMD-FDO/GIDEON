@@ -1,5 +1,6 @@
 """Fixed failure states and content-free error replies for a research turn."""
 
+import re
 from enum import StrEnum
 from http import HTTPStatus
 from typing import Final, Literal, get_args
@@ -64,6 +65,7 @@ RequestWord = Literal[
 type FailureWord = StageWord | LegWord | ReasonWord | RequestWord
 
 _WORDS: Final = frozenset((*get_args(StageWord), *get_args(LegWord), *get_args(ReasonWord), *get_args(RequestWord)))
+CREDENTIAL_EMPTY: Final = "credential_empty"
 _ERRORS: Final[dict[State, tuple[HTTPStatus, str | None]]] = {
     State.INVALID_REQUEST: (HTTPStatus.BAD_REQUEST, "The turn request is invalid."),
     State.EVAL_ONLY_FIELD: (HTTPStatus.FORBIDDEN, "This field is reserved for evaluation."),
@@ -102,10 +104,11 @@ _ERRORS: Final[dict[State, tuple[HTTPStatus, str | None]]] = {
 
 
 class TurnFailure(Exception):
-    """A turn failure with a fixed state, an optional word, and a bound for window states."""
+    """A fixed failure state with an optional word, store cause, and bound for window states."""
 
     def __init__(
         self, state: State, word: FailureWord | None = None, *, bound_words: int | None = None,
+        cause: str | None = None,
     ) -> None:
         _, message = _ERRORS[state]
         if message is None:
@@ -118,6 +121,10 @@ class TurnFailure(Exception):
         super().__init__(state.value)
         self.state = state
         self.word = word if word in _WORDS else None
+        self.cause = (
+            cause if state == State.STORE_UNAVAILABLE and isinstance(cause, str) and re.fullmatch(r"[A-Za-z0-9_]+", cause)
+            else None
+        )
         self.bound_words = bound_words
         self._message = message
 
@@ -129,3 +136,20 @@ class TurnFailure(Exception):
         status = self.status
         error_type = "invalid_request_error" if status < HTTPStatus.INTERNAL_SERVER_ERROR else "server_error"
         return error_body(self._message, error_type=error_type, code=self.state.value, param=self.word)
+
+
+def store_failure(
+    word: FailureWord, *, credential_empty: bool = False, error: Exception | None = None,
+    status_code: int | None = None,
+) -> TurnFailure:
+    """Build a store failure from exactly one content-free diagnostic fact."""
+
+    if sum((credential_empty, error is not None, status_code is not None)) != 1:
+        raise ValueError("A store failure requires exactly one cause")
+    if credential_empty:
+        cause = CREDENTIAL_EMPTY
+    elif error is not None:
+        cause = type(error).__name__
+    else:
+        cause = str(status_code)
+    return TurnFailure(State.STORE_UNAVAILABLE, word, cause=cause)

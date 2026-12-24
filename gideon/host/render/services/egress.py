@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from typing import Final
 
+from gideon.host.egress import ALLOWLIST_FIX
 from gideon.host.images import RegistryTarget, reference
 from gideon.host.render import RenderInputs
 from gideon.host.render.api import (
@@ -60,8 +61,7 @@ class EgressService(ServiceDefinition):
         group = inputs.egress.group(EGRESS_GROUP)
         if group is None:
             raise ValueError(
-                "Render input egress has no corpus group. Correct config/egress.yaml, "
-                "then re-run render."
+                f"Render input egress has no corpus group. {ALLOWLIST_FIX}"
             )
         block: dict[str, object] = {
             "image": reference(target, image_pin(inputs, API_IMAGE_NAME)),

@@ -79,6 +79,7 @@ class FileRules(unittest.TestCase):
         for name in ("_CARD_SUBJECT", "_SOURCE_ROW"):
             with self.subTest(pattern=name):
                 self.assertEqual(getattr(ACTION, name).pattern, getattr(PIPE, name).pattern)
+        self.assertEqual(ACTION._LINK_SITE, PIPE._LINK_SITE)
 
 
 class PasteMarkup(HTMLParser):
@@ -107,6 +108,16 @@ class PasteVersions(unittest.TestCase):
         for name, piece in pieces.items():
             with self.subTest(piece=name):
                 self._assert_versions(piece["stored"], html=piece["html"], plain=piece["plain"])
+
+    def test_link_escape_pairs_read_back_as_typed(self) -> None:
+        pairs = turn_fixture("link-escapes.json")
+        for name, pair in pairs.items():
+            with self.subTest(pair=name):
+                self.assertEqual(ACTION._undo_link_escapes(pair["escaped"]), pair["text"])
+                self.assertEqual(ACTION._write_plain(ACTION._read_blocks(pair["escaped"])), pair["text"])
+        for name in ("https", "two-backslashes"):
+            text = pairs[name]["text"]
+            self.assertEqual(ACTION._undo_link_escapes(text), text)
 
     def test_every_stored_answer_matches_its_paste_in_both_looks(self) -> None:
         looks = turn_fixture("answer-looks.json")
@@ -137,6 +148,18 @@ class PasteVersions(unittest.TestCase):
                     )
                 else:
                     self.assertIn(f"{parts['reach']}\n\n{paragraph}\n\n{parts['footer']}", plain)
+
+    def test_labelled_card_headers_survive_paste(self) -> None:
+        name = "labelled-writings"
+        case = turn_fixture("answer-looks.json")[name]
+        expected = turn_fixture("answer-pastes.json")[name]["cards"]
+        self._assert_versions(case["cards"]["stored"], html=expected["html"], plain=expected["plain"])
+        parent = case["passages"][1]
+        subject = f'{parent["name"].removesuffix(" [2]")} {parent["writing_label"]} [2].'
+        self.assertIn(f"<b>{escape(subject)}</b>", expected["html"])
+        self.assertIn(f"{subject} {parent['document']}[2]", expected["plain"])
+        nameless = case["passages"][-1]
+        self.assertIn(f"<b>{escape(nameless['bare_citation'])}.</b>", expected["html"])
 
     def test_stored_tags_attribute_quotes_and_addresses_stay_escaped_in_html(self) -> None:
         planted = "Fictitious <script>noop()</script> <img src=x onerror='noop()'> 'quote' javascript:noop()"

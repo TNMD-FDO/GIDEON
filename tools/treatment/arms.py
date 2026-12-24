@@ -40,6 +40,18 @@ ARMS: Final[tuple[Arm, ...]] = (
         "actor-skip", replace(RULES_1, actor_skip=True),
         "Skip cites of the verb's acting case", True,
     ),
+    Arm(
+        "trailing-history", replace(RULES_1, trailing_history=True),
+        "Restrict trailing history to the anchor cite's clause", True,
+    ),
+    Arm(
+        "overruling-case", replace(RULES_1, overruling_case=True),
+        "Skip cites before an anchored -ing verb and past its clause", True,
+    ),
+    Arm(
+        "finding-before", replace(RULES_1, finding_before=True),
+        "Skip a performed verb that treats a clearly erroneous finding", True,
+    ),
     Arm("negator-5", replace(RULES_1, negator_reach=5), "Longer negator reach", True),
     Arm("semicolon", replace(RULES_1, semicolon_boundary=True), "Semicolon boundary", True),
     Arm("no-direction", replace(RULES_1, direction=False), "Direction diagnostic", False),
@@ -49,7 +61,10 @@ ARMS: Final[tuple[Arm, ...]] = (
     ),
 )
 # The shipped rules: a registered arm's name, or a composition of them.
-SHIPPED: Final = "hyphenated,procedural-objects,procedural-before,comma-skip,actor-skip"
+SHIPPED: Final = (
+    "hyphenated,procedural-objects,procedural-before,comma-skip,actor-skip,"
+    "trailing-history,overruling-case,finding-before"
+)
 
 
 def arm(name: str) -> Arm:

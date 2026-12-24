@@ -233,11 +233,13 @@ def summarise(reading: SectionRatings, rows: tuple[ShapeRow, ...], now: float) -
     return Summary(figures, len(ratings), joined["up"], joined["down"], no_row, many, no_counts)
 
 
-def _down_share(up: int, down: int) -> str:
+def down_share(up: int, down: int) -> int | None:
+    """Return the down share rounded half up to a whole percent, if rated."""
+
     total = up + down
     if not total:
-        return "-"
-    return f"{(100 * down + total // 2) // total}%"
+        return None
+    return (100 * down + total // 2) // total
 
 
 def _rows(result: Summary) -> tuple[Row, ...]:
@@ -245,8 +247,9 @@ def _rows(result: Summary) -> tuple[Row, ...]:
     rows: list[Row] = []
     for figure in result.figures:
         total_up, total_down = figure.totals or (0, 0)
+        share = down_share(figure.up, figure.down)
         detail = details.get(figure.name, FIGURE_DETAIL).format(
-            up=figure.up, down=figure.down, share=_down_share(figure.up, figure.down),
+            up=figure.up, down=figure.down, share=f"{share}%" if share is not None else "-",
             n=total_up, m=total_down,
         )
         rows.append(Row(figure.name, COUNTED_STATE, detail))

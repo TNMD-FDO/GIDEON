@@ -22,6 +22,7 @@ from test_render import (
     trial_inputs,
 )
 
+from gideon.api.process import SIZE_LIMIT_BYTES
 from gideon.api.settings import RecordCoordinates, load_settings
 from gideon.host.cas import ROOT as CAS_ROOT
 from gideon.host.courts import CourtMap
@@ -64,10 +65,12 @@ from gideon.host.render.api import (
     API_USER_EMAIL_HEADER,
     API_USER_ID_HEADER,
     EXTRACTION_SECRET_NAME,
+    EXTRACTION_SIZE_LIMIT_MB,
     TURN_READER_ROLE,
     TURN_READER_SECRET_NAME,
     UPLOAD_ROLE,
     UPLOAD_SECRET_NAME,
+    extraction_base_url,
 )
 from gideon.host.render.command import (
     AppliedManifest,
@@ -130,6 +133,12 @@ def applied_record(rendered_inputs: RenderInputs) -> AppliedManifest:
 
 
 class ApiRender(unittest.TestCase):
+    def test_extraction_base_url_has_no_path_because_the_frontend_appends_process(self) -> None:
+        self.assertEqual(extraction_base_url(), f"http://{API_SERVICE_NAME}:{ENGINE_PORT}")
+
+    def test_frontend_megabytes_and_hook_bytes_set_the_same_upload_limit(self) -> None:
+        self.assertEqual(EXTRACTION_SIZE_LIMIT_MB * 1024 * 1024, SIZE_LIMIT_BYTES)
+
     def test_turn_reader_role_matches_the_store(self) -> None:
         self.assertIn(RoleSpec(TURN_READER_ROLE, TURN_READER_SECRET_NAME), ROLE_SPECS)
         self.assertIn(RoleSpec(UPLOAD_ROLE, UPLOAD_SECRET_NAME), ROLE_SPECS)

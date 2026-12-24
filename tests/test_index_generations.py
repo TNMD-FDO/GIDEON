@@ -6,9 +6,9 @@ import unittest
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
-from gideon.host.caselaw import CourtGeography
 from gideon.host.corpus.lockfile import load_lockfile, render_errors
 from gideon.host.corpus.sources import SOURCES
+from gideon.host.courts import CourtGeography
 from gideon.host.index import header, sample
 from gideon.host.index.generations import (
     ALL_COLLECTIONS,

@@ -255,14 +255,22 @@ class Arms(unittest.TestCase):
         self.assertTrue(shipped().selectable)
         self.assertEqual(shipped().rules, RULES)
 
-    def test_skip_arms_enable_only_their_rule(self) -> None:
+    def test_treatment_arms_enable_only_their_rule(self) -> None:
         for name, rules in (
             ("comma-skip", replace(RULES_1, comma_skip=True)),
             ("actor-skip", replace(RULES_1, actor_skip=True)),
+            ("trailing-history", replace(RULES_1, trailing_history=True)),
+            ("overruling-case", replace(RULES_1, overruling_case=True)),
+            ("finding-before", replace(RULES_1, finding_before=True)),
         ):
             with self.subTest(name=name):
                 self.assertEqual(arm(name).rules, rules)
                 self.assertIn(name, SHIPPED.split(","))
+        new_arms = ["trailing-history", "overruling-case", "finding-before"]
+        self.assertEqual(SHIPPED.split(",")[-3:], new_arms)
+        names = [item.name for item in ARMS]
+        first = names.index("actor-skip") + 1
+        self.assertEqual(names[first:first + len(new_arms)], new_arms)
 
     def test_lookup_refuses_unknown_name_with_choices(self) -> None:
         with self.assertRaises(ValueError) as caught:
@@ -403,10 +411,10 @@ class Command(unittest.TestCase):
         self.assertIn("baseline edge fn ids: train-2, test-0", output)
         self.assertIn("baseline sentence fp ids: train-1", output)
         self.assertIn("baseline sentence fn ids: test-0", output)
-        for item in ARMS:
-            self.assertIn(f"\n{item.name} edge ", output)
         for unit in ("edge", "sentence"):
             with self.subTest(unit=unit):
+                for item in ARMS:
+                    self.assertIn(f"\n{item.name} {unit} ", output)
                 self.assertIn(f"\n{SHIPPED} {unit} ", output)
         self.assertNotIn(SENTINEL, output + error)
 

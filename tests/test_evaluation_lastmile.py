@@ -15,7 +15,9 @@ from unittest.mock import patch
 
 import httpx
 from legal_pipe_loader import load_pipe
+from test_legal_pipe import answer_look_frames
 from test_research_door import RENDERED, stream_envelope, turn_pool_reply
+from test_turn_legs import turn_fixture
 from test_turns_door import FakeHost
 
 from gideon import guardrail
@@ -257,6 +259,16 @@ class LastMile(unittest.TestCase):
         independent = lastmile.compare(door, lastmile.read_stored(content, sources))
         self.assertIsNone(independent.difference)
         self.assertEqual((independent.door_removals, independent.stored_removals, independent.treatment_panels), (2, 0, 1))
+
+    def test_stored_labelled_writings_have_the_same_card_and_table_reading(self) -> None:
+        case = json.loads((ROOT / "tests/fixtures/turn/answer-looks.json").read_text(encoding="utf-8"))["labelled-writings"]
+        stored = lastmile.read_stored(case["cards"]["stored"], None)
+        self.assertEqual(tuple(block.kind for block in stored.blocks), ("card", "card", "treatment", "card", "card", "sources-table"))
+        self.assertTrue(stored.checked)
+        self.assertTrue(stored.cited)
+        self.assertEqual(stored.owed_form(None), "noted")
+        self.assertEqual(stored.removed_sentences, 0)
+        self.assertEqual(stored.blocks[-1].table_rows, len(case["passages"]))
 
     def test_statute_alerts_are_counted_without_comparing_the_two_turns_text(self) -> None:
         other = notice.StatuteFacts((notice.StatuteSection("21", "9902"),), year=2098)
@@ -511,6 +523,55 @@ class LastMile(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertEqual(getattr(lastmile, name), getattr(PIPE, name))
+
+    def test_link_escape_pairs_read_back_as_typed(self) -> None:
+        self.assertEqual(lastmile._LINK_SITE, PIPE._LINK_SITE)
+        pairs = turn_fixture("link-escapes.json")
+        for name, pair in pairs.items():
+            with self.subTest(pair=name):
+                self.assertEqual(lastmile._undo_link_escapes(pair["escaped"]), pair["text"])
+                stored = lastmile.read_stored(pair["escaped"], None)
+                self.assertEqual(stored.content, pair["text"])
+                self.assertEqual(stored.blocks, tuple(lastmile._blocks(pair["text"])))
+        for name in ("https", "two-backslashes"):
+            text = pairs[name]["text"]
+            self.assertEqual(lastmile._undo_link_escapes(text), text)
+
+    def test_addresses_read_as_the_same_baseline_in_both_modes(self) -> None:
+        case = turn_fixture("answer-looks.json")["addresses"]
+        answer = case["answer"]
+        frames = answer_look_frames(case)
+        passages = tuple(research_door.Passage(
+            passage["number"], passage["chunk_id"], passage["payload"]["doc_id"], passage["document"],
+            name=passage["name"], citation=passage["citation"], bare_citation=passage["bare_citation"],
+            badges=tuple(passage["badges"]), risk_parenthetical=passage["risk_parenthetical"],
+        ) for passage in case["passages"])
+        door = lastmile.DoorReading(
+            mode="parts", form="noted", end=answer["end"], paragraphs=tuple(answer["text"].split("\n\n")),
+            parts={part["kind"]: part["text"] for part in answer["parts"]},
+            chips=tuple(map(lastmile._door_chip, passages)), lockfiles=("corpus-2099-04-01",),
+            support_level="thin", closing_sentence=None,
+        )
+        for inline in (False, True):
+            with self.subTest(look="inline" if inline else "cards"):
+                content, sources = render_pipe(frames, inline=inline)
+                self.assertEqual(content, case["inline" if inline else "cards"]["stored"])
+                stored = lastmile.read_stored(content, sources)
+                with (patch.object(PIPE, "_escape_links", side_effect=lambda text: text),
+                      patch.object(lastmile, "_undo_link_escapes", side_effect=lambda text: text)):
+                    baseline_content, baseline_sources = render_pipe(frames, inline=inline)
+                    baseline = lastmile.read_stored(baseline_content, baseline_sources)
+                self.assertNotEqual(content, baseline_content)
+                self.assertEqual(stored, baseline)
+                modes: tuple[lastmile.Mode, ...] = ("whole", "parts")
+                for mode in modes:
+                    with self.subTest(mode=mode):
+                        comparison = replace(door, mode=mode)
+                        row = lastmile.compare(comparison, stored)
+                        self.assertEqual(row, lastmile.compare(comparison, baseline))
+                        if not inline and mode == "parts":
+                            self.assertIsNone(row.difference)
+        self.assertEqual(lastmile.DEFINITION_ID, "pipe-last-mile@4")
 
     def test_the_chunk_id_form_is_the_staging_digest(self) -> None:
         # The definition fullmatches the eval set's one SHA-256 home, the staging digest's form.

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from gideon.evaluation import datafile
 from gideon.evaluation.evalset import JUDGMENT_ID_PATTERN, Finding
 from gideon.evaluation.judgments import KappaValue, cohen_kappa, coordinate_findings
 from gideon.evaluation.rankmetrics import RELEVANT_GRADE, Coordinates
@@ -141,12 +142,11 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def read(path: str | Path, allowed_query_ids: Iterable[str]) -> AssessmentReadResult:
-    """Read an assessments file for the supplied active query ids."""
+    """Read assessments for the supplied active query ids from a file or standard input."""
 
-    try:
-        data = Path(path).read_bytes()
-    except (OSError, ValueError):
-        return AssessmentReadResult(findings=(_finding(0, "file cannot be read"),))
+    data = datafile.read(path)
+    if isinstance(data, str):
+        return AssessmentReadResult(findings=(_finding(0, data),))
     if not data:
         return AssessmentReadResult(findings=(_finding(0, "file is empty"),))
 

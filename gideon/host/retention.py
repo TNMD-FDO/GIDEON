@@ -1,6 +1,7 @@
-"""Office-wide chat, upload, and feedback retention.
+"""Office-wide chat, upload, feedback, operational partition, and audit archive retention.
 
-The site's kept-turn policy controls capture and exits. Exits run after
+The site's kept-turn policy controls capture and exits. The partitions and
+archives stages expire operational records after capture and before sign-in. Exits run after
 selection and before frontend deletion. Each owner's chats go before their
 uploads, with surviving chats and knowledge bases protecting shared files.
 Feedback goes by age, with a swept chat, as a confirmed Legal orphan, or
@@ -16,26 +17,33 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 from urllib.parse import quote
 
 from gideon.host import (
     audit,
+    auditarchives,
     backuplock,
     keptexits,
     keptturns,
     owui,
     owuifeedbackshapes,
     owuiturn,
+    partitiondrops,
     report,
     secrets,
     site,
     stack,
     tls,
 )
-from gideon.host.render.owui import BREAK_GLASS, LEGAL_PIPE_ID
+from gideon.host.render.owui import BREAK_GLASS, LEGAL_PIPE_ID, OWUI_DATA_DIR
 from gideon.host.report import Problem, StageResult
-from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.host.sysio import Host, LockingHost, LstatHost, PathLike, RealHost
+
+
+class RetentionHost(LockingHost, LstatHost, Protocol):
+    """The retention lock and the host's non-following archive metadata reads."""
+
 
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
@@ -735,15 +743,17 @@ def _print_report(summary: SweepReport) -> int:
 def run_retention_sweep(
     args: object,
     *,
-    host: LockingHost | None = None,
+    host: RetentionHost | None = None,
     rendered_dir: PathLike = _RENDERED_DIR,
     site_path: PathLike = _SITE_PATH,
+    archives_dir: PathLike = OWUI_DATA_DIR,
     client_factory: Callable[..., owui.Client] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
 ) -> int:
-    """Apply kept-turn retention and sweep expired chats, uploads, and feedback.
+    """Sweep expired partitions, archives, chats, uploads, feedback, and kept turns.
 
+    The partitions and archives stages run after capture and before sign-in.
     Feedback also goes with a swept chat, as a confirmed Legal orphan, or when
     its user deleted its chat: no listing names it and a read by id finds it gone.
     """
@@ -803,6 +813,18 @@ def run_retention_sweep(
     try:
         run_id = str(uuid.uuid4())
         capture, summary = _capture(io, rendered_dir, run_id, boundary=kept_boundary)
+        partitions = partitiondrops.run(io, rendered_dir, run_id=run_id, start_second=start_second)
+        _print_counted_stage("partitions", partitions.problem, partitiondrops.counts_text(partitions))
+        summary = replace(
+            summary, audit_written=summary.audit_written + partitions.audit_written,
+            audit_problem=summary.audit_problem or partitions.audit_problem,
+        )
+        archives = auditarchives.run(io, rendered_dir, run_id=run_id, start_second=start_second, archives_dir=archives_dir)
+        _print_counted_stage("archives", archives.problem, auditarchives.counts_text(archives))
+        summary = replace(
+            summary, audit_written=summary.audit_written + archives.audit_written,
+            audit_problem=summary.audit_problem or archives.audit_problem,
+        )
         try:
             token = owuiturn.signin(make_client, BREAK_GLASS.email, password.value)
             client = make_client(token=token)
@@ -820,6 +842,9 @@ def run_retention_sweep(
         exits = sweep.exits(kept_interval, kept_boundary)
         sweep.apply(config.retention.chats)
         sweep_status = _print_report(sweep.summary)
-        return int(sweep_status != 0 or capture.problem is not None or exits.problem is not None)
+        return int(
+            sweep_status != 0 or capture.problem is not None or partitions.problem is not None
+            or archives.problem is not None or exits.problem is not None
+        )
     finally:
         backuplock.release_claim(io, claim, lock=backuplock.RETENTION_LOCK)

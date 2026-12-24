@@ -99,8 +99,9 @@ EgressLoader.add_constructor(
 )
 
 
-_FIX: Final = (
-    "Edit config/egress.yaml; consult docs/runbooks/release-files.md §5."
+ALLOWLIST_FIX: Final = (
+    "Restore config/egress.yaml from the installed release tag; "
+    "a change to it is a pull request; consult docs/runbooks/release-files.md §5."
 )
 _ROOT_KEYS: Final = ("version", "groups")
 _GROUP_NAMES: Final = ("host-provisioning", "install-upgrade", "corpus", "image-build", "archive")
@@ -122,7 +123,7 @@ def _unknown(path: str, valid: Sequence[str]) -> EgressError:
         problem=(
             f"Unknown key '{path}'; nearest valid key is '{_nearest(path, valid)}'."
         ),
-        fix=_FIX,
+        fix=ALLOWLIST_FIX,
     )
 
 
@@ -130,7 +131,7 @@ def _error(path: str, detail: str) -> EgressError:
     return EgressError(
         key_path=path,
         problem=f"Invalid value for '{path}': {detail}.",
-        fix=_FIX,
+        fix=ALLOWLIST_FIX,
     )
 
 
@@ -299,7 +300,7 @@ def read_egress_allowlist(
         text = io.read_text(path)
     except FileNotFoundError:
         return EgressAllowlistLoadResult(
-            errors=(EgressError(None, f"egress allowlist is missing: {path}", _FIX),)
+            errors=(EgressError(None, f"egress allowlist is missing: {path}", ALLOWLIST_FIX),)
         )
     except PermissionError:
         return EgressAllowlistLoadResult(
@@ -307,24 +308,28 @@ def read_egress_allowlist(
                 EgressError(
                     None,
                     f"egress allowlist is unreadable due to permissions: {path}",
-                    _FIX,
+                    ALLOWLIST_FIX,
                 ),
             )
         )
     except UnicodeDecodeError:
         return EgressAllowlistLoadResult(
-            errors=(EgressError(None, f"egress allowlist is not valid UTF-8: {path}", _FIX),)
+            errors=(
+                EgressError(None, f"egress allowlist is not valid UTF-8: {path}", ALLOWLIST_FIX),
+            )
         )
     except OSError as exc:
         return EgressAllowlistLoadResult(
-            errors=(EgressError(None, f"egress allowlist is unreadable: {path} ({exc})", _FIX),)
+            errors=(
+                EgressError(None, f"egress allowlist is unreadable: {path} ({exc})", ALLOWLIST_FIX),
+            )
         )
 
     try:
         document = yaml.load(text, Loader=EgressLoader)
     except _DuplicateKeyError as exc:
         return EgressAllowlistLoadResult(
-            errors=(EgressError(None, f"egress allowlist has a {exc}", _FIX),)
+            errors=(EgressError(None, f"egress allowlist has a {exc}", ALLOWLIST_FIX),)
         )
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
@@ -335,17 +340,17 @@ def read_egress_allowlist(
                 EgressError(
                     None,
                     f"egress allowlist has a YAML parse error{location}: {exc}",
-                    _FIX,
+                    ALLOWLIST_FIX,
                 ),
             )
         )
     if document is None:
         return EgressAllowlistLoadResult(
-            errors=(EgressError(None, "egress allowlist is empty", _FIX),)
+            errors=(EgressError(None, "egress allowlist is empty", ALLOWLIST_FIX),)
         )
     if not isinstance(document, Mapping):
         return EgressAllowlistLoadResult(
-            errors=(EgressError(None, "egress allowlist root must be a mapping", _FIX),)
+            errors=(EgressError(None, "egress allowlist root must be a mapping", ALLOWLIST_FIX),)
         )
     return EgressAllowlistLoadResult(document=cast(Mapping[str, object], document))
 

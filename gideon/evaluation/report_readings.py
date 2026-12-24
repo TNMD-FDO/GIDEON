@@ -2,8 +2,10 @@
 
 A citation tail is a run of flat parenthesized or bracketed groups separated
 by single spaces and ending in a numbered marker. A footnote badge is a flat
-bracketed group. Each tail counts at most once per section type. Labels in
-loose prose do not count. A label in a tail counts even when the marker is
+bracketed group. Each tail counts at most once per section type. A tail with
+a footnote badge counts as a footnote alone, so its parent writing's label
+cannot stand in for one missing from another citation. Labels in loose prose
+do not count. A label in a tail counts even when the marker is
 within a quotation. A parenthetical containing another parenthesis is unread.
 
 A case passes when its report is present, every non-body section has at least
@@ -272,13 +274,13 @@ def _citation_tails(text: str) -> Iterator[tuple[int, tuple[str, ...]]]:
 
 
 def _tail_labels(groups: tuple[str, ...]) -> set[str]:
+    if any(group == f"{FOOTNOTE_OPENING}]" or group.startswith(f"{FOOTNOTE_OPENING} ") for group in groups):
+        return {"footnote"}
     labels = {section for section, label in SECTION_LABELS.items() if label in groups}
     for section, participle in NAMED_SECTIONS.items():
         ending = f", J., {participle})"
         if any(group.startswith("(") and group.endswith(ending) and len(group) > len(ending) + 1 for group in groups):
             labels.add(section)
-    if any(group == f"{FOOTNOTE_OPENING}]" or group.startswith(f"{FOOTNOTE_OPENING} ") for group in groups):
-        labels.add("footnote")
     return labels
 
 

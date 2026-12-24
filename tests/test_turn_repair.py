@@ -21,6 +21,7 @@ from test_turn_hold import (
     TAGGED_DEADLINE,
     citation_inputs,
     composed_text,
+    open_screen,
 )
 from test_turn_legs import FIXTURES, turn_fixture
 
@@ -33,7 +34,7 @@ from gideon.turn.citation import CanonicalSpan, TagReader, render_citation
 from gideon.turn.generator import GeneratorSampling
 from gideon.turn.history import USER_ROLE
 from gideon.turn.hold import CheckCounts, ParagraphHold
-from gideon.turn.research import ANALYSIS_REPAIR, REPAIR_THINKING
+from gideon.turn.research import ANALYSIS_REPAIR, RELEASE_UNIT, REPAIR_THINKING
 
 QUESTION = "What did the fictitious harbor board require?"
 CHAT_ID = "fixture-repair-chat"
@@ -65,7 +66,7 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         self, text: str, *parts: str, messages: tuple[str, ...] = (), config: Mapping[str, object] = PARAGRAPH_CONFIG,
     ) -> ParagraphHold[object]:
         reader = TagReader(self.hits)
-        hold = ParagraphHold[object](self.hits, config, **citation_inputs(messages=messages))
+        hold = ParagraphHold[object](self.hits, config, open_screen=open_screen(), **citation_inputs(messages=messages))
         for part in (text, *parts):
             hold.feed(reader.feed(part))
         hold.feed(reader.finish())
@@ -213,6 +214,37 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
             *([notice.REMOVAL_NOTICE + "\n\n"] * 3),
             notice.REMOVAL_NOTICE,
         ])
+
+    async def test_bare_address_repair_releases_only_the_clean_rewrite_at_every_split(self) -> None:
+        opening = "Fictitious record [SRC:1]."
+        pending = "The fictitious record costs $719 at https://lantern.invalid."
+        draft = f"{opening} {pending}"
+        for split in range(len(draft) + 1):
+            for unit in ("paragraph", "sentence"):
+                config = {**PARAGRAPH_CONFIG, RELEASE_UNIT: unit}
+                for rewrite, accepted in (
+                    ("The fictitious record is available.", True),
+                    ("Read ftp://harbor.invalid.", False),
+                ):
+                    with self.subTest(split=split, unit=unit, rewrite=rewrite):
+                        self.requests.clear()
+                        hold = self.finished_hold(draft[:split], draft[split:], config=config)
+                        (held,) = hold.repairable_sentences
+                        self.assertEqual(tuple(held.failures), ("web_link", "analysis_rule"))
+                        result = await self.call(hold, httpx.Response(200, content=self.completion(rewrite)), config=config)
+                        self.assertEqual((result.outcome, result.sent, result.trip), ("complete", 1, None))
+                        (request,) = self.requests
+                        messages = json.loads(request.content)["messages"]
+                        self.assertEqual(messages[-2]["content"], draft)
+                        self.assertIn(f"1.  {pending}", messages[-1]["content"])
+                        self.assertIn("Remove the web address and keep any source tag that supports the sentence.",
+                                      messages[-1]["content"])
+                        self.assertEqual([end is not None for end in result.ends.values()], [accepted])
+                        final = hold.resolve(result.ends)
+                        assert final is not None
+                        self.assertEqual(final.text, f"Fictitious record. {rewrite if accepted else notice.REMOVAL_NOTICE}")
+                        self.assertEqual(final.sentences[-1].reason, None if accepted else "web_address_written")
+                        self.assertEqual(final.report.checks["web_link"], CheckCounts(1, int(accepted), int(not accepted)))
 
     async def test_unavailable_timed_out_truncated_and_invalid_remove_every_held_sentence(self) -> None:
         (choice,) = self.fixture["choices"]
@@ -369,6 +401,39 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
                          f"{screened_rewrite.replace(' [SRC:1]', '')}")
         self.assertEqual(composed_text(final), f"{screened_opening.replace('[SRC:1]', full)}\n\n"
                          f"{screened_rewrite.replace('[SRC:1]', short)}")
+
+    async def test_repair_reads_a_joined_quotation_as_one_slot_and_checks_joined_rewrites(self) -> None:
+        passage = "“Amber glows.\n\n“Ferry waits.”"
+        self.set_first_passage(passage)
+        opening = "The log is open [SRC:1].\n\n"
+        failed = 'The note reads “Amber glows.\n\n“Ferry sinks.” [SRC:1].'
+        draft = opening + failed
+        for rewrite in ("", "The note reads “Amber glows.” [SRC:1].", f"The note reads {passage} [SRC:1]."):
+            with self.subTest(rewrite=rewrite):
+                self.requests.clear()
+                paragraph = self.finished_hold(draft)
+                held, = paragraph.held_sentences
+                self.assertEqual(held.sentence.text, failed)
+                self.assertEqual(paragraph.repairable_sentences, (held,))
+                with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+                    result = await self.call(paragraph, httpx.Response(200, content=self.completion(rewrite)))
+                self.assertEqual((result.outcome, result.sent, result.trip), ("complete", 1, None))
+                request, = self.requests
+                body = json.loads(request.content)
+                self.assertEqual(body["messages"][-2]["content"], draft)
+                self.assertIn("1. " + failed, body["messages"][-1]["content"])
+                slots = body["response_format"]["json_schema"]["schema"]["properties"]["rewrites"]
+                self.assertEqual((slots["minItems"], slots["maxItems"]), (1, 1))
+                final = paragraph.resolve(result.ends)
+                assert final is not None
+                clean_opening = opening.replace(" [SRC:1]", "")
+                clean_rewrite = rewrite.replace(" [SRC:1]", "")
+                self.assertEqual(final.text, clean_opening + (clean_rewrite or notice.REMOVAL_NOTICE))
+                self.assertEqual(final.report.sentences, CheckCounts(1, int(bool(rewrite)), int(not rewrite)))
+                candidate = judge.call_args.args[1]
+                if rewrite:
+                    self.assertEqual(candidate, clean_opening + clean_rewrite)
+                    self.assertEqual(len(final.sentences[-1].quotations), 1)
 
     async def test_repair_trips_on_a_quoted_level_only_after_stripping_the_marker(self) -> None:
         passage = "In the fictitious lantern case, the total offense level is 23."

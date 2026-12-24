@@ -24,14 +24,15 @@ from derivedstores_fake import (
     turn_search_reply,
 )
 from forms_harness import assert_logs_fix, command_form
-from test_announcements import window_query_argv
+from test_announcements import site_with_kept_turns, window_query_argv
 from test_derivedstores import OS_PASSWORD, TURN_PASSWORD, os_reply
 from test_host_import_boundary import REPO_ROOT, absolute_targets, iter_imports
 from test_index_record import row_for
-from test_owui import ADMIN_KEY, Frontend, factory_for
+from test_owui import ADMIN_KEY, Frontend, banner_row, factory_for
 
 from gideon.cli import build_parser
 from gideon.host import (
+    announcements,
     announcesync,
     backuplock,
     derivedstores,
@@ -477,7 +478,9 @@ class ReseedTestCase(unittest.TestCase):
         report.set_installed_form(False)
         self.host = FakeHost(self.root)
 
-    def run_reseed(self, *, rollback: bool = False) -> tuple[int, str, str]:
+    def run_reseed(
+        self, *, rollback: bool = False, expected_banners: tuple[announcements.Announcement, ...] = (),
+    ) -> tuple[int, str, str]:
         host = self.host
         locks_before = dict(host.locks)
         attempts_before, releases_before = len(host.lock_attempts), len(host.releases)
@@ -497,7 +500,7 @@ class ReseedTestCase(unittest.TestCase):
         self.assertTrue(all(path in ANNOUNCEMENT_LOCKS for path in attempts[len(LOCKS):]))
         for seen in host.event_locks:
             self.assertEqual(seen - set(ANNOUNCEMENT_LOCKS), {lock.path for lock in LOCKS})
-        self.assertEqual(host.frontend.banners, [])
+        self.assertEqual(host.frontend.banners, [{"title": None, **banner_row(item)} for item in expected_banners])
         for password in (OS_PASSWORD, TURN_PASSWORD, ADMIN_KEY):
             for form in (password, json.dumps(password)[1:-1]):
                 self.assertNotIn(form, out.getvalue() + err.getvalue())
@@ -510,26 +513,31 @@ class ReseedTestCase(unittest.TestCase):
 
     def assert_announcement_lifecycle(self, *, rollback: bool, stop_event: str) -> None:
         host = self.host
-        host.files[host.site] = (REPO_ROOT / "tests/fixtures/site/second-office.yaml").read_text()
+        host.files[host.site] = site_with_kept_turns(
+            (REPO_ROOT / "tests/fixtures/site/second-office.yaml").read_text(), "180d",
+        )
         config = site.load_site_text(host.files[host.site]).config
         assert config is not None
+        notice = announcements.kept_turn_announcement(config.retention.kept_turns)
+        assert isinstance(notice, announcements.Announcement)
         command_path = "index reseed --rollback" if rollback else "index reseed"
         with (
             patch.object(announcesync, "raise_announcement", wraps=announcesync.raise_announcement) as raised,
             patch.object(announcesync, "clear_announcement", wraps=announcesync.clear_announcement) as cleared,
         ):
-            code, out, err = self.run_reseed(rollback=rollback)
+            code, out, err = self.run_reseed(rollback=rollback, expected_banners=(notice,))
         self.assertEqual((code, err), (0, ""), out)
         common = {
             "hostname": config.hostname, "timezone": ZoneInfo(config.office.timezone),
+            "kept_turns": config.retention.kept_turns,
             "now": NOW, "client_factory": host.client_factory,
         }
         raised.assert_called_once_with(host, host.rendered, command=report.command_name(command_path), **common)
         cleared.assert_called_once()
         handle = cleared.call_args.args[2]
         cleared.assert_called_once_with(host, host.rendered, handle, **common)
-        self.assertEqual(host.event_banners[host.events.index(stop_event)], (handle.id,))
-        self.assertEqual(host.event_banners[host.events.index("rm")], (handle.id,))
+        self.assertEqual(host.event_banners[host.events.index(stop_event)], (handle.id, notice.id))
+        self.assertEqual(host.event_banners[host.events.index("rm")], (handle.id, notice.id))
         self.assertIn(f"announce: ok — raised {handle.id}", out)
         self.assertIn(f"clear: ok — cleared {handle.id}", out)
         self.assertEqual([row.split(":", 1)[0] for row in out.splitlines()[-4:]], ["remove", "clear", "summary", "Next"])

@@ -33,6 +33,7 @@ held, or skipped record reads nothing.
 import argparse
 import ast
 import contextlib
+import hashlib
 import inspect
 import io
 import json
@@ -114,6 +115,7 @@ from gideon.evaluation import (
     smoke_slice,
     span_grounding,
     stacks,
+    treeconfig,
     window,
 )
 from gideon.evaluation.bound import bound_text
@@ -148,6 +150,7 @@ from gideon.host import (
     backupset,
     models,
     nogpu,
+    releasetag,
     report,
     site,
     stack,
@@ -3221,6 +3224,15 @@ class EngineStackAndLock(unittest.TestCase):
         self.assertIn("Next opening is", stdout)
         self.assertEqual(host.locks, {})
         self.assertEqual(host.lock_records, [])
+        # ci.yml's push smoke reads this row alone as the release skew's skip.
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        skew = re.search(r"^\s*skew='([^']+)'$", workflow, re.MULTILINE)
+        assert skew is not None
+        matched = subprocess.run(
+            ["grep", "-Eq", skew.group(1)], input=stdout, text=True, check=False,
+            env={"PATH": os.defpath, "LC_ALL": "C.UTF-8"},
+        )
+        self.assertEqual(matched.returncode, 0, stdout)
 
     def test_in_window_count_is_reported_without_a_waiver(self) -> None:
         inside = command.window.WindowJudgement(
@@ -4065,11 +4077,19 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_pin_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@20")
-        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@11")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@23")
+        self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@12")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
         self.assertEqual(names[position:position + 2], (SECTION_ATTRIBUTION, TREATMENT))
+
+    def test_first_stripped_definition_number_is_within_the_research_definition(self) -> None:
+        name, number = research_qa_slice.DEFINITION_ID.split("@")
+        self.assertEqual(name, research_qa_slice.RUN_KEY)
+        first = research_qa_slice.FIRST_STRIPPED_DEFINITION_NUMBER
+        self.assertIs(type(first), int)
+        self.assertGreater(first, 0)
+        self.assertLessEqual(first, int(number))
 
     def test_segmenter_entry_is_image_and_record_only(self) -> None:
         spec = SLICE_RUNNERS["segmenter-300"]
@@ -6471,6 +6491,121 @@ class SelectionFlags(unittest.TestCase):
                 else:
                     self.assertEqual(facts["baseline"], baseline)
 
+    def test_tree_reader_admits_a_new_override_and_scores_against_its_hash(self) -> None:
+        overrides = {"fictitious-tree-key": "on"}
+        self.assertIsInstance(turn_config.effective_config(overrides, reranker=True), turn_config.OverrideRefusal)
+        shipped = turn_config.effective_config(reranker=True)
+        assert not isinstance(shipped, turn_config.OverrideRefusal)
+        expected_hash = turn_hash({**shipped, **overrides})
+        other_hash = sha256(b"fictitious different serving configuration").hexdigest()
+        for served_hash in (expected_hash, other_hash):
+            with self.subTest(served_hash=served_hash):
+                reader = Mock(spec=treeconfig.Reader)
+                reader.read.return_value = treeconfig.Answer(expected_hash, shipped["query_plan"])
+                host = EvalHost()
+                kwargs = _run_kwargs(host)
+                research = ResearchQAHost()
+                research.overrides = overrides
+                research.config_hash = served_hash
+                research.production_dir = Path(kwargs["rendered_dir"])
+                research.turns_dir = Path(CI_ROOT)
+                generation = research.generation
+                host.generation_output = json.dumps({
+                    "gen_id": generation.name, "corpus_lockfile": generation.corpus_lockfile, "state": generation.state,
+                }) + "\n"
+                coordinate = ("fictitious/tree-source", sha256(b"fictitious text").hexdigest(), 0, 4)
+                chunk = research.add_chunk(coordinate)
+                planted = {
+                    case_id: {
+                        **case, "question": f"Fictitious tree question for {case_id}",
+                        "gold": [{"source_id": coordinate[0], "sha256": coordinate[1], "start": 0, "end": 4}],
+                    }
+                    for case_id, case in self.loaded.cases_by_id.items()
+                }
+                loaded = replace(self.loaded, cases_by_id=planted, cases_by_file={"fictitious.jsonl": tuple(planted.values())})
+                research.queue_turn((chunk,), (chunk,))
+                command_run = host.run
+
+                def run(argv: list[str] | tuple[str, ...], *, input: str | None = None,
+                        research: ResearchQAHost = research, command_run=command_run,
+                        **options: Any) -> subprocess.CompletedProcess[str]:
+                    if argv[-2].endswith(command.research_door.TURN_PATH) or (
+                        input is not None and any(
+                            f"FROM public.{table}" in input for table in ("chunks", "generation_documents", "turn_log")
+                        )
+                    ):
+                        return research.run(argv, input=input, **options)
+                    return command_run(argv, input=input, **options)
+
+                with (
+                    patch.object(host, "run", side_effect=run),
+                    patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult(loaded=loaded)),
+                    patch.object(command.stacks.secrets, "select_directory"),
+                    patch.object(command.research_door, "probe", return_value=None),
+                    patch.object(command, "has_reranker", return_value=True),
+                    patch.object(command.sampling, "hold_running", return_value=fixture_judge_retry()),
+                    patch.object(command.engine, "resolve_engine_target", return_value=command.engine.EngineTarget(
+                        "fictitious-profile", "fictitious-model", 1000,
+                    )),
+                ):
+                    code, stdout, stderr = _invoke(
+                        ["eval", "run", "--slice", self.slice_name, "--stack", CI_STACK, "--width", "1",
+                         "--tuning", "--override", "fictitious-tree-key=on", "--generation", generation.name],
+                        reader=reader, **kwargs,
+                    )
+                self.assertEqual((code, stderr), (int(served_hash != expected_hash), ""), stdout)
+                reader.read.assert_any_call(treeconfig.Request(overrides, True))
+                request, = research.requests
+                body = request["body"]
+                assert isinstance(body, dict)
+                self.assertEqual(body["overrides"], overrides)
+                sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
+                self.assertIn(expected_hash, sql)
+                self.assertNotIn(other_hash, sql)
+                line = next(line for line in sql.splitlines() if line.startswith("\\set overrides "))
+                self.assertEqual(json.loads(read_psql_set(line, "overrides"))["research"]["config_hash"], expected_hash)
+                if served_hash != expected_hash:
+                    self.assertIn("config-differs", stdout)
+                else:
+                    self.assertNotIn("config-differs", stdout)
+
+    def test_default_reader_does_not_exec_on_either_stack(self) -> None:
+        for stack_name in (PRODUCTION_STACK, CI_STACK):
+            with self.subTest(stack=stack_name):
+                host = EvalHost()
+                with patch.object(treeconfig, "SiblingReader", side_effect=AssertionError("reader built")):
+                    code, stdout, stderr, observed = _invoke_engine_command(
+                        host, slice_name=self.slice_name, stack_name=stack_name, kind="manual",
+                    )
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                context, = observed["contexts"]
+                self.assertIsNotNone(context.expected_config_hash)
+                self.assertFalse(any("gideon.turn.configread" in argv for argv, _ in host.calls))
+
+    def test_reader_is_never_asked_for_non_research_or_ranked_passes(self) -> None:
+        reader = Mock(spec=treeconfig.Reader)
+        reader.read.side_effect = AssertionError("reader asked for a pass without Research")
+        for flags in (("--slice", "extraction"), ("--slice", "judgments", "--ranked", "/example/ranked")):
+            with self.subTest(flags=flags):
+                # Stop after the flag checks, which are where the surface is decided.
+                with patch.object(command, "load_set_with_courts", return_value=evalset.EvalSetLoadResult()):
+                    code, _, _ = _invoke(["eval", "run", *flags], reader=reader, **_run_kwargs(EvalHost()))
+                self.assertEqual(code, 1)
+                reader.read.assert_not_called()
+
+    def test_checkout_supplies_the_default_court_map(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            (checkout / "courts.yaml").write_text("fictitious invalid map\n")
+            host = EvalHost()
+            kwargs = _run_kwargs(host, checkout=checkout)
+            del kwargs["court_path"]
+            with patch.object(host, "read_text", wraps=host.read_text) as read:
+                code, stdout, _ = _invoke(["eval", "run", "--slice", self.slice_name], **kwargs)
+            self.assertEqual(code, 1)
+            self.assertIn("load: refuse", stdout)
+            self.assertTrue(any(call.args and Path(call.args[0]) == checkout / "courts.yaml" for call in read.call_args_list))
+
     def test_unsigned_run_stopped_before_first_turn_counts_zero_marked_rows(self) -> None:
         host = EvalHost()
         response = SliceResult(False, "Fictitious refusal before the first turn\n", ())
@@ -6806,7 +6941,11 @@ class ChallengerPair(unittest.TestCase):
                 _assert_no_verdict_line(self, stdout)
                 self.assertEqual(host.reads, [str(ROOT / challenger.CHALLENGER_PATH)])
                 if expected_code:
-                    self.assertIn("Fix:", stderr)
+                    line, = (line for line in stdout.splitlines() if line.startswith("challenger: refuse"))
+                    row = report.read_row(line)
+                    assert row is not None
+                    self.assertEqual(row.fix, challenger.CHALLENGER_FIX)
+                    self.assertIn(f"Fix: {challenger.CHALLENGER_FIX}", stderr)
                 else:
                     self.assertIn("nothing was evaluated and nothing recorded", stdout)
         host = ChallengerHost(build_box=False)
@@ -6902,3 +7041,78 @@ class ChallengerPair(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class SessionFiles(unittest.TestCase):
+    def test_marked_tree_records_clean_commit_and_git_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _reference_checkout(directory)
+            marker = checkout / releasetag.MARKER
+            commit = "a" * 40
+            marker.write_text(f"v9875.1.0\n{commit}\n")
+            marker.chmod(0o644)
+            checkout.chmod(0o755)
+            real = releasetag.read_marker
+            with patch.object(releasetag, "read_marker", side_effect=lambda path: real(path, root=os.getuid())):
+                host = EvalHost(no_git=True)
+                code, stdout, stderr = _invoke(["eval", "run", "--slice", "extraction"],
+                                              **_run_kwargs(host, checkout=checkout))
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertFalse(any(argv[0] == "git" for argv, _ in host.calls))
+                sql = next(body for argv, body in host.calls if body and "INSERT INTO eval_runs" in body)
+                self.assertIn(commit, sql)
+                self.assertIn("\\set git_dirty 'false'", sql)
+                marker.write_text("fictitious private marker")
+                host = EvalHost(no_git=True)
+                code, stdout, stderr = _invoke(["eval", "run", "--slice", "extraction"],
+                                              **_run_kwargs(host, checkout=checkout))
+                self.assertEqual(code, 1)
+                self.assertIn("host provision --only dev-wrappers", stdout + stderr)
+                self.assertNotIn("fictitious private marker", stdout + stderr)
+                self.assertFalse(any(body and "INSERT INTO eval_runs" in body for _, body in host.calls))
+                host = EvalHost(status_stdout=" M fictional.py\n")
+                code, stdout, stderr = _invoke(["eval", "run", "--slice", "extraction"],
+                                              **_run_kwargs(host, checkout=checkout))
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                self.assertEqual(len([argv for argv, _ in host.calls if argv[0] == "git"]), 2)
+
+    def test_two_standard_input_files_refuse_before_stages(self) -> None:
+        host = EvalHost()
+        code, stdout, stderr = _invoke(
+            ["eval", "run", "--slice", "judgments", "--ranked", "-", "--assessed", "-"], **_run_kwargs(host))
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("one file a call on standard input", stderr)
+        self.assertEqual(host.calls, [])
+
+    def test_standard_input_rows_and_private_content(self) -> None:
+        from gideon.evaluation import assessments
+
+        if absent_from_export(SET_ROOT / "slices" / "judgments", ROOT):
+            self.skipTest("in an export the judgments slice's lists and cases are absent")
+        loaded = load_set(ROOT / SET_ROOT).loaded
+        assert loaded is not None
+        ids = command.active_slice_ids(loaded, "judgments")
+        ranked = "".join(json.dumps({"query_id": name, "ranked": []}) + "\n" for name in ids).encode()
+        grade = assessments.Assessment(ids[0], "fictional/source", "a" * 64, 0, 1, 1,
+                                       "fictitious-prompt@1", "example/assessor@" + "a" * 40)
+        assessed = assessments.serialize(grade).encode()
+        sentinel = b"fictitious private file content"
+        with tempfile.TemporaryDirectory() as directory:
+            ranked_path = Path(directory) / "ranked.jsonl"
+            ranked_path.write_bytes(ranked)
+            for flag, data, extra in (
+                ("--ranked", ranked, []),
+                ("--assessed", assessed, ["--ranked", str(ranked_path)]),
+            ):
+                with self.subTest(flag=flag):
+                    argv = ["eval", "run", "--slice", "judgments", flag, "-", *extra]
+                    with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data))):
+                        code, stdout, stderr = _invoke(argv, **_run_kwargs(EvalHost()))
+                    self.assertIn(f"{flag[2:]}: ok — standard input", stdout)
+                    self.assertIn(hashlib.sha256(data).hexdigest(), stdout)
+                    with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data + sentinel + b"\n"))):
+                        code, stdout, stderr = _invoke(argv, **_run_kwargs(EvalHost()))
+                    self.assertEqual(code, 1)
+                    self.assertIn("from standard input refused", stdout)
+                    self.assertNotIn(sentinel.decode(), stdout + stderr)

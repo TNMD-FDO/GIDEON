@@ -10,6 +10,10 @@
 # An `any:` condition fires when at least one clause holds.
 # The `candidates` figures count accepted candidates still waiting and whole
 # days since the oldest waiting candidate was reviewed.
+# For ratings, `runs` counts 30-day windows ending at the run, newest first,
+# only while the ratings' source covers each window whole. A row's series
+# stops at its first window with no rating of that row. The `_rated` figure
+# counts the row's ratings and `_down_pct` is the whole-number share rated down.
 # Thresholds are starting values; the format is the loader's,
 # gideon/improvement/triggers.py, and a refusal names
 # docs/runbooks/release-files.md §7.
@@ -129,3 +133,20 @@ triggers:
           op: at-least
           value: 90
     says: The next eval set version's cut may be proposed when either starting threshold is met, with at least 30 accepted candidates waiting or the oldest waiting at least 90 days.
+
+  - id: abstention-floor
+    reopens: §12.6
+    register: E26
+    measure: ratings
+    state: watching
+    condition:
+      all:
+        - figure: abstention_floor_rated
+          op: at-least
+          value: 5
+          runs: 2
+        - figure: abstention_floor_down_pct
+          op: above
+          value: 50
+          runs: 2
+    says: The abstention floor's sweep may be reopened when at least 5 floor abstentions are rated and more than half of them down in each of two 30-day windows running.

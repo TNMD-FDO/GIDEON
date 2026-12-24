@@ -141,6 +141,12 @@ PSQL_POSTGRES_STATEMENT = tuple(
 PSQL_SUPERUSER_GIDEON_STATEMENT = tuple(
     exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "gideon", "-v", "ON_ERROR_STOP=1", "-f", "-")
 )
+PSQL_SUPERUSER_OWUI_STATEMENT = tuple(
+    exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "openwebui", "-v", "ON_ERROR_STOP=1", "-f", "-")
+)
+PSQL_SUPERUSER_OWUI_QUERY = tuple(
+    exec_argv(RENDERED, "postgres", "psql", "-U", "postgres", "-d", "openwebui", "-tA", "-v", "ON_ERROR_STOP=1", "-f", "-")
+)
 PSQL_GIDEON_QUERY = tuple(
     exec_argv(RENDERED, "postgres", "psql", "-U", "gideon", "-d", "gideon", "-tA", "-f", "-")
 )
@@ -726,6 +732,8 @@ def healthy_commands(
         PSQL_POSTGRES_STATEMENT: done(PSQL_POSTGRES_STATEMENT),
         PSQL_GIDEON_QUERY: done(PSQL_GIDEON_QUERY, stdout=""),
         PSQL_SUPERUSER_GIDEON_STATEMENT: done(PSQL_SUPERUSER_GIDEON_STATEMENT),
+        PSQL_SUPERUSER_OWUI_STATEMENT: done(PSQL_SUPERUSER_OWUI_STATEMENT),
+        PSQL_SUPERUSER_OWUI_QUERY: done(PSQL_SUPERUSER_OWUI_QUERY),
         PSQL_GIDEON_STATEMENT: done(PSQL_GIDEON_STATEMENT),
         PSQL_MIGRATION: done(PSQL_MIGRATION),
         PSQL_WINDOW_QUERY: done(PSQL_WINDOW_QUERY),
@@ -1152,7 +1160,7 @@ class EngineRotation(RealStack):
 
 
 class ApiRotation(RealStack):
-    def test_extraction_key_recreates_api_alone(self) -> None:
+    def test_extraction_key_recreates_api_then_frontend_because_it_carries_the_key(self) -> None:
         host = self.applied_host()
         path = f"{SECRETS_DIR}/{EXTRACTION_SECRET_NAME}"
         env_path = f"{RENDERED}/open-webui/env"
@@ -1165,13 +1173,102 @@ class ApiRotation(RealStack):
         self.assertEqual((code, err), (0, ""), out)
         new_value = host.files[path].strip()
         self.assertNotEqual(new_value, old_value)
-        self.assertEqual(host.files[env_path], old_env)
+        old_line = f"EXTERNAL_DOCUMENT_LOADER_API_KEY={old_value}\n"
+        self.assertIn(old_line, old_env)
+        self.assertEqual(host.files[env_path], old_env.replace(old_line, f"EXTERNAL_DOCUMENT_LOADER_API_KEY={new_value}\n"))
         self.assertEqual(host.write_modes[path], 0o440)
         self.assertEqual(
             [call for call in argv_calls(host)[baseline:] if "--force-recreate" in call],
-            [force_recreate(API_SERVICE_NAME)],
+            [force_recreate(API_SERVICE_NAME), force_recreate("open-webui")],
         )
         assert_no_secret_text(self, out + err, (old_value, new_value))
+
+    def test_no_gpu_extraction_key_recreates_the_frontend_as_sole_consumer(self) -> None:
+        host = self.new_host()
+        host.files[os.fspath(nogpu.NO_GPU_PATH)] = "declared\n"
+        host.commands[PS] = done(PS, stdout=running_rows(render_inputs=inputs(EXAMPLE, no_gpu=True)))
+        code, out, err = run_apply_once(host)
+        self.assertEqual((code, err), (0, ""), out)
+
+        path = str(secrets.secret_path(EXTRACTION_SECRET_NAME))
+        env_path = f"{RENDERED}/open-webui/env"
+        old_value = host.files[path].strip()
+        old_env = host.files[env_path]
+        baseline = len(host.calls)
+        code, out, err = run_rotate(host, EXTRACTION_SECRET_NAME)
+        self.assertEqual((code, err), (0, ""), out)
+        new_value = host.files[path].strip()
+        self.assertNotEqual(new_value, old_value)
+        old_line = f"EXTERNAL_DOCUMENT_LOADER_API_KEY={old_value}\n"
+        self.assertIn(old_line, old_env)
+        self.assertEqual(host.files[env_path], old_env.replace(old_line, f"EXTERNAL_DOCUMENT_LOADER_API_KEY={new_value}\n"))
+        self.assertEqual(host.write_modes[path], 0o440)
+        self.assertEqual(
+            [call for call in argv_calls(host)[baseline:] if "--force-recreate" in call],
+            [force_recreate("open-webui")],
+        )
+        assert_no_secret_text(self, out + err, (old_value, new_value))
+
+    def test_empty_extraction_key_refuses_then_removal_apply_and_rotation_refresh_both_consumers(self) -> None:
+        host = self.applied_host()
+        path = str(secrets.secret_path(EXTRACTION_SECRET_NAME))
+        env_path = f"{RENDERED}/open-webui/env"
+        old_value = host.files[path].strip()
+        host.files[path] = ""
+        before = dict(host.files)
+        host.writes.clear()
+
+        def assert_refusal(code: int, out: str, err: str) -> None:
+            self.assertEqual(code, 1)
+            message = out + err
+            self.assertIn(path, message)
+            self.assertIn("empty or whitespace", message)
+            remove = message.index("Remove the empty file")
+            apply = message.index(report.command("apply"), remove)
+            rotate = message.index(report.command(f"secrets rotate {EXTRACTION_SECRET_NAME}"), apply)
+            self.assertLess(remove, apply)
+            self.assertLess(apply, rotate)
+            self.assertEqual(host.files, before)
+            self.assertEqual(host.writes, [])
+            assert_no_secret_text(self, message, (old_value,))
+
+        out, err = io.StringIO(), io.StringIO()
+        baseline = len(host.calls)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = run_render(argparse.Namespace(diff=False), host=host, root=ROOT)
+        assert_refusal(code, out.getvalue(), err.getvalue())
+        assert_refusal(*run_apply_once(host))
+        assert_refusal(*run_rotate(host, EXTRACTION_SECRET_NAME))
+        self.assertFalse(any("--force-recreate" in call for call in argv_calls(host)[baseline:]))
+
+        del host.files[path]
+        baseline = len(host.calls)
+        code, out_text, err_text = run_apply_once(host)
+        self.assertEqual((code, err_text), (0, ""), out_text)
+        generated = host.files[path].strip()
+        self.assertTrue(generated)
+        self.assertNotEqual(generated, old_value)
+        self.assertIn(f"EXTERNAL_DOCUMENT_LOADER_API_KEY={generated}\n", host.files[env_path])
+        self.assertEqual(
+            [call for call in argv_calls(host)[baseline:] if "--force-recreate" in call],
+            [force_recreate("open-webui")],
+        )
+        assert_no_secret_text(self, out_text + err_text, (generated,))
+
+        baseline = len(host.calls)
+        code, out_text, err_text = run_rotate(host, EXTRACTION_SECRET_NAME)
+        self.assertEqual((code, err_text), (0, ""), out_text)
+        rotated = host.files[path].strip()
+        self.assertTrue(rotated)
+        self.assertNotIn(rotated, (generated, old_value))
+        self.assertIn(f"EXTERNAL_DOCUMENT_LOADER_API_KEY={rotated}\n", host.files[env_path])
+        self.assertNotIn(generated, host.files[env_path])
+        self.assertEqual(host.write_modes[path], 0o440)
+        self.assertEqual(
+            [call for call in argv_calls(host)[baseline:] if "--force-recreate" in call],
+            [force_recreate(API_SERVICE_NAME), force_recreate("open-webui")],
+        )
+        assert_no_secret_text(self, out_text + err_text, (generated, rotated))
 
     def test_gideon_api_key_rotates_mount_and_frontend_carrier_then_converges(self) -> None:
         host = self.applied_host()
@@ -1588,6 +1685,9 @@ class RefusalClasses(RealStack):
             (UPLOAD_SECRET_NAME, ("Postgres role", UPLOAD_ROLE)),
             ("postgres_gideon_ro_sibling_password", (
                 "Postgres role gideon_ro_sibling", "ALTER ROLE gideon_ro_sibling PASSWORD",
+            )),
+            ("postgres_gideon_ro_owui_password", (
+                "Postgres role gideon_ro_owui", "ALTER ROLE gideon_ro_owui PASSWORD",
             )),
             ("gideon_admin_password", ("gideon-admin", "frontend")),
             ("gideon_eval_password", ("gideon-eval", "frontend")),

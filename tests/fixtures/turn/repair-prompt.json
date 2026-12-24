@@ -86,5 +86,22 @@
         "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. The fictitious permit was filed on March 3, 2097 [SRC:1].\n\nThe sentence states a date absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence.\n\n2. The fictitious beacon went dark at 7:19 p.m. [SRC:1].\n\nThe sentence states a time absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence.\n\n3. The fictitious record states a wait of 37 days [SRC:1].\n\nThe sentence states a number absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence.\n\n4. The fictitious lighthouse cost $826.35 [SRC:1].\nThe sentence states an amount absent from the passage its tag names and from that source's heading. State it as the passage does, without converting or computing it, and keep the tag, or return empty text for the sentence."
       }
     ]
+  },
+  "web_links": {
+    "answer": "Read https://lantern.invalid.\nRead [record](/record) [SRC:1].",
+    "reasons": [
+      "address",
+      "construct"
+    ],
+    "added_messages": [
+      {
+        "role": "assistant",
+        "content": "Read https://lantern.invalid.\nRead [record](/record) [SRC:1]."
+      },
+      {
+        "role": "user",
+        "content": "Rewrite only the numbered sentences below. When the reason for an entry asks for a source tag, write it as [SRC:n] with the number of a supplied passage. Leave citation strings, reporter names, page numbers, and dockets out of the rewrite. Return one entry per numbered sentence, using its number as the position. Use empty text if you cannot rewrite a sentence as requested.\n\n1. Read https://lantern.invalid.\nRemove the web address and keep any source tag that supports the sentence.\n\n2. Read [record](/record) [SRC:1].\nRemove the link and its address, keep the sentence's own words, and keep any source tag that supports the sentence."
+      }
+    ]
   }
 }

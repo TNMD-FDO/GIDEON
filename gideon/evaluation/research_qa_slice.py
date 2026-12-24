@@ -1,4 +1,4 @@
-"""The ``research-qa@20`` definition over a Research turn.
+"""The ``research-qa@23`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -47,6 +47,8 @@ A document without a key matches by source id or cluster alone, and one
 without a recorded cluster by source id or key. The row records tagging by
 the cluster alone and by the key alone, and the report lists passing cases
 tagged each way by id.
+A footnote's citation tail counts as a footnote alone, including when it
+carries the parent writing's label.
 
 Treatment reads displayed risk forms for every shown case against its
 generation's states and compares each measured case's committed state with
@@ -66,7 +68,7 @@ carry the sentence, and the slice fails when the rule reads no case.
 
 A slice passes when at least one counted case ran, every counted case is
 free of problems, and every counted answer passes the rows defined by
-``answer-gates@11``. The zero-tolerance slices, lookup, unanswerable,
+``answer-gates@12``. The zero-tolerance slices, lookup, unanswerable,
 section attribution, treatment, and existence, also require every counted
 case to pass its category rule. Unanswerable reports the gated count and
 fails as unproven when no case was gated. Treatment counts flagged cases
@@ -76,9 +78,13 @@ when no cited case is reached, even when tuning. Existence counts cases its
 scope rule read. Lookup and section attribution report their counted cases.
 
 The definition grades complete answers of counted cases only, using the
-question, reference answer, and turn answer. Grades and grading failures
-affect neither verdict. After each grading, including a grading failure,
-the runner hands the turn's texts to the keep sink when set.
+question, reference answer, and turn answer without its closing paragraphs.
+The candidate drops the thin-support notice, reach line, statutes note, and
+footer wherever they match a whole paragraph, including its preceding
+paragraph break. Grades and grading failures affect neither verdict. After
+each grading, including a grading failure, the runner hands the turn's texts
+to the keep sink when set. The kept turn and every row field retain their
+source in the whole answer.
 
 The span grounding reading grades complete answers' source claims against their
 tagged passages. Its definition lives in ``span_grounding.py`` and its results
@@ -104,6 +110,7 @@ A change to the answer-gates definition advances both definition ids. A
 change confined to Research QA advances its own id alone.
 """
 
+import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -146,10 +153,18 @@ from gideon.host import report
 from gideon.host.index.sample import SAMPLE_SUFFIX
 from gideon.host.report import Problem
 from gideon.turn.events import EndWord
+from gideon.turn.notice import (
+    FOOTER_PATTERN,
+    REACH_PATTERN,
+    STATUTES_PATTERN,
+    THIN_SUPPORT_PATTERN,
+)
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@20"
+DEFINITION_ID: Final[str] = "research-qa@23"
 RUN_KEY: Final[str] = "research-qa"
+# exempt: an identifier of the definition.
+FIRST_STRIPPED_DEFINITION_NUMBER: Final[int] = 21
 # The unanswerable templates whose support level is reported by id and never gated.
 REPORTED_TEMPLATES: Final[frozenset[str]] = frozenset({"unanswerable@2"})
 # E79 starting value: minimum flagged cases shown on a full production run.
@@ -168,6 +183,18 @@ PROBLEMS: Final[frozenset[str]] = frozenset({
 
 UNGRADED_ENDS: Final[tuple[EndWord, ...]] = ("truncated", "tripped", "abstained", "unverified")
 _UNGRADED_REASONS: Final[tuple[str, ...]] = (*UNGRADED_ENDS, "problem", "no-reference")
+
+_CLOSING_PARAGRAPH = re.compile(
+    r"(?:\A|(?:\r?\n){2})"
+    rf"(?:{THIN_SUPPORT_PATTERN}|{REACH_PATTERN}|{STATUTES_PATTERN}|{FOOTER_PATTERN})"
+    r"(?=(?:\r?\n){2}|\Z)"
+)
+
+
+def strip_closing_block(answer: str) -> str:
+    """Return the answer without its closing paragraphs."""
+
+    return _CLOSING_PARAGRAPH.sub("", answer)
 
 
 def _in_evidence(metrics: Mapping[str, JSONValue]) -> float | None:
@@ -732,7 +759,7 @@ def _run_turns(
                     context.host, context.production_dir,
                     served_model_name=context.served_model_name,
                     prompt=prompt,
-                    slots={"question": question, "reference": reference, "candidate": reply.answer},
+                    slots={"question": question, "reference": reference, "candidate": strip_closing_block(reply.answer)},
                     retry=context.judge_retry,
                 )
                 if recorder.keep is not None:

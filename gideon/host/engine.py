@@ -43,6 +43,7 @@ from gideon.host.render.owui import (
 from gideon.host.render.services.model_server import model_flag_arguments
 from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.turn import plan as query_plan
 
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
@@ -991,6 +992,80 @@ def _structured_check(
         detail = _attempt_detail(detail, attempt, SAMPLE_ATTEMPTS, earlier)
         return CheckOutcome("structured", ok, detail, fix, figures)
     raise AssertionError("structured attempt bound must be positive")
+
+
+def _plan_figures(reply: EngineReply, expected_sub_queries: int | None) -> dict[str, object]:
+    """The fixed figures for a query-plan check, including a failed request."""
+
+    return {
+        "http_status": reply.status,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "elapsed_seconds": reply.elapsed,
+        "first_byte_seconds": reply.time_to_first_byte,
+        "mode": None,
+        "reason": None,
+        "detail": None,
+        "intent": None,
+        "sub_queries": None,
+        "expected_sub_queries": expected_sub_queries,
+        "plan_version": query_plan.PLAN_VERSION,
+    }
+
+
+def plan_check(
+    io: Host,
+    rendered_dir: PathLike,
+    *,
+    case: enginesample.PlanCase,
+    profile_name: str,
+    served_name: str,
+    engine_fix: str,
+) -> CheckOutcome:
+    """Post the turn's own query-plan request once and judge its outcome."""
+
+    expected = case.sub_queries.get(profile_name)
+    messages, shown = query_plan.plan_messages((), case.message)
+    reply = call_model_server(
+        io,
+        rendered_dir,
+        GENERATOR,
+        path="/v1/chat/completions",
+        body=query_plan.request_body(served_name, messages),
+        max_time=STRUCTURED_TIMEOUT_SECONDS,
+    )
+    figures = _plan_figures(reply, expected)
+    problem = _status_only_request_problem(reply, rendered_dir, GENERATOR)
+    if problem is not None:
+        return CheckOutcome("plan", False, problem.problem, engine_fix, figures)
+
+    _, _, prompt_tokens, completion_tokens = completion_values(reply)
+    outcome = query_plan.read_plan(reply.body_text.encode("utf-8"), shown, case.message)
+    figures.update(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        mode=outcome.mode,
+    )
+    if isinstance(outcome, query_plan.PlanFallback):
+        figures.update(reason=outcome.reason, detail=outcome.detail)
+        detail = f"plan fallback: {outcome.reason}"
+        if outcome.detail is not None:
+            detail += f" ({outcome.detail})"
+        return CheckOutcome("plan", False, detail, engine_fix, figures)
+
+    count = len(outcome.sub_queries)
+    figures.update(intent=outcome.intent, sub_queries=count)
+    if expected is not None and count != expected:
+        detail = f"{query_plan.PLAN_VERSION} returned {count} sub-queries, expected {expected}"
+        fix = _decline_fix(f"the plan returns {count} sub-queries on every run")
+        return CheckOutcome("plan", False, detail, fix, figures)
+
+    tokens = str(completion_tokens) if completion_tokens is not None else "unknown"
+    timing = f"answer in {reply.elapsed:.1f} s" if reply.elapsed is not None else "answer timing unavailable"
+    detail = f"{query_plan.PLAN_VERSION} returned {count} sub-queries, {tokens} completion tokens, {timing}"
+    if expected is None:
+        detail += "; the count was not judged, since no count was read on this profile"
+    return CheckOutcome("plan", True, detail, "", figures)
 
 
 def _stream_values(
@@ -2261,6 +2336,16 @@ def run_engine_verify(
                 io,
                 rendered_dir,
                 sample=sample,
+                served_name=served_name,
+                engine_fix=engine_fix,
+            )
+        )
+        record(
+            plan_check(
+                io,
+                rendered_dir,
+                case=sample.plan,
+                profile_name=engine_target.profile_name,
                 served_name=served_name,
                 engine_fix=engine_fix,
             )

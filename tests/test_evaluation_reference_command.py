@@ -2,6 +2,7 @@
 
 import ast
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -12,7 +13,7 @@ import tempfile
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 from forms_harness import host_without_units
@@ -35,7 +36,7 @@ from gideon.evaluation.results import (
     LEFT_OUT_REASONS,
     WEB_SEARCH_OFF,
 )
-from gideon.host import report
+from gideon.host import releasetag, report
 from gideon.host.index.generations import generation_name
 from gideon.host.index.sample import sample_name
 from gideon.host.sysio import Command, PathLike
@@ -242,7 +243,7 @@ def _guardrails_document(loaded: LoadedSet, failures: frozenset[str]) -> dict[st
     )
 
 
-def _invoke(host: WriterHost, checkout: Path, run_id: str = RUN_ID) -> tuple[int, str, str]:
+def _invoke(host: WriterHost, checkout: Path, run_id: str = RUN_ID, *, printing: bool = False) -> tuple[int, str, str]:
     stdout = io.StringIO()
     stderr = io.StringIO()
     real = reference_command.run_reference
@@ -255,7 +256,7 @@ def _invoke(host: WriterHost, checkout: Path, run_id: str = RUN_ID) -> tuple[int
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), patch.object(
         reference_command, "run_reference", side_effect=injected
     ):
-        code = main(["eval", "reference", "--run", run_id], host=host_without_units())
+        code = main(["eval", "reference", "--run", run_id, *(["--print"] if printing else [])], host=host_without_units())
     return code, stdout.getvalue(), stderr.getvalue()
 
 
@@ -892,3 +893,94 @@ class Imports(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class PrintedReference(unittest.TestCase):
+    def test_frames_match_writer_bytes_and_compared_digest_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _checkout(directory)
+            loaded = _loaded(checkout)
+            # Begin with no compared reference; write the same run through the ordinary writer.
+            shutil.rmtree(checkout / reference.REFERENCE_ROOT, ignore_errors=True)
+            for compared in (False, True):
+                with self.subTest(compared=compared):
+                    before = {path: path.read_bytes() for path in (checkout / reference.REFERENCE_ROOT).rglob("*.json")}
+                    host = WriterHost(_document(loaded))
+                    code, stdout, stderr = _invoke(host, checkout, printing=True)
+                    self.assertEqual((code, stderr), (0, ""), stdout + stderr)
+                    frames = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
+                    self.assertEqual(len(frames), len(loaded.slice_lists["extraction"]))
+                    self.assertIn(f"print: ok — {len(frames)} reference files", stdout)
+                    self.assertEqual((host.writes, host.chowns), ([], []))
+                    self.assertEqual({path: path.read_bytes() for path in (checkout / reference.REFERENCE_ROOT).rglob("*.json")}, before)
+                    if not compared:
+                        self.assertTrue(all(frame["compared"] is None for frame in frames))
+                        self.assertEqual(_invoke(WriterHost(_document(loaded)), checkout)[0], 0)
+                    for frame in frames:
+                        self.assertEqual(set(frame), {"path", "sha256", "text", "compared"})
+                        expected = (checkout / reference.REFERENCE_ROOT / frame["path"]).read_bytes()
+                        self.assertEqual(frame["text"].encode(), expected)
+                        digest = hashlib.sha256(expected).hexdigest()
+                        self.assertEqual(frame["sha256"], digest)
+                        self.assertEqual(frame["compared"], digest if compared else None)
+
+    def test_compared_digest_is_of_the_bytes_the_check_judged(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _checkout(directory)
+            loaded = _loaded(checkout)
+            shutil.rmtree(checkout / reference.REFERENCE_ROOT, ignore_errors=True)
+            self.assertEqual(_invoke(WriterHost(_document(loaded)), checkout)[0], 0)
+            paths = sorted((checkout / reference.REFERENCE_ROOT).rglob("*.json"))
+            judged = {hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+            real_compare = reference.compare_reference
+
+            def replaced_after_the_read(*args: Any, **kwargs: Any) -> reference.Comparison:
+                for path in paths:
+                    path.write_text("a fictitious newer reference")
+                return real_compare(*args, **kwargs)
+
+            with patch.object(reference, "compare_reference", side_effect=replaced_after_the_read):
+                code, stdout, stderr = _invoke(WriterHost(_document(loaded)), checkout, printing=True)
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            frames = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
+            self.assertEqual({frame["compared"] for frame in frames}, judged)
+
+    def test_marker_supplies_tag_and_commit_without_git(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _checkout(directory)
+            loaded = _loaded(checkout)
+            marker = checkout / releasetag.MARKER
+            checkout.chmod(0o755)
+            real_read = releasetag.read_marker
+            for tag, commit, expected in (
+                (f"v{gideon.__version__}", GIT_SHA, None),
+                ("v9875.0.0", GIT_SHA, "does not hold product tag"),
+                (f"v{gideon.__version__}", "b" * 40, "does not name the recorded git sha"),
+            ):
+                with self.subTest(tag=tag, commit=commit):
+                    marker.write_text(f"{tag}\n{commit}\n")
+                    marker.chmod(0o644)
+                    host = WriterHost(_document(loaded))
+                    with patch.object(releasetag, "read_marker", side_effect=lambda path: real_read(path, root=os.getuid())):
+                        code, stdout, stderr = _invoke(host, checkout, printing=True)
+                    self.assertEqual(code, int(expected is not None), stdout + stderr)
+                    self.assertFalse(any(argv[0] == "git" for argv, _ in host.calls))
+                    self.assertEqual((host.writes, host.chowns), ([], []))
+                    if expected is not None:
+                        self.assertIn(expected, stdout)
+
+    def test_run_answer_text_is_absent_from_both_streams(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = _checkout(directory)
+            loaded = _loaded(checkout)
+            sentinel = "fictitious private result content"
+            document = _document(loaded)
+            rows = document["results"]
+            assert isinstance(rows, list)
+            rows[0]["answer"] = sentinel
+            host = WriterHost(document)
+            code, stdout, stderr = _invoke(host, checkout, printing=True)
+            self.assertEqual((code, stderr), (0, ""), stdout)
+            self.assertNotIn(sentinel, stdout + stderr)
+            self.assertEqual((host.writes, host.chowns), ([], []))

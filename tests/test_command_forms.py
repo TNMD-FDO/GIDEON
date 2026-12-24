@@ -33,6 +33,7 @@ ENTRIES = {
     "gideon/host/render/yamlout.py": "the rendered file's own text names its command",
     "gideon/host/report.py": "the renderer holds the command forms",
     "gideon/host/steps/command.py": "the wrapper's own text and its fallback fix name the command",
+    "gideon/host/harnesswrap.py": "the standalone harness wrapper imports no product code and names its provision fix whole",
     "gideon/host/siblingtree.py": "the standalone sibling wrapper imports no product code, so its fixes name the provision command whole",
     "gideon/host/steps/devwrappers.py": "the standalone read wrapper's fallback fix names the command independently of the invoking form",
     "gideon/host/steps/services.py": "the runner wrappers' own text names the command that writes them",

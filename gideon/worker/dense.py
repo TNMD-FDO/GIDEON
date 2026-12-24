@@ -490,6 +490,42 @@ class HttpxVectorStore:
             raise DenseFailure("store", error="InvalidReply")
         return value["result"]
 
+    @staticmethod
+    def _collection_name(name: object) -> str:
+        if (
+            not isinstance(name, str) or name in {".", ".."}
+            or re.fullmatch(r"[A-Za-z0-9._-]+", name) is None
+        ):
+            raise DenseFailure("store", error="InvalidCollectionName")
+        return name
+
+    def collection_names(self) -> tuple[str, ...]:
+        """Read the store's collection names in sorted order."""
+
+        result = self._result(self._request("GET", "/collections"))
+        collections = result.get("collections") if isinstance(result, dict) else None
+        if not isinstance(collections, list):
+            raise DenseFailure("store", error="InvalidCollections")
+        return tuple(sorted({
+            self._collection_name(entry.get("name") if isinstance(entry, dict) else None)
+            for entry in collections
+        }))
+
+    def point_count(self, name: str) -> int | None:
+        """Read a collection's exact point count, or None when it is absent."""
+
+        checked = self._collection_name(name)
+        response = self._request("POST", f"/collections/{checked}/points/count", absent=True, json={
+            "exact": True,
+        })
+        if response.status_code == 404:
+            return None
+        result = self._result(response)
+        count = result.get("count") if isinstance(result, dict) else None
+        if type(count) is not int or count < 0:
+            raise DenseFailure("store", error="InvalidCount")
+        return count
+
     def info(self, name: str) -> Mapping[str, Any] | None:
         response = self._request("GET", f"/collections/{name}", absent=True)
         if response.status_code == 404:

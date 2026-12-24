@@ -24,7 +24,7 @@ FILE_SOURCE_PARENTS = tuple(sorted({
     if len(parent.parts) > 1
 }))
 SHARED_TURN_SOURCES = (
-    "gideon/turn/__init__.py", "gideon/turn/instruction.py", "gideon/turn/config.py",
+    "gideon/turn/__init__.py", "gideon/turn/instruction.py", "gideon/turn/config.py", "gideon/turn/configread.py",
     "gideon/turn/amendment.py",
     "gideon/turn/matterquery.py",
     "gideon/turn/fusion.py", "gideon/turn/tier.py", "gideon/turn/states.py", "gideon/host/index/serving.py",
@@ -34,7 +34,7 @@ SHARED_TURN_SOURCES = (
     "gideon/turn/notice.py", "gideon/turn/plan.py", "gideon/turn/citation.py", "gideon/turn/scope.py",
     "gideon/turn/partynames.py",
     "gideon/turn/hold.py", "gideon/turn/kinds.py", "gideon/turn/pincite.py", "gideon/turn/quotes.py",
-    "gideon/turn/freeform.py", "gideon/turn/details.py", "gideon/turn/lean.py",
+    "gideon/turn/freeform.py", "gideon/turn/details.py", "gideon/turn/lean.py", "gideon/turn/links.py",
     "gideon/extraction/__init__.py", "gideon/extraction/contract.py", "gideon/extraction/grammar.py",
 )
 ALLOWED_DEPENDENCIES = frozenset(

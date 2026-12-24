@@ -40,15 +40,18 @@ class RatingsRule(unittest.TestCase):
     def test_off_limits_the_listed_window_to_chat_retention_at_every_value(self) -> None:
         for chats in CHATS_FIELD.allowed_values:
             with self.subTest(chats=chats):
-                days = min(sections.FEEDBACK_WINDOW_DAYS, retention.RETENTION_DAYS[chats])
-                self.assertEqual(ratings.rule(KEPT_TURNS_FIELD.allowed_values[0], chats), ("listed", days))
+                covered_days = retention.RETENTION_DAYS[chats]
+                days = min(sections.FEEDBACK_WINDOW_DAYS, covered_days)
+                self.assertEqual(ratings.rule(KEPT_TURNS_FIELD.allowed_values[0], chats), ("listed", days, covered_days))
 
     def test_every_kept_interval_covers_the_shared_window_at_any_chat_retention(self) -> None:
         for kept_turns in KEPT_INTERVALS:
             self.assertGreaterEqual(retention.RETENTION_DAYS[kept_turns], sections.FEEDBACK_WINDOW_DAYS)
             for chats in CHATS_FIELD.allowed_values:
                 with self.subTest(kept_turns=kept_turns, chats=chats):
-                    self.assertEqual(ratings.rule(kept_turns, chats), ("kept", sections.FEEDBACK_WINDOW_DAYS))
+                    self.assertEqual(ratings.rule(kept_turns, chats), (
+                        "kept", sections.FEEDBACK_WINDOW_DAYS, retention.RETENTION_DAYS[kept_turns],
+                    ))
 
 
 class RatingsSource(unittest.TestCase):
@@ -76,6 +79,7 @@ class RatingsSource(unittest.TestCase):
         self.assertEqual(source.read(), SectionRatings(
             (FeedbackRecord("up", "fictional-chat", "fictional-message", LEGAL_PIPE_ID, int(NOW)),),
             skipped=1, read=2, source="listed", days=retention.RETENTION_DAYS[chats],
+            covered_days=retention.RETENTION_DAYS[chats],
         ))
         self.assertEqual(host.reads, [str(SITE_PATH), str(secrets.secret_path(owuifeedback.ADMIN_KEY_SECRET))])
         self.assertEqual(client.calls, [("GET", owuifeedbackshapes.page_path(1))])
@@ -88,7 +92,12 @@ class RatingsSource(unittest.TestCase):
         host.files[str(SITE_PATH)] = KEPT_SITE_TEXT
         factory = Mock()
         now = Mock(return_value=NOW)
+        edge = int(sections.window_cutoff(NOW))
+        self.assertLess(edge, sections.window_cutoff(NOW))
+        old = edge - 1
         query = Mock(return_value=(
+            f"down|fictional-chat|fictional-old-message|{LEGAL_PIPE_ID}|{old}|",
+            f"down|fictional-chat|fictional-edge-message|{LEGAL_PIPE_ID}|{edge}|",
             f"up|fictional-chat|fictional-message|{LEGAL_PIPE_ID}|{int(NOW)}|",
             f"up|fictional-chat|fictional-general-message|{GENERAL_MODEL_ID}|{int(NOW)}|",
             f"down|fictional-chat|fictional-null-time|{LEGAL_PIPE_ID}||",
@@ -96,12 +105,17 @@ class RatingsSource(unittest.TestCase):
         source = ratings.source(cast(Host, host), SITE_PATH, query, now, factory)
 
         self.assertEqual(source.read(), SectionRatings(
-            (FeedbackRecord("up", "fictional-chat", "fictional-message", LEGAL_PIPE_ID, int(NOW)),),
-            skipped=1, read=2, source="kept", days=sections.FEEDBACK_WINDOW_DAYS,
+            (
+                FeedbackRecord("down", "fictional-chat", "fictional-old-message", LEGAL_PIPE_ID, old),
+                FeedbackRecord("down", "fictional-chat", "fictional-edge-message", LEGAL_PIPE_ID, edge),
+                FeedbackRecord("up", "fictional-chat", "fictional-message", LEGAL_PIPE_ID, int(NOW)),
+            ),
+            skipped=1, read=3, source="kept", days=sections.FEEDBACK_WINDOW_DAYS,
+            covered_days=retention.RETENTION_DAYS[KEPT_INTERVALS[0]],
         ))
         self.assertEqual(host.reads, [str(SITE_PATH)])
         now.assert_called_once_with()
-        query.assert_called_once_with(keptfeedback.statement(NOW))
+        query.assert_called_once_with(keptfeedback.statement(NOW, retention.RETENTION_DAYS[KEPT_INTERVALS[0]]))
         factory.assert_not_called()
 
     def test_missing_site_keeps_the_refusal_and_fix_for_root_and_other_users(self) -> None:
@@ -132,3 +146,33 @@ class RatingsSource(unittest.TestCase):
         host = CaptureHost(read_lines())
         self.assertIsNone(_capture(host).problem)
         self.assertEqual(host.calls[0][1], owuifeedbackshapes.capture_statement(LEGAL_PIPE_ID))
+
+
+class KeepingReader(unittest.TestCase):
+    def test_binding_is_lazy_and_reads_every_allowed_value(self) -> None:
+        for value in KEPT_TURNS_FIELD.allowed_values:
+            with self.subTest(value=value):
+                host = FakeHost(secret=None)
+                host.files[str(SITE_PATH)] = f"{SITE_TEXT.rstrip()}\nretention:\n  kept_turns: {value}\n"
+                read = ratings.keeping(cast(Host, host), SITE_PATH)
+                self.assertEqual(host.reads, [])
+                self.assertEqual(read(), value)
+                self.assertEqual(host.reads, [str(SITE_PATH)])
+
+    def test_missing_setting_reads_the_site_default(self) -> None:
+        host = FakeHost(secret=None)
+        read = ratings.keeping(cast(Host, host), SITE_PATH)
+        self.assertEqual(read(), KEPT_TURNS_FIELD.default)
+        self.assertEqual(host.reads, [str(SITE_PATH)])
+
+    def test_missing_site_keeps_the_refusal_and_fix_for_root_and_other_users(self) -> None:
+        for euid, fix in ((0, "Correct the site file, then retry."), (1000, sections.read_fix())):
+            with self.subTest(euid=euid):
+                host = FakeHost(include_site=False)
+                host.euid = euid
+                read = ratings.keeping(cast(Host, host), SITE_PATH)
+                self.assertEqual(read(), Problem(
+                    f"site file is missing: {SITE_PATH} Fix: Create {SITE_PATH} from config/site.example.yaml.",
+                    fix,
+                ))
+                self.assertEqual(host.reads, [str(SITE_PATH)])

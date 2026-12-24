@@ -1,9 +1,10 @@
-"""Install fixed session wrappers that run the installed release or its root-owned copy."""
+"""Install fixed session wrappers and a root-owned copy of the signed tag's whole tree."""
 
 import contextlib
 import shlex
 import stat
 import subprocess
+import unicodedata
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,7 +12,8 @@ from os import stat_result
 from pathlib import Path
 from typing import Final, Literal, cast
 
-from gideon.host import boxstate, releasetag, report, siblingtree
+from gideon.host import boxstate, harnesswrap, releasetag, report, siblingtree
+from gideon.host.releasetag import MARKER
 from gideon.host.steps import (
     CheckResult,
     Disposition,
@@ -25,7 +27,6 @@ from gideon.host.sysio import Host, LstatHost
 
 SNAPSHOT_HOME: Final = Path("/usr/local/lib/gideon-dev")
 WRAPPER_HOME: Final = Path("/usr/local/sbin")
-MARKER: Final = ".gideon-release"
 _MODE: Final = 0o755
 _PATH: Final = "/usr/sbin:/usr/bin:/sbin:/bin"
 _WRAPPER_FIX: Final = "Run sudo python3 -m gideon host provision --only dev-wrappers from the checkout."
@@ -40,9 +41,10 @@ class WrapperSpec:
     purpose: str
     command: tuple[str, ...]
     grammar: Literal[
-        "tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "status",
+        "tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "ci-turns", "ci-eval-run", "ci-sample-build", "ci-program", "status",
         "apply", "render-diff", "host-provision", "upgrade",
         "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
+        "engine-verify", "eval-pair", "eval-reference", "eval-run", "turns",
     ]
     passes_stdin: bool
     tree: Literal["copy", "install-home"] = "copy"
@@ -57,6 +59,10 @@ WRAPPERS: Final = (
     WrapperSpec("gideon-dev-ci-up", "converge the CI sibling", (), "ci-up", False),
     WrapperSpec("gideon-dev-ci-smoke", "smoke the CI sibling", (), "ci-smoke", False),
     WrapperSpec("gideon-dev-ci-down", "tear down the CI sibling", (), "ci-down", False),
+    WrapperSpec("gideon-dev-ci-turns", "run turn cases on the CI sibling", (), "ci-turns", True),
+    WrapperSpec("gideon-dev-ci-eval-run", "run evaluation slices on the CI sibling", (), "ci-eval-run", True),
+    WrapperSpec("gideon-dev-ci-sample-build", "build and optionally promote the CI sibling sample", (), "ci-sample-build", False),
+    WrapperSpec("gideon-dev-ci-program", "run a program in a CI sibling service", (), "ci-program", True),
     WrapperSpec("gideon-dev-status", "read the installed release's box status", ("status",), "status", False,
                 tree="install-home"),
     WrapperSpec("gideon-dev-apply", "converge the installed release", ("apply",), "apply", False,
@@ -73,17 +79,32 @@ WRAPPERS: Final = (
     WrapperSpec("gideon-dev-log-counts", "count production service lines by stream", (), "log-counts", False),
     WrapperSpec("gideon-dev-nightly-stop", "stop the nightly timer until a bounded return time", (), "nightly-stop", False),
     WrapperSpec("gideon-dev-nightly-start", "start the nightly timer and clear its return", (), "nightly-start", False),
+    WrapperSpec("gideon-dev-engine-verify", "verify the production engine", ("engine", "verify"), "engine-verify", False),
+    WrapperSpec("gideon-dev-eval-pair", "compare recorded evaluation runs", ("eval", "pair"), "eval-pair", True),
+    WrapperSpec("gideon-dev-eval-reference", "print reference files from a recorded run", ("eval", "reference", "--print"),
+                "eval-reference", False),
+    WrapperSpec("gideon-dev-eval-run", "run production evaluation slices", ("eval", "run"), "eval-run", True),
+    WrapperSpec("gideon-dev-turns", "run production turn cases", (), "turns", True),
 )
 _PROGRAMS: Final = {
     "ci-up": (siblingtree, "up"),
     "ci-smoke": (siblingtree, "smoke"),
     "ci-down": (siblingtree, "down"),
+    "ci-turns": (siblingtree, "turns"),
+    "ci-eval-run": (siblingtree, "eval-run"),
+    "ci-sample-build": (siblingtree, "sample-build"),
+    "ci-program": (siblingtree, "program"),
     "journal-starts": (boxstate, "journal-starts"),
     "nightly-rows": (boxstate, "nightly-rows"),
     "containers": (boxstate, "containers"),
     "log-counts": (boxstate, "log-counts"),
     "nightly-stop": (boxstate, "nightly-stop"),
     "nightly-start": (boxstate, "nightly-start"),
+    "engine-verify": (harnesswrap, "engine-verify"),
+    "eval-pair": (harnesswrap, "eval-pair"),
+    "eval-reference": (harnesswrap, "eval-reference"),
+    "eval-run": (harnesswrap, "eval-run"),
+    "turns": (harnesswrap, "turns"),
 }
 _NO_WORDS: Final = ('[ "$#" -eq 0 ]', "")
 _GRAMMARS: Final = {
@@ -226,6 +247,9 @@ def _boxstate_facts(verb: str) -> boxstate.Facts:
             module, command = _PROGRAMS[spec.grammar]
             if module is siblingtree:
                 wrapper_runs[spec.name] = ("-m", "tools.cistack", command)
+            elif module is harnesswrap:
+                harness = harnesswrap.VERBS[command]
+                wrapper_runs[spec.name] = ("-m", harness.module, *harness.fixed_words)
     return {"wrapper_runs": wrapper_runs}
 
 
@@ -285,7 +309,7 @@ def wrapper_text(
                 raise OSError("missing program source")
             program = Path(source).read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
-            kind = "sibling" if module is siblingtree else "box-state"
+            kind = "harness" if module is harnesswrap else "sibling" if module is siblingtree else "box-state"
             raise StepFailure(
                 f"cannot read the release's {kind} wrapper source {source or module.__name__}",
                 f"Restore the {kind} wrapper source in the release checkout, then re-run provision.",
@@ -382,8 +406,8 @@ def _root_mode(details: stat_result, mode: int) -> bool:
     return (details.st_uid, details.st_gid, stat.S_IMODE(details.st_mode)) == (0, 0, mode)
 
 
-# The product's entry and the sibling's, each a regular file in a real directory.
-_ENTRYPOINTS: Final = (Path("gideon/__main__.py"), Path("tools/cistack/__main__.py"))
+# Each entry point must be a regular file in a real directory.
+_ENTRYPOINTS: Final = (Path("gideon/__main__.py"), Path("tools/cistack/__main__.py"), Path("tools/turns/__main__.py"))
 
 
 def _has_entrypoint(host: LstatHost, copy: Path) -> bool:
@@ -453,7 +477,7 @@ def _inspect(host: LstatHost) -> _State:
     if target not in directories:
         target = None
     copy_drift = True
-    if target is not None and _root_mode(directories[target], _MODE):
+    if target is not None and target.name.startswith("tree-") and _root_mode(directories[target], _MODE):
         marker = _lstat(host, target / MARKER)
         if marker is not None and stat.S_ISREG(marker.st_mode) and _root_mode(marker, 0o644):
             with contextlib.suppress(FileNotFoundError, UnicodeError):
@@ -486,34 +510,126 @@ def _remove_directory(host: LstatHost, path: Path) -> None:
     _run(host, ("/usr/bin/rm", "-rf", "--", str(path)))
 
 
+def _git(host: Host, cwd: Path, words: Sequence[str], *, index: Path | None = None, bounded: bool = False) -> str:
+    env = dict(releasetag.ROOT_GIT_ENV)
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    argv = ["/usr/bin/git", *words]
+    if bounded:
+        limit = releasetag.MAX_BUNDLE_BYTES
+        argv = ["/usr/bin/prlimit", f"--fsize={limit}:{limit}", "--", *argv]
+    result = host.run(argv, cwd=cwd, env=env)
+    # The subcommand is the first word that is neither an option nor its setting.
+    _success(result, f"git {next(word for word in words if not word.startswith('-') and '=' not in word)}")
+    return result.stdout
+
+
+def _verify_tag(host: Host, repository: Path, state: _State, ref: str) -> None:
+    fix = _fix(f"Restore the verified release at {INSTALL_HOME}")
+    if _git(host, repository, ("cat-file", "-t", ref)).strip() != "tag":
+        raise StepFailure("release tag is not an annotated tag", fix)
+    contents = _git(host, repository, ("for-each-ref", "--format=%(tag)%00%(contents:signature)", ref))
+    name, separator, signature = contents.partition("\0")
+    if not separator or name != state.tag:
+        raise StepFailure("the annotated tag name differs from the requested tag", fix)
+    if not signature.startswith("-----BEGIN SSH SIGNATURE-----\n"):
+        raise StepFailure("the release tag has no SSH signature", fix)
+    _git(host, repository, ("-c", f"gpg.ssh.allowedSignersFile={INSTALL_HOME / releasetag.RELEASE_SIGNERS}",
+                            "verify-tag", state.tag))
+    if _git(host, repository, ("rev-parse", "--verify", f"{ref}^{{commit}}")).strip() != state.commit:
+        raise StepFailure("the bundled tag does not name the installed release commit", fix)
+
+
+def _tag_files(host: Host, repository: Path, index: Path, commit: str) -> set[Path]:
+    fix = _fix(f"Repair the release at {INSTALL_HOME}")
+    _git(host, repository, ("read-tree", commit), index=index)
+    listing = _git(host, repository, ("ls-files", "--stage", "-z"), index=index)
+    if listing and not listing.endswith("\0"):
+        raise StepFailure("release tag's index listing is malformed", fix)
+    files: set[Path] = set()
+    for entry in listing.split("\0")[:-1]:
+        metadata, separator, name = entry.partition("\t")
+        fields = metadata.split()
+        path = Path(name)
+        # Host.run translates carriage returns into newlines. Refuse control characters
+        # in either form so that every path retains its name from the index.
+        if (not separator or len(fields) != 3 or fields[0] not in {"100644", "100755"} or fields[2] != "0"
+                or not releasetag.COMMIT_RE.fullmatch(fields[1]) or not path.parts or path.is_absolute()
+                or path.as_posix() != name or ".." in path.parts or ".git" in path.parts
+                or path.parts[0] == MARKER or any(unicodedata.category(char) == "Cc" for char in name)
+                or path in files):
+            raise StepFailure("release tag tracks an unsafe entry or the reserved marker", fix)
+        files.add(path)
+    if not files.issuperset(_ENTRYPOINTS):
+        raise StepFailure("release tag lacks a required entry point", fix)
+    return files
+
+
+def _tag_tree(host: LstatHost, copy: Path, files: set[Path]) -> None:
+    """Check the written tree contains exactly the tracked regular files and their directories."""
+
+    fix = _fix(f"Repair the release at {INSTALL_HOME}")
+    directories = {parent for file in files for parent in file.parents}
+    pending = [Path(".")]
+    seen = set()
+    while pending:
+        relative = pending.pop()
+        path = copy / relative
+        info = host.lstat(path)
+        if relative in directories and stat.S_ISDIR(info.st_mode):
+            pending.extend(relative / name for name in host.listdir(path))
+        elif relative in files and stat.S_ISREG(info.st_mode):
+            seen.add(relative)
+        else:
+            raise StepFailure("release tree holds an unsafe or untracked entry", fix)
+    if seen != files:
+        raise StepFailure("release tree is missing a tracked entry", fix)
+
+
 def _export(host: LstatHost, state: _State) -> None:
     nonce = uuid.uuid4().hex
     staging = SNAPSHOT_HOME / f".export-{nonce}"
-    copy = SNAPSHOT_HOME / f"release-{nonce}"
+    copy = SNAPSHOT_HOME / f"tree-{nonce}"
     host.mkdir(staging, mode=0o700)
-    host.chmod(staging, 0o700)
-    archive = staging / "release.tar"
-    _success(releasetag.archive_commit(host, INSTALL_HOME, state.owner, state.commit, archive), "git archive")
-    host.mkdir(copy, mode=0o700)
-    _run(host, ("/usr/bin/tar", "--extract", "--file", str(archive), "--directory", str(copy),
-                "--no-same-owner", "--no-same-permissions"))
-    if _lstat(host, copy / MARKER) is not None or not _has_entrypoint(host, copy):
-        raise StepFailure("release archive has an invalid layout", _fix(f"Repair the release at {INSTALL_HOME}"))
-    _run(host, ("/usr/bin/chown", "-hR", "-P", "root:root", "--", str(copy)))
-    _run(host, ("/usr/bin/chmod", "-R", "u=rwX,go=rX", "--", str(copy)))
-    if not _closed_to_others(host, copy):
-        raise StepFailure("release archive holds a link or an entry that is not root's alone",
-                          _fix(f"Repair the release at {INSTALL_HOME}"))
+    try:
+        host.chmod(staging, 0o700)
+        bundle = staging / "bundle"
+        ref = f"refs/tags/{state.tag}"
+        _success(releasetag.bundle_tag(host, INSTALL_HOME, state.owner, state.tag, bundle), "git bundle")
+        heads = _git(host, staging, ("bundle", "list-heads", str(bundle))).split()
+        if len(heads) != 2 or heads[1] != ref or not releasetag.COMMIT_RE.fullmatch(heads[0]):
+            raise StepFailure("release tag bundle does not name exactly the requested ref",
+                              _fix(f"Restore the verified release at {INSTALL_HOME}"))
+        object_format = "sha1" if len(heads[0]) == 40 else "sha256"
+        repository = staging / "repository"
+        _git(host, staging, ("init", "--bare", f"--object-format={object_format}", "--template=", str(repository)))
+        _git(host, repository, ("-c", "transfer.fsckObjects=true", "-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1",
+                                "fetch", "--no-tags", "--no-recurse-submodules", str(bundle), f"{ref}:{ref}"), bounded=True)
+        _verify_tag(host, repository, state, ref)
+        index = staging / "index"
+        files = _tag_files(host, repository, index, state.commit)
+        host.mkdir(copy, mode=0o700)
+        _git(host, repository, (f"--work-tree={copy}", "checkout-index", "--all", f"--prefix={copy}/"), index=index)
+        _tag_tree(host, copy, files)
+        _run(host, ("/usr/bin/chown", "-hR", "-P", "root:root", "--", str(copy)))
+        _run(host, ("/usr/bin/chmod", "-R", "u=rwX,go=rX", "--", str(copy)))
+        if not _closed_to_others(host, copy):
+            raise StepFailure("release tree holds a link or an entry that is not root's alone",
+                              _fix(f"Repair the release at {INSTALL_HOME}"))
+    finally:
+        _remove_directory(host, staging)
+    # Finish staging cleanup before publishing. The temporary link disappears from
+    # the unpublished tree at the rename, which is the last operation of the export.
+    link = copy / f".current-{nonce}"
+    _run(host, ("/usr/bin/ln", "-s", "--", copy.name, str(link)))
     host.write_text(copy / MARKER, f"{state.tag}\n{state.commit}\n", mode=0o644)
     host.chown(copy / MARKER, 0, 0)
-    _run(host, ("/usr/bin/ln", "-s", "--", copy.name, str(staging / "current")))
-    _run(host, ("/usr/bin/mv", "-T", "--", str(staging / "current"), str(SNAPSHOT_HOME / "current")))
-    _remove_directory(host, staging)
+    _run(host, ("/usr/bin/mv", "-T", "--", str(link), str(SNAPSHOT_HOME / "current")))
 
 
 class DevWrappersStep(Step):
     name = "dev-wrappers"
-    summary = "install fixed session wrappers that run the installed release or its root-owned copy"
+    summary = "install fixed session wrappers and a root-owned copy of the signed tag's whole tree"
     build_box_only = True
     requires = ("session-hook",)
 

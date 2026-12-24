@@ -20,6 +20,7 @@ from gideon.host import (
     preflight,
     provision,
     registry,
+    report,
     restore,
     retention,
     rotate,
@@ -136,10 +137,11 @@ def _guarded(command: str, run: Callable[[argparse.Namespace], int], args: argpa
     try:
         return run(args)
     except Exception as exc:  # noqa: BLE001  # CLI boundary
+        detail = type(exc).__name__ if report.session_wrapper_invoked() else f"{type(exc).__name__}: {exc}"
         print(
             refusal(
                 command,
-                f"internal error: {type(exc).__name__}: {exc}",
+                f"internal error: {detail}",
                 "Report this with the command's transcript, then retry.",
             ),
             file=sys.stderr,

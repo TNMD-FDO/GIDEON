@@ -15,13 +15,16 @@ from gideon.evaluation import stacks, window
 from gideon.evaluation.turns import access, browser, cases, chromium
 from gideon.evaluation.turns.run import (
     BROWSER_ENGINE_CALLS_PER_TURN,
+    FRONTEND_SESSIONS_CEILING,
     LEGAL_ENGINE_CALLS_PER_TURN,
+    SIGNIN_WINDOW_SECONDS,
     SMOKE_TURNS,
     TURN_TIMEOUT_SECONDS,
     BrowserSetup,
     RunSpec,
     new_sentinel,
     run,
+    signin_batches,
 )
 from gideon.host import backuplock, models, nogpu, owui, report, site
 from gideon.host.engine import CONCURRENT_SESSIONS_CEILING
@@ -43,13 +46,18 @@ _MODELS_FIX: Final[str] = (
 )
 _OUT_FIX: Final[str] = "Name a new or empty directory for the run's transcripts."
 _BROWSER_OUT_FIX: Final[str] = "Pass --out <dir> when using --browser, then retry."
+_BROWSER_ANSWERS_FIX: Final[str] = "Drop --browser to print answers, then retry."
 _BROWSER_STREAM_FIX: Final[str] = "Browser mode captures the live screen; drop --stream, then retry."
 _BROWSER_CONCURRENT_FIX: Final[str] = (
     "Run the API mode with --concurrent, and one --browser case with --beside for the "
     "screen under load, then retry."
 )
-_CONCURRENT_FIX: Final[str] = (
-    f"Run with --concurrent {CONCURRENT_SESSIONS_CEILING} or below, then retry."
+_SERVICE_CONCURRENT_FIX: Final[str] = (
+    f"Run with --concurrent {CONCURRENT_SESSIONS_CEILING} or below with --service, "
+    f"or --concurrent {FRONTEND_SESSIONS_CEILING} or below without --service, then retry."
+)
+_FRONTEND_CONCURRENT_FIX: Final[str] = (
+    f"Run with --concurrent {FRONTEND_SESSIONS_CEILING} or below, then retry."
 )
 _BROWSER_SEARCH_FIX: Final[str] = (
     "Run the API mode over this file, or remove its search cases for a browser run, "
@@ -62,7 +70,7 @@ _UNFILTERED_STREAM_FIX: Final[str] = "Drop --stream when using --unfiltered, the
 _UNFILTERED_CONCURRENT_FIX: Final[str] = (
     "Drop --concurrent or set it to 1 when using --unfiltered, then retry."
 )
-_UNFILTERED_OUT_FIX: Final[str] = "Pass --out <dir> when using --unfiltered, then retry."
+_UNFILTERED_OUT_FIX: Final[str] = "Pass --out <dir> or --answers when using --unfiltered, then retry."
 _UNFILTERED_SEARCH_FIX: Final[str] = (
     "Select the file's other cases with --case, then retry."
 )
@@ -129,7 +137,7 @@ def _positive(value: str, name: str = "repeat") -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python3 -m tools.turns")
-    parser.add_argument("cases", type=Path)
+    parser.add_argument("cases", type=Path, help="a cases or seed file, or - for standard input")
     parser.add_argument("--repeat", type=_positive, default=1, metavar="N")
     parser.add_argument(
         "--concurrent",
@@ -141,6 +149,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--browser", action="store_true")
     parser.add_argument("--trust-ca", action="store_true")
     parser.add_argument("--out", type=Path, metavar="DIR")
+    parser.add_argument("--answers", action="store_true", help="print each turn's answer after its case row")
     parser.add_argument("--case", action="append", default=[], metavar="ID")
     parser.add_argument("--unfiltered", action="store_true")
     parser.add_argument("--service", action="store_true")
@@ -186,7 +195,7 @@ def _out_refusal(io: Host, output: Path) -> int | None:
 def _unfiltered_refusal(
     options: argparse.Namespace, output: Path | None
 ) -> StageResult | None:
-    """The first flag ``--unfiltered`` cannot run beside, or a missing ``--out``."""
+    """The first incompatible flag or the absence of an output for the answer."""
 
     conflicts = (
         (options.browser, "--browser", _UNFILTERED_BROWSER_FIX),
@@ -198,9 +207,9 @@ def _unfiltered_refusal(
             return StageResult(
                 "preconditions", False, f"--unfiltered is not available with {flag}", fix
             )
-    if output is None:
+    if output is None and not options.answers:
         return StageResult(
-            "preconditions", False, "--out is required with --unfiltered", _UNFILTERED_OUT_FIX
+            "preconditions", False, "--out or --answers is required with --unfiltered", _UNFILTERED_OUT_FIX
         )
     return None
 
@@ -256,6 +265,31 @@ def _model_refusal(options: argparse.Namespace) -> StageResult | None:
     return None
 
 
+def _case_mode_refusal(options: argparse.Namespace, selected: Sequence[cases.Case]) -> StageResult | None:
+    """Refuse the first selected case whose inputs the run's mode cannot take."""
+
+    for case in selected:
+        if case.follows is not None:
+            for present, flag in (
+                (options.service, "--service"), (options.unfiltered, "--unfiltered"),
+                (options.browser, "--browser"), (options.stream, "--stream"),
+                (options.concurrent > 1, "--concurrent above 1"),
+            ):
+                if present:
+                    return StageResult(
+                        "preconditions", False, f"case {case.id!r} carries follows, which is unavailable with {flag}",
+                        "Run in the managed API mode with one session and without --stream, or select cases without follows, then retry.",
+                    )
+        if not (options.service and options.model == "legal"):
+            for key, present in (("overrides", case.overrides is not None), ("stop_after", case.stop_after is not None)):
+                if present:
+                    return StageResult(
+                        "preconditions", False, f"case {case.id!r} requires --service --model legal for {key}",
+                        "Run with --service --model legal or select cases without this field, then retry.",
+                    )
+    return None
+
+
 def _lock_command(options: argparse.Namespace) -> str:
     """Name the run's mode, sessions, stack, and Legal selection in the engine lock."""
 
@@ -284,6 +318,7 @@ def main(
     page_factory: PageFactory | None = None,
     now: Callable[[], datetime] | None = None,
     monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
     checkout: Path | None = None,
     site_path: PathLike = DEFAULT_SITE_PATH,
     raise_signal: Callable[[int], None] = signal.raise_signal,
@@ -291,6 +326,11 @@ def main(
     """Parse the command, judge the preconditions as one row, then run the cases."""
 
     options = _parser().parse_args(argv)
+    if options.browser and options.answers:
+        print_stage(
+            StageResult("preconditions", False, "--answers is not available with --browser", _BROWSER_ANSWERS_FIX)
+        )
+        return 1
     refusal = _model_refusal(options) or _service_refusal(options)
     if refusal is not None:
         print_stage(refusal)
@@ -345,13 +385,23 @@ def main(
             )
         )
         return 1
-    if options.concurrent > CONCURRENT_SESSIONS_CEILING:
+    if options.service and options.concurrent > CONCURRENT_SESSIONS_CEILING:
         print_stage(
             StageResult(
                 "preconditions",
                 False,
-                f"--concurrent above {CONCURRENT_SESSIONS_CEILING} exceeds the frontend's sign-in window",
-                _CONCURRENT_FIX,
+                f"--concurrent above {CONCURRENT_SESSIONS_CEILING} exceeds GIDEON's widest batch at the service door",
+                _SERVICE_CONCURRENT_FIX,
+            )
+        )
+        return 1
+    if not direct_mode and options.concurrent > FRONTEND_SESSIONS_CEILING:
+        print_stage(
+            StageResult(
+                "preconditions",
+                False,
+                f"--concurrent above {FRONTEND_SESSIONS_CEILING} exceeds the frontend load's session ceiling",
+                _FRONTEND_CONCURRENT_FIX,
             )
         )
         return 1
@@ -574,6 +624,10 @@ def main(
         return 1
 
     case_values = loaded_cases.cases
+    refused_case = _case_mode_refusal(options, case_values)
+    if refused_case is not None:
+        print_stage(refused_case)
+        return 1
     selected_now = now or _utc_now
     stream_turns = 1 if options.service else (2 if options.stream else 1)
     turns = len(case_values) * options.repeat * options.concurrent * stream_turns
@@ -598,11 +652,13 @@ def main(
     timezone_name = loaded_site.config.office.timezone
     judgement = window.window_judgement(current, timezone_name)
     office_hours = not judgement.inside
-    if engine_calls > SMOKE_TURNS and office_hours and not options.force:
+    wide_frontend_load = not direct_mode and options.concurrent > CONCURRENT_SESSIONS_CEILING
+    if (engine_calls > SMOKE_TURNS or wide_frontend_load) and office_hours and not options.force:
         local_time = current.astimezone(ZoneInfo(timezone_name))
         detail = (
             legal_door_detail + turns_detail
             + (f", {engine_call_detail}" if shows_calls else "")
+            + (f", a load past {CONCURRENT_SESSIONS_CEILING} sessions" if wide_frontend_load else "")
             + f" during office hours ({local_time:%H:%M} {timezone_name})"
         )
         print_stage(
@@ -679,6 +735,13 @@ def main(
             )
             if options.concurrent > 1:
                 print(f"sessions: {options.concurrent} in flight")
+                if not direct_mode:
+                    batches = signin_batches(options.concurrent)
+                    if batches > 1:
+                        print(
+                            f"sign-in batches: {batches}; "
+                            f"{(batches - 1) * SIGNIN_WINDOW_SECONDS} s wait before the first turn"
+                        )
             if shows_calls:
                 print(f"engine calls: {engine_calls}{engine_call_fragment}")
             print(f"window: {window_detail}")
@@ -756,6 +819,7 @@ def main(
             instruction=not options.no_instruction,
             stack=options.stack,
             beside=options.beside,
+            answers=options.answers,
         )
         selected_now = now or _utc_now
 
@@ -772,9 +836,11 @@ def main(
             client_factory=chosen_factory,
             now=selected_now,
             monotonic=monotonic,
+            sleep=sleep,
             host=io,
             instruction_text=instruction,
             origin=loaded_cases.origin,
+            family=loaded_cases.family,
             window=window_detail,
             browser_setup=browser_setup,
             hand_back=hand_back,

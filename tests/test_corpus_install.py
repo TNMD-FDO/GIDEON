@@ -428,12 +428,24 @@ class FakeHost(RealHost):
             return yaml.safe_dump({"services": {name: {} for name in self.declared}})
         return super().read_text(path, encoding=encoding)
 
+    def exists(self, path: PathLike) -> bool:
+        if str(path) in {f"{RENDERED}/compose.yaml", f"{CI_ROOT}/compose.yaml"}:
+            return True
+        return super().exists(path)
+
     def _index_statement(
         self, command: list[str], input: str,
     ) -> subprocess.CompletedProcess[str]:
         """Answer generation reads and clustering, lexical, and dense queue jobs."""
 
         self.statements.append(input)
+        if "WHERE queue_name = :'v_queue'" in input:
+            assert self._bound(input, "v_queue") == worker_identity.LEXICAL_QUEUE
+            if self.fail_phase == "index-live-job":
+                return subprocess.CompletedProcess(command, 3, "", "private diagnostic")
+            jobs = [job for job in (self.live_id, self.dense_live_id, self.cluster_live_id) if job is not None]
+            jobs.extend(job for job, status in self.live_jobs.values() if status in {"todo", "doing"})
+            return subprocess.CompletedProcess(command, 0, str(min(jobs)) if jobs else "", "")
         if "DO $generation$" in input:
             phase = "generation"
         elif guards.CHUNK_PROJECTION_SQL in input:

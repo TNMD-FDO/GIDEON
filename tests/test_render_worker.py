@@ -307,6 +307,7 @@ class WorkerIdentity(unittest.TestCase):
                 worker.OPENSEARCH_PASSWORD_FILE_ENV,
                 worker.QDRANT_URL_ENV,
                 worker.QDRANT_KEY_FILE_ENV,
+                worker.SERVING_CEILING_CHUNKS_ENV,
                 worker.EMBED_URL_ENV,
                 worker.EMBED_MODEL_ENV,
                 worker.EMBED_SPACE_ENV,
@@ -332,6 +333,7 @@ class WorkerIdentity(unittest.TestCase):
                 settings.OPENSEARCH_PASSWORD_FILE_ENV,
                 settings.QDRANT_URL_ENV,
                 settings.QDRANT_KEY_FILE_ENV,
+                settings.SERVING_CEILING_CHUNKS_ENV,
                 settings.EMBED_URL_ENV,
                 settings.EMBED_MODEL_ENV,
                 settings.EMBED_SPACE_ENV,
@@ -521,6 +523,9 @@ class WorkerBlock(unittest.TestCase):
                             worker.OPENSEARCH_PASSWORD_FILE_ENV: f"/run/secrets/{OPENSEARCH_PASSWORD_SECRET_NAME}",
                             worker.QDRANT_URL_ENV: qdrant_rest_url(),
                             worker.QDRANT_KEY_FILE_ENV: f"/run/secrets/{QDRANT_SECRET_NAME}",
+                            worker.SERVING_CEILING_CHUNKS_ENV: str(
+                                rendered_inputs.profile.chunk_guards.serving_ceiling_chunks
+                            ),
                             worker.EMBED_URL_ENV: f"http://{EMBED.service_name}:{EMBED.port}",
                             worker.EMBED_KEY_FILE_ENV: f"/run/secrets/{EMBED_SECRET_NAME}",
                             worker.EMBED_MODEL_ENV: embed.serve.served_name,
@@ -576,6 +581,10 @@ class WorkerBlock(unittest.TestCase):
                 block = WorkerService().block(replace(base, profile=profile), target)
                 environment = block["environment"]
                 assert isinstance(environment, Mapping)
+                self.assertEqual(
+                    environment[worker.SERVING_CEILING_CHUNKS_ENV],
+                    str(profile.chunk_guards.serving_ceiling_chunks),
+                )
                 for name in (worker.EMBED_MODEL_ENV, worker.EMBED_SPACE_ENV, worker.EMBED_DIMENSIONS_ENV):
                     self.assertNotIn(name, environment)
 

@@ -1,5 +1,6 @@
 """The announcement validation rules and the standing set."""
 
+import hashlib
 import os
 import unittest
 from dataclasses import replace
@@ -23,13 +24,14 @@ from test_servedpins import (
 )
 from test_windowrecord import END, EVENT, KEY, RENDERED, START, FakeHost, reply
 
-from gideon.host import backuplock, report, servedpins, stack
+from gideon.host import announcements, backuplock, report, servedpins, site, stack
 from gideon.host.announcements import (
     ID_PATTERN,
     LEVELS,
     Announcement,
     command_announcement,
     command_holder,
+    kept_turn_announcement,
     model_announcement,
     note_line,
     office_time,
@@ -77,6 +79,14 @@ def differing_host(*, stdout: str = "") -> StandingHost:
     host.files.update(EXAMPLE_RENDERED_FILES)
     host.files[_LOCK_PATH] = lock_with_altered_generator(MODELS_LOCK_TEXT, EXAMPLE_PROFILE)
     return host
+
+
+def site_with_kept_turns(text: str, kept_turns: str) -> str:
+    """Set the retention policy in a fake site's YAML."""
+
+    document = yaml.load(text, Loader=site.SiteLoader)
+    document.setdefault("retention", {})["kept_turns"] = kept_turns
+    return yaml.safe_dump(document)
 
 
 def window_query_argv(rendered_dir: PathLike) -> tuple[str, ...]:
@@ -137,6 +147,38 @@ class Announcements(unittest.TestCase):
                 self.assertNotIn(_NOTICE_TEXT, str(raised.exception))
 
 
+class KeptTurnAnnouncement(unittest.TestCase):
+    def test_each_interval_has_the_fixed_sentence_and_a_distinct_stable_id(self) -> None:
+        ids: set[str] = set()
+        for interval, words in (("60d", "60 days"), ("90d", "90 days"), ("180d", "180 days"), ("1y", "1 year")):
+            with self.subTest(interval=interval):
+                text = (
+                    "Rating a Legal answer keeps a copy of its question and answer, without your name, "
+                    f"on this server for your office's own staff to review for {words}, "
+                    "and removing the rating or deleting the chat removes that copy overnight."
+                )
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:announcements._MODEL_ID_HASH_LENGTH]
+                notice = kept_turn_announcement(interval)
+                assert isinstance(notice, Announcement)
+                self.assertEqual(notice, Announcement(f"kept-turn-{digest}", "info", text, dismissible=True))
+                self.assertEqual(kept_turn_announcement(interval), notice)
+                self.assertNotIn(notice.id, ids)
+                ids.add(notice.id)
+
+    def test_every_allowed_interval_is_worded(self) -> None:
+        field = next(field for field in site.FIELD_REGISTRY if field.path == "retention.kept_turns")
+        self.assertEqual(set(announcements._KEPT_TURN_INTERVALS), set(field.allowed_values) - {"off"})
+
+    def test_off_has_no_announcement_and_unknown_interval_is_a_problem(self) -> None:
+        self.assertIsNone(kept_turn_announcement("off"))
+        unknown = "fictitious private interval"
+        problem = kept_turn_announcement(unknown)
+        assert isinstance(problem, report.Problem)
+        self.assertIn("retention.kept_turns", problem.problem)
+        self.assertIn("site file", problem.fix)
+        self.assertNotIn(unknown, problem.problem + problem.fix)
+
+
 class OfficeTime(unittest.TestCase):
     def test_midnight_noon_and_office_date(self) -> None:
         zone = ZoneInfo("America/Denver")
@@ -194,6 +236,45 @@ class OfficeTime(unittest.TestCase):
 
 
 class Standing(unittest.TestCase):
+    def test_unknown_kept_turn_interval_refuses_the_standing_set(self) -> None:
+        host = StandingHost(stdout=reply())
+        unknown = "fictitious private interval"
+        expected = kept_turn_announcement(unknown)
+        assert isinstance(expected, report.Problem)
+        self.assertEqual(standing(
+            host, RENDERED, holder=command_holder(host), now=EVENT.at, timezone=UTC, kept_turns=unknown,
+        ), expected)
+
+    def test_kept_turn_announcement_is_last_in_every_standing_set(self) -> None:
+        notice = kept_turn_announcement("60d")
+        assert isinstance(notice, Announcement)
+        window = Window(KEY, START, END, EVENT.at, EVENT.actor)
+        ahead = window_announcements(window, EVENT.at, UTC)
+        differing = differing_host(stdout=reply())
+        pins = servedpins.differing_pins(differing, RENDERED, install_home=_INSTALL_HOME)
+        assert isinstance(pins, tuple) and pins
+        no_record = StandingHost(stdout=reply())
+        no_record.hold(backuplock.UNAVAILABLE_LOCK, _COMMAND_RECORD)
+        no_record.files[backuplock.UNAVAILABLE_LOCK.path] = ""
+        command = StandingHost(stdout=reply())
+        command.hold(backuplock.UNAVAILABLE_LOCK, _COMMAND_RECORD)
+        for name, host, now, expected in (
+            ("free, no window or pins", StandingHost(), EVENT.at, ()),
+            ("free, no differing pins", StandingHost(stdout=reply()), EVENT.at, ahead),
+            ("free, differing pins", differing, EVENT.at, (*ahead, model_announcement(pins, window, EVENT.at, UTC))),
+            ("held, no record", no_record, EVENT.at, ahead),
+            ("command, ahead", command, EVENT.at, (command_announcement(_COMMAND_RECORD, window, EVENT.at, UTC), *ahead)),
+            ("command, under way", command, START, (command_announcement(_COMMAND_RECORD, window, START, UTC),)),
+        ):
+            with self.subTest(holder=name):
+                holder = command_holder(host)
+                self.assertEqual(standing(
+                    host, RENDERED, holder=holder, now=now, timezone=UTC, kept_turns="off", install_home=_INSTALL_HOME,
+                ), expected)
+                self.assertEqual(standing(
+                    host, RENDERED, holder=holder, now=now, timezone=UTC, kept_turns="60d", install_home=_INSTALL_HOME,
+                ), (*expected, notice))
+
     def test_no_event_withdrawal_and_end_all_have_no_standing_announcement(self) -> None:
         for payload, now in (
             ("", START), (reply(act="withdraw", starts_at=None, ends_at=None), START), (reply(), END),
@@ -202,7 +283,7 @@ class Standing(unittest.TestCase):
                 host = StandingHost(stdout=payload)
                 holder = command_holder(host)
                 self.assertEqual(holder, backuplock.Holding(False, None))
-                self.assertEqual(standing(host, RENDERED, holder=holder, now=now, timezone=UTC), ())
+                self.assertEqual(standing(host, RENDERED, holder=holder, now=now, timezone=UTC, kept_turns="off"), ())
                 [(argv, sql)] = host.calls
                 self.assertEqual(tuple(argv), window_query_argv(RENDERED))
                 self.assertIn("FROM public.maintenance_window_events", sql or "")
@@ -212,13 +293,13 @@ class Standing(unittest.TestCase):
         end = start + timedelta(hours=12)
         host = StandingHost(stdout=reply(starts_at=start.isoformat(), ends_at=end.isoformat()))
         holder = command_holder(host)
-        self.assertEqual(standing(host, RENDERED, holder=holder, now=start - timedelta(seconds=1), timezone=UTC), (
+        self.assertEqual(standing(host, RENDERED, holder=holder, now=start - timedelta(seconds=1), timezone=UTC, kept_turns="off"), (
             Announcement(
                 f"window-{KEY}-ahead", "info", "GIDEON will be unavailable for maintenance from "
                 "Friday, July 3 at 12:00 AM until Friday, July 3 at 12:00 PM.", dismissible=True,
             ),
         ))
-        self.assertEqual(standing(host, RENDERED, holder=holder, now=start, timezone=UTC), (
+        self.assertEqual(standing(host, RENDERED, holder=holder, now=start, timezone=UTC, kept_turns="off"), (
             Announcement(
                 f"window-{KEY}-under-way", "warning", "GIDEON is under maintenance and may be unavailable "
                 "until Friday, July 3 at 12:00 PM.", dismissible=False,
@@ -232,7 +313,7 @@ class Standing(unittest.TestCase):
             holder = command_holder(host)
             for now, phase in ((EVENT.at, "ahead"), (START, "under-way")):
                 with self.subTest(key=key, phase=phase):
-                    result = standing(host, RENDERED, holder=holder, now=now, timezone=UTC)
+                    result = standing(host, RENDERED, holder=holder, now=now, timezone=UTC, kept_turns="off")
                     assert isinstance(result, tuple)
                     self.assertEqual([item.id for item in result], [f"window-{key}-{phase}"])
 
@@ -240,7 +321,7 @@ class Standing(unittest.TestCase):
         host = StandingHost(stdout="fictitious unreadable reply")
         host.hold(backuplock.UNAVAILABLE_LOCK, _COMMAND_RECORD)
         holder = command_holder(host)
-        self.assertEqual(standing(host, RENDERED, holder=holder, now=START, timezone=UTC), report.Problem(
+        self.assertEqual(standing(host, RENDERED, holder=holder, now=START, timezone=UTC, kept_turns="off"), report.Problem(
             "maintenance window reader returned an unreadable event.", f"Run {report.command('apply')}, then retry.",
         ))
 
@@ -256,10 +337,10 @@ class Standing(unittest.TestCase):
         self.assertEqual(fallback, backuplock.Holding(True, nested))
 
         with patch.object(host, "stat", wraps=host.stat) as read_lock:
-            self.assertEqual(standing(host, RENDERED, holder=primary, now=START, timezone=UTC), (
+            self.assertEqual(standing(host, RENDERED, holder=primary, now=START, timezone=UTC, kept_turns="off"), (
                 command_announcement(_COMMAND_RECORD, None, START, UTC),
             ))
-            self.assertEqual(standing(host, RENDERED, holder=fallback, now=START, timezone=UTC), (
+            self.assertEqual(standing(host, RENDERED, holder=fallback, now=START, timezone=UTC, kept_turns="off"), (
                 command_announcement(nested, None, START, UTC),
             ))
             read_lock.assert_not_called()
@@ -271,8 +352,8 @@ class Standing(unittest.TestCase):
         window = Window(KEY, START, END, EVENT.at, EVENT.actor)
         zone = ZoneInfo("America/Denver")
         with patch.object(host, "read_text", wraps=host.read_text) as read:
-            ahead = standing(host, RENDERED, holder=holder, now=EVENT.at, timezone=zone, install_home=_INSTALL_HOME)
-            under_way = standing(host, RENDERED, holder=holder, now=START, timezone=zone, install_home=_INSTALL_HOME)
+            ahead = standing(host, RENDERED, holder=holder, now=EVENT.at, timezone=zone, kept_turns="off", install_home=_INSTALL_HOME)
+            under_way = standing(host, RENDERED, holder=holder, now=START, timezone=zone, kept_turns="off", install_home=_INSTALL_HOME)
         read.assert_not_called()
         assert isinstance(ahead, tuple) and isinstance(under_way, tuple)
         command_ahead, window_ahead = ahead
@@ -312,7 +393,7 @@ class Standing(unittest.TestCase):
         window = Window(KEY, START, END, EVENT.at, EVENT.actor)
         with patch.object(host, "read_text", wraps=host.read_text) as read:
             self.assertEqual(
-                standing(host, RENDERED, holder=holder, now=START, timezone=UTC, install_home=_INSTALL_HOME),
+                standing(host, RENDERED, holder=holder, now=START, timezone=UTC, kept_turns="off", install_home=_INSTALL_HOME),
                 window_announcements(window, START, UTC),
             )
         read.assert_not_called()
@@ -330,7 +411,7 @@ class Standing(unittest.TestCase):
                 index = command.index("--revision") + 1
                 command[index] = altered_revision(command[index])
                 host.files[COMPOSE_PATH] = yaml.safe_dump(compose)
-                result = standing(host, RENDERED, holder=holder, now=START, timezone=UTC, install_home=_INSTALL_HOME)
+                result = standing(host, RENDERED, holder=holder, now=START, timezone=UTC, kept_turns="off", install_home=_INSTALL_HOME)
                 assert isinstance(result, tuple)
                 [notice] = result
                 self.assertRegex(notice.id, r"^model-under-test-[a-f0-9]{12}$")
@@ -352,7 +433,7 @@ class Standing(unittest.TestCase):
             (END, None, "GIDEON is answering from a model under test."),
         ):
             with self.subTest(now=now):
-                result = standing(host, RENDERED, holder=holder, now=now, timezone=zone, install_home=_INSTALL_HOME)
+                result = standing(host, RENDERED, holder=holder, now=now, timezone=zone, kept_turns="off", install_home=_INSTALL_HOME)
                 assert isinstance(result, tuple)
                 identifier = result[-1].id if identifier is None else identifier
                 self.assertEqual(result, (
@@ -361,7 +442,7 @@ class Standing(unittest.TestCase):
                 ))
         host.files[_LOCK_PATH] = MODELS_LOCK_TEXT
         self.assertEqual(
-            standing(host, RENDERED, holder=holder, now=START, timezone=zone, install_home=_INSTALL_HOME),
+            standing(host, RENDERED, holder=holder, now=START, timezone=zone, kept_turns="off", install_home=_INSTALL_HOME),
             window_announcements(window, START, zone),
         )
 
@@ -383,7 +464,7 @@ class Standing(unittest.TestCase):
                 expected = servedpins.differing_pins(host, RENDERED, install_home=_INSTALL_HOME)
                 assert isinstance(expected, report.Problem)
                 self.assertEqual(standing(
-                    host, RENDERED, holder=command_holder(host), now=START, timezone=UTC, install_home=_INSTALL_HOME,
+                    host, RENDERED, holder=command_holder(host), now=START, timezone=UTC, kept_turns="off", install_home=_INSTALL_HOME,
                 ), expected)
 
     def test_unreadable_lock_table_is_a_problem(self) -> None:
@@ -394,7 +475,7 @@ class Standing(unittest.TestCase):
         self.assertIsInstance(holder, report.Problem)
         assert isinstance(holder, report.Problem)
         self.assertIn(backuplock.LOCK_TABLE, holder.fix)
-        self.assertIs(standing(host, RENDERED, holder=holder, now=START, timezone=UTC), holder)
+        self.assertIs(standing(host, RENDERED, holder=holder, now=START, timezone=UTC, kept_turns="off"), holder)
         self.assertEqual(host.calls, [])
 
     def test_standing_passes_the_window_read_bound(self) -> None:
@@ -402,6 +483,6 @@ class Standing(unittest.TestCase):
         holder = command_holder(host)
         timeout = 2.5
         with patch.object(host, "run", wraps=host.run) as run:
-            self.assertEqual(standing(host, RENDERED, holder=holder, now=START, timezone=UTC, timeout=timeout), ())
+            self.assertEqual(standing(host, RENDERED, holder=holder, now=START, timezone=UTC, kept_turns="off", timeout=timeout), ())
             run.assert_called_once()
             self.assertEqual(run.call_args.kwargs["timeout"], timeout)

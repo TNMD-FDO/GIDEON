@@ -12,15 +12,18 @@ a boolean, omitting the background-task key avoids follow-up work, and
 the session token is not limited to an allowlist of endpoints.
 Its four callers are ``gideon.evaluation.turns.run.ApiTurnDriver``, ``engine verify``'s
 frontend case, ``tests/contract/search_sentinel.py``, and the new-chat case in
-``tests/contract/owui_legal_pipe.py``. Each identifies its own turn's chat
+``tests/contract/owui_legal_pipe.py``. Each new-chat caller identifies its own turn's chat
 through ``find_turn_chat`` — the one chat, among those new since the turn,
 whose stored ``history.messages`` holds both minted ids — and deletes that
 chat alone, so two sessions signed in as the one eval identity at once
 neither read nor delete each other's records.
+The follow-up form used by ``ApiTurnDriver`` names that chat and the answer
+it replies to, sending the stored history before the new user message. It
+reads the new messages by chat id, without another chat listing.
 """
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from typing import Final, cast
 from urllib.parse import quote
@@ -66,8 +69,8 @@ class ListedModel:
 class StoredTurn:
     """The stored user and assistant messages and any record problem."""
 
-    assistant: Mapping[str, object] | None = None
-    user: Mapping[str, object] | None = None
+    assistant: Mapping[str, object] | None = field(default=None, repr=False)
+    user: Mapping[str, object] | None = field(default=None, repr=False)
     problem: Problem | None = None
 
 
@@ -76,8 +79,7 @@ class TurnChat:
     """The chat identified for a turn, its stored messages, or a refusal.
 
     ``chat_id`` and ``stored`` are both set, or both ``None`` with ``problem``
-    carrying the refusal; ``candidates`` counts the chats new since the turn
-    either way.
+    carrying the refusal; ``candidates`` counts the chats considered either way.
     """
 
     chat_id: str | None
@@ -171,36 +173,47 @@ def managed_turn(
     timestamp: int,
     features: Mapping[str, bool] | None = None,
     rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
+    chat_id: str | None = None,
+    parent_message_id: str | None = None,
+    history_messages: Sequence[Mapping[str, str]] | None = None,
 ) -> Problem | None:
-    """Submit one managed turn: the frontend creates the chat and answers ``null``.
+    """Submit a managed turn into a new or named chat and require ``null``.
 
-    The body is the browser's new-chat form: ``parent_id`` null, the
+    The new-chat form has ``parent_id`` null, the
     ``user_message`` with the two ids the caller mints, no
     ``session_id`` (that selects the background fan-out branch) and no
     ``background_tasks`` (absent, no title or tag task runs — one engine call).
+    A follow-up names its chat and the previous assistant as both parent ids,
+    and sends the chat's history before the new user message.
     ``features`` is the machine-caller mapping read by the completions route;
-    when supplied it is carried under the top-level ``features`` key.  When
-    absent, the body retains the existing shape used by the API driver and
-    ``engine verify``'s frontend case. A client bound expiry returns a
+    when supplied it is carried under the top-level ``features`` key. A new
+    chat without features retains the existing shape used by the API driver
+    and ``engine verify``'s frontend case. A client bound expiry returns a
     ``Timeout`` problem.
     """
 
+    if (chat_id is None) != (parent_message_id is None):
+        raise ValueError("A managed follow-up requires both chat id and parent message id.")
+    messages = [dict(message) for message in history_messages or ()]
+    messages.append({"role": "user", "content": prompt})
     body = {
         "model": listed_model.id,
         "stream": True,
-        "messages": [{"role": "user", "content": prompt}],
-        "parent_id": None,
+        "messages": messages,
+        "parent_id": parent_message_id,
         "user_message": {
             "id": user_id,
             "role": "user",
             "content": prompt,
-            "parentId": None,
+            "parentId": parent_message_id,
             "childrenIds": [assistant_id],
             "timestamp": timestamp,
             "models": [listed_model.id],
         },
         "id": assistant_id,
     }
+    if chat_id is not None:
+        body["chat_id"] = chat_id
     if features is not None:
         body["features"] = dict(features)
     try:
@@ -368,6 +381,53 @@ def find_turn_chat(
             _FIND_FIX,
         ),
     )
+
+
+def read_turn_chat(
+    client: Client,
+    chat_id: str,
+    *,
+    user_id: str,
+    assistant_id: str,
+    rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
+) -> TurnChat:
+    """Read a managed follow-up by its two minted ids in its named chat."""
+
+    messages = candidate_messages(client, chat_id)
+    if messages is None:
+        return TurnChat(None, None, 1, Problem("the turn's chat was not found.", _FIND_FIX))
+    if user_id not in messages and assistant_id not in messages:
+        return TurnChat(None, None, 1, Problem("the named chat does not hold the turn's ids.", _FIND_FIX))
+    stored = _stored_messages(messages, user_id=user_id, assistant_id=assistant_id, rendered_dir=rendered_dir)
+    return TurnChat(chat_id, stored, 1, None)
+
+
+def chat_history(client: Client, chat_id: str, assistant_id: str) -> list[dict[str, str]]:
+    """Read role and content along the stored parent chain ending at an assistant."""
+
+    path, _history_value, messages = _history(client, chat_id)
+    chain: list[dict[str, str]] = []
+    seen: set[str] = set()
+    message_id: str | None = assistant_id
+    while message_id is not None:
+        if not message_id or message_id in seen:
+            raise _invalid(path)
+        seen.add(message_id)
+        message = messages.get(message_id)
+        if not isinstance(message, Mapping):
+            raise _invalid(path)
+        role, content = message.get("role"), message.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            raise _invalid(path)
+        if not chain and role != "assistant":
+            raise _invalid(path)
+        parent_id = message.get("parentId")
+        if "parentId" not in message or (parent_id is not None and (not isinstance(parent_id, str) or not parent_id)):
+            raise _invalid(path)
+        chain.append({"role": role, "content": content})
+        message_id = parent_id
+    chain.reverse()
+    return chain
 
 
 def stored_current(

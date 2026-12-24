@@ -11,7 +11,7 @@ import httpx
 from gideon.turn import dense, lexical
 from gideon.turn.generation import PinnedGeneration
 from gideon.turn.provenance import RequestSpan
-from gideon.turn.states import LegWord, State, TurnFailure
+from gideon.turn.states import LegWord, State, TurnFailure, store_failure
 
 
 async def _read_member(
@@ -21,19 +21,19 @@ async def _read_member(
     try:
         credential = credential_file.read_text(encoding="utf-8").strip()
         if not credential:
-            raise TurnFailure(State.STORE_UNAVAILABLE, leg)
+            raise store_failure(leg, credential_empty=True)
         async with asyncio.timeout(timeout):
             started = clock()
             response = await request(credential)
             span = RequestSpan(started, clock())
     except (TimeoutError, httpx.TimeoutException):
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, leg) from None
-    except (OSError, UnicodeError, httpx.RequestError):
-        raise TurnFailure(State.STORE_UNAVAILABLE, leg) from None
+    except (OSError, UnicodeError, httpx.RequestError) as error:
+        raise store_failure(leg, error=error) from None
     if response.status_code == HTTPStatus.NOT_FOUND:
         return False, span
     if response.status_code != HTTPStatus.OK:
-        raise TurnFailure(State.STORE_UNAVAILABLE, leg)
+        raise store_failure(leg, status_code=response.status_code)
     try:
         reply = response.json()
     except ValueError:

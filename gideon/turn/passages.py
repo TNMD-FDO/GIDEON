@@ -12,7 +12,7 @@ import httpx
 from gideon.turn.fusion import PoolEntry
 from gideon.turn.passagevalue import Passage as Passage
 from gideon.turn.prompt import SECTION_LABELS
-from gideon.turn.states import StageWord, State, TurnFailure
+from gideon.turn.states import StageWord, State, TurnFailure, store_failure
 from gideon.turn.tier import PRECEDENTIAL_VALUES
 
 # exempt: a starting bound, corrected by the M1 reading.
@@ -68,16 +68,16 @@ async def fetch(
     try:
         password = password_file.read_text(encoding="utf-8").strip()
         if not password:
-            raise TurnFailure(State.STORE_UNAVAILABLE, word)
+            raise store_failure(word, credential_empty=True)
         async with asyncio.timeout(timeout):
             response = await client.post(f"/{index}/_mget", auth=(user, password), json=body)
     except (TimeoutError, httpx.TimeoutException):
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, word) from None
-    except (OSError, UnicodeError, httpx.RequestError):
-        raise TurnFailure(State.STORE_UNAVAILABLE, word) from None
+    except (OSError, UnicodeError, httpx.RequestError) as error:
+        raise store_failure(word, error=error) from None
 
     if response.status_code != HTTPStatus.OK:
-        raise TurnFailure(State.STORE_UNAVAILABLE, word)
+        raise store_failure(word, status_code=response.status_code)
     try:
         reply = response.json()
     except (ValueError, RecursionError):
@@ -166,16 +166,16 @@ async def fetch_by_id(
     try:
         password = password_file.read_text(encoding="utf-8").strip()
         if not password:
-            raise TurnFailure(State.STORE_UNAVAILABLE, word)
+            raise store_failure(word, credential_empty=True)
         async with asyncio.timeout(timeout):
             response = await client.post(f"/{index}/_mget", auth=(user, password), json=body)
     except (TimeoutError, httpx.TimeoutException):
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, word) from None
-    except (OSError, UnicodeError, httpx.RequestError):
-        raise TurnFailure(State.STORE_UNAVAILABLE, word) from None
+    except (OSError, UnicodeError, httpx.RequestError) as error:
+        raise store_failure(word, error=error) from None
 
     if response.status_code != HTTPStatus.OK:
-        raise TurnFailure(State.STORE_UNAVAILABLE, word)
+        raise store_failure(word, status_code=response.status_code)
     try:
         reply = response.json()
     except (ValueError, RecursionError):

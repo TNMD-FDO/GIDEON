@@ -26,6 +26,7 @@ OPENSEARCH_USER_ENV: Final = "GIDEON_WORKER_OPENSEARCH_USER"
 OPENSEARCH_PASSWORD_FILE_ENV: Final = "GIDEON_WORKER_OPENSEARCH_PASSWORD_FILE"
 QDRANT_URL_ENV: Final = "GIDEON_WORKER_QDRANT_URL"
 QDRANT_KEY_FILE_ENV: Final = "GIDEON_WORKER_QDRANT_KEY_FILE"
+SERVING_CEILING_CHUNKS_ENV: Final = "GIDEON_WORKER_SERVING_CEILING_CHUNKS"
 EMBED_URL_ENV: Final = "GIDEON_WORKER_EMBED_URL"
 EMBED_MODEL_ENV: Final = "GIDEON_WORKER_EMBED_MODEL"
 EMBED_SPACE_ENV: Final = "GIDEON_WORKER_EMBED_SPACE"
@@ -48,7 +49,7 @@ class WorkerSettingsError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Database and service coordinates, secret paths, and upload and parse paths."""
+    """Service coordinates, secret and upload paths, and the search ceiling."""
 
     database_host: str
     database_port: int
@@ -74,6 +75,7 @@ class Settings:
     embed_model: str | None = None
     embed_space: str | None = None
     embed_dimensions: int | None = None
+    serving_ceiling_chunks: int | None = None
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -248,6 +250,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         embed_model=embed_model,
         embed_space=embed_space,
         embed_dimensions=embed_dimensions,
+        serving_ceiling_chunks=(
+            _positive_integer(values, SERVING_CEILING_CHUNKS_ENV)
+            if SERVING_CEILING_CHUNKS_ENV in values else None
+        ),
     )
 
 

@@ -1,10 +1,13 @@
-"""Check CI runner routing, labels, Docker context, concurrency, job limits, guards, gate flags, and crash reporting."""
+"""Check CI runner routing, labels, Docker context, concurrency, job limits, guards, gate flags, crash reporting, and the smoke step's skips."""
 
 from __future__ import annotations
 
 import copy
 import json
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -269,6 +272,14 @@ class CiWorkflowTests(unittest.TestCase):
 
     def test_checked_in_workflow_follows_runner_contract(self) -> None:
         self.assertEqual(workflow_findings(self.workflow), [])
+
+    def test_frontend_contract_runs_the_three_modules_in_order(self) -> None:
+        steps = self.workflow["jobs"]["frontend-contract"]["steps"]
+        self.assertEqual([step["run"] for step in steps if "run" in step], [
+            "python3 -m unittest tests/contract/owui_apply_manifest.py",
+            "python3 -m unittest tests/contract/owui_legal_pipe.py",
+            "python3 -m unittest tests/contract/owui_reconcile_tables.py",
+        ])
 
     def test_seeded_context_jobs_require_the_provisioned_job_context(self) -> None:
         for name in sorted(_CONTEXT_JOBS):
@@ -619,3 +630,115 @@ class CiWorkflowTests(unittest.TestCase):
                 marker = seed["jobs"]["checks"]["steps"][0]
                 marker["run"] = re.sub(r'"[^"]+"', f'"{path}"', marker["run"], count=1)
                 self.assertIn("checks: crash report marker", self.seeded_findings(seed))
+
+
+# The day refusal of run 51376207388 (e8a9a164d): the pushed smoke counted 38
+# engine calls against the installed v0.5.5's any-hour allowance of 30.
+_SKEW_TRANSCRIPT = (
+    "preconditions: ok — root, render inputs, CI data root, integration network, and internal network "
+    "are available; engine lock taken\n"
+    "load: ok — eval-v1: 1513 cases, 382 in smoke, digest d9763efd\n"
+    "preconditions: refuse — outside the quiet window: office hours (10:17 America/Chicago, Wednesday); "
+    "38 engine calls exceed the any-hour allowance of 30 Fix: Next opening is 2026-12-23T19:00:00-06:00; "
+    "38 engine calls exceed the any-hour allowance of 30; add --force for an announced window.\n"
+    "smoke: refuse — eval run --slice smoke --stack ci --kind smoke exited 1 Fix: Read the eval run rows "
+    "above, the gate's first, then retry.\n"
+)
+
+
+def smoke_step() -> tuple[str, str]:
+    """Return the push smoke's `Smoke on the sibling` shell line and script from the checked-in workflow."""
+
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = [step for step in workflow["jobs"]["smoke"]["steps"] if step.get("id") == "smoke"]
+    if len(steps) != 1:
+        raise AssertionError("expected one step with id smoke")
+    return str(steps[0]["shell"]), str(steps[0]["run"])
+
+
+class SmokeStepTests(unittest.TestCase):
+    """Run the smoke step under its own shell line over a fake wrapper's transcript and exit."""
+
+    def run_step(
+        self, transcript: str, code: int, *, tee_fails: bool = False, output_fails: bool = False
+    ) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            sudo = bin_dir / "sudo"
+            sudo.write_text('#!/bin/bash\ncat "$FAKE_TRANSCRIPT"\nexit "$FAKE_CODE"\n', encoding="utf-8")
+            sudo.chmod(0o755)
+            if tee_fails:
+                # The transcript is written whole, then the write reports a failure.
+                tee = bin_dir / "tee"
+                tee.write_text('#!/bin/bash\n/usr/bin/tee "$@"\nexit 1\n', encoding="utf-8")
+                tee.chmod(0o755)
+            (root / "transcript.txt").write_text(transcript, encoding="utf-8")
+            output = root / "output.txt"
+            if output_fails:
+                output.mkdir()
+            else:
+                output.write_text("", encoding="utf-8")
+            environment = {
+                "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "RUNNER_TEMP": str(root),
+                "GITHUB_OUTPUT": str(output),
+                "FAKE_TRANSCRIPT": str(root / "transcript.txt"),
+                "FAKE_CODE": str(code),
+                "LC_ALL": "C.UTF-8",
+            }
+            shell, script = smoke_step()
+            if shell == "bash":
+                # Actions' own expansion of the bare bash shell.
+                shell = "bash --noprofile --norc -e -o pipefail {0}"
+            (root / "step.sh").write_text(script, encoding="utf-8")
+            argv = [str(root / "step.sh") if word == "{0}" else word for word in shell.split()]
+            self.assertIn(str(root / "step.sh"), argv)
+            ran = subprocess.run(
+                argv,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual((root / "smoke.txt").read_text(encoding="utf-8"), transcript)
+            return ran.returncode, "" if output_fails else output.read_text(encoding="utf-8")
+
+    def test_the_release_skew_refusal_reads_as_a_skip(self) -> None:
+        self.assertEqual(self.run_step(_SKEW_TRANSCRIPT, 1), (0, "skipped=true\n"))
+
+    def test_a_failed_transcript_or_output_write_stays_red(self) -> None:
+        skipped = "preconditions: ok — lock held\nskipped: ok — engine busy; the sibling untouched\n"
+        for name, transcript, code in (("skew", _SKEW_TRANSCRIPT, 1), ("skip", skipped, 0)):
+            with self.subTest(name, write="tee"):
+                self.assertEqual(self.run_step(transcript, code, tee_fails=True), (1, ""))
+            with self.subTest(name, write="output"):
+                self.assertNotEqual(self.run_step(transcript, code, output_fails=True)[0], 0)
+
+    def test_another_refusal_stays_red(self) -> None:
+        evaluated = (
+            "preconditions: ok — office hours, 30 engine calls within the any-hour allowance of 30, "
+            "engine lock taken\n"
+            "smoke: refuse — eval run --slice smoke --stack ci --kind smoke exited 1 Fix: Read the eval run "
+            "rows above, the gate's first, then retry.\n"
+        )
+        uncounted = (
+            "preconditions: refuse — outside the quiet window: office hours (10:17 America/Chicago, "
+            "Wednesday) Fix: Next opening is 2026-12-23T19:00:00-06:00; add --force for an announced window.\n"
+        )
+        skew_in_detail_alone = _SKEW_TRANSCRIPT.replace(" Fix: Next opening", " Next opening")
+        for name, transcript in (
+            ("evaluated", evaluated),
+            ("uncounted", uncounted),
+            ("no fix", skew_in_detail_alone),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self.run_step(transcript, 1), (1, ""))
+
+    def test_a_skip_and_a_pass_keep_their_reading(self) -> None:
+        skipped = "preconditions: ok — lock held\nskipped: ok — engine busy; the sibling untouched\n"
+        self.assertEqual(self.run_step(skipped, 0), (0, "skipped=true\n"))
+        self.assertEqual(self.run_step("smoke: ok — eval run exited 0\n", 0), (0, ""))
+        self.assertEqual(self.run_step(skipped, 1), (1, ""))
+        self.assertEqual(self.run_step(_SKEW_TRANSCRIPT, 0), (0, ""))

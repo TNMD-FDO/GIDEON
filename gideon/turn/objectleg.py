@@ -16,7 +16,7 @@ from gideon.turn import lexical
 from gideon.turn.fusion import LegHit
 from gideon.turn.objects import ObjectSearch, TurnObject, object_leg
 from gideon.turn.provenance import RequestSpan
-from gideon.turn.states import State, TurnFailure
+from gideon.turn.states import State, TurnFailure, store_failure
 
 # exempt: a starting bound, corrected by the M1 reading.
 OBJECT_LEG_TIMEOUT_SECONDS: Final = 2.0
@@ -151,7 +151,7 @@ async def search(
     try:
         password = password_file.read_text(encoding="utf-8").strip()
         if not password:
-            raise TurnFailure(State.STORE_UNAVAILABLE, "objects")
+            raise store_failure("objects", credential_empty=True)
         async with asyncio.timeout(timeout):
             started = clock()
             response = await client.post(
@@ -161,12 +161,12 @@ async def search(
             span = RequestSpan(started, clock())
     except (TimeoutError, httpx.TimeoutException):
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, "objects") from None
-    except (OSError, UnicodeError, httpx.RequestError):
-        raise TurnFailure(State.STORE_UNAVAILABLE, "objects") from None
+    except (OSError, UnicodeError, httpx.RequestError) as error:
+        raise store_failure("objects", error=error) from None
     if response.status_code == HTTPStatus.NOT_FOUND:
         raise TurnFailure(State.NO_LIVE_GENERATION, "objects")
     if response.status_code != HTTPStatus.OK:
-        raise TurnFailure(State.STORE_UNAVAILABLE, "objects")
+        raise store_failure("objects", status_code=response.status_code)
     try:
         reply = response.json()
     except ValueError:

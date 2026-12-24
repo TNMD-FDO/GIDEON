@@ -4,6 +4,7 @@ import re
 import unittest
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 from uuid import UUID
@@ -400,8 +401,12 @@ class SectionOverHost(unittest.TestCase):
                 self.assertIn("1 findings", report.problem)
                 self.assertIn(finding.key_path, report.problem)
                 self.assertIn(finding.problem, report.problem)
-                self.assertEqual(report.fix, finding.fix)
+                self.assertEqual(report.fix, challenger.CHALLENGER_FIX)
                 self.assertEqual(host.calls, [])
+
+    def test_the_module_uses_no_read_fix(self) -> None:
+        source = Path(challenger_section.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("read_fix", source)
 
     def test_none_set_is_one_skipped_row_without_a_query(self) -> None:
         host = _host("version: 1\nchallenger: null\n")

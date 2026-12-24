@@ -1,7 +1,7 @@
 # Rendered by gideon render — never hand-edit. Re-run gideon apply after editing /etc/gideon/site.yaml.
 release: "fixture"
 inputs:
-  site_sha256: "b40444b4f88d5d66f078b6f5d020e1ef0c7255b107d84ca734b689795405fdb2"
+  site_sha256: "8d1b3f79c5916ad532fc646b2b12a314d95fd05354e5532fa12179829aff2776"
   host_lock_sha256: "1b6c3fa285f6fb12f872512d9ea48187ee6ffb9895a4d5536d6136ba3a947b13"
   models_lock_sha256: "11ef57b5fb7508db42e16c623fa9c4879692f0ec63efaad0b0ecc5f4991aed13"
   egress_sha256: "38e0120a7478c8e36af86a77a86a1f789efa4c1ebe9d505c3447b04f088f742b"
@@ -17,7 +17,7 @@ inputs:
   build_box: true
 files:
   compose.yaml:
-    sha256: "d8ec23682a68445a8787bd933567e5b915528a256b6dd395e5bdee69195de9b3"
+    sha256: "2020048bee16fc65225ac1e1601f5c34291fdb5f19afeae637f8a9d8306fc1a8"
     mode: "0644"
     owners: []
   "prometheus/prometheus.yml":
@@ -46,7 +46,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/contact-points.yaml":
-    sha256: "b300d368abb4c768dc9e7fa346fc481d13bb5ca8831ffc246c313278af3341ef"
+    sha256: "b0330cc46f20df2877613410f35bad06560791a517e16960c2b08bf67adf43ba"
     mode: "0644"
     owners:
       - "grafana"
@@ -61,7 +61,7 @@ files:
     owners:
       - "grafana"
   "grafana/provisioning/alerting/rules.yaml":
-    sha256: "3241519562114cddcdfbde3a0119aa9efca1a57ceb6eae2ea516e16f733ea719"
+    sha256: "8d6e8222a306ad7f55286259578e93b213bd18f06e195498d28c0093fd4c9349"
     mode: "0644"
     owners:
       - "grafana"
@@ -96,7 +96,7 @@ files:
     owners:
       - "grafana"
   "grafana/dashboards/gideon-evaluation.json":
-    sha256: "33f76eec1cf3e22fd50f28b6f4729de49a62efac3795b7a79e1d74c7202a3a73"
+    sha256: "6d057402ca1fe4b36da1962949c19f772d9660f9b08167d8490c755a3a5a4632"
     mode: "0644"
     owners:
       - "grafana"
@@ -121,17 +121,17 @@ files:
     owners:
       - "postgres"
   "caddy/Caddyfile":
-    sha256: "1b6049ce76da815ca098eb3e9df2f5d15d48854f37fc41ed46be4bd91fedb640"
+    sha256: "dc6492c15ccf955f9758120328c2795f33e4fa96a16a22606216eed375a68264"
     mode: "0644"
     owners:
       - "caddy"
   "open-webui/env":
-    sha256: "bbf58a36f5ff51aea3cea74508daf0f9ebf3a2fd4e9b8aee0d14cf5ee53f771f"
+    sha256: "172c263132690888cb4d5c884fcb8e85bd3d80f4bb5ae6d41644b72f57412c1b"
     mode: "0600"
     owners:
       - "open-webui"
   "open-webui/manifest.yaml":
-    sha256: "c210e10244c645204bedce74d878b0ecc0e4d66f83a22ac1a802ef5f9a082f72"
+    sha256: "c2cc092d3d18deb3dd9ddc46b7202f36f8de95e0062cf65f5cc2999d2c5806fc"
     mode: "0644"
     owners: []
   "gideon-api/instruction.txt":
@@ -312,15 +312,15 @@ services:
   prometheus: "ad513d0a933033e5af963ef5de8fde81c1440b83502b7c05144961812f75173f"
   node-exporter: "089a95c114c26e4af94a3e3e9f794864a078c1dccfa0d69225447bac4aad1d48"
   grafana: "0c0c9ffc9aa84f748853f7da9e2072e2585aae8ce4b51b087eeb55a799512160"
-  postgres: "5f3a4f1b0c8e3cb7f2f76aa0db41a9c5f2ed31ecfb6f3b71a9c0ab3e940f70a9"
+  postgres: "03fa041aee3b05eceffad832f0c19e0ca1a5b7bcd9cb9816a2bdb116e34c4ece"
   qdrant: "d8503702fb8c8eaffbeaf8cca3aea5983afa8820eea5b9e8f01d7757c8d01f51"
   opensearch: "f8289290eadf7d85e98819a09d6bf39c4ae88538639c381f463ba1f212733a87"
-  open-webui: "a696ca4a3c162590a4697909bcb9c7921136dd86dbd44c3f27a9f7f36e07f9cd"
+  open-webui: "2f9428784c3ba2e7b0df7a4dd788376eab95224481e6580a8b76b937645f37d4"
   gideon-generator: "5568bee6e672194e56c419842484b9039c037e7902e04191e944c23e7d55fd1e"
   gideon-embed: "9d97e4fac9021e9e397b98608972b30f723bd6bed9a75828002f02d1b3bb2979"
   gideon-rerank-2: "8a8dc702bea95b6c1898c5aa3c9f468b7f006678b3720f42370b004707a89dd0"
   gideon-api: "0c88de58e2734e36b9d4fee044d3e613eab09d2073c2b166030bff10b4dbf9ee"
-  gideon-worker: "bcb02771719126557a95e38937497cc3a5adbd167411b9850314c19b4c05a7a9"
+  gideon-worker: "d37791268bed34446fc27a947f9ba0f3fecb77beff2015c7006eb4dc990c94c6"
   gideon-parse-1: "684be9b5f8c2c0695b38b793d593a105590eb174326df8445ebdf303d870223c"
   gideon-parse-2: "62d9859176b13966c017df6d1153b3b0dbc83869a9ef60b05023a225061d9f10"
   gideon-egress: "d961fa13530a157ee903e72d7e505dc032d5fa0e658054b6e698cbf11d35bae8"

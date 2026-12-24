@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from gideon.host import report, stack, staging, worker
-from gideon.host.courts import CIRCUITS, LEVELS, STATE_CODES, CourtMap
+from gideon.host.courts import CIRCUITS, LEVELS, STATE_CODES, CourtGeography, CourtMap
 from gideon.host.render.worker import (
     CASELAW_FAILURE_NAME,
     CASELAW_FAILURE_REASONS,
@@ -332,15 +332,6 @@ class CitationCounts:
     by_form: dict[str, int]
     case_rows: int
     case_resolved: int
-
-
-@dataclass(frozen=True, slots=True)
-class CourtGeography:
-    """Geography passed to a court job from the release court map."""
-
-    level: str
-    circuit: str | None
-    state: str | None
 
 
 @dataclass(frozen=True, slots=True)

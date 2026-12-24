@@ -12,6 +12,7 @@ from typing import Any, cast
 
 from gideon.host.sysio import Command, PathLike
 from gideon.improvement import triggers
+from gideon.improvement.sections import shape
 from gideon.improvement.triggers import (
     Clause,
     Condition,
@@ -171,6 +172,7 @@ class CommittedArtifact(unittest.TestCase):
                 ("stage-1-reranker", "watching", "omission", "E5"),
                 ("embed-bulk", "watching", "unavailable", "E7"),
                 ("eval-set-cut", "watching", "candidates", "M34"),
+                ("abstention-floor", "watching", "ratings", "E26"),
             ],
         )
         self.assertEqual(
@@ -228,6 +230,13 @@ class CommittedArtifact(unittest.TestCase):
             "newer than the snapshot in each of two 30-day windows running.",
         )
 
+        floor = result.registry.by_id["abstention-floor"]
+        self.assertEqual(floor.reopens, "§12.6")
+        self.assertEqual(floor.condition, Condition((
+            Clause("abstention_floor_rated", "at-least", 5, runs=2),
+            Clause("abstention_floor_down_pct", "above", 50, runs=2),
+        )))
+
         cases = {
             "hyde": (Clause("dense_recall_deficit", "above", 0, runs=2),),
             "re-plan": (Clause("false_abstentions_absent_from_pool", "above", 1, runs=2),),
@@ -276,6 +285,12 @@ class CommittedArtifact(unittest.TestCase):
 
 class VocabularyDrift(unittest.TestCase):
     """The committed file uses only the loader's closed vocabularies."""
+
+    def test_ratings_vocabulary_matches_shape_rows_in_order(self) -> None:
+        self.assertEqual(triggers.MEASURES["ratings"], tuple(
+            f"{name.replace('/', '_')}_{suffix}"
+            for name in shape.ROW_NAMES for suffix in ("rated", "down_pct")
+        ))
 
     def test_committed_file_keys_and_values_are_registered(self) -> None:
         result = load_trigger_registry(ARTIFACT)
@@ -522,6 +537,17 @@ class Validation(unittest.TestCase):
         self.assert_errors(errors, "triggers[0].condition.any[0].figure")
         error, = errors
         self.assertIn("measure 'candidates' does not supply this figure", error.problem)
+
+    def test_ratings_rejects_an_unknown_figure_in_an_all_clause(self) -> None:
+        clause = {"figure": "fictional_rating_score", "op": "above", "value": 7}
+        errors = validate_trigger_registry(_entry_document(
+            measure="ratings", condition={"all": [clause]},
+        ))
+        self.assert_errors(errors, "triggers[0].condition.all[0].figure")
+        error, = errors
+        self.assertEqual(error.problem, (
+            "Invalid value for 'triggers[0].condition.all[0].figure': measure 'ratings' does not supply this figure."
+        ))
 
     def test_state_rules_are_reported(self) -> None:
         cases = (

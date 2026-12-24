@@ -241,7 +241,7 @@ class LegalBuckets(unittest.IsolatedAsyncioTestCase):
     async def test_stored_legal_looks_and_runbook_cues_by_bucket(self) -> None:
         looks = turn_fixture("answer-looks.json")
         for name, cue in (
-            ("cited", "removals"), ("thin", "thin_support"), ("cut-short", "cut_short"),
+            ("cited", "removals"), ("thin", "thin_support"), ("addresses", "thin_support"), ("cut-short", "cut_short"),
             ("statutes", "cut_short"), ("statutes", "statutes"),
         ):
             case = looks[name]

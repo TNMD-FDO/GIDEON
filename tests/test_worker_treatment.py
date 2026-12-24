@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import re
+import time
 import unittest
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
@@ -33,6 +35,7 @@ from gideon.worker.treatment import (
 
 DOC_ID = "fictional-document"
 SAME_CIRCUIT = Geography("circuit", "ca6", None)
+RULES_5 = replace(RULES, trailing_history=False, overruling_case=False, finding_before=False)
 
 
 class Occurrences(unittest.TestCase):
@@ -137,6 +140,9 @@ class RuleChoices(unittest.TestCase):
             "procedural_before": False,
             "comma_skip": False,
             "actor_skip": False,
+            "trailing_history": False,
+            "overruling_case": False,
+            "finding_before": False,
         }
         self.assertEqual(
             {field.name: getattr(RULES_1, field.name) for field in fields(PatternRules)},
@@ -261,9 +267,10 @@ class ShippedSet(unittest.TestCase):
     def test_default_rules_are_the_shipped_set(self) -> None:
         self.assertEqual(RULES, replace(
             RULES_1, hyphenated=True, procedural_objects=True, procedural_before=True,
-            comma_skip=True, actor_skip=True,
+            comma_skip=True, actor_skip=True, trailing_history=True, overruling_case=True,
+            finding_before=True,
         ))
-        self.assertEqual(PATTERN_SET_ID, "treatment/patterns@5")
+        self.assertEqual(PATTERN_SET_ID, "treatment/patterns@6")
 
     def test_procedural_words_and_phrases_before_performed_verbs(self) -> None:
         previous_rules = replace(RULES, procedural_before=False)
@@ -391,6 +398,292 @@ class ShippedSet(unittest.TestCase):
                 self.assertEqual(
                     tuple(item.signal for item in occurrences(text)), expected,
                 )
+
+
+class AnchoredTreatment(unittest.TestCase):
+    earlier_case = "Fictitious Wrenwillow, 11 Example 22"
+    second_case = "Pretend Pebblewing, 33 Example 44"
+    anchor_case = "Imaginary Moonquill, 55 Example 66"
+    actor_case = "Fictitious Quillwhistle, 77 Example 88"
+    later_case = "Imaginary Foxfeather, 99 Example 101"
+
+    def assert_kept(
+        self, text: str, rows: tuple[NewCitation, ...],
+        previous_indices: tuple[int, ...], kept_indices: tuple[int, ...],
+    ) -> None:
+        result = findings(text, rows, rules=RULES)
+        kept_ids = tuple(rows[index].citation_id for index in kept_indices)
+        self.assertEqual(tuple(row.citation_id for row in result), kept_ids)
+        previous = findings(text, rows, rules=RULES_5)
+        self.assertEqual(tuple(row.citation_id for row in previous),
+                         tuple(rows[index].citation_id for index in previous_indices))
+        self.assertEqual(result, tuple(row for row in previous if row.citation_id in kept_ids))
+
+    def test_trailing_history_signals_the_last_clause_and_preserves_actor(self) -> None:
+        text = (
+            f"{self.earlier_case}; see also {self.second_case}; "
+            f"{self.anchor_case}, overruled in part by {self.actor_case}."
+        )
+        rows = tuple(citation(text, case, ordinal=index, cluster=index + 1)
+                     for index, case in enumerate((self.earlier_case, self.second_case,
+                                                   self.anchor_case, self.actor_case)))
+        self.assert_kept(text, rows, (0, 1, 2), (2,))
+        result = findings(text, rows, rules=RULES)[0]
+        self.assertEqual((result.treatment_signal, result.qualifier, result.actor_citation_id),
+                         ("overruled", "in_part", rows[3].citation_id))
+
+    def test_trailing_history_keeps_parallel_cites(self) -> None:
+        parallel = "7 Example 8"
+        text = f"{self.earlier_case}; {self.anchor_case}, {parallel}, overruled by {self.actor_case}."
+        rows = (
+            citation(text, self.earlier_case, cluster=3),
+            citation(text, self.anchor_case, ordinal=1),
+            citation(text, parallel, ordinal=2),
+            citation(text, self.actor_case, ordinal=3, cluster=2),
+        )
+        self.assert_kept(text, rows, (0, 1, 2), (1, 2))
+
+    def test_trailing_history_keeps_cites_in_the_same_clause(self) -> None:
+        for joining in (" and ", ", affirmed in "):
+            with self.subTest(joining=joining):
+                text = f"{self.earlier_case}{joining}{self.anchor_case}, overruled by {self.actor_case}."
+                rows = (
+                    citation(text, self.earlier_case, cluster=3),
+                    citation(text, self.anchor_case, ordinal=1),
+                    citation(text, self.actor_case, ordinal=2, cluster=2),
+                )
+                self.assert_kept(text, rows, (0, 1), (0, 1))
+
+    def test_trailing_history_skips_cites_past_the_verb_clause(self) -> None:
+        text = f"{self.anchor_case}, overruled; see {self.later_case}."
+        rows = (citation(text, self.anchor_case), citation(text, self.later_case, ordinal=1))
+        self.assert_kept(text, rows, (0, 1), (0,))
+
+    def test_trailing_history_reads_each_tail_form(self) -> None:
+        for tail, closing in (
+            (" ", ""), (", ", ""), (", 9, ", ""),
+            (", 87-90, ", ""), (", 87–90, ", ""), (", 87—90, ", ""),
+            (", at 9, ", ""), (", n.5, ", ""), (", nn.3-4, ", ""),
+            (", 9 & n.5, ", ""), (", *3, ", ""), (" (1999), ", ""),
+            (" [explaining the holding], ", ""), (" (", ")"), (" [", "]"),
+        ):
+            with self.subTest(tail=tail):
+                text = f"{self.earlier_case}; {self.anchor_case}{tail}overruled by {self.actor_case}{closing}."
+                rows = (
+                    citation(text, self.earlier_case, cluster=3),
+                    citation(text, self.anchor_case, ordinal=1),
+                    citation(text, self.actor_case, ordinal=2, cluster=2),
+                )
+                self.assert_kept(text, rows, (0, 1), (1,))
+
+    def test_a_spaced_note_pincite_still_ends_the_sentence(self) -> None:
+        text = f"{self.earlier_case}; {self.anchor_case}, n. 5, overruled by {self.actor_case}."
+        rows = (
+            citation(text, self.earlier_case, cluster=3),
+            citation(text, self.anchor_case, ordinal=1),
+            citation(text, self.actor_case, ordinal=2, cluster=2),
+        )
+        self.assert_kept(text, rows, (), ())
+
+    def test_trailing_history_passes_over_a_whole_parenthetical(self) -> None:
+        for parenthetical in (
+            f"(explaining {self.second_case})",
+            f"(reviewing the reasoning; explaining {self.second_case})",
+        ):
+            with self.subTest(parenthetical=parenthetical):
+                text = (
+                    f"{self.earlier_case}; {self.anchor_case} {parenthetical}, "
+                    f"overruled by {self.actor_case}."
+                )
+                rows = (
+                    citation(text, self.earlier_case, cluster=3),
+                    citation(text, self.anchor_case, ordinal=1),
+                    citation(text, self.second_case, ordinal=2, cluster=4),
+                    citation(text, self.actor_case, ordinal=3, cluster=2),
+                )
+                self.assert_kept(text, rows, (0, 1, 2), (1, 2))
+
+    def test_trailing_history_requires_an_anchor(self) -> None:
+        for gap in (" was ", " (explaining the holding, ", " (explaining the holding], "):
+            with self.subTest(gap=gap):
+                text = f"{self.earlier_case}; {self.anchor_case}{gap}overruled by {self.actor_case}."
+                rows = (
+                    citation(text, self.earlier_case, cluster=3),
+                    citation(text, self.anchor_case, ordinal=1),
+                    citation(text, self.actor_case, ordinal=2, cluster=2),
+                )
+                self.assert_kept(text, rows, (0, 1), (0, 1))
+
+    def test_trailing_history_ignores_semicolons_inside_citations(self) -> None:
+        statute = "§§ 7; 8"
+        text = f"{self.earlier_case} under {statute} and {self.anchor_case}, overruled by {self.actor_case}."
+        rows = (
+            citation(text, self.earlier_case, cluster=3),
+            citation(text, statute, kind="law_cite", cluster=None, ordinal=1),
+            citation(text, self.anchor_case, ordinal=2),
+            citation(text, self.actor_case, ordinal=3, cluster=2),
+        )
+        self.assert_kept(text, rows, (0, 2), (0, 2))
+
+    def test_trailing_history_keeps_a_cite_reaching_left_of_the_verb_window(self) -> None:
+        verb = "overruled"
+        gap = f" and {self.anchor_case}, "
+        filler = "x" * (RULES.window - len(gap) - len(", ") - len(verb))
+        text = f"{self.earlier_case}, {filler}{gap}{verb} by {self.actor_case}."
+        rows = (
+            citation(text, self.earlier_case, cluster=3),
+            citation(text, self.anchor_case, ordinal=1),
+            citation(text, self.actor_case, ordinal=2, cluster=2),
+        )
+        section = Section("body", "majority", 0, len(text))
+        start = text.index(verb)
+        first, last = sentence(text, rows[0].char_start, rows[0].char_end, section, rows, RULES)
+        verb_first, _ = sentence(text, start, start + len(verb), section, rows, RULES)
+        self.assertLess(first, verb_first)
+        self.assertLess(rows[0].char_start, verb_first)
+        self.assertLessEqual(start + len(verb), last)
+        self.assert_kept(text, rows, (0, 1), (0, 1))
+
+    def test_overruling_case_keeps_the_treated_cite_in_its_clause(self) -> None:
+        text = (
+            f"{self.earlier_case}; {self.actor_case} (overruling {self.anchor_case}); "
+            f"see {self.later_case}."
+        )
+        rows = tuple(citation(text, case, ordinal=index, cluster=index + 1)
+                     for index, case in enumerate((self.earlier_case, self.actor_case,
+                                                   self.anchor_case, self.later_case)))
+        self.assert_kept(text, rows, (0, 1, 2, 3), (2,))
+
+    def test_overruling_case_without_an_anchor_is_unchanged(self) -> None:
+        text = (
+            f"After citing {self.earlier_case}, the panel explained its reasons for overruling "
+            f"{self.anchor_case}; see {self.later_case}."
+        )
+        rows = tuple(citation(text, case, ordinal=index, cluster=index + 1)
+                     for index, case in enumerate((self.earlier_case, self.anchor_case, self.later_case)))
+        self.assert_kept(text, rows, (0, 1, 2), (0, 1, 2))
+
+    def test_finding_before_excludes_a_performed_verb(self) -> None:
+        for phrase in ("clearly erroneous", "clearly\nerroneous", "CLEARLY ERRONEOUS"):
+            with self.subTest(phrase=phrase):
+                text = f"The finding was {phrase} before it was overruled under {self.anchor_case}."
+                self.assert_kept(text, (citation(text, self.anchor_case),), (0,), ())
+
+    def test_finding_before_spares_a_cite_own_history(self) -> None:
+        quoted = '("The finding was clearly erroneous on the record below.")'
+        for text, cases, kept in (
+            (f"{self.anchor_case} {quoted}, vacated and remanded, {self.actor_case}.",
+             (self.anchor_case, self.actor_case), (0, 1)),
+            (f"{self.earlier_case} {quoted}; {self.anchor_case}, 9 (1999), vacated and remanded.",
+             (self.earlier_case, self.anchor_case), (1,)),
+        ):
+            with self.subTest(text=text):
+                rows = tuple(citation(text, case, ordinal=index, cluster=index + 1)
+                             for index, case in enumerate(cases))
+                self.assert_kept(text, rows, (0, 1), kept)
+
+    def test_finding_before_keeps_reported_verbs(self) -> None:
+        text = f"Under {self.anchor_case}, the finding was clearly erroneous before it was overruled by {self.actor_case}."
+        rows = (citation(text, self.anchor_case), citation(text, self.actor_case, ordinal=1, cluster=2))
+        self.assert_kept(text, rows, (0,), (0,))
+
+    def test_finding_before_keeps_verbs_without_the_preceding_phrase(self) -> None:
+        for text in (
+            f"The finding was reconsidered before it was overruled under {self.anchor_case}.",
+            f"We overruled the finding described as clearly erroneous in {self.anchor_case}.",
+        ):
+            with self.subTest(text=text):
+                self.assert_kept(text, (citation(text, self.anchor_case),), (0,), (0,))
+
+    def test_later_verb_reads_a_cite_skipped_by_trailing_history(self) -> None:
+        text = (
+            f"{self.earlier_case}; {self.anchor_case}, overruled by {self.actor_case}, "
+            "and we later disapproved its reasoning."
+        )
+        rows = (citation(text, self.earlier_case, cluster=3),
+                citation(text, self.anchor_case, ordinal=1),
+                citation(text, self.actor_case, ordinal=2, cluster=2))
+        previous = findings(text, rows, rules=RULES_5)
+        self.assertEqual(tuple((row.citation_id, row.treatment_signal, row.char_start) for row in previous), (
+            (rows[0].citation_id, "overruled", text.index("overruled")),
+            (rows[1].citation_id, "overruled", text.index("overruled")),
+            (rows[2].citation_id, "disapproved", text.index("disapproved")),
+        ))
+        result = findings(text, rows, rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.treatment_signal, row.char_start) for row in result), (
+            (rows[0].citation_id, "disapproved", text.index("disapproved")),
+            (rows[1].citation_id, "overruled", text.index("overruled")),
+            (rows[2].citation_id, "disapproved", text.index("disapproved")),
+        ))
+        self.assertEqual(result[1:], previous[1:])
+
+    def test_later_verb_reads_a_cite_skipped_by_overruling_case(self) -> None:
+        text = f"{self.actor_case} (overruling {self.anchor_case}), and we later disapproved its reasoning."
+        rows = (citation(text, self.actor_case, cluster=2), citation(text, self.anchor_case, ordinal=1))
+        previous = findings(text, rows, rules=RULES_5)
+        self.assertEqual(tuple((row.citation_id, row.treatment_signal, row.char_start) for row in previous), (
+            (rows[0].citation_id, "overruled", text.index("overruling")),
+            (rows[1].citation_id, "overruled", text.index("overruling")),
+        ))
+        result = findings(text, rows, rules=RULES)
+        self.assertEqual(tuple((row.citation_id, row.treatment_signal, row.char_start) for row in result), (
+            (rows[0].citation_id, "disapproved", text.index("disapproved")),
+            (rows[1].citation_id, "overruled", text.index("overruling")),
+        ))
+        self.assertEqual(result[1], previous[1])
+
+    def test_each_new_rule_in_isolation_and_all_three_off(self) -> None:
+        examples = (
+            ("trailing_history", f"{self.earlier_case}; {self.anchor_case}, overruled.",
+             (self.earlier_case, self.anchor_case), (1,)),
+            ("overruling_case", f"{self.actor_case} (overruling {self.anchor_case}).",
+             (self.actor_case, self.anchor_case), (1,)),
+            ("finding_before", f"The finding was clearly erroneous before it was overruled under {self.anchor_case}.",
+             (self.anchor_case,), ()),
+        )
+        for shape, text, cases, kept in examples:
+            rows = tuple(citation(text, case, ordinal=index, cluster=index + 1)
+                         for index, case in enumerate(cases))
+            baseline = findings(text, rows, rules=RULES_1)
+            expected = tuple(baseline[index] for index in kept)
+            with self.subTest(shape=shape, rule="all off"):
+                self.assertEqual(tuple(row.citation_id for row in baseline),
+                                 tuple(row.citation_id for row in rows))
+                self.assertEqual(findings(text, rows, rules=RULES_5), baseline)
+                self.assertEqual(findings(text, rows, rules=RULES), expected)
+            for rule, changed in (
+                ("trailing_history", replace(RULES_1, trailing_history=True)),
+                ("overruling_case", replace(RULES_1, overruling_case=True)),
+                ("finding_before", replace(RULES_1, finding_before=True)),
+            ):
+                with self.subTest(shape=shape, rule=rule):
+                    self.assertEqual(findings(text, rows, rules=changed),
+                                     expected if rule == shape else baseline)
+
+    def test_tail_patterns_have_only_bounded_repeats(self) -> None:
+        patterns = {name: value for name, value in vars(treatment).items()
+                    if name.startswith("_TAIL_") and isinstance(value, re.Pattern)}
+        self.assertTrue(patterns)
+        for name, pattern in patterns.items():
+            with self.subTest(name=name):
+                # Escaped metacharacters include the literal star-page prefix.
+                expression = re.sub(r"\\.", "", pattern.pattern)
+                self.assertNotRegex(expression, r"(?:\*|\+|\{[0-9]+,\})")
+
+    def test_tail_walk_handles_long_adversarial_fragments(self) -> None:
+        for name, tail in (
+            ("whitespace", " " * 20_000), ("digits", "9" * 20_000),
+            ("dashes", "-–—" * 7_000), ("nested brackets", "([" * 10_000 + "])" * 10_000),
+        ):
+            with self.subTest(tail=name):
+                text = f"{self.earlier_case}; {self.anchor_case}, {tail} overruled."
+                rows = (citation(text, self.earlier_case, cluster=3),
+                        citation(text, self.anchor_case, ordinal=1))
+                rules = replace(RULES, window=len(text))
+                started = time.perf_counter()
+                result = findings(text, rows, rules=rules)
+                self.assertLess(time.perf_counter() - started, 1.0)
+                self.assertIn(rows[1].citation_id, tuple(row.citation_id for row in result))
 
 
 class ReportedAgent(unittest.TestCase):
@@ -629,6 +922,7 @@ class ReportedAgent(unittest.TestCase):
             (cited.citation_id, acting.citation_id),
             (other.citation_id, acting.citation_id),
         ))
+        self.assertEqual(result, findings(text, (cited, other, acting), rules=RULES_5))
 
     def test_fragment_whitespace_preserves_the_actor(self) -> None:
         text = f"{self.cited_case} was overruled by {self.acting_case}."

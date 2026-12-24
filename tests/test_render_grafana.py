@@ -1259,11 +1259,12 @@ class Alerting(unittest.TestCase):
                 self.assertEqual(
                     message,
                     "Proposals waiting on this box: {{ (index .Alerts 0).Values.B }}\n"
+                    "Rated answers waiting for review: {{ (index .Alerts 0).Values.E }}\n"
                     "Read them with gideon proposals.\n",
                 )
                 self.assertEqual(
                     [expression.strip() for expression in re.findall(r"{{(.*?)}}", message)],
-                    ["(index .Alerts 0).Values.B"],
+                    ["(index .Alerts 0).Values.B", "(index .Alerts 0).Values.E"],
                 )
                 self.assertNotIn(".Values.C", message)
                 self.assertNotIn(".Labels", message)
@@ -1678,31 +1679,60 @@ class Alerting(unittest.TestCase):
                 self.assertNotIn("{{", json.dumps(rule["annotations"]))
                 self.assertNotIn("$", json.dumps(rule["annotations"]))
 
-                query, reduce, threshold = rule["data"]
-                self.assertEqual(query["refId"], "A")
-                self.assertEqual(query["datasourceUid"], "gideon-rows")
-                self.assertEqual(query["model"]["datasource"]["uid"], "gideon-rows")
-                self.assertEqual(query["model"]["format"], "table")
-                sql = query["model"]["rawSql"]
-                self.assertEqual(
-                    re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql, re.IGNORECASE),
-                    ["audit_log"],
+                self.assertEqual(len(rule["data"]), 6)
+                self.assertEqual([entry["refId"] for entry in rule["data"]], ["A", "B", "D", "E", "F", "C"])
+                query, reduced, waiting_query, waiting_reduced, total, threshold = rule["data"]
+                source = (
+                    "FROM audit_log\n"
+                    f"WHERE kind = '{tally.TALLY_KIND}'\n"
+                    "  AND at <= $__timeTo()::timestamptz - interval '1 minute'\n"
+                    "ORDER BY at DESC LIMIT 1\n"
                 )
-                self.assertEqual(re.findall(r"WHERE kind = '([^']+)'", sql), [tally.TALLY_KIND])
-                self.assertEqual(re.findall(r"detail->>'([^']+)'", sql), ["fired"])
-                self.assertIn("fired", tally.DETAIL_KEYS)
-                self.assertIn("AS value", sql)
-                self.assertIn("ORDER BY at DESC LIMIT 1", sql)
-                self.assertEqual(reduce["refId"], "B")
-                self.assertEqual(reduce["model"]["type"], "reduce")
-                self.assertEqual(reduce["model"]["expression"], "A")
-                self.assertEqual(reduce["model"]["reducer"], "last")
+                for entry, ref, key, projection in (
+                    (query, "A", "fired", "(detail->>'fired')::double precision"),
+                    (waiting_query, "D", "waiting", "COALESCE((detail->>'waiting')::double precision, 0)"),
+                ):
+                    self.assertEqual(entry, {
+                        "refId": ref, "relativeTimeRange": {"from": 60, "to": 0},
+                        "datasourceUid": "gideon-rows", "model": {
+                            "datasource": {"type": "postgres", "uid": "gideon-rows"},
+                            "format": "table", "rawQuery": True,
+                            "rawSql": f"SELECT {projection} AS value\n{source}", "refId": ref,
+                        },
+                    })
+                    sql = entry["model"]["rawSql"]
+                    self.assertEqual(re.findall(r"detail->>'([^']+)'", sql), [key])
+                    self.assertIn(key, tally.DETAIL_KEYS)
+                    self.assertEqual(re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql, re.IGNORECASE), ["audit_log"])
+                    self.assertEqual(re.findall(r"WHERE kind = '([^']+)'", sql), [tally.TALLY_KIND])
+                    self.assertIn("ORDER BY at DESC LIMIT 1", sql)
+                    self.assertIn("$__timeTo()", sql)
+                    self.assertNotRegex(sql.lower(), r"\bnow\(\)|current_timestamp|clock_timestamp|statement_timestamp")
+                self.assertEqual(query["model"]["rawSql"].split("\n", 1)[1], waiting_query["model"]["rawSql"].split("\n", 1)[1])
+                self.assertEqual(query["relativeTimeRange"], waiting_query["relativeTimeRange"])
+                for entry, ref, expression in ((reduced, "B", "A"), (waiting_reduced, "E", "D")):
+                    self.assertEqual(entry, {
+                        "refId": ref, "relativeTimeRange": {"from": 0, "to": 0},
+                        "datasourceUid": "__expr__", "model": {
+                            "datasource": {"type": "__expr__", "uid": "__expr__"},
+                            "expression": expression, "reducer": "last", "refId": ref, "type": "reduce",
+                        },
+                    })
+                self.assertEqual(total, {
+                    "refId": "F", "relativeTimeRange": {"from": 0, "to": 0},
+                    "datasourceUid": "__expr__", "model": {
+                        "datasource": {"type": "__expr__", "uid": "__expr__"},
+                        "expression": "${B} + ${E}", "refId": "F", "type": "math",
+                    },
+                })
                 self.assertEqual(threshold["refId"], "C")
                 self.assertEqual(threshold["model"]["type"], "threshold")
-                self.assertEqual(threshold["model"]["expression"], "B")
+                self.assertEqual(threshold["model"]["expression"], "F")
                 self.assertEqual(
-                    threshold["model"]["conditions"][0]["evaluator"],
-                    {"params": [0], "type": "gt"},
+                    threshold["model"]["conditions"], [{
+                        "evaluator": {"params": [0], "type": "gt"}, "operator": {"type": "and"},
+                        "query": {"params": ["F", "5m", "now"]}, "reducer": {"params": [], "type": "avg"}, "type": "query",
+                    }],
                 )
 
     def test_upstream_rule_uses_the_record_open_and_first_sighting_sql(self) -> None:

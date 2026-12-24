@@ -11,16 +11,25 @@ rules, checked against the AST so nothing has to be imported to be caught:
   heavier dependencies later without dragging them onto the bare-host path.
 - ``gideon/host/`` is self-contained: **every** import, at any depth,
   resolves to the standard library, ``yaml``, or the checked set itself.
-- Shared package modules (currently ``gideon/guardrail/``) obey the
-  module-level rule: their imports resolve to the standard library, ``yaml``,
-  or the checked set itself.
+- Shared package modules (``gideon/guardrail/`` and the query-plan module
+  ``gideon/turn/plan.py`` with its package initializer) obey the module-level
+  rule: their imports resolve to the standard library, ``yaml``, or the
+  checked set itself. ``host/engine.py`` and ``host/enginesample.py`` read
+  the plan module.
 - ``eval run`` also runs as root under the bare host's ``python3``, so every
   module ``gideon/evaluation/command.py`` reaches through module-level
   imports, typing-only ones aside, resolves to the standard library,
   ``yaml``, or ``gideon`` itself.
+
+One rule is checked by importing: every module under ``gideon/host/``
+imports alone in a fresh interpreter with nothing imported first, so no
+entry point, test, or driver depends on another module having closed an
+import cycle before it. The modules are split into shards, each its own
+test, so the gate's workers share the sweep.
 """
 
 import ast
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -39,6 +48,8 @@ SHARED_MODULES = frozenset(
         PACKAGE / "guardrail" / "judge.py",
         PACKAGE / "guardrail" / "writer.py",
         PACKAGE / "guardrail" / "window.py",
+        PACKAGE / "turn" / "__init__.py",
+        PACKAGE / "turn" / "plan.py",
     }
 )
 ALLOWED_EXTERNAL = frozenset(sys.stdlib_module_names) | {"yaml"}
@@ -212,3 +223,62 @@ class ImportBoundary(unittest.TestCase):
         # A rename emptying the walk would pass vacuously.
         self.assertGreater(reached, 100)
         self.assertEqual(problems, [])
+
+
+LONE_IMPORT_SHARDS = 8
+"""One shard per test, so the gate's workers each take a share of the sweep."""
+
+
+def lone_import_shard(shard: int) -> list[str]:
+    """The ``gideon.host`` modules in *shard*, sorted by name and dealt round-robin."""
+    names = sorted(module_name(path) for path in host_files())
+    return names[shard::LONE_IMPORT_SHARDS]
+
+
+def lone_import_failure(name: str) -> str | None:
+    """The last line ``import name`` prints to stderr in a fresh interpreter, or None."""
+    completed = subprocess.run(
+        [sys.executable, "-c", f"import {name}"],
+        cwd=REPO_ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if completed.returncode == 0:
+        return None
+    lines = completed.stderr.strip().splitlines() or [f"exit {completed.returncode}"]
+    return f"{name}: {lines[-1]}"
+
+
+class LoneImports(unittest.TestCase):
+    def check_shard(self, shard: int) -> None:
+        names = lone_import_shard(shard)
+        self.assertTrue(names, f"shard {shard} holds no module")
+        failures = [failure for name in names if (failure := lone_import_failure(name))]
+        self.assertEqual(failures, [])
+
+    def test_lone_import_shard_0(self) -> None:
+        self.check_shard(0)
+
+    def test_lone_import_shard_1(self) -> None:
+        self.check_shard(1)
+
+    def test_lone_import_shard_2(self) -> None:
+        self.check_shard(2)
+
+    def test_lone_import_shard_3(self) -> None:
+        self.check_shard(3)
+
+    def test_lone_import_shard_4(self) -> None:
+        self.check_shard(4)
+
+    def test_lone_import_shard_5(self) -> None:
+        self.check_shard(5)
+
+    def test_lone_import_shard_6(self) -> None:
+        self.check_shard(6)
+
+    def test_lone_import_shard_7(self) -> None:
+        self.check_shard(7)

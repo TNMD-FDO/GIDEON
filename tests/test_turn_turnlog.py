@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 import unittest
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from gideon.turn import (
     hold,
     kinds,
     lean,
+    links,
     notice,
     pincite,
     plan,
@@ -41,6 +43,7 @@ from gideon.turn.research import (
     ReleaseUnit,
 )
 from gideon.turn.snapshot import SNAPSHOT_VERDICTS
+from gideon.turn.states import State, TurnFailure, store_failure
 
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATION = ROOT / "migrations/0034_turn_log.sql"
@@ -129,6 +132,8 @@ class TurnLog(unittest.TestCase):
         assert ddl is not None and partition is not None
         id_column, at_column, *columns = re.findall(r"^    ([a-z_]+) [a-z]+", ddl[2], re.MULTILINE)
         self.assertEqual((id_column, at_column), ("id", "at"))
+        added = (ROOT / "migrations/0070_turn_log_failure_cause.sql").read_text(encoding="utf-8")
+        columns.extend(re.findall(r"ALTER TABLE turn_log ADD COLUMN IF NOT EXISTS ([a-z_]+) [a-z]+;", added))
         self.assertEqual(turnlog.TURN_LOG_COLUMNS, tuple(columns))
 
         self.assertEqual(self.turn.sent_count, 0)
@@ -140,6 +145,27 @@ class TurnLog(unittest.TestCase):
         table, function, names, values = self.dispatch.call_args.args
         self.assertEqual((table, function, names), (ddl[1], partition[1], tuple(columns)))
         self.assertEqual(len(values), len(columns))
+
+    def test_failure_cause_is_kept_only_on_a_failed_row(self) -> None:
+        failure = store_failure("dense", error=OSError("Fictitious store error"))
+        self.turn.failure_state = failure.state
+        self.turn.failure_word = failure.word
+        self.turn.failure_cause = failure.cause
+        for outcome in (*get_args(turnlog.Outcome), None):
+            with self.subTest(outcome=outcome):
+                self.turn.outcome = outcome
+                self.dispatch.reset_mock()
+                kept = turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+                assert kept is not None
+                expected = failure.cause if outcome == "failed" else None
+                self.assertEqual(kept["failure_cause"], expected)
+                self.dispatch.assert_called_once()
+                _, _, columns, values = self.dispatch.call_args.args
+                self.assertEqual(dict(zip(columns, values, strict=True))["failure_cause"], expected)
+        self.turn.outcome = "failed"
+        self.turn.failure_state = State.STORE_REPLY_INVALID
+        self.turn.failure_cause = TurnFailure(State.STORE_REPLY_INVALID, "dense", cause="503").cause
+        self.assertIsNone(turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)["failure_cause"])
 
     def test_plan_mode_is_kept_in_the_dispatched_row(self) -> None:
         for mode in ("on", "fallback"):
@@ -239,7 +265,7 @@ class TurnLog(unittest.TestCase):
             bare_markers_removed=-1,
             separator_runs=citation.SeparatorRunCounts(punctuation=-1, word=True),
         )
-        check = hold.CHECKS[0].id
+        check = "tag_resolution"
         quote_check = next(check.id for check in hold.CHECKS if check.id == "quote_verbatim")
         position = hold.Position(2, 1)
         removed = hold.HoldEntry(
@@ -275,6 +301,7 @@ class TurnLog(unittest.TestCase):
                     "number_words_read": 12, "number_words_passages_lack": 6, "number_words_all_sources_lack": 3,
                     "user_held": True, "sentences_time": -1, "unmatched_date": cast(int, SENTINEL), SENTINEL: 9,
                 },
+                "web_link": {"read": 5, "quoted": 2, "user_held": True, "held": -1, SENTINEL: 9},
                 check: {"read": 99},
             },
         )
@@ -326,6 +353,7 @@ class TurnLog(unittest.TestCase):
                 "names_read": 9, "names_unmatched": 4, "sentences_unmatched_name": 2,
                 "number_words_read": 12, "number_words_passages_lack": 6, "number_words_all_sources_lack": 3,
             },
+            "links": {"read": 5, "quoted": 2},
             "tag_resolution": {"tags": None, "resolved": None, "unresolved": 2, "malformed": 1},
             "bare_markers": {
                 "count": None,
@@ -354,6 +382,7 @@ class TurnLog(unittest.TestCase):
             "sentence_rule": hold.SENTENCE_RULE,
             "kind_rule": kinds.KIND_RULE,
             "freeform_rule": freeform.FREEFORM_RULE,
+            "link_rule": links.LINK_RULE,
             "detail_rule": details.DETAIL_RULE,
             "equivalence_list": details.EQUIVALENCE_LIST,
             "hold": {
@@ -577,6 +606,25 @@ class TurnLog(unittest.TestCase):
         )
         self.assertNotIn(SENTINEL, repr(kept))
 
+    def test_link_rule_and_counts_project_only_the_allowed_values(self) -> None:
+        base = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
+        self.assertEqual(base.link_rule, links.LINK_RULE)
+        self.assertEqual(turnlog._CHECK_REASONS["web_link"], get_args(links.LinkReason))
+        counts = {"read": 7, "quoted": 2, "user_held": 3, "held": 2}
+        for version, expected in ((links.LINK_RULE, links.LINK_RULE), (0, None), (-1, None), (True, None), (SENTINEL, None)):
+            with self.subTest(version=version):
+                self.turn.gate_report = replace(base, link_rule=cast(int, version), tallies={"web_link": counts})
+                report = cast(dict[str, object], turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)["gate_report"])
+                self.assertEqual(report["link_rule"], expected)
+                self.assertEqual(report["links"], counts)
+                self.assertNotIn(SENTINEL, repr(report))
+        for invalid in (None, SENTINEL, {"read": True, "quoted": -1, "user_held": SENTINEL, "held": 0, SENTINEL: 7}):
+            with self.subTest(invalid=invalid):
+                self.turn.gate_report = replace(base, tallies={"web_link": cast(Mapping[str, int], invalid)})
+                report = cast(dict[str, object], turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)["gate_report"])
+                self.assertEqual(report["links"], {"held": 0} if isinstance(invalid, dict) else {})
+                self.assertNotIn(SENTINEL, repr(report))
+
     def test_lean_rule_and_counts_project_only_the_allowed_values(self) -> None:
         base = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
         unknown = cast(lean.LeanShape, SENTINEL)
@@ -639,7 +687,7 @@ class TurnLog(unittest.TestCase):
 
     def test_removal_misses_and_hold_entries_share_the_row_bound(self) -> None:
         limit = hold.HOLD_ENTRY_LIMIT
-        check = hold.CHECKS[0].id
+        check = "tag_resolution"
         self.turn.outcome = "unverified"
         self.turn.support_level = "ok"
         entries = tuple(

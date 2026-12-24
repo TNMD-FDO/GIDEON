@@ -1,4 +1,4 @@
-"""Chat retention selection, shared-upload protection, audit ordering, and refusals."""
+"""Retention selection, operational records, shared uploads, audit ordering, and refusals."""
 
 import argparse
 import contextlib
@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import unittest
 import uuid
@@ -26,13 +27,19 @@ from gideon.host import (
     keptturns,
     owuifeedbackshapes,
     owuiturn,
+    partitiondrops,
     report,
     retention,
     site,
 )
 from gideon.host.owui import Client, OwuiError, Response
 from gideon.host.owuifeedbackshapes import FEEDBACK_LIST_ROUTE
-from gideon.host.render.owui import BREAK_GLASS, GENERAL_MODEL_ID, LEGAL_PIPE_ID
+from gideon.host.render.owui import (
+    BREAK_GLASS,
+    GENERAL_MODEL_ID,
+    LEGAL_PIPE_ID,
+    OWUI_DATA_DIR,
+)
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.stack import exec_argv
@@ -75,6 +82,9 @@ EXITS_PSQL = tuple(keptturns.psql_argv(
 METRICS_PSQL = tuple(keptturns.psql_argv(
     RENDERED, METRICS_ROLE, keptturns.KEEPER_DATABASE, "-v", "VERBOSITY=sqlstate",
 ))
+RETENTION_PSQL = tuple(keptturns.psql_argv(
+    RENDERED, partitiondrops.RETENTION_ROLE, keptturns.KEEPER_DATABASE, "-v", "VERBOSITY=sqlstate",
+))
 
 
 def files(interval: str = "7d", *, kept_turns: str | None = None) -> dict[str, str]:
@@ -104,6 +114,16 @@ class FakeHost:
         self.capture_read_rc = 0
         self.capture_rows: list[dict[str, object]] = []
         self.capture_write_replies: deque[tuple[int, str]] = deque()
+        self.partition_rows: list[dict[str, object]] = [
+            {"table": table, "partition": None, "kind": "p", "upper_bound": None}
+            for table in partitiondrops.PARTITIONED_TABLES
+        ]
+        self.partition_drop_replies: deque[str] = deque()
+        self.archives_dir = Path(OWUI_DATA_DIR)
+        self.archive_files: dict[str, os.stat_result] = {}
+        self.archive_list_error: OSError | None = None
+        self.archive_stat_errors: set[str] = set()
+        self.archive_unlink_errors: set[str] = set()
         self.kept_rows: dict[str, int] = {}
         self.kept_chats: dict[str, str | None] = {}
         self.kept_marks: dict[str, set[str]] = {"rating_swept_at": set(), "chat_swept_at": set()}
@@ -137,6 +157,14 @@ class FakeHost:
             self.kept_chats.pop(rating_id, None)
             for marks in self.kept_marks.values():
                 marks.discard(rating_id)
+
+    def add_partition(self, table: str, partition: str, upper_bound: int) -> None:
+        self.partition_rows.append({
+            "table": table, "partition": partition, "kind": "r", "upper_bound": upper_bound,
+        })
+
+    def add_archive(self, name: str, mtime: float, *, mode: int = stat.S_IFREG | 0o600) -> None:
+        self.archive_files[name] = os.stat_result((mode, 0, 0, 1, 0, 0, 0, mtime, mtime, mtime))
 
     def _exits_stdout(self, sql: str) -> str:
         if sql.startswith("SELECT json_build_array("):
@@ -214,6 +242,18 @@ class FakeHost:
             self.events.append(("audit-read", sql))
             stdout = self._audit_evidence(sql) if self.metrics_rc == 0 else ""
             return subprocess.CompletedProcess(list(command), self.metrics_rc, stdout, "fictitious audit read diagnostic")
+        if command == RETENTION_PSQL:
+            sql = input or ""
+            if sql.startswith("WITH parents AS ("):
+                self.events.append(("partitions", "read"))
+                stdout = "".join(json.dumps(row) + "\n" for row in self.partition_rows)
+            else:
+                assert "SELECT public.operational_partition_drop(" in sql
+                self.events.append(("partition-drop", sql))
+                if not self.partition_drop_replies:
+                    raise AssertionError("Unexpected partition drop")
+                stdout = self.partition_drop_replies.popleft() + "\n"
+            return subprocess.CompletedProcess(list(command), 0, stdout, "")
         if command == EXITS_PSQL:
             sql = input or ""
             self.events.append(("exits", sql))
@@ -235,6 +275,7 @@ class FakeHost:
         return subprocess.CompletedProcess(list(command), rc, "", "fictitious SQL diagnostic")
 
     def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+        assert Path(path).parent != self.archives_dir, "Archive contents must not be read"
         key = os.fspath(path)
         if key in self.unreadable:
             raise PermissionError("fictitious permission denied")
@@ -252,10 +293,33 @@ class FakeHost:
         raise NotImplementedError
 
     def listdir(self, path: PathLike) -> list[str]:
-        raise NotImplementedError
+        assert Path(path) == self.archives_dir
+        self.events.append(("archives", "list"))
+        if self.archive_list_error is not None:
+            raise self.archive_list_error
+        return list(self.archive_files)
 
     def unlink(self, path: PathLike, *, missing_ok: bool = False) -> None:
-        raise NotImplementedError
+        target = Path(path)
+        assert target.parent == self.archives_dir
+        self.events.append(("archive-unlink", target.name))
+        if target.name in self.archive_unlink_errors:
+            raise PermissionError(target.name)
+        if target.name not in self.archive_files:
+            if missing_ok:
+                return
+            raise FileNotFoundError(target.name)
+        del self.archive_files[target.name]
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        target = Path(path)
+        assert target.parent == self.archives_dir
+        self.events.append(("archive-lstat", target.name))
+        if target.name in self.archive_stat_errors:
+            raise PermissionError(target.name)
+        if target.name not in self.archive_files:
+            raise FileNotFoundError(target.name)
+        return self.archive_files[target.name]
 
     def stat(self, path: PathLike) -> os.stat_result:
         raise NotImplementedError
@@ -444,7 +508,7 @@ class SweepCase(unittest.TestCase):
         self.sleeps: list[float] = []
         self.boundary = int(NOW) - 7 * DAY_SECONDS
 
-    def sweep(self) -> tuple[int, str, str]:
+    def sweep(self, *, archives_dir: PathLike = OWUI_DATA_DIR) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         print_stage = report.print_stage
 
@@ -463,7 +527,7 @@ class SweepCase(unittest.TestCase):
         ):
             code = retention.run_retention_sweep(
                 argparse.Namespace(), host=self.host, client_factory=factory,
-                sleep=self.sleeps.append, clock=lambda: NOW,
+                sleep=self.sleeps.append, clock=lambda: NOW, archives_dir=archives_dir,
             )
         for credential in (PASSWORD, TOKEN):
             for text in (
@@ -488,7 +552,7 @@ class SweepCase(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), out)
         self.assertTrue(all(stage.ok for stage in self.stages), out)
         self.assertEqual([stage.name for stage in self.stages], [
-            "capture", "signin", "exits", "chats", "files", "feedback", "audit",
+            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "audit",
         ])
         self.assertEqual(self.stage("signin").detail, "signed in as the break-glass administrator")
         self.assertEqual(self.front.signins, previous_signins + 1)
@@ -1664,6 +1728,180 @@ class KeepingOff(SweepCase):
         self.assertEqual(len(self.rows("feedback_swept")), 1)
 
 
+class Partitions(SweepCase):
+    kept_turns = "60d"
+
+    def test_intent_and_drops_run_between_capture_and_signin_and_extend_the_audit_count(self) -> None:
+        first, last = partitiondrops.PARTITIONED_TABLES[0], partitiondrops.PARTITIONED_TABLES[-1]
+        cutoff = int(NOW) - partitiondrops.YEAR_DAYS * DAY_SECONDS
+        self.host.add_partition(first, "fixture_equal", cutoff)
+        self.host.add_partition(first, "fixture_older", cutoff - 1)
+        self.host.add_partition(first, "fixture_young", cutoff + 1)
+        self.host.add_partition(last, "fixture_utc", cutoff)
+        outcomes = ("dropped", "busy", "dropped")
+        self.host.partition_drop_replies.extend(outcomes)
+
+        out = self.assert_success()
+
+        self.assertLess(out.index("capture:"), out.index("partitions:"))
+        self.assertLess(out.index("partitions:"), out.index("archives:"))
+        self.assertLess(out.index("archives:"), out.index("signin:"))
+        self.assertEqual(self.counts("partitions"), {
+            "tables": len(partitiondrops.PARTITIONED_TABLES), "partitions": 4, "selected": 3,
+            "dropped": outcomes.count("dropped"), "busy": outcomes.count("busy"), "refused": 0,
+            "unreadable": 0, "unlisted": 0, "missing": 0,
+        })
+        intent, = self.rows("partition_drop")
+        self.assertIsNone(intent["actor_user_id"])
+        self.assertIsNone(intent["user_id"])
+        self.assertIsNone(intent["chat_id"])
+        self.assertEqual(intent["run_id"], self.rows("kept_turns_capture")[0]["run_id"])
+        self.assertEqual(intent["detail"], {
+            "cutoff": cutoff, "days": partitiondrops.YEAR_DAYS,
+            "partitions": {first: ["fixture_older", "fixture_equal"], last: ["fixture_utc"]},
+        })
+        capture_event = next(index for index, (kind, sql) in enumerate(self.events)
+                             if kind == "SQL" and "kept_turns_capture" in sql)
+        intent_event = next(index for index, (kind, sql) in enumerate(self.events)
+                            if kind == "SQL" and "partition_drop" in sql)
+        read_event = self.events.index(("partitions", "read"))
+        signin_event = self.events.index(("POST", "/api/v1/auths/signin"))
+        self.assertLess(capture_event, read_event)
+        self.assertLess(read_event, intent_event)
+        drops = [(index, sql) for index, (kind, sql) in enumerate(self.events) if kind == "partition-drop"]
+        targets = [(first, "fixture_older"), (first, "fixture_equal"), (last, "fixture_utc")]
+        for (index, sql), (table, partition) in zip(drops, targets, strict=True):
+            self.assertLess(intent_event, index)
+            self.assertLess(index, signin_event)
+            self.assertIn(audit.set_variable("v_table", table), sql)
+            self.assertIn(audit.set_variable("v_partition", partition), sql)
+            self.assertIn(audit.set_variable("v_run_id", intent["run_id"]), sql)
+        self.assertEqual(self.rows("partition_dropped"), [])
+        self.assertEqual(self.counts("audit"), {
+            "written": sum(map(len, audit_batches(self.host))) + outcomes.count("dropped"),
+        })
+
+    def test_failed_partition_intent_issues_no_drop_and_keeps_the_first_audit_problem(self) -> None:
+        for capture_audit_failed in (False, True):
+            with self.subTest(capture_audit_failed=capture_audit_failed):
+                self.reset_case()
+                self.host.add_partition(partitiondrops.PARTITIONED_TABLES[0], "fixture_old", 0)
+                self.host.fail_writes = {0, 1} if capture_audit_failed else {1}
+
+                code, out, err = self.sweep()
+
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["partitions", "audit"])
+                self.assertTrue(any("partition_drop" in sql for sql in self.host.audit_sql))
+                self.assertEqual(self.rows("partition_drop"), [])
+                self.assertFalse(any(kind == "partition-drop" for kind, _ in self.events))
+                self.assertEqual(self.counts("partitions")["selected"], 1)
+                self.assertEqual(self.counts("partitions")["dropped"], 0)
+                self.assertIn("partition drop intent audit write failed", self.stage("partitions").detail)
+                expected = "capture audit write failed" if capture_audit_failed else "partition drop intent audit write failed"
+                self.assertIn(expected, self.stage("audit").detail)
+                if capture_audit_failed:
+                    assert_logs_fix(self, self.stage("audit").fix, ("postgres",), PRODUCTION_STACK)
+                else:
+                    self.assertEqual(self.stage("audit").fix, f"Run {report.command('logs postgres')}, then retry.")
+                self.assertEqual(self.counts("audit"), {"written": sum(map(len, audit_batches(self.host)))})
+
+    def test_partition_problem_alone_fails_the_run_while_the_frontend_sweep_continues(self) -> None:
+        self.host.partition_rows.append({
+            "table": "fixture_unlisted", "partition": None, "kind": "p", "upper_bound": None,
+        })
+        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-upload",))
+        self.front.add_feedback("fixture-feedback", self.boundary - 1, chat_id="fixture-chat")
+
+        code, out, err = self.sweep()
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["partitions"])
+        self.assertIn("unlisted tables: fixture_unlisted", self.stage("partitions").detail)
+        self.assertEqual(self.counts("chats")["swept"], 1)
+        self.assertEqual(self.counts("files")["deleted"], 1)
+        self.assertEqual(self.counts("feedback")["swept-with-chat"], 1)
+        self.assertEqual((self.front.chats, self.front.uploads, self.front.feedback), ({}, {}, {}))
+
+
+class Archives(SweepCase):
+    def test_both_operational_stages_finish_before_signin_and_count_the_archive_audit_rows(self) -> None:
+        cutoff = int(NOW) - partitiondrops.YEAR_DAYS * DAY_SECONDS
+        self.host.archives_dir = Path("/fictional/archive-directory")
+        old, young = "audit.2030-01-01_00-00-00_000000.log.zip", "audit.2030-02-01_00-00-00_000000.log.zip"
+        self.host.add_archive(old, cutoff - 1)
+        self.host.add_archive(young, cutoff)
+        self.host.add_partition(partitiondrops.PARTITIONED_TABLES[0], "fixture_old", cutoff)
+        self.host.partition_drop_replies.append("dropped")
+
+        code, out, err = self.sweep(archives_dir=self.host.archives_dir)
+
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual([stage.name for stage in self.stages], [
+            "capture", "partitions", "archives", "signin", "exits", "chats", "files", "feedback", "audit",
+        ])
+        self.assertLess(out.index("capture:"), out.index("partitions:"))
+        self.assertLess(out.index("partitions:"), out.index("archives:"))
+        self.assertLess(out.index("archives:"), out.index("signin:"))
+        self.assertEqual(self.counts("archives"), {"listed": 2, "removed": 1, "kept": 1, "failed": 0})
+        self.assertEqual(set(self.host.archive_files), {young})
+        drop = next(index for index, (kind, _) in enumerate(self.events) if kind == "partition-drop")
+        intent = next(index for index, (kind, sql) in enumerate(self.events) if kind == "SQL" and "audit_archives_sweep'" in sql)
+        outcome = next(index for index, (kind, sql) in enumerate(self.events) if kind == "SQL" and "audit_archives_swept'" in sql)
+        unlink = self.events.index(("archive-unlink", old))
+        self.assertLess(drop, self.events.index(("archives", "list")))
+        self.assertLess(intent, unlink)
+        self.assertLess(unlink, outcome)
+        self.assertLess(outcome, self.events.index(("POST", "/api/v1/auths/signin")))
+        before, = self.rows("audit_archives_sweep")
+        after, = self.rows("audit_archives_swept")
+        self.assertEqual(before["detail"], {"cutoff": cutoff, "count": 1})
+        self.assertEqual(after["detail"], {"removed": 1, "failed": 0})
+        self.assertEqual({before["run_id"], after["run_id"]}, {self.rows("partition_drop")[0]["run_id"]})
+        self.assertEqual(self.counts("audit"), {"written": sum(map(len, audit_batches(self.host))) + 1})
+        for name in (old, young):
+            self.assertNotIn(name, out)
+            self.assertNotIn(name, "\n".join(self.host.audit_sql))
+
+    def test_archive_removal_problem_alone_fails_the_run_while_frontend_work_continues(self) -> None:
+        old = "audit.2030-01-01_00-00-00_000000.log.zip"
+        self.host.add_archive(old, 0)
+        self.host.archive_unlink_errors.add(old)
+        self.front.add_chat("fixture-chat", self.boundary - 1, file_ids=("fixture-upload",))
+        self.front.add_feedback("fixture-feedback", self.boundary - 1, chat_id="fixture-chat")
+
+        code, out, err = self.sweep()
+
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["archives"])
+        self.assertEqual(self.counts("archives"), {"listed": 1, "removed": 0, "kept": 0, "failed": 1})
+        self.assertEqual(self.counts("chats")["swept"], 1)
+        self.assertEqual(self.counts("files")["deleted"], 1)
+        self.assertEqual(self.counts("feedback")["swept-with-chat"], 1)
+        self.assertIn(old, self.host.archive_files)
+        self.assertNotIn(old, out)
+
+    def test_failed_archive_outcome_write_joins_the_first_audit_problem(self) -> None:
+        for capture_failed in (False, True):
+            with self.subTest(capture_failed=capture_failed):
+                self.reset_case()
+                old = "audit.2030-01-01_00-00-00_000000.log.zip"
+                self.host.add_archive(old, 0)
+                self.host.fail_writes = {0, 2} if capture_failed else {2}
+
+                code, out, err = self.sweep()
+
+                self.assertEqual((code, err), (1, ""), out)
+                self.assertEqual([stage.name for stage in self.stages if not stage.ok], ["archives", "audit"])
+                self.assertEqual(self.counts("archives")["removed"], 1)
+                self.assertNotIn(old, self.host.archive_files)
+                self.assertEqual(len(self.rows("audit_archives_sweep")), 1)
+                self.assertEqual(self.rows("audit_archives_swept"), [])
+                expected = "capture audit write failed" if capture_failed else "audit_archives_swept audit write failed"
+                self.assertIn(expected, self.stage("audit").detail)
+                self.assertEqual(self.counts("audit"), {"written": sum(map(len, audit_batches(self.host)))})
+
+
 class Audit(SweepCase):
     def test_listings_and_intent_precede_deletes_and_applied_rows_batch_by_account(self) -> None:
         self.front.add_chat("fixture-alice-first", self.boundary - 1, file_ids=("fixture-upload",))
@@ -1877,14 +2115,34 @@ class Refusals(SweepCase):
                             self.assertEqual(self.host.calls, [AUDIT_PSQL])
 
     def test_signin_failure_is_a_row_without_any_authenticated_read(self) -> None:
-        for response in (Response(401, {"detail": PASSWORD + TOKEN}), OwuiError(PASSWORD + TOKEN)):
-            with self.subTest(response=type(response).__name__):
+        for response, outcome in (
+            (Response(401, {"detail": PASSWORD + TOKEN}), "dropped"),
+            (OwuiError(PASSWORD + TOKEN), "not-past"),
+        ):
+            with self.subTest(response=type(response).__name__, outcome=outcome):
                 self.reset_case()
                 self.host.files[SITE] = files(kept_turns="60d")[SITE]
+                self.host.add_partition(partitiondrops.PARTITIONED_TABLES[0], "fixture_old", 0)
+                self.host.partition_drop_replies.append(outcome)
+                archive = "audit.2030-01-01_00-00-00_000000.log.zip"
+                self.host.add_archive(archive, 0)
+                if outcome == "not-past":
+                    self.host.archive_unlink_errors.add(archive)
                 self.front.overrides[("POST", "/api/v1/auths/signin")] = response
                 code, out, err = self.sweep()
                 self.assertEqual((code, err), (1, ""), out)
-                self.assertEqual([stage.name for stage in self.stages], ["capture", "signin"])
+                self.assertEqual([stage.name for stage in self.stages], ["capture", "partitions", "archives", "signin"])
+                self.assertLess(out.index("capture:"), out.index("partitions:"))
+                self.assertLess(out.index("partitions:"), out.index("archives:"))
+                self.assertLess(out.index("archives:"), out.index("signin:"))
+                self.assertEqual(self.stage("partitions").ok, outcome == "dropped")
+                self.assertEqual(self.counts("partitions")["dropped"], int(outcome == "dropped"))
+                self.assertEqual(self.stage("archives").ok, outcome == "dropped")
+                self.assertEqual(self.counts("archives")["removed"], int(outcome == "dropped"))
+                drop_event = next(index for index, (kind, _) in enumerate(self.events) if kind == "partition-drop")
+                archive_event = self.events.index(("archive-unlink", archive))
+                self.assertLess(drop_event, archive_event)
+                self.assertLess(archive_event, self.events.index(("POST", "/api/v1/auths/signin")))
                 self.assertFalse(self.stage("signin").ok)
                 self.assertIn("logs open-webui", self.stage("signin").fix)
                 self.assertEqual(self.front.requests, [("GET", "/ready"), ("POST", "/api/v1/auths/signin")])
@@ -1892,7 +2150,7 @@ class Refusals(SweepCase):
                 self.assertIn(CAPTURE_PSQL, self.host.calls)
                 self.assertNotIn(EXITS_PSQL, self.host.calls)
                 self.assertEqual([[row["kind"] for row in batch] for batch in audit_batches(self.host)], [
-                    ["kept_turns_capture"],
+                    ["kept_turns_capture"], ["partition_drop"], ["audit_archives_sweep"], ["audit_archives_swept"],
                 ])
                 lock_path = backuplock.RETENTION_LOCK.path
                 self.assertEqual(self.host.guard.take_calls, [lock_path])

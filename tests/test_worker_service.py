@@ -161,6 +161,21 @@ class WorkerSettings(unittest.TestCase):
                 self.assertEqual(loaded.embed_space, self.embed_environment[settings.EMBED_SPACE_ENV])
                 self.assertEqual(loaded.embed_dimensions, dimensions)
 
+    def test_serving_ceiling_is_optional_and_positive_when_present(self) -> None:
+        self.assertIsNone(settings.load_settings(self.environ).serving_ceiling_chunks)
+        for value in ("1", "12345"):
+            with self.subTest(value=value):
+                loaded = settings.load_settings({
+                    **self.environ, settings.SERVING_CEILING_CHUNKS_ENV: value,
+                })
+                self.assertEqual(loaded.serving_ceiling_chunks, int(value))
+        for value in ("", " ", "0", "-1", "1.5", "fictitious"):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(settings.WorkerSettingsError, settings.SERVING_CEILING_CHUNKS_ENV),
+            ):
+                settings.load_settings({**self.environ, settings.SERVING_CEILING_CHUNKS_ENV: value})
+
     def test_embed_identity_refuses_every_partial_set(self) -> None:
         for count in (1, 2):
             for present in combinations(self.embed_environment, count):

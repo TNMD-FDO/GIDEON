@@ -11,8 +11,8 @@
 	# answer stops part way, the proxy's warning carries the request URI and its
 	# Referer, and when an upstream is unreachable the server's error line for
 	# that request carries them too. Both loggers' lines leave the default log
-	# for this one, which replaces in both fields the six parameters the
-	# ingress's access line replaces. Each line keeps its level, message, and
+	# for this one, which replaces the whole query string in both fields, as
+	# the ingress's access line does. Each line keeps its level, message, and
 	# status, so a failure still reads in the log.
 	log default {
 		exclude http.handlers.reverse_proxy http.log.error
@@ -23,22 +23,8 @@
 		format filter {
 			wrap json
 			fields {
-				request>uri query {
-					replace q redacted
-					replace shared redacted
-					replace redirect redacted
-					replace load-url redacted
-					replace youtube redacted
-					replace v redacted
-				}
-				request>headers>Referer query {
-					replace q redacted
-					replace shared redacted
-					replace redirect redacted
-					replace load-url redacted
-					replace youtube redacted
-					replace v redacted
-				}
+				request>uri regexp \?.* ?redacted
+				request>headers>Referer regexp \?.* ?redacted
 			}
 		}
 	}
@@ -50,44 +36,20 @@ https://gideon.example.org {
 	request_body {
 		max_size 2GB
 	}
-	# No user text in any log: the six parameters that carry a user's text or
-	# choice are replaced by "redacted" in the request URI, the Referer, and a
-	# redirect's Location — the chat page's q, redirect, load-url, and youtube,
-	# and the frontend's shared and v, which its middleware redirects into q,
-	# youtube, or load-url. Flags and ids (model, submit, web-search, ...) stay
-	# readable on purpose. The list is the pinned frontend's and is re-read at a
-	# frontend bump. The filter re-encodes every query string it touches with
-	# its keys sorted; hash is not used (at this Caddy it hashes a constant).
-	# The frontend's own access line is off by its Compose command.
+	# No user text in any log: every query string is replaced whole by
+	# "?redacted" in the request URI, the Referer, and a redirect's Location,
+	# since any parameter of any route may carry what a user typed. The path
+	# stays, and a line with no query string is unchanged. Flags and ids in a
+	# query go with it, and no list of names is left to re-read at a frontend
+	# bump. The frontend's own access line is off by its Compose command.
 	log {
 		output stdout
 		format filter {
 			wrap json
 			fields {
-				request>uri query {
-					replace q redacted
-					replace shared redacted
-					replace redirect redacted
-					replace load-url redacted
-					replace youtube redacted
-					replace v redacted
-				}
-				request>headers>Referer query {
-					replace q redacted
-					replace shared redacted
-					replace redirect redacted
-					replace load-url redacted
-					replace youtube redacted
-					replace v redacted
-				}
-				resp_headers>Location query {
-					replace q redacted
-					replace shared redacted
-					replace redirect redacted
-					replace load-url redacted
-					replace youtube redacted
-					replace v redacted
-				}
+				request>uri regexp \?.* ?redacted
+				request>headers>Referer regexp \?.* ?redacted
+				resp_headers>Location regexp \?.* ?redacted
 			}
 		}
 	}
@@ -122,7 +84,8 @@ http://:2020 {
 
 http://:2021 {
 	# The frontend sends searches through this site on the Compose network.
-	# The port is unpublished and the access line replaces q with "redacted".
+	# The port is unpublished and the access line replaces the whole query
+	# string with "?redacted".
 	# A failed call closes the connection so the frontend logs a disconnect
 	# without the query URL. Recheck this behavior at a frontend or Caddy bump.
 	log {
@@ -130,9 +93,7 @@ http://:2021 {
 		format filter {
 			wrap json
 			fields {
-				request>uri query {
-					replace q redacted
-				}
+				request>uri regexp \?.* ?redacted
 			}
 		}
 	}

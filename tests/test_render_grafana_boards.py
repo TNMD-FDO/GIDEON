@@ -12,6 +12,7 @@ import test_index_inventory
 import test_render
 import test_retention_sweep
 import yaml  # type: ignore[import-untyped]
+from regenerate_render_fixtures import FIXED_SECRETS
 from test_render_grafana import (
     EXAMPLE,
     OVERVIEW_HOST_KINDS,
@@ -30,7 +31,7 @@ from gideon.host.index import generations, matters
 from gideon.host.index.treatment import BY_SOURCE_KEYS, DISTRIBUTION_KEYS, RISK_STATES
 from gideon.host.models import load_models_lock
 from gideon.host.render import ARTIFACTS, VerbatimArtifact, render_all
-from gideon.host.render.api import API_METRICS_JOB_NAME
+from gideon.host.render.api import API_METRICS_JOB_NAME, EXTRACTION_SECRET_NAME
 from gideon.host.render.engine import ENGINE_JOB_NAME
 from gideon.host.render.grafana import (
     BACKUP_TEMPLATE,
@@ -953,6 +954,7 @@ class EvalBoard(unittest.TestCase):
                         "searxng_secret_key": "searxng",
                         "qdrant_api_key": "qdrant",
                         "qdrant_read_only_api_key": "qdrant-read-only",
+                        EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
                     },
                 )
             ).by_path,
@@ -1043,7 +1045,7 @@ class EvalBoard(unittest.TestCase):
         trip = panels["Last eval trip"]
         self.assertEqual(board["panels"][-3:], [trip, panels[M36_TITLE], panels[M18_TITLE]])
         self.assertEqual(trip["type"], "stat")
-        self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 16, "y": 62})
+        self.assertEqual(trip["gridPos"], {"h": 5, "w": 8, "x": 16, "y": 63})
         self.assertEqual(trip["options"]["colorMode"], "none")
         self.assertEqual(
             trip["targets"][0]["rawSql"],
@@ -2064,6 +2066,7 @@ class CorpusBoard(unittest.TestCase):
                         "qdrant_api_key": "qdrant",
                         "qdrant_read_only_api_key": "qdrant-read-only",
                         "gideon_api_key": "api",
+                        EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
                     },
                 )
                 self.assertTrue(GrafanaCorpusArtifact.applies(site_inputs))
@@ -3012,6 +3015,7 @@ class GpuBoard(unittest.TestCase):
                         "searxng_secret_key": "searxng",
                         "qdrant_api_key": "qdrant",
                         "qdrant_read_only_api_key": "qdrant-read-only",
+                        EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
                     },
                 )
             ).files

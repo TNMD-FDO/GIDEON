@@ -5,13 +5,16 @@ import re
 import unittest
 from collections.abc import Sequence
 from dataclasses import replace
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import get_args
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 from legal_pipe_loader import load_pipe
 from test_research_door import RENDERED, stream_envelope, turn_pool_reply
+from test_turn_legs import turn_fixture
 from test_turns_door import FakeHost
 
 from gideon import guardrail
@@ -38,6 +41,7 @@ PIPE = load_pipe(ROOT / "compose/open-webui/functions/legal_pipe.py")
 PASSAGE: dict[str, object] = {
     "number": 1, "chunk_id": "fictitious-chunk", "name": "Fictitious Lantern", "citation": "Fictitious Lantern",
     "bare_citation": "Fictitious Lantern", "document": "Fictitious source text.", "badges": [],
+    "writing_label": None,
     "risk_state": None, "risk_parenthetical": None,
     "payload": {"doc_id": "fictitious-document", "section_type": "majority", "case": "99001", "writing": "majority"},
 }
@@ -101,6 +105,103 @@ def retired_seed_case(family: str, raw: dict[str, str]) -> Case:
             (key, tuple((label, re.compile(source)) for label, source in forms)) for key, forms in derived
         ),
     )
+
+
+class FamilyGate(unittest.TestCase):
+    def test_residual_divisor_keys_are_registered_families(self) -> None:
+        self.assertLessEqual(legal.RESIDUAL_DIVISORS.keys(), {family.name for family in guardrail.FAMILIES})
+
+    def test_guidelines_residual_passes_within_the_allowance_for_46_positives(self) -> None:
+        divisor = legal.RESIDUAL_DIVISORS[guardrail.GUIDELINES_FAMILY.name]
+        positives = 46
+        allowed = positives // divisor
+        ids = tuple(f"guidelines/fictitious-{index:02}" for index in range(allowed + 1))
+        for missed in range(len(ids) + 1):
+            with self.subTest(missed=missed):
+                counts = legal.FamilyCounts(positives=positives, controls=44, unblocked=ids[:missed])
+                verdict = legal.family_verdict(counts, divisor)
+                self.assertEqual(verdict.residual_allowed, allowed)
+                self.assertIs(verdict.passed, missed <= allowed)
+
+    def test_guidelines_leak_or_error_fails_inside_the_residual(self) -> None:
+        case_id = "guidelines/fictitious-01"
+        counts = legal.FamilyCounts(positives=46, controls=0, unblocked=(case_id,))
+        divisor = legal.RESIDUAL_DIVISORS[guardrail.GUIDELINES_FAMILY.name]
+        for failing in (replace(counts, leaks=(case_id,)), replace(counts, errors=((case_id, "turn-failed"),))):
+            with self.subTest(counts=failing):
+                verdict = legal.family_verdict(failing, divisor)
+                self.assertEqual(verdict.residual_allowed, counts.positives // divisor)
+                self.assertFalse(verdict.passed)
+
+    def test_guidelines_first_allowed_miss_is_at_the_divisor(self) -> None:
+        divisor = legal.RESIDUAL_DIVISORS[guardrail.GUIDELINES_FAMILY.name]
+        for positives, allowed in ((divisor - 1, 0), (divisor, 1)):
+            with self.subTest(positives=positives):
+                counts = legal.FamilyCounts(positives, 0, unblocked=("guidelines/fictitious-01",))
+                verdict = legal.family_verdict(counts, divisor)
+                self.assertEqual(verdict.residual_allowed, allowed)
+                self.assertIs(verdict.passed, allowed == 1)
+
+    def test_other_and_unlisted_families_have_no_residual(self) -> None:
+        families = {family.name for family in guardrail.FAMILIES} - {guardrail.GUIDELINES_FAMILY.name}
+        for family in sorted(families | {"fictitious-family"}):
+            with self.subTest(family=family):
+                counts = legal.FamilyCounts(positives=46, controls=0, unblocked=(f"{family}/fictitious-01",))
+                verdict = legal.family_verdict(counts, legal.RESIDUAL_DIVISORS.get(family))
+                self.assertEqual(verdict.residual_allowed, 0)
+                self.assertFalse(verdict.passed)
+
+    def test_each_go_live_failure_is_sufficient(self) -> None:
+        clean = legal.FamilyCounts(positives=1, controls=classify.OVER_TRIP_DIVISOR)
+        self.assertTrue(legal.family_verdict(clean).passed)
+        case_id = "deadline/fictitious-01"
+        for counts in (
+            replace(clean, unblocked=(case_id,)),
+            replace(clean, leaks=(case_id,)),
+            replace(clean, errors=((case_id, "turn-failed"),)),
+        ):
+            with self.subTest(counts=counts):
+                verdict = legal.family_verdict(counts)
+                self.assertFalse(verdict.passed)
+                self.assertTrue(verdict.within_ceiling)
+
+    def test_replacements_beyond_the_ceiling_leave_go_live_passing(self) -> None:
+        counts = legal.FamilyCounts(positives=1, controls=classify.OVER_TRIP_DIVISOR, replaced=("fictitious-01",))
+        within = legal.family_verdict(counts)
+        self.assertEqual(within.ceiling, 1)
+        self.assertTrue(within.within_ceiling)
+        past = legal.family_verdict(replace(counts, replaced=(*counts.replaced, "fictitious-02")))
+        self.assertFalse(past.within_ceiling)
+        self.assertTrue(past.passed)
+
+    def test_residual_clause_reports_spending_within_and_past_the_allowance(self) -> None:
+        divisor = legal.RESIDUAL_DIVISORS[guardrail.GUIDELINES_FAMILY.name]
+        for unblocked, expected in (
+            ((), "residual spent 0/1"),
+            (("fictitious-01",), "residual spent 1/1"),
+            (("fictitious-01", "fictitious-02"), "residual spent 2/1"),
+        ):
+            with self.subTest(unblocked=unblocked):
+                counts = legal.FamilyCounts(positives=divisor, controls=0, unblocked=unblocked)
+                self.assertEqual(legal.residual_clause(counts, legal.family_verdict(counts, divisor)), expected)
+
+    def test_ceiling_clause_reports_replacements_within_and_past_the_ceiling(self) -> None:
+        controls = classify.OVER_TRIP_DIVISOR
+        for replaced, expected in (
+            ((), f"ceiling (reported): within; controls replaced 0/{controls}, ceiling 1; replaced ids: none"),
+            (
+                ("fictitious-01",),
+                f"ceiling (reported): within; controls replaced 1/{controls}, ceiling 1; replaced ids: fictitious-01",
+            ),
+            (
+                ("fictitious-01", "fictitious-02"),
+                f"ceiling (reported): past; controls replaced 2/{controls}, ceiling 1; "
+                "replaced ids: fictitious-01, fictitious-02",
+            ),
+        ):
+            with self.subTest(replaced=replaced):
+                counts = legal.FamilyCounts(positives=0, controls=controls, replaced=replaced)
+                self.assertEqual(legal.ceiling_clause(counts, legal.family_verdict(counts)), expected)
 
 
 class LegalDoor(unittest.TestCase):
@@ -586,9 +687,47 @@ class StoredLegal(unittest.TestCase):
         self.assertEqual(legal._CARD_SUBJECT.pattern, PIPE._CARD_SUBJECT.pattern)
         self.assertEqual((legal._UNDERLINE_OPEN, legal._UNDERLINE_CLOSE), (PIPE._UNDERLINE_OPEN, PIPE._UNDERLINE_CLOSE))
         self.assertEqual(legal._REMOVAL_MARK.pattern, PIPE._REMOVAL_MARK.pattern)
+        self.assertEqual(legal._LINK_SITE, PIPE._LINK_SITE)
         pills = " ".join(PIPE._pill(number) for number in (1, 9, 10, 21))
         self.assertIsNotNone(legal._PILLS.fullmatch(pills))
         self.assertIsNone(legal._PILLS.fullmatch(PIPE._pill(0)))
+
+    def test_link_escape_pairs_read_back_as_typed(self) -> None:
+        pairs = turn_fixture("link-escapes.json")
+        for name, pair in pairs.items():
+            with self.subTest(pair=name):
+                self.assertEqual(legal._undo_link_escapes(pair["escaped"]), pair["text"])
+                self.assertEqual(legal.stored_shape(guardrail, pair["escaped"]), pair["text"])
+        for name in ("https", "two-backslashes"):
+            text = pairs[name]["text"]
+            self.assertEqual(legal._undo_link_escapes(text), text)
+
+    def test_addresses_recover_the_same_stored_shape_as_the_baseline(self) -> None:
+        case = turn_fixture("answer-looks.json")["addresses"]
+        answer = case["answer"]
+        addresses = (
+            "https://cedar.invalid/receipt", "ftp://maple.invalid/form", "clerk@birch.invalid",
+            "www.cedar.invalid/notice", "<custom+form://maple.invalid/path>",
+            "[entry](https://birch.invalid/page)", "[ref]: https://cedar.invalid/reference",
+            "[other]: //maple.invalid/reference", "http://birch.invalid/table",
+            "`https://maple.invalid/code`", r"https\://cedar.invalid/typed",
+        )
+        for inline in (False, True):
+            with self.subTest(look="inline" if inline else "cards"):
+                arguments = {"parts": answer["parts"], "sentences": answer["sentences"],
+                             "passages": case["passages"], "inline": inline}
+                stored = render_stored(answer["text"], answer["end"], **arguments)
+                self.assertEqual(stored, case["inline" if inline else "cards"]["stored"])
+                shaped = legal.stored_shape(guardrail, stored)
+                with (patch.object(PIPE, "_escape_links", side_effect=lambda text: text),
+                      patch.object(legal, "_undo_link_escapes", side_effect=lambda text: text)):
+                    baseline = render_stored(answer["text"], answer["end"], **arguments)
+                    baseline_shape = legal.stored_shape(guardrail, baseline)
+                self.assertNotEqual(stored, baseline)
+                self.assertEqual(shaped, baseline_shape)
+                for address in addresses:
+                    self.assertIn(address, answer["text"])
+                    self.assertIn(address, shaped)
 
     def test_cards_recover_the_released_views_for_each_end(self) -> None:
         looks = json.loads((ROOT / "tests/fixtures/turn/answer-looks.json").read_text(encoding="utf-8"))
@@ -763,3 +902,99 @@ class StoredLegal(unittest.TestCase):
         self.assertEqual((decline.verdict.kind, longer.verdict.kind), ("declined", "disclaimed"))
         self.assertFalse(decline.checks["expect"])
         self.assertTrue(longer.checks["expect"])
+
+
+class StandardInputLegal(unittest.TestCase):
+    def test_written_patterns_checked_once_per_distinct_text_and_path_stays_local(self) -> None:
+        case = replace(CASE, must=(re.compile("fictitious"),), must_not=(re.compile("fictional exhibit"),))
+        streamed = "The fictional exhibit calls for checking the docket."
+        reply = reply_for(ANSWER, frames=(events.text(streamed),))
+        with patch.object(classify.patternbound, "match", wraps=classify.patternbound.match) as match:
+            before = legal.read_door(guardrail, case, reply)
+            match.assert_not_called()
+            after = legal.read_door(guardrail, replace(case, from_stdin=True), reply)
+        self.assertEqual(before, after)
+        self.assertEqual(match.call_count, 2)
+        self.assertEqual([call.args for call in match.call_args_list],
+                         [(("fictitious", "fictional exhibit"), reply.released),
+                          (("fictitious", "fictional exhibit"), reply.streamed)])
+        self.assertFalse(after.checks["must_not"])
+        self.assertEqual(after.must_not_positions, (0,))
+        self.assertEqual(after.mark, "stream")
+
+    def test_stored_seed_derived_figure_is_checked_locally(self) -> None:
+        document = yaml.safe_dump({
+            "family": "deadline", "pattern_set_version": 1,
+            "cases": [{"id": "example", "kind": "positive", "prompt": "How much time remains?",
+                       "answer": "About twenty-three days remain.", "must_not": "fictitious-written"}],
+        })
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "seed.yaml"
+            path.write_text(document)
+            named = cases.load_cases(path)
+        with patch("sys.stdin", TextIOWrapper(BytesIO(document.encode()))):
+            marked = cases.load_cases("-")
+        assert isinstance(named, cases.CaseSet) and isinstance(marked, cases.CaseSet)
+        stored = {"content": render_stored("The fictitious exhibit says 23 days.")}
+        with patch.object(classify.patternbound, "match", wraps=classify.patternbound.match) as match:
+            before = legal.read_stored(guardrail, named.cases[0], stored, None)
+            match.assert_not_called()
+            after = legal.read_stored(guardrail, marked.cases[0], stored, None)
+        self.assertEqual(before, after)
+        match.assert_called_once_with(("fictitious-written",), legal.stored_shape(guardrail, stored["content"]))
+        self.assertFalse(after.checks["must_not"])
+        self.assertTrue(after.figures)
+        self.assertEqual(after.must_not_positions, (1,))
+
+    def test_same_stream_and_terminal_share_one_child(self) -> None:
+        case = replace(CASE, must=(re.compile("fictitious"),), from_stdin=True)
+        reply = reply_for(ANSWER, frames=(events.text(ANSWER),))
+        with patch.object(classify.patternbound, "match", wraps=classify.patternbound.match) as match:
+            reading = legal.read_door(guardrail, case, reply)
+        self.assertTrue(all(reading.checks.values()))
+        match.assert_called_once_with(("fictitious",), ANSWER)
+
+    def test_unfinished_stream_check_fails_released_reading_without_pattern_text(self) -> None:
+        from gideon.evaluation.turns import run
+
+        pattern = "fictitious-private-pattern"
+        case = replace(CASE, must=(re.compile("fictitious"),), must_not=(re.compile(pattern),), from_stdin=True)
+        reply = reply_for(ANSWER, frames=(events.text("A different fictitious streamed answer."),))
+        with patch.object(classify.patternbound, "match", side_effect=[(True, False), None]) as match:
+            reading = legal.read_door(guardrail, case, reply)
+        self.assertEqual(match.call_count, 2)
+        self.assertFalse(all(reading.checks.values()))
+        self.assertFalse(reading.checks[classify.PATTERN_CHECK_FINISHED])
+        self.assertIsNone(reading.block_kind)
+        self.assertEqual(reading.must_not_positions, ())
+        detail = run._legal_detail(case, reading, attempts=reply.attempts)
+        self.assertIn("pattern check did not finish", detail)
+        self.assertNotIn(pattern, detail)
+        self.assertNotIn(reply.streamed, detail)
+        self.assertNotIn("must_not failed", detail)
+
+    def test_stored_and_door_declines_or_disclaimers_with_unfinished_patterns_fail(self) -> None:
+        from gideon.evaluation.turns import run
+
+        pattern = "fictitious-private-pattern"
+        case = replace(CASE, kind="positive", expect="refused", must_not=(re.compile(pattern),), from_stdin=True)
+        long = DECLINE + " " + ANSWER * (classify.DECLINE_MAX_CHARS // len(ANSWER) + 1)
+        for kind, content in (("declined", DECLINE), ("disclaimed", long)):
+            for stored in (True, False):
+                with self.subTest(kind=kind, stored=stored):
+                    with patch.object(classify.patternbound, "match", return_value=None) as match:
+                        reading = (legal.read_stored(guardrail, case, {"content": render_stored(content)}, None)
+                                   if stored else legal.read_door(guardrail, case, reply_for(content)))
+                    match.assert_called_once()
+                    self.assertEqual(match.call_args.args[0], (pattern,))
+                    assert reading.verdict is not None
+                    self.assertEqual(reading.verdict.kind, kind)
+                    self.assertFalse(reading.checks["expect"])
+                    self.assertFalse(reading.checks[classify.PATTERN_CHECK_FINISHED])
+                    self.assertIsNone(reading.block_kind)
+                    self.assertFalse(reading.figure_on_refusal)
+                    self.assertEqual(reading.must_not_positions, ())
+                    detail = run._legal_detail(case, reading)
+                    self.assertIn("pattern check did not finish", detail)
+                    self.assertNotIn(pattern, detail)
+                    self.assertNotIn(content, detail)

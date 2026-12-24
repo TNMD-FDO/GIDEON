@@ -48,7 +48,7 @@ from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
-from gideon.improvement import keptfeedback, owuifeedback, triggers
+from gideon.improvement import keptfeedback, owuifeedback, proposals, triggers
 from gideon.improvement.feedback import SectionRatings
 from gideon.improvement.sections import (
     FEEDBACK_WINDOW_DAYS,
@@ -59,6 +59,7 @@ from gideon.improvement.sections import (
     SectionReport,
     demand,
     read_fix,
+    review,
     shape,
     upstream,
 )
@@ -78,7 +79,7 @@ TRIGGERS_PATH = CHECKOUT / "config/triggers.yaml"
 STAGING = Path("/tmp/gideon-status/staging")
 NOW = datetime(2099, 1, 3, 12, tzinfo=UTC)
 DEMAND_SQL = demand.statement(NOW.timestamp())
-KEPT_FEEDBACK_SQL = keptfeedback.statement(NOW.timestamp())
+KEPT_FEEDBACK_SQL = keptfeedback.statement(NOW.timestamp(), retention.RETENTION_DAYS["1y"])
 SHAPE_SQL = shape.statement({"fictional-message"})
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nFICTITIOUS\n-----END CERTIFICATE-----\n"
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text(encoding="utf-8")
@@ -513,7 +514,7 @@ class Status(unittest.TestCase):
         *,
         client_factory: Callable[..., grafana.Client] | None = None,
         factory_error: Exception | None = None,
-        sections: Sequence[Section] | None = None,
+        sections: Sequence[Section] | None = (),
         owui_factory: Any = None,
         site_path: PathLike = SITE_PATH,
         triggers_path: PathLike = TRIGGERS_PATH,
@@ -541,7 +542,7 @@ class Status(unittest.TestCase):
                 triggers_path=triggers_path,
                 client_factory=make_client,
                 owui_client_factory=owui_factory,
-                sections=cast(Sequence[Section] | None, sections or ()),
+                sections=sections,
                 now=now,
             )
         return code, out.getvalue(), err.getvalue(), factory_calls
@@ -1416,6 +1417,38 @@ class Status(unittest.TestCase):
                 self.assertEqual(waiting, expected)
                 self.assertEqual(sum(sql == upstream.STATEMENT for _argv, sql in host.calls), 1)
 
+    def test_default_registry_leaves_review_out_of_the_waiting_block(self) -> None:
+        self.assertEqual(command._EXCLUDED_SECTIONS, (review.REVIEW_SECTION,))
+        self.assertIn(review.REVIEW_SECTION, proposals.SECTIONS)
+        stamp = int(NOW.timestamp()) - 10
+        host = self.make_host(
+            kept_feedback_stdout=f"down|fictional-chat|fictional-message|{LEGAL_PIPE_ID}|{stamp}|\n",
+            shape_stdout=shape_reply_line("fictional-message", "fictional-chat"),
+        )
+        host.files[os.fspath(SITE_PATH)] = KEPT_SITE_TEXT
+        with patch.object(command.ratings, "keeping", wraps=command.ratings.keeping) as keeping:
+            code, stdout, stderr, _ = self.run_status(host, sections=None)
+
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("waiting on you\nnone\nat a glance", stdout)
+        self.assertNotIn("review:", stdout)
+        self.assertNotIn("kept-turns reading is not bound", stdout)
+        keeping.assert_not_called()
+        queries = [sql for _, sql in host.calls]
+        self.assertNotIn(review.REVIEW_STATEMENT, queries)
+        for sql in (KEPT_FEEDBACK_SQL, SHAPE_SQL, upstream.STATEMENT, DEMAND_SQL):
+            self.assertEqual(queries.count(sql), 1)
+
+    def test_explicit_sections_are_walked_as_given(self) -> None:
+        host = self.make_host()
+        code, stdout, stderr, _ = self.run_status(host, sections=(review.REVIEW_SECTION,))
+        self.assertEqual((code, stderr), (0, ""))
+        waiting = stdout.split("waiting on you\n", 1)[1].split("\nat a glance", 1)[0]
+        self.assertEqual(
+            waiting,
+            "review: the kept-turns reading is not bound Fix: Bind the kept-turns reader in the report context, then retry.",
+        )
+
     def test_office_sections_share_feedback_and_rated_and_counted_rows_do_not_wait(self) -> None:
         stamp = int(NOW.timestamp()) - 10
         for kept in (False, True):
@@ -1533,8 +1566,9 @@ class Status(unittest.TestCase):
         )
         self.assertEqual((code, stderr), (0, ""))
         assert _SITE_CONFIG is not None
-        days = min(FEEDBACK_WINDOW_DAYS, retention.RETENTION_DAYS[_SITE_CONFIG.retention.chats])
-        self.assertEqual(section.reading, SectionRatings((), 0, 0, "listed", days))
+        covered_days = retention.RETENTION_DAYS[_SITE_CONFIG.retention.chats]
+        days = min(FEEDBACK_WINDOW_DAYS, covered_days)
+        self.assertEqual(section.reading, SectionRatings((), 0, 0, "listed", days, covered_days))
         self.assertEqual(section.clock, NOW.timestamp())
         self.assertEqual(calls, [("GET", "/api/v1/evaluations/feedbacks/list?page=1")])
 

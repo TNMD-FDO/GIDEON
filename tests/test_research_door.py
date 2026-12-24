@@ -142,16 +142,16 @@ class ResearchDoor(unittest.TestCase):
     def test_send_uses_the_eval_identity_and_includes_only_supplied_options(self) -> None:
         options: tuple[Mapping[str, object] | None, ...] = (None, {}, baselines.BASELINES["off"])
         name = turn_pool_fixture("reply.json")["generation"]["gen_id"]
-        for message_id, overrides, generation in product(
-            (None, "fictitious-retrieve-message-id"), options, (None, name),
+        for message_id, overrides, generation, chat_id in product(
+            (None, "fictitious-retrieve-message-id"), options, (None, name), (None, "fictitious-retrieve-chat-id"),
         ):
             fixture = turn_pool_reply(overrides)
             with (
-                self.subTest(message_id=message_id, overrides=overrides, generation=generation),
+                self.subTest(message_id=message_id, overrides=overrides, generation=generation, chat_id=chat_id),
                 patch.object(self.host, "run", return_value=envelope(fixture, HTTPStatus.OK)) as run,
             ):
                 result = research_door.send(
-                    self.host, RENDERED, MESSAGE, overrides, message_id=message_id, generation=generation,
+                    self.host, RENDERED, MESSAGE, overrides, message_id=message_id, generation=generation, chat_id=chat_id,
                 )
                 run.assert_called_once()
                 argv = run.call_args.args[0]
@@ -165,6 +165,8 @@ class ResearchDoor(unittest.TestCase):
                 request = run.call_args.kwargs["input"]
                 headers = door.identity_headers()
                 self.assertEqual(headers[API_SOURCE_HEADER], EVAL_IDENTITY.email)
+                if chat_id is not None:
+                    headers[API_CHAT_HEADER] = chat_id
                 expected: dict[str, object] = {"message": MESSAGE, "stop_after": fixture["stage"]}
                 if message_id is not None:
                     expected["message_id"] = message_id
@@ -891,13 +893,56 @@ class FullResearchTurn(unittest.TestCase):
         self.assertEqual(reply.text_events, 2)
         placed = research_door.PlacedCitation(span["citations"][0]["passage"], rendered)
         self.assertEqual(reply.sentences, (
-            research_door.SentenceSpan(0, len(clean), "source_claim", "sentence", (placed.passage,), (placed,)),
+            research_door.SentenceSpan(0, len(clean), "source_claim", "sentence", (placed.passage,), (placed,), ()),
         ))
         decoded, = reply.sentences
         assert decoded.citations is not None
         self.assertEqual(decoded.passages, tuple(citation.passage for citation in decoded.citations))
         for value in (reply, reply.sentences, decoded, decoded.citations, *decoded.citations):
             self.assertNotIn(rendered, repr(value))
+
+    def test_terminal_quotation_offsets_are_read_in_clean_text_and_unreadable_fields_are_optional(self) -> None:
+        first = "“(a) retain the ledger;\n\n(b) return the lantern.”"
+        second = "“paper flag”"
+        clean = f"The fictitious log says {first} and {second}."
+        rendered = "Fictitious Quay [1]"
+        first_start, second_start = clean.index(first), clean.index(second)
+        quotations = [
+            {"start": first_start, "end": first_start + len(first), "whole": True},
+            {"start": second_start, "end": second_start + len(second), "whole": False},
+        ]
+        span = {
+            "start": 0, "end": len(clean), "kind": "source_claim", "shown": "sentence", "details": [],
+            "citations": [{"offset": second_start + len(second), "passage": 1, "before": " ", "text": rendered}],
+        }
+        expected = (
+            research_door.QuotationSpan(first_start, first_start + len(first), True),
+            research_door.QuotationSpan(second_start, second_start + len(second), False),
+        )
+        for label, metadata, reading in (
+            ("two", {"quotations": quotations}, expected),
+            ("empty", {"quotations": []}, ()),
+            ("absent", {}, None),
+            ("wrong container", {"quotations": {}}, None),
+            ("wrong entry", {"quotations": [False]}, None),
+            ("wrong flag", {"quotations": [quotations[0] | {"whole": 1}]}, None),
+            ("boolean offset", {"quotations": [quotations[0] | {"start": True}]}, None),
+            ("out of range", {"quotations": [quotations[1] | {"end": len(clean) + 1}]}, None),
+        ):
+            with self.subTest(label=label):
+                sentence = span | metadata
+                terminal = events.encode("answer", {
+                    "text": clean, "end": "complete", "timings_ms": self.timings, "sentences": [sentence],
+                })
+                delta = events.encode("text", {"text": clean, "sentences": [sentence]})
+                reply = self.send(stream_envelope((*self.prefix, delta, terminal), self.elapsed))
+                assert isinstance(reply, research_door.FullReply)
+                self.assertEqual(reply.released, clean)
+                self.assertEqual(reply.displayed, clean[:-1] + " " + rendered + ".")
+                decoded, = reply.sentences
+                self.assertEqual(decoded.quotations, reading)
+                if reading:
+                    self.assertEqual(tuple(clean[quote.start:quote.end] for quote in reading), (first, second))
 
     def test_passage_attributions_are_kept_out_of_reprs(self) -> None:
         headings = (

@@ -23,6 +23,9 @@ API_SERVICE_NAME: Final[str] = "gideon-api"
 API_IMAGE_NAME: Final[str] = "gideon"
 API_SECRET_NAME: Final[str] = "gideon_api_key"
 EXTRACTION_SECRET_NAME: Final[str] = "owui_extraction_key"
+# E75 starting value in the frontend's megabyte unit (1,048,576 bytes).
+# test_render_api.py holds it equal in bytes to SIZE_LIMIT_BYTES.
+EXTRACTION_SIZE_LIMIT_MB: Final[int] = 200
 UPLOAD_ROLE: Final[str] = "gideon_upload"
 UPLOAD_SECRET_NAME: Final[str] = "postgres_gideon_upload_password"
 API_EXTRACTION_KEY_FILE_ENV: Final[str] = "GIDEON_API_EXTRACTION_KEY_FILE"
@@ -72,6 +75,12 @@ def api_base_url() -> str:
     """Return the API's OpenAI-compatible base URL."""
 
     return f"http://{API_SERVICE_NAME}:{ENGINE_PORT}/v1"
+
+
+def extraction_base_url() -> str:
+    """Return the hook's base URL, to which the frontend appends /process."""
+
+    return f"http://{API_SERVICE_NAME}:{ENGINE_PORT}"
 
 
 def api_health_url() -> str:

@@ -9,15 +9,16 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
 from gideon.extraction.contract import ExactObject
 from gideon.extraction.grammar import extract
-from gideon.turn import details
+from gideon.turn import details, links
 from gideon.turn.citation import Piece, TextPiece
 from gideon.turn.history import USER_ROLE, HistoryEntry
+from gideon.turn.quotes import opaque_sentence_text, read_quotation_state
 
 if TYPE_CHECKING:
     from gideon.turn.freeform import SentenceReading
 
 # E69: a starting rule set, which kind each sentence is and so which checks it takes.
-KIND_RULE: Final = 3
+KIND_RULE: Final = 4
 
 # exempt: the kind rule's closed vocabulary.
 SentenceKind = Literal["source_claim", "user_fact", "analysis"]
@@ -29,8 +30,7 @@ type _Canonical = str | tuple[str, ...]
 # exempt: the list marker and ASCII bracket exclusions.
 _NON_FIGURE: Final = re.compile(r"(?:\A|(?<=[\r\n]))[^\S\r\n]*[0-9]+\.(?=\s)|\[[0-9]+\]")
 
-# exempt: quotation marks and the blank-line rule for ending a user-message paragraph.
-_QUOTE_MARK: Final = re.compile(r'["“”]')
+# exempt: the blank-line rule for ending a user-message paragraph.
 _LINE_END: Final = r"(?:\r\n|\r(?!\n)|\n)"
 _PARAGRAPH_BREAK: Final = re.compile(rf"{_LINE_END}[^\S\r\n]*{_LINE_END}")
 
@@ -79,11 +79,12 @@ class FigureDetail:
 
 @dataclass(frozen=True, slots=True)
 class UserDetails:
-    """The user's canonical forms, folded messages, and preloaded figure values."""
+    """The user's canonical forms, folded messages, figure values, and typed addresses."""
 
     forms: frozenset[tuple[DetailType, _Canonical]] = field(repr=False)
     messages: tuple[str, ...] = field(repr=False)
     values: frozenset[details.DetailValue] | None = field(default=None, repr=False)
+    addresses: frozenset[str] = field(default=frozenset(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,14 +108,6 @@ def _overlaps(span: _Span, other: _Span) -> bool:
     return span[0] < other[1] and other[0] < span[1]
 
 
-def _quote_changes(text: str, quote_open: bool) -> Iterator[tuple[re.Match[str], bool]]:
-    for mark in _QUOTE_MARK.finditer(text):
-        after = mark[0] == "“" or (mark[0] == '"' and not quote_open)
-        if quote_open != after:
-            yield mark, after
-            quote_open = after
-
-
 def _quotation(start: int, end: int, text: str) -> Detail | None:
     part = text[start:end]
     stripped = part.strip()
@@ -125,19 +118,10 @@ def _quotation(start: int, end: int, text: str) -> Detail | None:
 
 
 def _quotations(text: str, quote_open: bool) -> tuple[list[Detail], bool, str | None]:
-    details: list[Detail] = []
-    start = 0
-    mark = None
-    for match, after in _quote_changes(text, quote_open):
-        mark = match[0]
-        quote_open = after
-        if quote_open:
-            start = match.end()
-        elif (detail := _quotation(start, match.start(), text)) is not None:
-            details.append(detail)
-    if quote_open and (detail := _quotation(start, len(text), text)) is not None:
-        details.append(detail)
-    return details, quote_open, mark
+    reading = read_quotation_state(text, quote_open)
+    return [
+        detail for start, end in reading.spans if (detail := _quotation(start, end, text)) is not None
+    ], reading.quote_open, reading.quote_mark
 
 
 def citation_form(obj: ExactObject) -> tuple[str, ...]:
@@ -146,13 +130,6 @@ def citation_form(obj: ExactObject) -> tuple[str, ...]:
     if obj.key is None:
         return obj.type, fold_detail(obj.text)
     return obj.type, obj.key.casefold(), *(part.casefold() for part in obj.subsections)
-
-
-def quotation_spans(text: str, quote_open: bool) -> Iterator[_Span]:
-    """Read quotation spans from an incoming kind-rule quotation state."""
-
-    for detail in _quotations(text, quote_open)[0]:
-        yield detail.start, detail.end
 
 
 def _cases(text: str, case_names: Iterable[str]) -> Iterator[Detail]:
@@ -243,7 +220,7 @@ def read_figures(
 
 
 def read_user_details(question: str, history: Iterable[HistoryEntry] = ()) -> UserDetails:
-    """Read non-figure details and folded text from the question and prior user messages."""
+    """Read non-figure details, folded text, and addresses from the question and prior user messages."""
 
     messages = (question, *(entry.text for entry in history if entry.role == USER_ROLE))
     forms = frozenset(
@@ -252,7 +229,8 @@ def read_user_details(question: str, history: Iterable[HistoryEntry] = ()) -> Us
         for paragraph in _PARAGRAPH_BREAK.split(message)
         for detail in _non_figures(paragraph, False)[0]
     )
-    return UserDetails(forms, tuple(map(fold_detail, messages)))
+    addresses = frozenset(address for message in messages for address in links.read_addresses(message))
+    return UserDetails(forms, tuple(map(fold_detail, messages)), addresses=addresses)
 
 
 def _match(detail: Detail | FigureDetail, user_details: UserDetails) -> _Span | None:
@@ -273,14 +251,10 @@ def classify_sentence(
     """Classify one closed sentence and carry its quotation state to the next."""
 
     pieces = tuple(pieces)
-    text = "".join(piece.text for piece in pieces if isinstance(piece, TextPiece))
-    quote_start = quote_open
+    text = opaque_sentence_text(pieces)
     if any(not isinstance(piece, TextPiece) for piece in pieces):
-        mark = None
-        for match, after in _quote_changes(text, quote_open):
-            mark = match[0]
-            quote_open = after
-        return Classification("source_claim", (), (), quote_open, mark if quote_open != quote_start else None)
+        quotation = read_quotation_state(text, quote_open)
+        return Classification("source_claim", (), (), quotation.quote_open, quotation.quote_mark)
 
     shielded_spans = frozenset(reading.shielded_spans if reading is not None else ())
     readings, quote_open, mark = read_sentence_details(text, quote_open, case_names, shielded_spans=shielded_spans)
@@ -299,5 +273,5 @@ def classify_sentence(
         matched.sort()
     return Classification(
         "user_fact" if matched else "analysis", tuple(matched), tuple(unmatched),
-        quote_open, mark if quote_open != quote_start else None,
+        quote_open, mark,
     )

@@ -1,0 +1,1839 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "http",
+      "line": "Read http://lantern.invalid/record.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 34],
+          "reason": "address",
+          "address": "http://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "http://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "https-query",
+      "line": "See https://harbor.invalid/record?entry=violet%20ledger&copy=yes, please.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [4, 64],
+          "reason": "address",
+          "address": "https://harbor.invalid/record?entry=violet%20ledger&copy=yes"
+        }
+      ],
+      "addresses": [
+        "https://harbor.invalid/record?entry=violet%20ledger&copy=yes"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "ftp",
+      "line": "The file is ftp://ledger.invalid/record.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [12, 39],
+          "reason": "address",
+          "address": "ftp://ledger.invalid/record"
+        }
+      ],
+      "addresses": [
+        "ftp://ledger.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "scheme-letter-case",
+      "line": "HTTP://lantern.invalid HTTPS://harbor.invalid FtP://ledger.invalid",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [0, 22],
+          "reason": "address",
+          "address": "HTTP://lantern.invalid"
+        },
+        {
+          "span": [23, 45],
+          "reason": "address",
+          "address": "HTTPS://harbor.invalid"
+        },
+        {
+          "span": [46, 66],
+          "reason": "address",
+          "address": "FtP://ledger.invalid"
+        }
+      ],
+      "addresses": [
+        "HTTP://lantern.invalid",
+        "HTTPS://harbor.invalid",
+        "FtP://ledger.invalid"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "www-word-start",
+      "line": "Check (WWW.lantern.invalid/record), please.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [7, 33],
+          "reason": "address",
+          "address": "WWW.lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "WWW.lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "www-after-a-letter",
+      "line": "The fictitious terms are awww.lantern.invalid and éwww.ledger.invalid.",
+      "messages": [],
+      "quotations": [],
+      "findings": [],
+      "addresses": [],
+      "outcome": "shown"
+    },
+    {
+      "name": "www-after-an-emphasis-mark",
+      "line": "The fictitious terms are _www.ledger.invalid_ and ~~www.harbor.invalid~~.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [26, 44],
+          "reason": "address",
+          "address": "www.ledger.invalid"
+        },
+        {
+          "span": [52, 70],
+          "reason": "address",
+          "address": "www.harbor.invalid"
+        }
+      ],
+      "addresses": [
+        "www.harbor.invalid",
+        "www.ledger.invalid"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "closing-punctuation",
+      "line": "Read (https://lantern.invalid/record)., and “https://harbor.invalid/entry!”",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [6, 36],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        },
+        {
+          "span": [45, 73],
+          "reason": "address",
+          "address": "https://harbor.invalid/entry"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record",
+        "https://harbor.invalid/entry"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "closing-emphasis",
+      "line": "Read **https://lantern.invalid/record** and *ftp://ledger.invalid/a_b_*.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [7, 37],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        },
+        {
+          "span": [45, 69],
+          "reason": "address",
+          "address": "ftp://ledger.invalid/a_b"
+        }
+      ],
+      "addresses": [
+        "ftp://ledger.invalid/a_b",
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "explicit-destinations-keep-their-end",
+      "line": "Typed [record](https://lantern.invalid/record_) and [entry]: https://harbor.invalid/note. and <a href=\"ftp://ledger.invalid/a_\"> and <https://quay.invalid/b.>.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [13, 15],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [15, 46],
+          "reason": "address",
+          "address": "https://lantern.invalid/record_"
+        },
+        {
+          "span": [58, 60],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [61, 89],
+          "reason": "address",
+          "address": "https://harbor.invalid/note."
+        },
+        {
+          "span": [94, 96],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [97, 102],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [103, 126],
+          "reason": "address",
+          "address": "ftp://ledger.invalid/a_"
+        },
+        {
+          "span": [133, 158],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [
+        "ftp://ledger.invalid/a_",
+        "https://harbor.invalid/note.",
+        "https://lantern.invalid/record_",
+        "https://quay.invalid/b."
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "spaced-destinations-keep-their-end",
+      "line": "Typed [record]( https://lantern.invalid/record_ ) and\n[entry]:\n  https://harbor.invalid/note_.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [13, 15],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [16, 47],
+          "reason": "address",
+          "address": "https://lantern.invalid/record_"
+        },
+        {
+          "span": [60, 62],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [65, 94],
+          "reason": "address",
+          "address": "https://harbor.invalid/note_."
+        }
+      ],
+      "addresses": [
+        "https://harbor.invalid/note_.",
+        "https://lantern.invalid/record_"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "attribute-destinations-keep-their-end",
+      "line": "Typed <a href = \"https://lantern.invalid/record_\"> and <img src=\n'https://harbor.invalid/note.'> and <a href=https://ledger.invalid/a_>.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [6, 8],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [9, 15],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [17, 48],
+          "reason": "address",
+          "address": "https://lantern.invalid/record_"
+        },
+        {
+          "span": [60, 64],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [66, 94],
+          "reason": "address",
+          "address": "https://harbor.invalid/note."
+        },
+        {
+          "span": [101, 103],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [104, 109],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [109, 134],
+          "reason": "address",
+          "address": "https://ledger.invalid/a_"
+        }
+      ],
+      "addresses": [
+        "https://harbor.invalid/note.",
+        "https://lantern.invalid/record_",
+        "https://ledger.invalid/a_"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-address-in-prose-is-bare",
+      "line": "He wrote 'https://lantern.invalid/record.'",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [10, 40],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "equals-in-prose-is-bare",
+      "line": "Reference URL = https://lantern.invalid/record. The data-src='https://harbor.invalid/note.' stays prose.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [16, 46],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        },
+        {
+          "span": [62, 89],
+          "reason": "address",
+          "address": "https://harbor.invalid/note"
+        }
+      ],
+      "addresses": [
+        "https://harbor.invalid/note",
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "balanced-parenthesis",
+      "line": "Read https://lantern.invalid/section(a). Then (see https://harbor.invalid/note_(b)).",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 39],
+          "reason": "address",
+          "address": "https://lantern.invalid/section(a)"
+        },
+        {
+          "span": [51, 82],
+          "reason": "address",
+          "address": "https://harbor.invalid/note_(b)"
+        }
+      ],
+      "addresses": [
+        "https://harbor.invalid/note_(b)",
+        "https://lantern.invalid/section(a)"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "inside-code",
+      "line": "The fictitious text is `https://lantern.invalid/record`.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [24, 54],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "bare-email-and-domain",
+      "line": "Write to clerk@harbor.invalid about lantern.invalid.",
+      "messages": [],
+      "quotations": [],
+      "findings": [],
+      "addresses": [],
+      "outcome": "shown"
+    },
+    {
+      "name": "empty-prefixes",
+      "line": "The fictitious prefixes are http:// https:// ftp:// www.",
+      "messages": [],
+      "quotations": [],
+      "findings": [],
+      "addresses": [],
+      "outcome": "shown"
+    },
+    {
+      "name": "typed-spelling-and-duplicates",
+      "line": "https://lantern.invalid/Entry, https://lantern.invalid/entry. https://lantern.invalid/Entry.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [0, 29],
+          "reason": "address",
+          "address": "https://lantern.invalid/Entry"
+        },
+        {
+          "span": [31, 60],
+          "reason": "address",
+          "address": "https://lantern.invalid/entry"
+        },
+        {
+          "span": [62, 91],
+          "reason": "address",
+          "address": "https://lantern.invalid/Entry"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/Entry",
+        "https://lantern.invalid/entry"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "opaque-tag",
+      "line": "See https://lantern.invalid\u0000/entry.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [4, 27],
+          "reason": "address",
+          "address": "https://lantern.invalid"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "markdown-link",
+      "line": "View [record](https://lantern.invalid/record).",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [12, 14],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [14, 44],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "markdown-image",
+      "line": "![lantern](/record)",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [9, 11],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "markdown-opening-alone",
+      "line": "Fictitious record](",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [17, 19],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "reference-opening-alone",
+      "line": "The fictitious record]:",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [21, 23],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "link-target-next-line",
+      "line": "[record](\n/record)",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [7, 9],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "reference-target-next-line",
+      "line": "[record]:\n//lantern.invalid/record",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [7, 9],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "wrapped-reference-label",
+      "line": "[Fictitious record\nlabel]: /record",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [24, 26],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "angle-address",
+      "line": "Read <https://lantern.invalid/record>.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 37],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "angle-other-scheme",
+      "line": "Read <mailto:clerk@harbor.invalid>.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 34],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "angle-email",
+      "line": "Write to <clerk.name+notice@harbor.invalid>.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [9, 43],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "angle-opening-alone",
+      "line": "Read <custom:",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 13],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "angle-unclosed",
+      "line": "Read <ftp://ledger.invalid\n/record>",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 26],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [
+        "ftp://ledger.invalid"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "html-anchor-and-attribute",
+      "line": "<A HREF=\"/record\">Lantern</A>",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [0, 2],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [3, 8],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "html-anchor-opening-alone",
+      "line": "The tag is <a",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [11, 13],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "html-src-attribute-alone",
+      "line": "Fictitious SRC \t=",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [11, 17],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "html-wrapped-attribute",
+      "line": "<a\nHREF=\"//lantern.invalid/record\">",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [0, 2],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [3, 8],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "html-attribute-next-line-no-mark",
+      "line": "Fictitious href\n= and data-src= and <aside.",
+      "messages": [],
+      "quotations": [],
+      "findings": [],
+      "addresses": [],
+      "outcome": "shown"
+    },
+    {
+      "name": "table-row",
+      "line": "| Lantern | [record](/record) |",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [19, 21],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "construct-in-code",
+      "line": "The fictitious text is `[record](/record)`.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [31, 33],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "construct-across-sentences",
+      "line": "[The lantern stayed lit. The record](/record)",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [35, 37],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "named-references",
+      "line": "Read https&colon;&sol;&sol;lantern.invalid/record.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 49],
+          "reason": "address",
+          "address": "https&colon;&sol;&sol;lantern.invalid/record"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "numeric-references",
+      "line": "Read http&#58;&#x2f;&#47;lantern.invalid/record.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 47],
+          "reason": "address",
+          "address": "http&#58;&#x2f;&#47;lantern.invalid/record"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "semicolon-free-numeric-reference",
+      "line": "Read http&#58//lantern.invalid/record.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 37],
+          "reason": "address",
+          "address": "http&#58//lantern.invalid/record"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "semicolon-free-named-reference-prefix",
+      "line": "Read &notwww.lantern.invalid.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [9, 28],
+          "reason": "address",
+          "address": "www.lantern.invalid"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "encoded-construct",
+      "line": "Read [record&rbrack;&lpar;",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [12, 26],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "encoded-angle-overlaps-typed-address",
+      "line": "Read &lt;https://lantern.invalid>.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 33],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "encoded-whole-angle",
+      "line": "Read &lt;https&colon;&sol;&sol;lantern.invalid&gt;.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 50],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "markdown-escapes",
+      "line": "Read https\\:\\/\\/lantern.invalid/record.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 38],
+          "reason": "address",
+          "address": "https\\:\\/\\/lantern.invalid/record"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "escaped-construct",
+      "line": "Read [record]\\(/record).",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [12, 15],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "invisible-format-characters",
+      "line": "Read h\u200bt\u200dtps://lantern.invalid/record.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 37],
+          "reason": "address",
+          "address": "h\u200bt\u200dtps://lantern.invalid/record"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "compatibility-forms",
+      "line": "ﬃ ｈｔｔｐｓ：／／lantern.invalid/ﬁ.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [2, 27],
+          "reason": "address",
+          "address": "ｈｔｔｐｓ：／／lantern.invalid/ﬁ"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "compatibility-construct",
+      "line": "Read [record］（/record）.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [12, 14],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "compatibility-expansion-angle",
+      "line": "Read <㎏:record>.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 15],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "combined-folds",
+      "line": "Read ｈt\u200btps&bsol;&colon;\\/\\/lantern.invalid.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 43],
+          "reason": "address",
+          "address": "ｈt\u200btps&bsol;&colon;\\/\\/lantern.invalid"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "plain-encoded-email-and-domain",
+      "line": "Write to clerk&#64;harbor.invalid about lantern&#46;invalid.",
+      "messages": [],
+      "quotations": [],
+      "findings": [],
+      "addresses": [],
+      "outcome": "shown"
+    },
+    {
+      "name": "mixed-overlap-and-disjoint",
+      "line": "Read <https://lantern.invalid> and https://harbor.invalid/ﬁ.",
+      "messages": [],
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 30],
+          "reason": "construct",
+          "address": null
+        },
+        {
+          "span": [35, 59],
+          "reason": "address",
+          "address": "https://harbor.invalid/ﬁ"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid",
+        "https://harbor.invalid/ﬁ"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-address-verbatim",
+      "line": "The ledger says “Read https://lantern.invalid/record” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read https://lantern.invalid/record in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 53,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [430, 465]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [22, 52],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "shown"
+    },
+    {
+      "name": "quoted-address-prefix-of-longer",
+      "line": "The ledger says “Read https://lantern.invalid/record” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read https://lantern.invalid/record/full in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 53,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [430, 465]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [22, 52],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-address-joined-reopening-marks-dropped",
+      "line": "The ledger says “(a) Read https://lantern.invalid/record;\n\n(b) keep the fictitious ledger;\n\n(c) return the paper flag.” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note.\n“(a) Read https://lantern.invalid/record;\n\n“(b) keep the fictitious ledger;\n\n“(c) return the paper flag.”"
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 119,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [431, 534]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [26, 56],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "shown"
+    },
+    {
+      "name": "quoted-address-joined-prefix-of-longer",
+      "line": "The ledger says “(a) keep the fictitious ledger;\n\n(b) read https://lantern.invalid/record” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note.\n“(a) keep the fictitious ledger;\n\n“(b) read https://lantern.invalid/record/full in the register.”"
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 90,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [431, 504]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [59, 89],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-angle-verbatim",
+      "line": "The ledger says “Read <https://lantern.invalid/record>” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read <https://lantern.invalid/record> in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 55,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [430, 467]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [22, 54],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "shown"
+    },
+    {
+      "name": "quoted-address-inside-passage-angle",
+      "line": "The ledger says “https://lantern.invalid/record” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read <https://lantern.invalid/record> in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 48,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [436, 466]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [17, 47],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "shown"
+    },
+    {
+      "name": "quoted-address-shorter-than-passage-angle",
+      "line": "The ledger says “https://lantern.invalid/record” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read <https://lantern.invalid/record_> in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 48,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [436, 466]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [17, 47],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-address-shorter-than-spaced-destination",
+      "line": "The ledger says “https://lantern.invalid/record” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read [record]( https://lantern.invalid/record_ ) in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 48,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [445, 475]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [17, 47],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-address-shorter-than-spaced-attribute",
+      "line": "The ledger says “https://lantern.invalid/record” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read <a href = \"https://lantern.invalid/record_\"> in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 48,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [446, 476]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [17, 47],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-encoded-whole-angle-verbatim",
+      "line": "The ledger says “Read &lt;https&colon;&sol;&sol;lantern.invalid&gt;” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read &lt;https&colon;&sol;&sol;lantern.invalid&gt; in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 68,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [430, 480]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [22, 67],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "shown"
+    },
+    {
+      "name": "quoted-address-folded-dash",
+      "line": "The ledger says “Read https://lantern.invalid/entry–note” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Elsewhere https://lantern.invalid/entry–note. Read https://lantern.invalid/entry-note in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 57,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [459, 498]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [22, 56],
+          "reason": "address",
+          "address": "https://lantern.invalid/entry–note"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/entry–note"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-address-ellipsis",
+      "line": "The ledger says “Read https://lantern.invalid/entry…note” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Read https://lantern.invalid/entry-hidden-note in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 57,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [413, 447],
+            [455, 459]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [22, 56],
+          "reason": "address",
+          "address": "https://lantern.invalid/entry…note"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/entry…note"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-mark-verbatim",
+      "line": "The ledger says “Read the marker ]( beside the label” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read the marker ]( beside the label in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 53,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [430, 465]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [33, 35],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-incomplete-angle",
+      "line": "The ledger says “Read <https: beside the label” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Fictitious note. Read <https: beside the label in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 47,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [430, 459]
+          ],
+          "alteration_spans": []
+        }
+      ],
+      "findings": [
+        {
+          "span": [22, 29],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    },
+    {
+      "name": "quoted-address-in-alteration",
+      "line": "The ledger says “Read https://lantern.invalid/record and [https://lantern.invalid/record] note the entry” [SRC:1].",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Read https://lantern.invalid/record and then note the entry in the register."
+        }
+      },
+      "quotations": [
+        {
+          "ordinal": 1,
+          "start": 16,
+          "end": 105,
+          "tag_numbers": [
+            1
+          ],
+          "verdict": "passed",
+          "hit_number": 1,
+          "matched_ranges": [
+            [413, 452],
+            [458, 472]
+          ],
+          "alteration_spans": [
+            [57, 89]
+          ]
+        }
+      ],
+      "findings": [
+        {
+          "span": [22, 52],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        },
+        {
+          "span": [58, 88],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "untagged-quotation-of-passage",
+      "line": "The ledger says “Read https://lantern.invalid/record”.",
+      "messages": [],
+      "spans": {
+        "1": {
+          "start": 413,
+          "text": "Read https://lantern.invalid/record in the register."
+        }
+      },
+      "quotations": [],
+      "findings": [
+        {
+          "span": [22, 52],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "user-question-address-exact",
+      "line": "Read https://lantern.invalid/record.",
+      "messages": [
+        "I typed https://lantern.invalid/record, please repeat it."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 35],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "shown"
+    },
+    {
+      "name": "user-history-address-exact",
+      "line": "Read https://lantern.invalid/record.",
+      "messages": [
+        "Please repeat my address.",
+        "I typed (https://lantern.invalid/record)."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 35],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "shown"
+    },
+    {
+      "name": "user-address-changed-path",
+      "line": "Read https://lantern.invalid/other.",
+      "messages": [
+        "I typed https://lantern.invalid/record."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 34],
+          "reason": "address",
+          "address": "https://lantern.invalid/other"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/other"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "user-address-changed-parenthesis",
+      "line": "Your address is https://lantern.invalid/section(a).",
+      "messages": [
+        "My fictitious address is https://lantern.invalid/section(a"
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [16, 50],
+          "reason": "address",
+          "address": "https://lantern.invalid/section(a)"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/section(a)"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "user-address-from-explicit-destination",
+      "line": "Read https://lantern.invalid/record.",
+      "messages": [
+        "I typed [record](https://lantern.invalid/record_)."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 35],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "user-address-from-spaced-destination",
+      "line": "Read https://lantern.invalid/record.",
+      "messages": [
+        "I typed [record]( https://lantern.invalid/record_ )."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 35],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "user-address-from-spaced-attribute",
+      "line": "Read https://lantern.invalid/record.",
+      "messages": [
+        "I typed <a href = \"https://lantern.invalid/record_\">."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 35],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "user-address-after-equals-in-prose",
+      "line": "Your address is https://lantern.invalid/record.",
+      "messages": [
+        "Reference URL = https://lantern.invalid/record."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [16, 46],
+          "reason": "address",
+          "address": "https://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "shown"
+    },
+    {
+      "name": "user-address-changed-case",
+      "line": "Read HTTPS://lantern.invalid/record.",
+      "messages": [
+        "I typed https://lantern.invalid/record."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 35],
+          "reason": "address",
+          "address": "HTTPS://lantern.invalid/record"
+        }
+      ],
+      "addresses": [
+        "HTTPS://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "user-address-in-construct",
+      "line": "Read <https://lantern.invalid/record>.",
+      "messages": [
+        "I typed <https://lantern.invalid/record>."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 37],
+          "reason": "construct",
+          "address": null
+        }
+      ],
+      "addresses": [
+        "https://lantern.invalid/record"
+      ],
+      "outcome": "held"
+    },
+    {
+      "name": "user-address-typed-folded-form",
+      "line": "Read https&colon;&sol;&sol;lantern.invalid.",
+      "messages": [
+        "I typed https&colon;&sol;&sol;lantern.invalid."
+      ],
+      "spans": {},
+      "quotations": [],
+      "findings": [
+        {
+          "span": [5, 42],
+          "reason": "address",
+          "address": "https&colon;&sol;&sol;lantern.invalid"
+        }
+      ],
+      "addresses": [],
+      "outcome": "held"
+    }
+  ]
+}

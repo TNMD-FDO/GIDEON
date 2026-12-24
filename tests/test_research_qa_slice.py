@@ -6,7 +6,8 @@ keeping earlier codes; unsigned rows; truncated and tripped answers; an exempt
 empty result; each decision metric; each reading failing a planted case, its
 bound, the premise tally, and the turn-call bound; the answer rows, each
 failing its planted case by id; the uncited answers by id; reference and support gradings, failures by cause;
-tuning per category; the head line's thinking arm; the document-level sign-off.
+tuning per category; the head line's thinking arm; the document-level sign-off;
+the judge's closing-paragraph strip and its agreement with the history strip.
 """
 
 import json
@@ -20,9 +21,10 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -45,6 +47,7 @@ from test_research_door import (
     stream_envelope,
     turn_pool_fixture,
 )
+from test_turn_notice import OVERFLOW_FORMS, STATUTES_FORMS, STATUTES_NEAR_MISSES
 from test_turns_door import FakeHost
 
 from gideon.evaluation import (
@@ -83,7 +86,7 @@ from gideon.host import stack
 from gideon.host.index.sample import SAMPLE_SUFFIX
 from gideon.host.render.engine import GENERATOR
 from gideon.host.sysio import Command, PathLike
-from gideon.turn import citation, events, notice, plan
+from gideon.turn import citation, events, history, notice, plan
 from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.finalset import SupportExemption, SupportLevel
 from gideon.turn.research import (
@@ -92,6 +95,7 @@ from gideon.turn.research import (
     effective_research_config,
     turn_hash,
 )
+from gideon.turn.scope import SearchedCorpus
 from gideon.turn.states import State, TurnFailure
 
 RETRIEVAL = "research-qa-retrieval"
@@ -121,6 +125,81 @@ TOTAL_MS = 1234.5
 ELAPSED = 2.5
 SEARCHED_CORPUS = SimpleNamespace(court_names=("Fictitious Lantern Court",), case_law_date="2097-04-03")
 EMPTY_REPORT = answer_gates.ReportCounts(0, 0, 0, 0, 0)
+
+
+def _closing_payloads(lockfile: str) -> tuple[events.ClosingPartPayload, ...]:
+    return tuple(
+        events.ClosingPartPayload(kind=part.kind, text=part.text)
+        for part in notice.closing_parts(
+            SEARCHED_CORPUS, (lockfile,), checked_text=True, cited_text=True,
+            support_level="thin", statutes=STATUTES_FORMS[0][0],
+        )
+    )
+
+
+class ClosingBlock(unittest.TestCase):
+    def test_each_generated_closing_form_matches_the_history_strip(self) -> None:
+        corpus = SearchedCorpus(("Western Court of Example, N.D.", "Eastern Court of Example"), "2099-09-07")
+        labels = ("corpus-2099-09-20", "corpus-2099-09-30")
+        choices: tuple[Literal["scope", "every_instance"] | None, ...] = (None, "scope", "every_instance")
+        for courts, choice, support, (checked, cited), (overflow, _, _), paragraph_break in product(
+            (corpus.court_names, ()), choices, ("ok", "thin"), ((False, False), (True, False), (True, True)),
+            OVERFLOW_FORMS, ("\n\n", "\r\n\r\n"),
+        ):
+            with self.subTest(courts=courts, choice=choice, support=support, checked=checked, cited=cited,
+                              overflow=overflow, paragraph_break=paragraph_break):
+                block = notice.closing_block(
+                    replace(corpus, court_names=courts), labels,
+                    checked_text=checked, cited_text=cited, support_level=support, closing_sentence=choice, overflow=overflow,
+                ).replace("\n\n", paragraph_break)
+                stored = f"{ANSWER}{paragraph_break}{block}" if block else ANSWER
+                self.assertEqual(research_qa_slice.strip_closing_block(stored), ANSWER)
+                self.assertEqual(research_qa_slice.strip_closing_block(stored), history.name_only(stored, ()))
+                self.assertEqual(research_qa_slice.strip_closing_block(block), "")
+
+    def test_each_statutes_form_matches_the_history_strip(self) -> None:
+        corpus = SearchedCorpus(("Western Court of Example",), "2099-09-07")
+        labels = ("corpus-2099-09-30",)
+        for (facts, paragraph), support, paragraph_break in product(STATUTES_FORMS, ("ok", "thin"), ("\n\n", "\r\n\r\n")):
+            with self.subTest(facts=facts, support=support, paragraph_break=paragraph_break):
+                block = notice.closing_block(
+                    corpus, labels, checked_text=True, cited_text=True, support_level=support, statutes=facts,
+                ).replace("\n\n", paragraph_break)
+                self.assertIn(paragraph, block.split(paragraph_break))
+                stored = f"{ANSWER}{paragraph_break}{block}"
+                self.assertEqual(research_qa_slice.strip_closing_block(stored), ANSWER)
+                self.assertEqual(research_qa_slice.strip_closing_block(stored), history.name_only(stored, ()))
+                self.assertEqual(research_qa_slice.strip_closing_block(block), "")
+
+    def test_only_whole_closing_paragraphs_are_removed(self) -> None:
+        parts = _closing_payloads("corpus-2099-09-30")
+        for part in parts:
+            paragraph = part["text"]
+            for text in (
+                f"{ANSWER}\n{paragraph}",
+                f"{ANSWER}\n\n{paragraph}\nFictitious continuation.",
+                f"{ANSWER}\n\nFictitious opening. {paragraph}",
+                f"{ANSWER}\n\n{paragraph} Fictitious continuation.",
+            ):
+                with self.subTest(kind=part["kind"], text=text):
+                    self.assertEqual(research_qa_slice.strip_closing_block(text), text)
+            for paragraph_break in ("\n\n", "\r\n\r\n"):
+                text = paragraph_break.join((ANSWER, paragraph, "Fictitious continuation."))
+                self.assertEqual(
+                    research_qa_slice.strip_closing_block(text),
+                    paragraph_break.join((ANSWER, "Fictitious continuation.")),
+                )
+
+    def test_near_misses_markers_and_other_notices_are_kept(self) -> None:
+        scope = notice.scope_notice(SEARCHED_CORPUS, ("Northern Court of Example",))
+        for text in (
+            f"{ANSWER} [SRC:1] {notice.REMOVAL_NOTICE}\n\n{scope}",
+            f"{ANSWER}\n\n{notice.EXISTENCE_SCOPE}",
+            *(f"{ANSWER}\n\n{paragraph}" for paragraph in STATUTES_NEAR_MISSES),
+            f" \t{ANSWER}\r\n\r\nFictitious continuation.\t ",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(research_qa_slice.strip_closing_block(text), text)
 
 
 def _opinion_facts(cluster_id: int) -> dict[str, object]:
@@ -1455,6 +1534,59 @@ class Synthesis(unittest.TestCase):
     def run_slice(self, loaded: LoadedSet, context: RunContext) -> SliceResult:
         return SLICE_RUNNERS[SYNTHESIS].runner(loaded, SYNTHESIS, context)
 
+    def test_candidate_strips_closing_parts_and_keeps_the_whole_answer_for_the_gates_and_sink(self) -> None:
+        case = _synthesis_case(1)
+        reference = cast(Mapping[str, str], case["expected"])["answer"]
+        candidate = f"{ANSWER}, {CITE} [1].\r\n\r\nFictitious continuation."
+        content = valid_content(score=3, reason=REASON)
+        for with_block, inline in ((True, candidate), (False, candidate), (True, "")):
+            with self.subTest(with_block=with_block, inline=inline):
+                host = ResearchQAHost()
+                chunk = host.add_chunk(_coordinate(1))
+                host.reporter_cites[host.chunks[chunk][0]] = (CITE,)
+                parts = _closing_payloads(host.generation.corpus_lockfile) if with_block else ()
+                whole = events.compose_reply(inline, [], parts)
+                host.queue_turn(
+                    (chunk,), (chunk,), answer=inline, parts=parts, support_level="thin",
+                    report=replace(EMPTY_REPORT, full=1) if inline else EMPTY_REPORT,
+                )
+                host.queue_grade(engine_output(content))
+                kept: list[KeptTurn] = []
+                context = replace(host.context(judge_prompt_id=PROMPT.id), keep=kept.append)
+                with patch.object(answer_gates, "measure", wraps=answer_gates.measure) as measure:
+                    result = self.run_slice(_set(case, slice_name=SYNTHESIS), context)
+
+                self.assertTrue(result.verdict, result.report)
+                request, = host.judge_requests
+                self.assertEqual(request["messages"], [
+                    {"role": "system", "content": PROMPT.system},
+                    {"role": "user", "content": PROMPT.user_template.format(
+                        question=case["question"], reference=reference, candidate=inline,
+                    )},
+                ])
+                row, = result.results
+                kept_turn, = kept
+                self.assertEqual(kept_turn.answer, whole)
+                self.assertEqual(kept_turn.case_id, row.case_id)
+                self.assertEqual(row.judge, {"prompt": PROMPT.id, **json.loads(content)})
+                if inline:
+                    measure.assert_called_once()
+                    self.assertEqual(measure.call_args.args[0], whole)
+                    self.assertEqual(row.metrics["answer_gates"], {
+                        "citation_precision": {"counted": True, "tallies": {"markers": 1}, "codes": []},
+                        "fabrication": {"counted": True, "tallies": {}, "codes": [], "finds": {}},
+                        "pincite_precision": {"counted": False, "tallies": {}, "codes": []},
+                        "tag_literals": 0,
+                    })
+                else:
+                    measure.assert_not_called()
+                    self.assertEqual(row.metrics["answer_gates"], answer_gates.Reading().metrics())
+                _assert_no_text(self, result, host)
+                self.assertNotIn(ANSWER, repr(kept_turn))
+                for part in parts:
+                    for rendered in (repr(kept_turn), repr(result), result.report, *host.progress):
+                        self.assertNotIn(part["text"], rendered)
+
     def test_width_preserves_results_progress_kept_turns_and_message_ids(self) -> None:
         parallel_width = 4
         cases = tuple(_synthesis_case(index) for index in range(1, parallel_width + 2))
@@ -2629,8 +2761,9 @@ class PremiseCorrection(unittest.TestCase):
                 loaded = _set(*reversed(cases), slice_name=slice_name)
                 host = ResearchQAHost()
                 decoy = host.add_chunk(_coordinate(len(cases) + 1))
+                parts = _closing_payloads(host.generation.corpus_lockfile)
                 for word in words:
-                    host.queue_turn((decoy,), (decoy,))
+                    host.queue_turn((decoy,), (decoy,), parts=parts, support_level="thin")
                     host.queue_grade(engine_output(premise_correction_content(premise=word, reason=REASON)))
                 host.queue_turn((), end="abstained")
                 host.queue_turn((decoy,), (decoy,))

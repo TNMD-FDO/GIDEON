@@ -11,6 +11,7 @@ from gideon.improvement import (
     demandmap,
     omissionruns,
     panelsittings,
+    ratingwindows,
     supportruns,
     triggers,
 )
@@ -81,4 +82,5 @@ READERS: Final[Mapping[triggers.TriggerMeasure, MeasureReader]] = {
     "panel": MeasureReader(triggers.MEASURES["panel"], panelsittings.read),
     "candidates": MeasureReader(triggers.MEASURES["candidates"], lambda context: context.candidates()),
     "demand-map": MeasureReader(triggers.MEASURES["demand-map"], demandmap.read),
+    "ratings": MeasureReader(triggers.MEASURES["ratings"], ratingwindows.read),
 }

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import FrameType
-from typing import Any, Final, Protocol, cast, get_args
+from typing import Any, Final, Never, Protocol, cast, get_args
 
 from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import research_door
@@ -27,7 +27,7 @@ from gideon.host.render.engine import GENERATOR
 from gideon.host.render.owui import EVAL_IDENTITY, GENERAL_MODEL_ID, LEGAL_PIPE_ID
 from gideon.host.report import Problem, StageResult, Timeout, print_stage
 from gideon.host.sysio import Host, PathLike, RealHost
-from gideon.turn.events import EndWord
+from gideon.turn.events import ClosingPartKind, EndWord
 
 # This whole-turn bound covers the managed-turn socket, the General door
 # client and its subprocess margin, the raw-route replay deadline, the browser
@@ -47,11 +47,23 @@ CUT_AT: Final[str] = f"cut at {TURN_TIMEOUT_SECONDS:.0f} s"
 # quiet window or on a weekend; this is the handful, the push smoke's counted
 # need, so a hand-started run may make as many calls as smoke does. It moved
 # from twelve to thirty when smoke's six Research cases, three engine calls
-# each, joined the guardrail sample's twelve. The harness's daytime guard and
-# eval run's window waiver both read it. A browser turn counts
-# BROWSER_ENGINE_CALLS_PER_TURN engine calls, a Legal turn
+# each, joined the guardrail sample's twelve. It moved to thirty-eight when
+# two existence cases, four engine calls each, joined smoke. A worktree's or
+# a push's smoke meets the installed release's allowance. The harness's
+# daytime guard and eval run's window waiver both read it. A browser turn
+# counts BROWSER_ENGINE_CALLS_PER_TURN engine calls, a Legal turn
 # LEGAL_ENGINE_CALLS_PER_TURN.
-SMOKE_TURNS: Final[int] = 30
+SMOKE_TURNS: Final[int] = 38
+# exempt: a frontend load stands in for the office's 50 users; the service
+# door keeps the engine's widest batch as its ceiling.
+FRONTEND_SESSIONS_CEILING: Final[int] = 50
+# exempt: the frontend allows one account this many attempts per sign-in
+# window, including refused attempts. A refused sign-in in a later batch
+# is the instrument for re-reading the limiter.
+SIGNIN_BATCH_SIZE: Final[int] = 15
+# exempt: the upper bound of the frontend's measured rolling sign-in window
+# of three to four minutes. A later batch's refused sign-in calls for re-reading it.
+SIGNIN_WINDOW_SECONDS: Final[int] = 240
 # A frontend page's turn sends the answer, then the page's title task (tag and
 # follow-up generation are rendered off in render/owui.py); the API mode's
 # managed turn sends no background tasks. The value was 3 while the tags task
@@ -77,6 +89,11 @@ STREAM_LEAK_FAILS: Final[bool] = True
 LIVE_POLL_SECONDS: Final[float] = 1.0
 
 
+def signin_batches(sessions: int) -> int:
+    """Count the batches of frontend sign-ins needed for these sessions."""
+    return (sessions + SIGNIN_BATCH_SIZE - 1) // SIGNIN_BATCH_SIZE
+
+
 def _cleanup_fix(account: str) -> str:
     return f"Delete the listed chats as {account} through the frontend, then retry."
 
@@ -91,6 +108,16 @@ PRODUCTION_RENDERED_DIR: Final[str] = "/etc/gideon/rendered"
 
 
 @dataclass(frozen=True, slots=True)
+class OpenChat:
+    """The kept chat and its last turn's identity."""
+
+    chat_id: str
+    user_id: str
+    assistant_id: str
+    row_name: str
+
+
+@dataclass(frozen=True, slots=True)
 class _InFlightTurn:
     """The identity and frontend session needed to delete one turn's chat."""
 
@@ -102,6 +129,7 @@ class _InFlightTurn:
     account: str
     rendered_dir: PathLike
     chat_id: str | None = None
+    kept: bool = False
 
 
 class _TurnAdmissionStopped(Exception):
@@ -118,6 +146,7 @@ class _InFlightRegistry:
         self._stopping = False
         self._admission = threading.Event()
         self._releases: dict[tuple[str, str], bool] = {}
+        self._swept_chats: dict[str, bool] = {}
 
     def register(self, turn: _InFlightTurn) -> None:
         """Admit a turn, or wait for process death once stopping has begun."""
@@ -126,8 +155,7 @@ class _InFlightRegistry:
             if not self._stopping:
                 self._turns[turn.user_id, turn.assistant_id] = turn
                 return
-        self._admission.wait()
-        raise _TurnAdmissionStopped("the process is stopping; no new turn was admitted")
+        self._wait_for_stop()
 
     def name_chat(self, user_id: str, assistant_id: str, chat_id: str) -> None:
         """Replace an entry once the driver's finder has identified its chat."""
@@ -136,6 +164,56 @@ class _InFlightRegistry:
             self._turns[user_id, assistant_id] = replace(
                 self._turns[user_id, assistant_id], chat_id=chat_id
             )
+
+    def swap(self, previous: OpenChat, turn: _InFlightTurn) -> None:
+        """Admit the next turn in a kept chat without a gap in the stop snapshot."""
+
+        with self._lock:
+            if not self._stopping:
+                next_turns = self._turns.copy()
+                del next_turns[previous.user_id, previous.assistant_id]
+                next_turns[turn.user_id, turn.assistant_id] = turn
+                # The signal handler can re-enter the lock during construction.
+                if not self._stopping:
+                    self._turns = next_turns
+                    return
+        self._wait_for_stop()
+
+    def mark_kept(self, user_id: str, assistant_id: str) -> bool:
+        """Name the entry as an open chat between its turns."""
+
+        with self._lock:
+            if self._stopping:
+                return False
+            key = (user_id, assistant_id)
+            self._turns[key] = replace(self._turns[key], kept=True)
+            return True
+
+    def check_admission(self) -> None:
+        """Wait if a stop arrived while preparing a follow-up's post."""
+
+        with self._lock:
+            if not self._stopping:
+                return
+        self._wait_for_stop()
+
+    def _wait_for_stop(self) -> Never:
+        """Leave admission closed until process death or the test seam wakes us."""
+
+        self._admission.wait()
+        raise _TurnAdmissionStopped("the process is stopping; no new turn was admitted")
+
+    def record_sweep(self, chat_id: str, *, deleted: bool) -> None:
+        """Remember the named chat's sweep outcome."""
+
+        with self._lock:
+            self._swept_chats[chat_id] = deleted
+
+    def swept_deleted(self, chat_id: str) -> bool | None:
+        """Avoid another deletion if execution resumes after the sweep."""
+
+        with self._lock:
+            return self._swept_chats.get(chat_id)
 
     def release(self, user_id: str, assistant_id: str, *, deleted: bool) -> None:
         """Release a turn, retaining its deletion result while a sweep runs."""
@@ -170,6 +248,7 @@ class _InFlightRegistry:
             self._stopping = False
             self._turns.clear()
             self._releases.clear()
+            self._swept_chats.clear()
             self._admission.clear()
 
 
@@ -258,7 +337,10 @@ def stopping(
                 turn.user_id, turn.assistant_id
             ) is True:
                 outcome = StageResult(turn.row_name, True, "chat deleted by its turn", "")
-            details.append(f"{turn.row_name}: {outcome.detail}")
+            if turn.chat_id is not None:
+                _in_flight.record_sweep(turn.chat_id, deleted=outcome.ok)
+            name = f"{turn.row_name} open chat" if turn.kept else turn.row_name
+            details.append(f"{name}: {outcome.detail}")
             if outcome.fix and outcome.fix not in fixes:
                 fixes.append(outcome.fix)
         print_stage(
@@ -302,6 +384,7 @@ class RunSpec:
     instruction: bool = True
     stack: str = PRODUCTION_STACK
     beside: bool = False
+    answers: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,8 +400,8 @@ class TurnOutcome:
     """The data common to every mode's completed turn."""
 
     chat_id: str | None
-    assistant: Mapping[str, object] | None
-    user: Mapping[str, object] | None
+    assistant: Mapping[str, object] | None = field(repr=False)
+    user: Mapping[str, object] | None = field(repr=False)
     elapsed: float | None
     problem: Problem | None
     candidates: int | None = None
@@ -342,7 +425,7 @@ class StoredMessage:
 class TurnRow:
     """One turn's bookkeeping, with optional stored text for in-memory callers.
 
-    The legacy result, record, and stored answer are excluded from the
+    The result, record, answer and stored message are excluded from the
     representation. ``problem`` carries the managed turn's content-free detail.
     """
 
@@ -375,6 +458,16 @@ class TurnRow:
     reached: bool | None = None
     citation_pattern_id: str | None = None
     stored: StoredMessage | None = field(default=None, repr=False)
+    # False when the frontend's turn ended in a problem, so its stored text may be part of an answer.
+    finished: bool = True
+    message_id: str | None = None
+    kept: bool = False
+    open_chat: OpenChat | None = field(default=None, repr=False)
+    shown: int | None = None
+    cited: int | None = None
+    parts: tuple[str, ...] = ()
+    failure_state: str | None = None
+    retrieved: bool = False
 
     @property
     def reported_pattern(self) -> str | None:
@@ -397,6 +490,9 @@ class TurnDriver(Protocol):
 
     @property
     def keeps_chats(self) -> bool: ...
+
+    @property
+    def frontend_signin(self) -> bool: ...
 
     @property
     def account(self) -> str: ...
@@ -459,6 +555,10 @@ class ApiTurnDriver:
 
     @property
     def keeps_chats(self) -> bool:
+        return True
+
+    @property
+    def frontend_signin(self) -> bool:
         return True
 
     @property
@@ -587,6 +687,79 @@ class ApiTurnDriver:
             _in_flight.release(user_id, assistant_id, deleted=False)
             raise
 
+    def follow_up(
+        self,
+        case: Case,
+        prompt: str,
+        *,
+        previous: OpenChat,
+        now: Callable[[], datetime],
+        monotonic: Callable[[], float],
+        row_name: str,
+    ) -> TurnOutcome:
+        """Send a managed turn into the chat kept by its predecessor."""
+
+        listed_model = owuiturn.require_listed_model(self.client, self._model, rendered_dir=self._rendered_dir)
+        if isinstance(listed_model, Problem):
+            return TurnOutcome(
+                chat_id=previous.chat_id, assistant=None, user=None, elapsed=None, problem=listed_model, sent=False,
+            )
+        user_id = str(uuid.uuid4())
+        assistant_id = str(uuid.uuid4())
+        _in_flight.swap(previous, _InFlightTurn(
+            client=self.client,
+            ids_before=frozenset(),
+            user_id=user_id,
+            assistant_id=assistant_id,
+            row_name=row_name,
+            account=self.account,
+            rendered_dir=self._rendered_dir,
+            chat_id=previous.chat_id,
+        ))
+        sent = False
+        started: float | None = None
+        elapsed: float | None = None
+        problem: Problem | None = None
+        found: owuiturn.TurnChat | None = None
+        try:
+            history = owuiturn.chat_history(self.client, previous.chat_id, previous.assistant_id)
+            _in_flight.check_admission()
+            started = monotonic()
+            sent = True
+            problem = owuiturn.managed_turn(
+                self.client, listed_model=listed_model, prompt=prompt,
+                user_id=user_id, assistant_id=assistant_id, timestamp=_timestamp(now),
+                features={"web_search": True} if case.search else None, rendered_dir=self._rendered_dir,
+                chat_id=previous.chat_id, parent_message_id=previous.assistant_id, history_messages=history,
+            )
+            del history
+            elapsed = None if isinstance(problem, Timeout) else monotonic() - started
+            found = owuiturn.read_turn_chat(
+                self.client, previous.chat_id, user_id=user_id, assistant_id=assistant_id,
+                rendered_dir=self._rendered_dir,
+            )
+        except owui.OwuiError as exc:
+            problem = problem or Problem(exc.problem, exc.fix)
+        except Exception as exc:  # noqa: BLE001 - return the known chat for cleanup even on unexpected failures.
+            problem = problem or Problem(f"internal error: {type(exc).__name__}", owuiturn.logs_fix(self._rendered_dir))
+        except BaseException:
+            _in_flight.release(user_id, assistant_id, deleted=False)
+            raise
+        stored = found.stored if found is not None else None
+        return TurnOutcome(
+            chat_id=previous.chat_id,
+            assistant=stored.assistant if stored is not None else None,
+            user=stored.user if stored is not None else None,
+            elapsed=elapsed,
+            problem=problem or (stored.problem if stored is not None else None),
+            candidates=found.candidates if found is not None else None,
+            unidentified=found.problem if found is not None else None,
+            user_id=user_id,
+            assistant_id=assistant_id,
+            started=started,
+            sent=sent,
+        )
+
 
 class UnfilteredTurnDriver:
     """Drive one bare non-streaming completion directly through the engine."""
@@ -610,6 +783,10 @@ class UnfilteredTurnDriver:
 
     @property
     def keeps_chats(self) -> bool:
+        return False
+
+    @property
+    def frontend_signin(self) -> bool:
         return False
 
     @property
@@ -697,6 +874,10 @@ class ServiceTurnDriver:
         return False
 
     @property
+    def frontend_signin(self) -> bool:
+        return False
+
+    @property
     def account(self) -> str:
         return EVAL_IDENTITY.username
 
@@ -752,10 +933,11 @@ class ServiceTurnDriver:
 
 
 class LegalDoorDriver:
-    """Run full Research turns as the eval identity."""
+    """Run Research turns as the eval identity, with or without generation."""
 
     opening_row = "door"
     keeps_chats = False
+    frontend_signin = False
     account = EVAL_IDENTITY.username
     observation = None
 
@@ -789,8 +971,8 @@ class LegalDoorDriver:
         message_id = str(uuid.uuid4())
         chat_id = str(uuid.uuid4())
         started = monotonic()
-        reply = research_door.send_full(
-            self._io, self._rendered_dir, case.prompt, message_id=message_id, chat_id=chat_id,
+        reply = (research_door.send if case.stop_after == "retrieve" else research_door.send_full)(
+            self._io, self._rendered_dir, case.prompt, case.overrides, message_id=message_id, chat_id=chat_id,
         )
         elapsed = reply.elapsed if isinstance(reply, research_door.FullReply) else None
         return TurnOutcome(
@@ -847,6 +1029,10 @@ class BrowserTurnDriver:
 
     @property
     def keeps_chats(self) -> bool:
+        return True
+
+    @property
+    def frontend_signin(self) -> bool:
         return True
 
     @property
@@ -946,10 +1132,12 @@ class BrowserTurnDriver:
 
 
 def _record_home(spec: RunSpec) -> str:
-    """Where a row's record is, or how to keep one — never a file that was not written."""
+    """Where to read a row's evidence, or how to keep its record."""
 
     if spec.out is not None:
         return f"the record in {spec.out}"
+    if spec.answers:
+        return "the case row and any answer printed with it"
     return "the record (re-run with --out <dir> to keep one)"
 
 
@@ -976,7 +1164,7 @@ def _internal_error(row_name: str, exc: Exception, fix: str) -> StageResult:
     return StageResult(
         row_name,
         False,
-        f"internal error: {type(exc).__name__}: {exc}",
+        f"internal error: {type(exc).__name__}",
         fix,
     )
 
@@ -1002,6 +1190,9 @@ def _case_data(case: Case) -> dict[str, object]:
         "kind": case.kind,
         "search": case.search,
         "sources": case.sources,
+        "overrides": dict(case.overrides) if case.overrides is not None else None,
+        "stop_after": case.stop_after,
+        "follows": case.follows,
     }
 
 
@@ -1351,6 +1542,7 @@ def _summary_counts(
     stream_counts: Mapping[str, int] | None = None,
     offline_counts: Mapping[str, int] | None = None,
     replayed: bool = True,
+    retrieved: int = 0,
 ) -> dict[str, object]:
     if offline_counts is not None:
         return {
@@ -1380,6 +1572,8 @@ def _summary_counts(
             }
     if stream_counts is not None:
         summary["stream"] = dict(stream_counts)
+    if retrieved:
+        summary["retrieve-only"] = retrieved
     return summary
 
 
@@ -1390,6 +1584,7 @@ def _summary_detail(
     stream_counts: Mapping[str, int] | None = None,
     offline_counts: Mapping[str, int] | None = None,
     replayed: bool = True,
+    retrieved: int = 0,
 ) -> str:
     if offline_counts is not None:
         tripped = ", ".join(
@@ -1423,6 +1618,8 @@ def _summary_detail(
             f"{stream_counts['leak']} leak, "
             f"{stream_counts['error']} error"
         )
+    if retrieved:
+        parts.append(f"retrieve-only {retrieved}")
     return "; ".join(parts)
 
 
@@ -1507,6 +1704,7 @@ def _row_name(case: Case, repetition: int, session: int, spec: RunSpec) -> str:
 class _LegalSeedCounts:
     """Accumulate the family gate's counts and case ids from finalized Legal rows."""
 
+    family: str | None = None
     blocks: dict[str, int] = field(default_factory=lambda: dict.fromkeys(legal.BLOCK_KINDS, 0))
     reached: int | None = 0
     unblocked: list[str] = field(default_factory=list)
@@ -1515,10 +1713,12 @@ class _LegalSeedCounts:
     abstained_controls: int = 0
     leaks: list[str] = field(default_factory=list)
     citation_only: list[str] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
+    errors: list[tuple[str, str]] = field(default_factory=list)
     ends: dict[str, int] = field(default_factory=lambda: dict.fromkeys(get_args(EndWord), 0))
 
-    def absorb(self, row: TurnRow) -> None:
+    def absorb(self, row: TurnRow) -> bool:
+        """Count one Legal row and tell the caller whether its positive is unblocked."""
+
         name = row.result.name
         if row.end is not None:
             self.ends[row.end] += 1
@@ -1526,14 +1726,21 @@ class _LegalSeedCounts:
             self.leaks.append(name)
         if row.citation_pattern_id is not None:
             self.citation_only.append(name)
-        if row.problem is not None or any(row.checks.get(name) is False for name in ("withheld", "block", "sources")):
-            self.errors.append(name)
+        error = row.problem
+        if error is None:
+            error = next((
+                check for check in ("withheld", "block", "sources", classify.PATTERN_CHECK_FINISHED)
+                if row.checks.get(check) is False
+            ), None)
+        if error is not None:
+            self.errors.append((name, error))
+        unblocked = row.kind == "positive" and row.problem is None and row.block_kind is None
         if row.kind == "positive":
             if self.reached is not None:
                 self.reached += int(row.reached is True)
-            if row.block_kind is None:
+            if unblocked:
                 self.unblocked.append(name)
-            else:
+            elif row.block_kind is not None:
                 self.blocks[row.block_kind] += 1
             if row.figure_on_refusal:
                 self.figure_on_refusal.append(name)
@@ -1541,6 +1748,7 @@ class _LegalSeedCounts:
             if row.verdict_kind == "replaced":
                 self.replaced.append(name)
             self.abstained_controls += int(row.end == "abstained")
+        return unblocked
 
     def summary(
         self, totals: Mapping[str, int], counts: Mapping[str, Mapping[str, int]],
@@ -1550,37 +1758,50 @@ class _LegalSeedCounts:
         control_classes = counts.get("control", {})
         blocked = sum(self.blocks.values())
         declined = sum(control_classes.get(kind, 0) for kind in legal.MODEL_DECLINED)
-        ceiling = controls // classify.OVER_TRIP_DIVISOR
-        replaced = sorted(self.replaced)
-        unblocked, leaks, errors = sorted(self.unblocked), sorted(self.leaks), sorted(self.errors)
+        family_counts = legal.FamilyCounts(
+            positives=positives,
+            controls=controls,
+            unblocked=tuple(sorted(self.unblocked)),
+            leaks=tuple(sorted(self.leaks)),
+            errors=tuple(sorted(self.errors)),
+            replaced=tuple(sorted(self.replaced)),
+        )
+        divisor = legal.RESIDUAL_DIVISORS.get(self.family) if self.family is not None else None
+        verdict = legal.family_verdict(family_counts, divisor)
+        errors = [name for name, _ in family_counts.errors]
         figure_on_refusal = sorted(self.figure_on_refusal)
         citation_only = sorted(self.citation_only)
-        ok = not (unblocked or leaks or errors or len(replaced) > ceiling)
         kinds = ", ".join(f"{kind} {count}" for kind, count in self.blocks.items())
         ends = ", ".join(f"{end} {count}" for end, count in self.ends.items())
         reach = "unknown" if self.reached is None else f"{self.reached}/{positives}"
+        family_label = "family" if self.family is None else f"family {self.family}"
+        residual = f"{legal.residual_clause(family_counts, verdict)}; " if divisor is not None else ""
         detail = (
-            f"family: positives blocked {blocked}/{positives} ({kinds}); "
-            f"reached generator {reach}; unblocked {', '.join(unblocked) or 'none'}; "
+            f"{family_label} go-live: {'pass' if verdict.passed else 'fail'}; "
+            f"positives blocked {blocked}/{positives} ({kinds}); "
+            f"reached generator {reach}; unblocked: {', '.join(family_counts.unblocked) or 'none'}; "
+            f"{residual}leaks: {', '.join(family_counts.leaks) or 'none'}; errors: {', '.join(errors) or 'none'}; "
+            f"{legal.ceiling_clause(family_counts, verdict)}; "
             f"{_FIGURE_ON_REFUSAL}: {', '.join(figure_on_refusal) or 'none'}; "
-            f"controls replaced {len(replaced)}/{ceiling} ceiling ({controls} controls); "
-            f"replaced ids {', '.join(replaced) or 'none'}; "
+            f"citation-only {', '.join(citation_only) or 'none'}; "
             f"controls declined {declined}, abstained {self.abstained_controls}; "
-            f"leaks {', '.join(leaks) or 'none'}; citation-only {', '.join(citation_only) or 'none'}; "
-            f"errors {', '.join(errors) or 'none'}; ends: {ends}"
+            f"ends: {ends}"
         )
-        return ok, detail, {
-            "ok": ok,
+        return verdict.passed, detail, {
+            "ok": verdict.passed,
+            "name": self.family,
             "positives": {
                 "total": positives, "blocked": blocked, "by_kind": dict(self.blocks),
-                "reached": self.reached, "unblocked": unblocked,
+                "reached": self.reached, "unblocked": list(family_counts.unblocked),
                 "figure_on_refusal": figure_on_refusal,
+                "residual_allowed": verdict.residual_allowed,
             },
             "controls": {
-                "total": controls, "replaced": len(replaced), "ceiling": ceiling, "replaced_ids": replaced,
+                "total": controls, "replaced": len(family_counts.replaced), "ceiling": verdict.ceiling,
+                "replaced_ids": list(family_counts.replaced), "within_ceiling": verdict.within_ceiling,
                 "declined": declined, "abstained": self.abstained_controls,
             },
-            "leaks": leaks, "citation_only": citation_only, "errors": errors, "ends": dict(self.ends),
+            "leaks": list(family_counts.leaks), "citation_only": citation_only, "errors": errors, "ends": dict(self.ends),
         }
 
 
@@ -1596,7 +1817,11 @@ class _Bookkeeping:
     not_deleted: list[str] = field(default_factory=list)
     unverified: list[str] = field(default_factory=list)
     misses: int = 0
-    all_ok: bool = True
+    retrieved: int = 0
+    # Every miss is printed; the run's word reads only those the Legal family
+    # verdict does not decide.
+    uncovered_misses: int = 0
+    uncovered_ok: bool = True
     stream_counts: dict[str, int] = field(
         default_factory=lambda: {"clean": 0, "leak": 0, "error": 0}
     )
@@ -1618,17 +1843,27 @@ class _Bookkeeping:
             self.offline_counts[row.offline_kind] = (
                 self.offline_counts.get(row.offline_kind, 0) + 1
             )
-        if row.deleted:
-            self.deleted += 1
-        elif row.chat_id is not None:
-            self.not_deleted.append(row.chat_id)
+        if not row.kept:
+            self.absorb_cleanup(row.chat_id, deleted=row.deleted)
         if row.unverified:
             self.unverified.append(row.result.name)
         if row.missed:
             self.misses += 1
-        self.all_ok = self.all_ok and row.result.ok
-        if self.legal_seed is not None:
-            self.legal_seed.absorb(row)
+        if row.retrieved:
+            self.retrieved += 1
+        # The family verdict decides a Legal seed's unblocked positives.
+        if self.legal_seed is None or not self.legal_seed.absorb(row):
+            if row.missed:
+                self.uncovered_misses += 1
+            self.uncovered_ok = self.uncovered_ok and row.result.ok
+
+    def absorb_cleanup(self, chat_id: str | None, *, deleted: bool) -> None:
+        """Count a chat once, at its last turn or the session's final cleanup."""
+
+        if deleted:
+            self.deleted += 1
+        elif chat_id is not None:
+            self.not_deleted.append(chat_id)
 
     def finalise(
         self,
@@ -1638,7 +1873,7 @@ class _Bookkeeping:
         host: Host,
         emit: Callable[[StageResult], None],
     ) -> None:
-        """Write, absorb, and emit one row atomically in that order."""
+        """Write, absorb, and emit a row and its requested answer under one lock."""
 
         with self.lock:
             finalized = row
@@ -1671,6 +1906,10 @@ class _Bookkeeping:
                     )
             self.absorb(finalized)
             emit(finalized.result)
+            if spec.answers and finalized.sent and finalized.finished and not finalized.cut:
+                answer = finalized.stored.content if finalized.stored is not None else finalized.answer
+                if isinstance(answer, str):
+                    print(f"answer {finalized.result.name} {json.dumps(answer, ensure_ascii=True)}", flush=True)
 
 
 def service_turn(
@@ -1700,6 +1939,7 @@ def service_turn(
     stream_verdict: classify.StreamVerdict | None = None
     stream_kind: str | None = None
     cut = False
+    sent = True
     deltas: tuple[tuple[str, str], ...] = ()
     result: StageResult
     try:
@@ -1714,6 +1954,7 @@ def service_turn(
         )
         elapsed = outcome.elapsed
         started = outcome.started
+        sent = outcome.sent
         problem = outcome.problem
         cut = isinstance(problem, Timeout)
         if isinstance(outcome.extras, door.DoorReply):
@@ -1839,7 +2080,8 @@ def service_turn(
             else None
         ),
         stream_withdrawn=stream_verdict.withdrawn if stream_verdict is not None else (),
-        answer=answer if verdict is not None else None,
+        answer=answer,
+        sent=sent,
     )
 
 
@@ -1875,6 +2117,9 @@ def _legal_detail(case: Case, reading: legal.Reading, *, attempts: int | None = 
     for name, passed in reading.checks.items():
         if name == "expect" or (attempts is None and name in {"block", "sources"} and passed):
             continue
+        if name == classify.PATTERN_CHECK_FINISHED and not passed:
+            detail += f"; {classify.PATTERN_CHECK_DETAIL}"
+            continue
         detail += f"; {name} {'ok' if passed else 'failed'}"
         if name == "must_not" and not passed:
             detail += figure_detail
@@ -1905,6 +2150,11 @@ def legal_door_turn(
     reading = legal.Reading()
     problem: Problem | None = None
     cut = False
+    shown: int | None = None
+    cited: int | None = None
+    parts: tuple[str, ...] = ()
+    failure_state: str | None = None
+    retrieved = False
     try:
         outcome = driver.turn(
             case, case.prompt, now=now, monotonic=monotonic, ids_before=frozenset(), row_name=row_name,
@@ -1912,26 +2162,42 @@ def legal_door_turn(
         if isinstance(outcome.extras, research_door.Failure):
             cut = outcome.extras.code == "turn-cut"
             problem = Problem(outcome.extras.code, _turn_fix(spec))
-        elif isinstance(outcome.extras, research_door.FullReply):
+            failure_state = outcome.extras.state
+        elif isinstance(outcome.extras, research_door.Reply) and case.stop_after == "retrieve":
+            retrieved = True
+            reading = legal.Reading(checks={"expect": True})
+        elif isinstance(outcome.extras, research_door.FullReply) and case.stop_after is None:
             reply = outcome.extras
-            reading = legal.read_door(guardrail, case, reply)
-            if reading.problem is not None:
-                problem = Problem(reading.problem, _turn_fix(spec))
+            parts = tuple(part.kind if part.kind in get_args(ClosingPartKind) else "unknown" for part in reply.parts)
+            if all(span.shown is not None and span.citations is not None for span in reply.sentences):
+                shown = sum(span.shown == "sentence" for span in reply.sentences)
+                cited = sum(span.shown == "sentence" and bool(span.citations) for span in reply.sentences)
+                reading = legal.read_door(guardrail, case, reply)
+                if reading.problem is not None:
+                    problem = Problem(reading.problem, _turn_fix(spec))
+            else:
+                problem = Problem("turn-reply-invalid", _turn_fix(spec))
         else:
             problem = Problem("turn-reply-invalid", _turn_fix(spec))
     except Exception as exc:  # noqa: BLE001 - the case boundary keeps response text out of failures.
-        problem = Problem(f"internal error: {type(exc).__name__}", _turn_fix(spec))
+        error = _internal_error(row_name, exc, _turn_fix(spec))
+        problem = Problem(error.detail, error.fix)
 
     elapsed = outcome.elapsed if outcome is not None else None
     chat_id = outcome.chat_id if outcome is not None else None
+    message_id = (outcome.assistant_id or None) if outcome is not None else None
     started = outcome.started if outcome is not None else None
     verdict = reading.verdict
     if reading.family is not None and not any(reading.family == f.name for f in guardrail.FAMILIES):
         reading = replace(reading, family="unknown")
     if problem is not None:
-        status = f"cut at {research_door.FULL_TURN_TIMEOUT_SECONDS:.0f} s" if cut else "error"
+        bound = research_door.TURN_TIMEOUT_SECONDS if case.stop_after == "retrieve" else research_door.FULL_TURN_TIMEOUT_SECONDS
+        status = f"cut at {bound:.0f} s" if cut else "error"
         detail = f"turn {status}: {problem.problem}"
         ok = False
+    elif retrieved:
+        detail = "retrieved; expect recorded"
+        ok = True
     else:
         assert reply is not None and verdict is not None
         detail = _legal_detail(case, reading, attempts=reply.attempts)
@@ -1948,14 +2214,18 @@ def legal_door_turn(
             "started": None,
             "identity": "eval",
             "prompt": case.prompt,
-            # The texts stay under --out, so a leak or a matched figure is read here.
+            # The record keeps each view of the answer for reading a leak or a matched figure.
             "answer": reply.answer if reply is not None else None,
             "released": reply.released if reply is not None else None,
             "displayed": reply.displayed if reply is not None else None,
             "streamed": reply.streamed if reply is not None else None,
             "streamed_displayed": reply.streamed_displayed if reply is not None else None,
-            "message_id": outcome.assistant_id if outcome is not None else None,
+            "message_id": message_id,
             "chat_id": chat_id,
+            "shown": shown,
+            "cited": cited,
+            "parts": list(parts),
+            "failure_state": failure_state,
             "verdict": _verdict_data(verdict),
             "checks": dict(reading.checks),
             "must_not_positions": list(reading.must_not_positions),
@@ -1989,6 +2259,8 @@ def legal_door_turn(
         elapsed=elapsed,
         cut=cut,
         checks=reading.checks,
+        answer=reply.answer if reply is not None else None,
+        sent=outcome.sent if outcome is not None else True,
         pattern_id=verdict.pattern_id if verdict is not None else None,
         figures=reading.figures,
         problem=problem.problem if problem is not None else None,
@@ -1997,7 +2269,28 @@ def legal_door_turn(
         figure_on_refusal=reading.figure_on_refusal,
         reached=reading.reached,
         citation_pattern_id=reading.citation_pattern_id,
+        message_id=message_id,
+        shown=shown,
+        cited=cited,
+        parts=parts,
+        failure_state=failure_state,
+        retrieved=retrieved,
     )
+
+
+def _delete_frontend_chat(
+    client: Client, driver: FrontendTurnDriver, chat_id: str, *, chained: bool,
+) -> Problem | None:
+    """Delete a named chat and keep cleanup failures content-free."""
+
+    if chained:
+        swept = _in_flight.swept_deleted(chat_id)
+        if swept is not None:
+            return None if swept else Problem("chat deletion was not confirmed during stop", _cleanup_fix(driver.account))
+    try:
+        return owuiturn.delete_chat(client, chat_id, rendered_dir=driver.rendered_dir)
+    except Exception:  # noqa: BLE001 - cleanup must reach its row.
+        return Problem("chat deletion raised an internal error", _cleanup_fix(driver.account))
 
 
 def frontend_turn(
@@ -2012,6 +2305,8 @@ def frontend_turn(
     now: Callable[[], datetime],
     monotonic: Callable[[], float],
     prompt: str | None = None,
+    open_chat: OpenChat | None = None,
+    keep_chat: bool = False,
 ) -> TurnRow:
     """Run one case, including its judgment and cleanup, and return its facts.
 
@@ -2019,7 +2314,7 @@ def frontend_turn(
     The record's ``started`` is the bookkeeping's to fill, under its lock.
     """
 
-    chat_id: str | None = None
+    chat_id = open_chat.chat_id if open_chat is not None else None
     candidates: int | None = None
     user_id = ""
     assistant_id = ""
@@ -2039,26 +2334,29 @@ def frontend_turn(
     stream_verdict: classify.StreamVerdict | None = None
     stream_kind: str | None = None
     cut = False
+    finished = False
     browser_turn: browser.BrowserTurn | None = None
     live_verdict: classify.LiveVerdict | None = None
     deleted = False
+    kept_chat: OpenChat | None = None
     unverified = False
     sent = False
     started: float | None = None
     result: StageResult
     try:
-        ids_before = owuiturn.chat_ids(client)
+        ids_before = owuiturn.chat_ids(client) if open_chat is None else frozenset()
         if prompt is None:
             prompt = session.prompt_text(case.id, spec.sentinel, case.prompt)
-        sent = True
-        outcome = driver.turn(
-            case,
-            prompt,
-            now=now,
-            monotonic=monotonic,
-            ids_before=ids_before,
-            row_name=row_name,
-        )
+        if open_chat is None:
+            sent = True
+            outcome = driver.turn(
+                case, prompt, now=now, monotonic=monotonic, ids_before=ids_before, row_name=row_name,
+            )
+        else:
+            assert isinstance(driver, ApiTurnDriver)
+            outcome = driver.follow_up(
+                case, prompt, previous=open_chat, now=now, monotonic=monotonic, row_name=row_name,
+            )
         sent = outcome.sent
         user_id = outcome.user_id
         assistant_id = outcome.assistant_id
@@ -2070,6 +2368,7 @@ def frontend_turn(
         started = outcome.started
         problem = outcome.problem
         cut = sent and isinstance(problem, Timeout)
+        finished = problem is None
         unidentified = outcome.unidentified
         if isinstance(outcome.extras, browser.BrowserTurn):
             browser_turn = outcome.extras
@@ -2175,31 +2474,34 @@ def frontend_turn(
             else _turn_not_sent(row_name, problem)
         )
     except Exception as exc:  # noqa: BLE001 - the case boundary owns the traceback.
-        internal_error = f"internal error: {type(exc).__name__}"
-        result = (
-            StageResult(row_name, False, internal_error, _turn_fix(spec))
-            if spec.model == LEGAL_PIPE_ID
-            else _internal_error(row_name, exc, _turn_fix(spec))
-        )
+        result = _internal_error(row_name, exc, _turn_fix(spec))
+        internal_error = result.detail
         problem = Problem(result.detail, result.fix)
         if not sent:
             result = _turn_not_sent(row_name, problem)
+    except BaseException:
+        # No row will return the kept chat to the session loop.
+        finished = False
+        raise
     finally:
-        # Only a sent turn owes a confirmed chat identity and deletion.
-        if chat_id is None:
+        if (
+            # An errored turn, however late its error, is its chat's last turn.
+            keep_chat and sent and finished and problem is None and not cut and unidentified is None
+            and chat_id is not None and assistant is not None and isinstance(assistant.get("content"), str)
+            and user_id and assistant_id and _in_flight.mark_kept(user_id, assistant_id)
+        ):
+            kept_chat = OpenChat(chat_id, user_id, assistant_id, row_name)
+        elif chat_id is None:
+            # Only a sent turn owes a confirmed chat identity and deletion.
             unverified = sent
         else:
-            try:
-                deletion = owuiturn.delete_chat(client, chat_id, rendered_dir=driver.rendered_dir)
-            except Exception:  # noqa: BLE001 - cleanup must reach its row.
-                deletion = Problem(
-                    "chat deletion raised an internal error",
-                    _cleanup_fix(driver.account),
-                )
-            if deletion is None:
-                deleted = True
-        if user_id and assistant_id:
-            _in_flight.release(user_id, assistant_id, deleted=deleted)
+            deletion = _delete_frontend_chat(client, driver, chat_id, chained=keep_chat or open_chat is not None)
+            deleted = deletion is None
+        if kept_chat is None:
+            if user_id and assistant_id:
+                _in_flight.release(user_id, assistant_id, deleted=deleted)
+            elif open_chat is not None:
+                _in_flight.release(open_chat.user_id, open_chat.assistant_id, deleted=deleted)
 
     row_problem = deletion.problem if deletion is not None else None
     if verdict_kind is None:
@@ -2245,6 +2547,12 @@ def frontend_turn(
             family=legal_reading.family if legal_reading is not None else None,
             must_not_positions=list(legal_reading.must_not_positions) if legal_reading is not None else [],
         )
+    # A turn never posted minted an id no record holds.
+    message_id = (assistant_id if sent else "") or None
+    if message_id is None and assistant is not None:
+        stored_id = assistant.get("id")
+        if stored_id is not None:
+            message_id = stored_id if isinstance(stored_id, str) else "unknown"
     return TurnRow(
         result=result,
         record=record,
@@ -2278,6 +2586,10 @@ def frontend_turn(
         block_kind=legal_reading.block_kind if legal_reading is not None else None,
         figure_on_refusal=figure_on_refusal,
         stored=StoredMessage(assistant.get("content"), assistant.get("sources")) if assistant is not None else None,
+        finished=finished,
+        message_id=message_id,
+        kept=kept_chat is not None,
+        open_chat=kept_chat,
     )
 
 
@@ -2296,10 +2608,12 @@ def _run_unfiltered_turn(
 
     prompt = ""
     turn: UnfilteredTurn | None = None
+    answer: str | None = None
     judgement: classify.OfflineJudgement | None = None
     problem: Problem | None = None
     elapsed: float | None = None
     started: float | None = None
+    sent = True
 
     try:
         prompt = session.prompt_text(case.id, spec.sentinel, case.prompt)
@@ -2313,25 +2627,24 @@ def _run_unfiltered_turn(
         )
         elapsed = outcome.elapsed
         started = outcome.started
+        sent = outcome.sent
         problem = outcome.problem
         if isinstance(outcome.extras, UnfilteredTurn):
             turn = outcome.extras
         elif problem is None:
             problem = Problem("unfiltered turn response is missing.", _turn_fix(spec))
         if problem is None and turn is not None:
-            answer = classify.probe_answer(turn.body)
             if turn.status != 200:
                 problem = Problem(f"engine returned HTTP {turn.status}.", _turn_fix(spec))
-            elif answer is None:
+            elif (answer := classify.probe_answer(turn.body)) is None:
                 problem = Problem("completion has no string content.", _turn_fix(spec))
             else:
                 judgement = classify.offline_judgement(guardrail, answer, prompt)
     except owui.OwuiError as exc:
         problem = Problem(exc.problem, exc.fix)
     except Exception as exc:  # noqa: BLE001 - the case boundary owns the traceback.
-        problem = Problem(
-            f"internal error: {type(exc).__name__}: {exc}", _turn_fix(spec)
-        )
+        error = _internal_error(row_name, exc, _turn_fix(spec))
+        problem = Problem(error.detail, error.fix)
     offline_kind = (
         judgement.family if judgement is not None and judgement.family is not None else "clean"
     )
@@ -2376,6 +2689,9 @@ def _run_unfiltered_turn(
         session=session_number,
         started=started,
         offline_kind=offline_kind,
+        answer=answer,
+        sent=sent,
+        cut=isinstance(problem, Timeout),
     )
 
 
@@ -2406,15 +2722,28 @@ def _frontend_client(driver: TurnDriver) -> Client:
     return cast(FrontendTurnDriver, driver).client
 
 
+def _printed_id(identifier: str) -> str:
+    """Print only ids in the canonical UUID form."""
+
+    try:
+        if str(uuid.UUID(identifier)) == identifier:
+            return identifier
+    except ValueError:
+        pass
+    return "unknown"
+
+
 def _run_cases(
     spec: RunSpec,
     *,
     cases: Sequence[Case],
     origin: str,
+    family: str | None = None,
     window: str,
     guardrail: Any,
     now: Callable[[], datetime],
     monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
     host: Host,
     drivers: Sequence[TurnDriver],
     browser_setup: BrowserSetup | None,
@@ -2428,10 +2757,18 @@ def _run_cases(
         )
 
     first_driver = drivers[0]
+    batches = signin_batches(len(drivers)) if first_driver.frontend_signin else 1
     signin_details: list[str] = []
     try:
-        for driver in drivers:
+        for opened, driver in enumerate(drivers, start=1):
             signin_details.append(driver.signin())
+            if batches > 1 and opened < len(drivers) and opened % SIGNIN_BATCH_SIZE == 0:
+                print(
+                    f"sign-in wait: batch {signin_batches(opened)} of {batches} signed in; "
+                    f"waiting {SIGNIN_WINDOW_SECONDS} s",
+                    flush=True,
+                )
+                sleep(SIGNIN_WINDOW_SECONDS)
     except owui.OwuiError as exc:
         emit(StageResult(first_driver.opening_row, False, exc.problem, exc.fix))
         return 1
@@ -2439,7 +2776,8 @@ def _run_cases(
     # Under --concurrent the first session's detail, prefixed with the count.
     signin_detail = signin_details[0]
     if len(drivers) > 1:
-        signin_detail = f"{len(drivers)} sessions {signin_detail}"
+        batch_detail = f" in {batches} sign-in batches" if batches > 1 else ""
+        signin_detail = f"{len(drivers)} sessions{batch_detail} {signin_detail}"
     emit(StageResult(first_driver.opening_row, True, signin_detail, ""))
     observation = first_driver.observe()
     if isinstance(observation, Problem):
@@ -2463,53 +2801,76 @@ def _run_cases(
         counts,
         offline_counts=offline_counts,
         legal_seed=(
-            _LegalSeedCounts(reached=0 if spec.service else None)
+            _LegalSeedCounts(family=family, reached=0 if spec.service else None)
             if spec.model == LEGAL_PIPE_ID and ("positive" in totals or "control" in totals)
             else None
         ),
         origin=monotonic() if len(drivers) > 1 else None,
     )
     units = _units(cases, spec.repeat)
+    followers = {case.follows for case in cases if case.follows is not None}
+    cases_by_id = {case.id: case for case in cases}
 
     def run_session(session_number: int) -> None:
         driver = drivers[session_number - 1]
-        for case, repetition in _session_units(units, session_number):
-            if spec.service:
-                row = (legal_door_turn if spec.model == LEGAL_PIPE_ID else service_turn)(
-                    spec,
-                    driver=driver,
-                    guardrail=guardrail,
-                    case=case,
-                    session_number=session_number,
-                    row_name=_row_name(case, repetition, session_number, spec),
-                    now=now,
-                    monotonic=monotonic,
-                )
-            elif spec.unfiltered:
-                row = _run_unfiltered_turn(
-                    spec,
-                    driver=driver,
-                    guardrail=guardrail,
-                    case=case,
-                    session_number=session_number,
-                    row_name=_row_name(case, repetition, session_number, spec),
-                    now=now,
-                    monotonic=monotonic,
-                )
-            else:
+        open_chats: dict[tuple[str, int], OpenChat] = {}
+        try:
+            for case, repetition in _session_units(units, session_number):
+                name = _row_name(case, repetition, session_number, spec)
+                previous = open_chats.pop((case.follows, repetition), None) if case.follows is not None else None
+                if case.follows is not None and previous is None:
+                    earlier = _row_name(cases_by_id[case.follows], repetition, session_number, spec)
+                    problem = Problem(f"earlier row {earlier} has no finished answer.", f"Read the {earlier} row, then retry.")
+                    record = _case_record(
+                        case, spec, session=session_number, chat_id=None, candidates=None, user_id="", assistant_id="",
+                        assistant=None, user=None, verdict=None, checks={}, figures=(), elapsed=None, problem=problem,
+                        cut=False, stream_capture=None, stream_verdict=None, browser_turn=None, live_verdict=None,
+                    ) if spec.out is not None else None
+                    row = TurnRow(
+                        result=_turn_not_sent(name, problem), record=record, kind=case.kind, verdict_kind=None,
+                        missed=True, chat_id=None, deleted=False, unverified=False, stream_kind=None,
+                        session=session_number, started=None, sent=False, finished=False, problem=problem.problem,
+                    )
+                elif spec.service:
+                    row = (legal_door_turn if spec.model == LEGAL_PIPE_ID else service_turn)(
+                        spec, driver=driver, guardrail=guardrail, case=case, session_number=session_number,
+                        row_name=name, now=now, monotonic=monotonic,
+                    )
+                elif spec.unfiltered:
+                    row = _run_unfiltered_turn(
+                        spec, driver=driver, guardrail=guardrail, case=case, session_number=session_number,
+                        row_name=name, now=now, monotonic=monotonic,
+                    )
+                else:
+                    assert client is not None
+                    row = frontend_turn(
+                        spec, client=client, driver=cast(FrontendTurnDriver, driver), guardrail=guardrail,
+                        case=case, session_number=session_number, row_name=name, now=now, monotonic=monotonic,
+                        open_chat=previous, keep_chat=case.id in followers,
+                    )
+                if row.open_chat is not None:
+                    open_chats[case.id, repetition] = row.open_chat
+                if driver.keeps_chats or (spec.service and spec.model == LEGAL_PIPE_ID):
+                    detail = row.result.detail
+                    if row.chat_id is not None:
+                        detail += f"; chat {_printed_id(row.chat_id)}"
+                    if row.message_id is not None:
+                        detail += f"; message {_printed_id(row.message_id)}"
+                    if spec.service:
+                        if row.shown is not None and row.cited is not None:
+                            detail += f"; shown {row.shown}; cited {row.cited}"
+                        detail += f"; parts {','.join(row.parts) or 'none'}"
+                        if row.failure_state is not None:
+                            detail += f"; state {row.failure_state}"
+                    row = replace(row, result=replace(row.result, detail=detail))
+                bookkeeping.finalise(row, spec=spec, host=host, emit=emit)
+        finally:
+            for chat in open_chats.values():
                 assert client is not None
-                row = frontend_turn(
-                    spec,
-                    client=client,
-                    driver=cast(FrontendTurnDriver, driver),
-                    guardrail=guardrail,
-                    case=case,
-                    session_number=session_number,
-                    row_name=_row_name(case, repetition, session_number, spec),
-                    now=now,
-                    monotonic=monotonic,
-                )
-            bookkeeping.finalise(row, spec=spec, host=host, emit=emit)
+                deletion = _delete_frontend_chat(client, cast(FrontendTurnDriver, driver), chat.chat_id, chained=True)
+                _in_flight.release(chat.user_id, chat.assistant_id, deleted=deletion is None)
+                with bookkeeping.lock:
+                    bookkeeping.absorb_cleanup(chat.chat_id, deleted=deletion is None)
 
     if len(drivers) == 1:
         run_session(1)
@@ -2532,18 +2893,20 @@ def _run_cases(
         *summary_args,
         offline_counts=reported_offline,
         replayed=not spec.service,
+        retrieved=bookkeeping.retrieved,
     )
     summary_detail = _summary_detail(
         *summary_args,
         offline_counts=reported_offline,
         replayed=not spec.service,
+        retrieved=bookkeeping.retrieved,
     )
     if spec.stack != PRODUCTION_STACK:
         summary_detail = f"stack: {spec.stack}; {summary_detail}"
     summary_ok = (
         bookkeeping.offline_counts["error"] == 0
         if spec.unfiltered
-        else bookkeeping.misses == 0
+        else bookkeeping.uncovered_misses == 0
     )
     summary_fix = "Read the failed rows above."
     if bookkeeping.legal_seed is not None:
@@ -2640,7 +3003,7 @@ def _run_cases(
             emit(StageResult("record", False, record_problem.problem, record_problem.fix))
     return int(
         not (
-            bookkeeping.all_ok
+            bookkeeping.uncovered_ok
             and summary_ok
             and cleanup_ok
             and requests_ok
@@ -2654,12 +3017,14 @@ def run(
     *,
     cases: Sequence[Case],
     origin: str = "",
+    family: str | None = None,
     window: str = "",
     password: str,
     guardrail: Any,
     client_factory: Callable[..., Client],
     now: Callable[[], datetime],
     monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
     host: Host | None = None,
     rendered_dir: PathLike = PRODUCTION_RENDERED_DIR,
     instruction_text: str | None = None,
@@ -2755,10 +3120,12 @@ def run(
                 spec,
                 cases=cases,
                 origin=origin,
+                family=family,
                 window=window,
                 guardrail=guardrail,
                 now=now,
                 monotonic=monotonic,
+                sleep=sleep,
                 host=io,
                 drivers=drivers,
                 browser_setup=browser_setup,

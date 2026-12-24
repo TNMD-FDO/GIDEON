@@ -56,9 +56,11 @@ class FeedbackReading:
 
 @dataclass(frozen=True, slots=True)
 class SectionRatings:
-    """Legal's ratings with their source and the number of days it covers.
+    """Legal's ratings, with ``days`` the sections' window and ``covered_days``
+    the span the source covers whole, back from the run.
 
-    The read count includes both the records and the unreadable rows.
+    The read count includes the kept records in the sections' window or all
+    listed records, plus the unreadable rows.
     """
 
     records: tuple[FeedbackRecord, ...]
@@ -66,6 +68,7 @@ class SectionRatings:
     read: int
     source: RatingsSource
     days: int
+    covered_days: int = 0
 
 
 class FeedbackSource(Protocol):

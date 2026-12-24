@@ -1,12 +1,15 @@
 """The model assessor's content-free grades file and its agreement with attorneys."""
 
 import hashlib
+import io
 import json
 import tempfile
 from dataclasses import replace
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
+from gideon.evaluation import datafile
 from gideon.evaluation.assessments import (
     ASSESSMENT_KEYS,
     ASSESSMENTS_FIX,
@@ -53,6 +56,22 @@ class AssessmentsFile(TestCase):
     def read_bytes(self, data: bytes) -> AssessmentReadResult:
         self.path.write_bytes(data)
         return read(self.path, (QUERY, OTHER_QUERY))
+
+    def test_standard_input_bound_and_nested_json(self) -> None:
+        data = serialize(RECORD).encode()
+        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data))):
+            result = read("-", (QUERY,))
+        self.assertTrue(result.ok, result.findings)
+        self.assertEqual(result.sha256, hashlib.sha256(data).hexdigest())
+        nested = b'{"fictional":' + b"[" * (datafile.MAX_BYTES // 4) + b"0" + b"]" * (datafile.MAX_BYTES // 4) + b"}\n"
+        for body, rule in (
+            (b"x" * (datafile.MAX_BYTES + 1), f"file exceeds the {datafile.MAX_BYTES}-byte bound"),
+            (nested, "line is not one JSON object with unique keys"),
+        ):
+            with self.subTest(rule=rule), patch("sys.stdin", io.TextIOWrapper(io.BytesIO(body))):
+                finding, = read("-", (QUERY,)).findings
+                self.assertEqual(finding.rule, rule)
+                self.assertNotIn("fictional", finding.text())
 
     def test_closed_ordered_keys_reject_text_reason_and_duplicate_keys(self) -> None:
         keys = ("query_id", "source_id", "sha256", "start", "end", "grade", "prompt", "model")

@@ -1,8 +1,12 @@
 """Run the sibling's fixed commands through a checked sudo account.
 
 The session wrappers for up and smoke take exactly --worktree PATH or --tag
-TAG. Down takes no words or --wipe. The effective account must be root and
-SUDO_UID must resolve to a non-root caller. The primary is the repository
+TAG. Eval-run, turns and sample-build take the same source followed by their
+verb's checked words. Program takes the same source and one service word,
+running its standard-input program inside that service without converging,
+and refuses a selected release whose tools.cistack lacks the verb. Down takes
+no words or --wipe. The effective account must be root and SUDO_UID must
+resolve to a non-root caller. The primary is the repository
 prefix of a worktree path or the caller's working directory for a tag. The
 primary must be the caller's own. Paths are absolute and already normal and
 are walked through real directories writable only by root or the caller
@@ -38,8 +42,14 @@ Down runs the installed release's code.
 The state home is root-owned and 0755. The trees, tags and staging homes are
 0700, with published directories 0755 and files 0644, all root-owned. Private
 staging is removed on every outcome. A non-blocking lock covers preparation,
-child and prune. Children receive empty stdin and a fixed environment, with
-bytecode and user site disabled. Only a successful child permits removal of
+child and prune. Turns and eval-run's ranked or assessed input, and program's
+program, are read to a byte bound into an unnamed root-only file before opening the source or taking
+the lock. Other children receive empty stdin. All receive a fixed environment,
+with bytecode and user site disabled. The harness children run in their own
+process group. The first stop is forwarded to the group (hangup as termination),
+later stops are absorbed, and the lock stays held until the group empties,
+with a group kill after the stop's grace period. A stopped call exits 1 and
+skips pruning. Only a successful child permits removal of
 copies neither the rendered document nor any sibling container mounts. If
 either reading fails, all copies are kept and the child's result stands.
 Refused arguments, caller, path, entries or tag exit 2, wrapper failures exit
@@ -47,6 +57,7 @@ Refused arguments, caller, path, entries or tag exit 2, wrapper failures exit
 and its fix on one line.
 """
 
+import ctypes
 import errno
 import fcntl
 import grp
@@ -63,9 +74,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Final, Literal
 
@@ -86,16 +98,19 @@ _TAG_IDENTIFIER: Final = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)
 TAG_RE: Final = re.compile(
     rf"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-{_TAG_IDENTIFIER}(?:\.{_TAG_IDENTIFIER})*)?"
 )
-_COMMIT_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+COMMIT_RE: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 CHILD_ENV: Final = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
 
 # exempt: guards against filling the disk, never tuned.
 MAX_ENTRIES: Final = 100_000
 MAX_BYTES: Final = 512 * 1024 * 1024
 MAX_BUNDLE_BYTES: Final = 1024 * 1024 * 1024
+# exempt: guards against an input or a child that does not end, never tuned.
+MAX_STDIN_BYTES: Final = 8 * 1024 * 1024
+STOP_SECONDS: Final = 90.0
 FILES: Final = ("host.lock", "images.lock", "models.lock", "courts.yaml")
 TREES: Final = ("gideon", "compose", "config", "migrations", "corpus/lockfiles", "eval")
-_WORKTREES: Final = Path(".claude/worktrees")
+WORKTREES: Final = Path(".claude/worktrees")
 _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _TREE_FIX: Final = "Restore the named inputs as real files and directories owned by the calling account."
@@ -108,9 +123,99 @@ _TAG_FIX: Final = "Use a release tag signed by a key in the installed release's 
 _TAG_TREE_FIX: Final = "Use a signed release tag with a complete tree of regular files."
 _TAG_COPY_FIX: Final = "Inspect the tag copy as root and remove the invalid copy before retrying."
 _CISTACK_ENTRY: Final = Path("tools/cistack/__main__.py")
+_CISTACK_PROGRAM: Final = Path("tools/cistack/program.py")
 _SKIP_DETAIL: Final = (
     "another sibling wrapper holds the lock; the sibling untouched, nothing evaluated, nothing recorded"
 )
+_RUN_ID: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+@dataclass(frozen=True, slots=True)
+class Verb:
+    switches: frozenset[str] = frozenset()
+    valued_flags: Mapping[str, re.Pattern[str]] = field(default_factory=dict)
+    repeatable_flags: frozenset[str] = frozenset()
+    stdin_flags: frozenset[str] = frozenset()
+    passes_stdin: bool = False
+    positionals: tuple[re.Pattern[str], ...] = ()
+
+
+VERBS: Final = {
+    "eval-run": Verb(
+        switches=frozenset({"--force", "--decision", "--unsigned", "--tuning"}),
+        valued_flags={
+            "--slice": re.compile(r"[a-z0-9-]+"),
+            "--kind": re.compile(r"manual|smoke|candidate"),
+            "--against": _RUN_ID,
+            "--width": re.compile(r"[0-9]{1,3}"),
+            "--baseline": re.compile(r"off|plan-off|plan-on|rerank-off|floor-0|rescore-off"),
+            "--override": re.compile(
+                r"[a-z0-9._]+=(?:-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[A-Za-z0-9._@-]{1,64})"
+            ),
+            "--thinking-budget": re.compile(r"[0-9]{1,6}|off"),
+            "--sampling": re.compile(r"card-thinking@1|card-instruct@1|card-instruct-no-penalty@1"),
+            "--generation": re.compile(
+                r"(caselaw)__corpus-[0-9]{4}-[0-9]{2}-[0-9]{2}__[a-z0-9]+(?:-[a-z0-9]+)*(?:__sample)?"
+            ),
+            "--over": SLUG_RE,
+        },
+        repeatable_flags=frozenset({"--slice", "--override"}), stdin_flags=frozenset({"--ranked", "--assessed"}),
+    ),
+    "turns": Verb(
+        switches=frozenset({"--service", "--stream", "--force", "--dry-run", "--answers"}),
+        valued_flags={
+            "--model": re.compile(r"general|legal"),
+            "--repeat": re.compile(r"[0-9]{1,3}"),
+            "--concurrent": re.compile(r"[0-9]{1,3}"),
+            "--case": re.compile(r"[A-Za-z0-9_.-]{1,128}"),
+            "--over": SLUG_RE,
+        },
+        repeatable_flags=frozenset({"--case"}), passes_stdin=True,
+    ),
+    "sample-build": Verb(
+        switches=frozenset({"--promote"}),
+        valued_flags={"--lockfile": re.compile(r"^corpus-(\d{4}-\d{2}-\d{2})$"), "--over": SLUG_RE},
+    ),
+    "program": Verb(
+        passes_stdin=True,
+        positionals=(re.compile(r"open-webui|gideon-api|gideon-worker|gideon-parse-1|gideon-parse-2|postgres"),),
+    ),
+}
+
+
+def _arguments(spec: Verb, words: Sequence[str]) -> tuple[list[str], bool] | None:
+    arguments: list[str] = []
+    seen: set[str] = set()
+    passes_stdin = spec.passes_stdin
+    positional = 0
+    remaining = iter(words)
+    for word in remaining:
+        if "/" in word or (word in seen and word not in spec.repeatable_flags):
+            return None
+        seen.add(word)
+        if word in spec.switches:
+            arguments.append(word)
+        elif word in spec.valued_flags:
+            value = next(remaining, "")
+            if not value or value.startswith("-") or "/" in value or spec.valued_flags[word].fullmatch(value) is None:
+                return None
+            if word == "--over" and value in {".", "..", PUSH_TREE_NAME}:
+                return None
+            arguments.extend((word, value))
+        elif word in spec.stdin_flags and not passes_stdin:
+            passes_stdin = True
+            arguments.extend((word, "-"))
+        elif (not word.startswith("-") and positional < len(spec.positionals)
+              and spec.positionals[positional].fullmatch(word) is not None):
+            arguments.append(word)
+            positional += 1
+        else:
+            return None
+    if positional != len(spec.positionals):
+        return None
+    if spec.passes_stdin:
+        arguments.append("-")
+    return arguments, passes_stdin
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,7 +393,7 @@ def _worktree(
     if slug == PUSH_TREE_NAME:
         raise Refusal("worktree slug is reserved for the push smoke.", _PATH_FIX)
     primary = path.parent.parent.parent
-    if path.parent != primary / _WORKTREES or not SLUG_RE.fullmatch(slug) or slug in {".", ".."}:
+    if path.parent != primary / WORKTREES or not SLUG_RE.fullmatch(slug) or slug in {".", ".."}:
         raise Refusal("path is outside the primary's worktrees or has an invalid slug.", _PATH_FIX)
     with (
         _primary(primary, caller=caller, root=root, walk_root=walk_root, closed=closed) as primary_fd,
@@ -563,7 +668,7 @@ def _verify_tag(
          failure=Refusal("the release tag signature could not be verified.", _TAG_FIX))
     commit = _git(("rev-parse", "--verify", f"{ref}^{{commit}}"), fd=fd, owner=root, root=root, git=git, run=run,
                   failure=Refusal("the release tag does not name a commit.", _TAG_FIX)).strip()
-    if not _COMMIT_RE.fullmatch(commit):
+    if not COMMIT_RE.fullmatch(commit):
         raise Refusal("the release tag does not name a commit.", _TAG_FIX)
     return commit
 
@@ -584,7 +689,7 @@ def _tag_files(
         fields = metadata.split()
         path = Path(name)
         if (not separator or len(fields) != 3 or fields[0] not in {"100644", "100755"} or fields[2] != "0"
-                or not _COMMIT_RE.fullmatch(fields[1]) or not path.parts or path.is_absolute()
+                or not COMMIT_RE.fullmatch(fields[1]) or not path.parts or path.is_absolute()
                 or path.as_posix() != name or ".." in path.parts or ".git" in path.parts
                 or path.parts[0] == MARKER):
             raise Refusal("release tag tracks an unsafe entry or the reserved marker.", _TAG_TREE_FIX)
@@ -646,7 +751,7 @@ def _copy_tag(
         fds.callback(os.close, stage_fd)
         heads = _git(("bundle", "list-heads", str(bundle)), fd=stage_fd, owner=root, root=root, git=git, run=run,
                      failure=Refusal("cannot read the release tag bundle.", _TAG_FIX)).split()
-        if len(heads) != 2 or heads[1] != ref or not _COMMIT_RE.fullmatch(heads[0]):
+        if len(heads) != 2 or heads[1] != ref or not COMMIT_RE.fullmatch(heads[0]):
             raise Refusal("release tag bundle does not name exactly the requested ref.", _TAG_FIX)
         object_format = "sha1" if len(heads[0]) == 40 else "sha256"
         repository = temporary / "repository"
@@ -715,6 +820,120 @@ def _child(
     except (OSError, subprocess.SubprocessError) as exc:
         raise Refusal("cannot run tools.cistack.", _RELEASE_FIX, 1) from exc
     return result.returncode
+
+
+@contextmanager
+def _bounded_stdin(stdin: BinaryIO | None) -> Iterator[BinaryIO]:
+    source = sys.stdin.buffer if stdin is None else stdin
+    with tempfile.TemporaryFile(dir="/tmp") as output:
+        remaining = MAX_STDIN_BYTES
+        while True:
+            try:
+                block = source.read(min(65536, remaining + 1))
+            except (OSError, ValueError) as exc:
+                raise Refusal("cannot read standard input.", "Supply a readable file on standard input.") from exc
+            if not block:
+                break
+            remaining -= len(block)
+            if remaining < 0:
+                raise Refusal("standard input exceeds the byte bound.", f"Supply at most {MAX_STDIN_BYTES} bytes.")
+            output.write(block)
+        output.seek(0)
+        yield output
+
+
+@contextmanager
+def _stops() -> Iterator[Callable[[], int | None]]:
+    """Remember the first stop, including one arriving while the child starts."""
+
+    received: int | None = None
+
+    def stop(signum: int, frame: object) -> None:
+        nonlocal received
+        if received is None:
+            received = signal.SIGTERM if signum == signal.SIGHUP else signum
+
+    previous = {signum: signal.signal(signum, stop) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        yield lambda: received
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@contextmanager
+def _adopt_orphans() -> Iterator[None]:
+    """Reap the group's orphaned descendants even if the host's init is slow."""
+
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    zero = ctypes.c_ulong(0)
+
+    def subreaper(value: int) -> int:
+        # Linux PR_SET_CHILD_SUBREAPER; prctl is variadic over unsigned longs.
+        return int(prctl(ctypes.c_int(36), ctypes.c_ulong(value), zero, zero, zero))
+
+    previous = ctypes.c_int()
+    # Linux PR_GET_CHILD_SUBREAPER.
+    if prctl(ctypes.c_int(37), ctypes.byref(previous), zero, zero, zero) != 0 or subreaper(1) != 0:
+        raise Refusal("cannot adopt the harness's orphaned children.", "Repair kernel access to prctl, then retry.", 1)
+    try:
+        yield
+    finally:
+        if subreaper(previous.value) != 0:
+            raise Refusal("cannot restore the child subreaper setting.", "Repair kernel access to prctl, then retry.", 1)
+
+
+def _group_signal(group: int, signum: int) -> bool:
+    try:
+        os.killpg(group, signum)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _reap_group(group: int) -> None:
+    # The leader has already been reaped by Popen. Collect adopted children
+    # in this group alone, leaving other subprocesses' statuses to their owners.
+    while True:
+        try:
+            pid, _ = os.waitpid(-group, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+
+def _harness_child(
+    verb: str, words: Sequence[str], *, checkout: Path, python: Path,
+    stdin: BinaryIO | int, stopped: Callable[[], int | None],
+    popen: Callable[..., subprocess.Popen[bytes]],
+) -> int:
+    env = dict(CHILD_ENV, PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", GIDEON_SESSION_WRAPPER="1")
+    with _adopt_orphans():
+        try:
+            child = popen([str(python), "-B", "-s", "-m", "tools.cistack", verb, *words],
+                          cwd=checkout, env=env, stdin=stdin, start_new_session=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Refusal("cannot run tools.cistack.", _RELEASE_FIX, 1) from exc
+        forwarded = False
+        deadline = None
+        while True:
+            received = stopped()
+            if received is not None and not forwarded:
+                _group_signal(child.pid, received)
+                forwarded = True
+                deadline = time.monotonic() + STOP_SECONDS
+            code = child.poll()
+            if code is not None:
+                _reap_group(child.pid)
+                if not _group_signal(child.pid, 0):
+                    if forwarded or stopped() is not None:
+                        raise KeyboardInterrupt
+                    return code
+            if deadline is not None and time.monotonic() >= deadline:
+                _group_signal(child.pid, signal.SIGKILL)
+                deadline = None
+            time.sleep(0.05)
 
 
 def _document(compose: Path) -> str:
@@ -832,32 +1051,47 @@ def main(
     getpwall: Callable[[], list[pwd.struct_passwd]] = pwd.getpwall,
     getcwd: Callable[[], str] = os.getcwd,
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stdin: BinaryIO | None = None, popen: Callable[..., subprocess.Popen[bytes]] = subprocess.Popen,
     max_entries: int = MAX_ENTRIES, max_bytes: int = MAX_BYTES, max_bundle_bytes: int = MAX_BUNDLE_BYTES,
     after_check: Callable[[], None] | None = None,
 ) -> int:
     """Run the bound verb, with fixed defaults for all host access."""
 
-    bound = verb in {"up", "smoke", "down"}
+    spec = VERBS.get(verb)
+    bound = verb in {"up", "smoke", "down"} or spec is not None
     wrapper = f"gideon-dev-ci-{verb}" if bound else "siblingtree"
     usage = " [--wipe]" if verb == "down" else " (--worktree PATH | --tag TAG)"
+    if spec is not None:
+        usage += "".join(f" [{flag} <value>]{'...' if flag in spec.repeatable_flags else ''}"
+                         for flag in spec.valued_flags)
+        usage += "".join(f" [{flag}]" for flag in sorted(spec.switches | spec.stdin_flags))
+        usage += "".join(f" ({pattern.pattern})" for pattern in spec.positionals)
     fix = f"Run sudo {WRAPPER_HOME / (wrapper if bound else 'gideon-dev-ci-up')}{usage}."
     if push_checkout is not None:
         wrapper = "gideon-ci-smoke"
         fix = f"Run sudo {WRAPPER_HOME / wrapper} without arguments."
     try:
+        arguments: list[str] = []
+        passes_stdin = False
         if push_checkout is not None:
             valid = verb == "smoke" and not words
         elif verb == "down":
             valid = tuple(words) in ((), ("--wipe",))
         else:
-            valid = (bound and len(words) == 2
+            valid = (bound and len(words) >= 2 and (spec is not None or len(words) == 2)
                      and (words[0] == "--worktree" or (words[0] == "--tag" and TAG_RE.fullmatch(words[1]) is not None)))
         if not valid:
             raise Refusal("arguments are outside the permitted grammar.", fix)
+        if spec is not None:
+            parsed = _arguments(spec, words[2:])
+            if parsed is None:
+                raise Refusal("arguments are outside the permitted grammar.", fix)
+            arguments, passes_stdin = parsed
         caller = _caller(root=root, geteuid=geteuid, environ=environ, getpwuid=getpwuid, fix=fix)
         if not (release_copy / _CISTACK_ENTRY).is_file():
             raise Refusal("the release copy is unavailable.", _RELEASE_FIX)
         with ExitStack() as stack:
+            child_stdin = stack.enter_context(_bounded_stdin(stdin)) if passes_stdin else subprocess.DEVNULL
             checked = None
             primary_fd = None
             if verb != "down":
@@ -879,7 +1113,9 @@ def main(
                     primary_fd = stack.enter_context(_primary(
                         primary, caller=caller, root=root, walk_root=walk_root, closed=closed,
                     ))
-            stack.enter_context(_interrupts())
+            stopped = stack.enter_context(_stops()) if spec is not None else None
+            if stopped is None:
+                stack.enter_context(_interrupts())
             try:
                 stack.enter_context(_state_lock(state_home=state_home, root=root, walk_root=walk_root))
             except LockHeld:
@@ -901,10 +1137,23 @@ def main(
                 source = _copy_tag(words[1], primary_fd, state_home=state_home, release_copy=release_copy,
                                    caller=caller, root=root, git=git, run=run, max_bundle_bytes=max_bundle_bytes)
             if source is not None:
-                child_words = ("--checkout", str(source.root))
+                child_words = ("--checkout", str(source.root), *arguments)
                 if source.kind == "tag":
                     checkout = source.root
-            code = _child(verb, child_words, checkout=checkout, python=python, run=run)
+            if verb == "program" and not (checkout / _CISTACK_PROGRAM).is_file():
+                program_fix = ("Use a signed release tag that carries the program verb."
+                               if source is not None and source.kind == "tag"
+                               else "Upgrade to a release that carries the program verb.")
+                raise Refusal("the selected release lacks the program verb.", program_fix, 1)
+            if stopped is None:
+                code = _child(verb, child_words, checkout=checkout, python=python, run=run)
+            else:
+                if stopped() is not None:
+                    raise KeyboardInterrupt
+                code = _harness_child(verb, child_words, checkout=checkout, python=python,
+                                      stdin=child_stdin, stopped=stopped, popen=popen)
+                if stopped() is not None:
+                    raise KeyboardInterrupt
             if code == 0:
                 try:
                     _prune(state_home=state_home, compose=compose, docker=docker, root=root, run=run)

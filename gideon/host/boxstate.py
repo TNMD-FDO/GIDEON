@@ -40,6 +40,9 @@ from zoneinfo import ZoneInfo
 RUN_SHAPES: Final[dict[str, tuple[str, ...]]] = {
     "turns": ("-m", "tools.turns"),
     "cistack smoke": ("-m", "tools.cistack", "smoke"),
+    "cistack turns": ("-m", "tools.cistack", "turns"),
+    "cistack eval-run": ("-m", "tools.cistack", "eval-run"),
+    "cistack sample-build": ("-m", "tools.cistack", "sample-build"),
     "eval run": ("-m", "gideon", "eval", "run"),
     "engine verify": ("-m", "gideon", "engine", "verify"),
     "apply": ("-m", "gideon", "apply"),

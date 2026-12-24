@@ -16,8 +16,6 @@ from collections.abc import Mapping
 from dataclasses import asdict, replace
 from typing import Literal
 
-# Imported first: render, then caselaw, since caselaw first meets the cycle through index.generations.
-import gideon.host.render  # noqa: F401  # isort: skip
 from gideon.host import caselaw, report, stack, worker
 from gideon.host.corpus.record import database_fix
 from gideon.host.index import matters

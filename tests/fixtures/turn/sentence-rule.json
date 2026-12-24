@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "cases": [
     {
       "name": "an abbreviated month keeps its day",
@@ -119,6 +119,260 @@
       "text": "The fictitious panel asked: Why? because the harbor closed. The beacon stayed lit.",
       "paragraphs": [
         ["The fictitious panel asked: Why? because the harbor closed.", "The beacon stayed lit."]
+      ]
+    },
+    {
+      "name": "blank lines and reopening marks",
+      "text": "The log says \"Amber glows.\n\n\"Ferry waits.\n\n\"Flags fly.\" as printed [SRC:1]. Next thought.",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": true,
+      "paragraphs": [
+        ["The log says \"Amber glows.\n\n\"Ferry waits.\n\n\"Flags fly.\" as printed [SRC:1].", "Next thought."]
+      ]
+    },
+    {
+      "name": "one line with reopening marks kept",
+      "text": "The log says \"Amber glows. \"Ferry waits. \"Flags fly.\" as printed [SRC:1]. Next thought.",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\""},
+      "joined": false,
+      "paragraphs": [
+        ["The log says \"Amber glows. \"Ferry waits. \"Flags fly.\" as printed [SRC:1].", "Next thought."]
+      ]
+    },
+    {
+      "name": "one line with reopening marks dropped",
+      "text": "The log says \"Amber glows. Ferry waits. Flags fly.\" as printed [SRC:1]. Next thought.",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\""},
+      "joined": false,
+      "paragraphs": [
+        ["The log says \"Amber glows. Ferry waits. Flags fly.\" as printed [SRC:1].", "Next thought."]
+      ]
+    },
+    {
+      "name": "joined lines with mixed reopening marks",
+      "text": "The log says \"Amber glows.\nFerry waits.\n\"Flags fly.\" as printed [SRC:1]. Next thought.",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\""},
+      "joined": true,
+      "paragraphs": [
+        ["The log says \"Amber glows.\nFerry waits.\n\"Flags fly.\" as printed [SRC:1].", "Next thought."]
+      ]
+    },
+    {
+      "name": "CR lines and reopening marks",
+      "text": "The log says \"Amber glows.\r\"Ferry waits.\r\"Flags fly.\" as printed [SRC:1]. Next thought.\r",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": true,
+      "paragraphs": [
+        ["The log says \"Amber glows.\r\"Ferry waits.\r\"Flags fly.\" as printed [SRC:1].", "Next thought."]
+      ]
+    },
+    {
+      "name": "CRLF lines with reopening marks dropped",
+      "text": "The log says \"Amber glows.\r\nFerry waits.\r\nFlags fly.\" as printed [SRC:1]. Next thought.\r\n",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": true,
+      "paragraphs": [
+        ["The log says \"Amber glows.\r\nFerry waits.\r\nFlags fly.\" as printed [SRC:1].", "Next thought."]
+      ]
+    },
+    {
+      "name": "quotation pending after a late close on the same line",
+      "text": "\"Amber glows. \"Ferry waits.\" [SRC:1]. \"Flags fly.\n\"Lights dim.\" [SRC:2].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": true,
+      "paragraphs": [
+        ["\"Amber glows. \"Ferry waits.\" [SRC:1].", "\"Flags fly.\n\"Lights dim.\" [SRC:2]."]
+      ]
+    },
+    {
+      "name": "a joined line holds another pending quotation",
+      "text": "\"Amber glows.\n\"Ferry waits.\" [SRC:1]. \"Flags fly.\n\"Lights dim.\" [SRC:2].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": true,
+      "paragraphs": [
+        ["\"Amber glows.\n\"Ferry waits.\" [SRC:1].", "\"Flags fly.\n\"Lights dim.\" [SRC:2]."]
+      ]
+    },
+    {
+      "name": "replay preserves a previously joined line",
+      "text": "\"Amber glows.\n\"Ferry waits.\" [SRC:1]. \"Flags fly.\n\"Lights dim.\" Next thought.",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": true,
+      "paragraphs": [
+        ["\"Amber glows.\n\"Ferry waits.\" [SRC:1].", "\"Flags fly.", "\"Lights dim.\"", "Next thought."]
+      ]
+    },
+    {
+      "name": "finish replays a joined line with a pending quotation",
+      "text": "\"Amber glows.\n\"Ferry waits.\" [SRC:1]. \"Flags fly.\n\nLights dim.",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": true,
+      "paragraphs": [
+        ["\"Amber glows.\n\"Ferry waits.\" [SRC:1].", "\"Flags fly."],
+        ["Lights dim."]
+      ]
+    },
+    {
+      "name": "replay closes a quotation on a line without a tag",
+      "text": "The log says “Amber glows.\nFerry waits.” Next thought. More thought.\n",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["The log says “Amber glows.", "Ferry waits.”", "Next thought.", "More thought."]
+      ]
+    },
+    {
+      "name": "replay a tag before the closing mark",
+      "text": "“Amber glows.\nFerry [SRC:1] waits.”",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["“Amber glows.", "Ferry [SRC:1] waits.”"]
+      ]
+    },
+    {
+      "name": "replay a tagged line without a close",
+      "text": "“Amber glows.\nFerry waits [SRC:1].\nFlags fly.” [SRC:2].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["“Amber glows.", "Ferry waits [SRC:1].", "Flags fly.” [SRC:2]."]
+      ]
+    },
+    {
+      "name": "replay reconsiders a later pending quotation for a join",
+      "text": "“Amber glows.\n\"Ferry waits.\nFlags fly.\" [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\""},
+      "joined": true,
+      "paragraphs": [
+        ["“Amber glows.", "\"Ferry waits.\nFlags fly.\" [SRC:1]."]
+      ]
+    },
+    {
+      "name": "replay a tag on the line after the close",
+      "text": "“Amber glows.\nFerry waits.”\n[SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["“Amber glows.", "Ferry waits.”", "[SRC:1]."]
+      ]
+    },
+    {
+      "name": "replay an opening line with a tag",
+      "text": "\"Amber glows. [SRC:1]\n\nFerry waits.\"",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["\"Amber glows. [SRC:1]"],
+        ["Ferry waits.\""]
+      ]
+    },
+    {
+      "name": "replay an unfinished quotation without a final newline",
+      "text": "The log says \"Amber glows.\n\nFerry waits",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["The log says \"Amber glows."],
+        ["Ferry waits"]
+      ]
+    },
+    {
+      "name": "replay an unfinished quotation with a final newline",
+      "text": "The log says \"Amber glows.\n\nFerry waits\n",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["The log says \"Amber glows."],
+        ["Ferry waits"]
+      ]
+    },
+    {
+      "name": "a join at the read bound",
+      "text": "“Amber glows.\nFerry waits.” [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": true,
+      "read_char_limit": 36,
+      "paragraphs": [
+        ["“Amber glows.\nFerry waits.” [SRC:1]."]
+      ]
+    },
+    {
+      "name": "replay a tagged close past the read bound",
+      "text": "“Amber glows.\nFerry waits.” [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "read_char_limit": 35,
+      "paragraphs": [
+        ["“Amber glows.", "Ferry waits.” [SRC:1]."]
+      ]
+    },
+    {
+      "name": "replay past the read bound before any tag",
+      "text": "“Amber glows.\nFerry waits.\nFlags fly.” [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "read_char_limit": 24,
+      "paragraphs": [
+        ["“Amber glows.", "Ferry waits.", "Flags fly.” [SRC:1]."]
+      ]
+    },
+    {
+      "name": "replay when the marks have different styles",
+      "text": "“Amber glows.\nFerry waits\" [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["“Amber glows.", "Ferry waits\" [SRC:1]."]
+      ]
+    },
+    {
+      "name": "replay when the first straight mark does not open",
+      "text": "Amber\" glows.\nFerry waits\" [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\"", "2": "\"Flags fly.\n\"Lights dim.\""},
+      "joined": false,
+      "paragraphs": [
+        ["Amber\" glows.", "Ferry waits\" [SRC:1]."]
+      ]
+    },
+    {
+      "name": "joined quotation with a changed word",
+      "text": "The log is open [SRC:1].\n\n\"Amber glows.\n\"Ferry sinks.\n\"Flags fly.\" [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\""},
+      "joined": true,
+      "paragraphs": [
+        ["The log is open [SRC:1]."],
+        ["\"Amber glows.\n\"Ferry sinks.\n\"Flags fly.\" [SRC:1]."]
+      ]
+    },
+    {
+      "name": "joined quotation with a skipped paragraph",
+      "text": "The log is open [SRC:1].\n\n\"Amber glows.\n\"Flags fly.\" [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\""},
+      "joined": true,
+      "paragraphs": [
+        ["The log is open [SRC:1]."],
+        ["\"Amber glows.\n\"Flags fly.\" [SRC:1]."]
+      ]
+    },
+    {
+      "name": "joined quotation with an added paragraph",
+      "text": "The log is open [SRC:1].\n\n\"Amber glows.\n\"Ferry waits.\n\"Boats drift.\n\"Flags fly.\" [SRC:1].",
+      "spans": {"1": "\"Amber glows.\n\"Ferry waits.\n\"Flags fly.\""},
+      "joined": true,
+      "paragraphs": [
+        ["The log is open [SRC:1]."],
+        ["\"Amber glows.\n\"Ferry waits.\n\"Boats drift.\n\"Flags fly.\" [SRC:1]."]
+      ]
+    },
+    {
+      "name": "joined quotation with an inner close and missing outer close",
+      "text": "The log is open [SRC:1].\n\n“Amber glows.\n“Ferry reads “ledger” today [SRC:1].",
+      "spans": {"1": "“Amber glows.\n“Ferry reads “ledger” today.”"},
+      "joined": true,
+      "paragraphs": [
+        ["The log is open [SRC:1]."],
+        ["“Amber glows.\n“Ferry reads “ledger” today [SRC:1]."]
       ]
     }
   ]

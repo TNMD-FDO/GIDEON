@@ -2,10 +2,13 @@
 
 import ast
 import contextlib
+import hashlib
 import http.client
 import importlib.util
 import io
 import json
+import os
+import runpy
 import sys
 import threading
 import unittest
@@ -19,6 +22,8 @@ from gideon.host.render.api import (
     API_CHAT_HEADER,
     API_SOURCE_HEADER,
     API_USER_ID_HEADER,
+    API_USER_NAME_HEADER,
+    API_USER_ROLE_HEADER,
 )
 from gideon.turn import events
 
@@ -449,10 +454,158 @@ class TurnRouteTests(unittest.TestCase):
         self.assertEqual(list(self.verdict.parent.iterdir()), [])
 
 
+class ProcessRouteTests(unittest.TestCase):
+    key = "fictitious-extraction-key"
+    turn_key = "fictitious-turn-key"
+
+    def setUp(self) -> None:
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.scripts = directory / "scripts"
+        self.scripts.mkdir()
+        self.verdicts = directory / "verdicts"
+        self.verdicts.mkdir()
+        self.enterContext(patch.multiple(STUB, TURN_DIR=directory, API_KEY=self.turn_key, EXTRACTION_KEY=self.key))
+        self.body = b"Fictitious upload bytes.\x00\xff"
+        self.headers = {
+            "Authorization": f"Bearer {self.key}",
+            "Content-Type": "audio/wav",
+            "X-Filename": "fictitious-upload.wav",
+            API_USER_NAME_HEADER: "Fictitious Reader",
+            API_SOURCE_HEADER: "fictitious-reader@example.invalid",
+            API_USER_ROLE_HEADER: "fictitious-role",
+            API_USER_ID_HEADER: "fictitious-reader-id",
+        }
+
+    def stage(self, **reply: object) -> None:
+        (self.scripts / "process.json").write_text(json.dumps(reply), encoding="utf-8")
+
+    def put(self) -> tuple[bytes, bytes, str, str]:
+        handler = object.__new__(RecordingStubHandler)
+        headers = {**self.headers, "Content-Length": str(len(self.body))}
+        encoded_headers = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+        handler.headers = http.client.parse_headers(io.BytesIO((encoded_headers + "\r\n").encode()))
+        handler.rfile = io.BytesIO(self.body)
+        handler.wfile = io.BytesIO()
+        handler.command = "PUT"
+        handler.path = "/process"
+        handler.request_version = "HTTP/1.1"
+        handler.requestline = "PUT /process HTTP/1.1"
+        handler.close_connection = False
+
+        before = set(self.verdicts.iterdir())
+        at_response: set[Path] = set()
+        send = handler.send_response
+
+        def send_response(code: int, message: str | None = None) -> None:
+            at_response.update(self.verdicts.iterdir())
+            send(code, message)
+
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log), patch.object(handler, "send_response", side_effect=send_response):
+            handler.do_PUT()
+        after = set(self.verdicts.iterdir())
+        self.assertEqual(at_response, after)
+        self.assertTrue(before <= after)
+        self.assertEqual(len(after - before), 1)
+        record = (after - before).pop()
+        self.assertRegex(record.name, r"^process-[0-9a-f]{32}\.json$")
+        self.assertEqual(RecordingStubHandler.response_start_log, log.getvalue())
+        response_headers, _, body = handler.wfile.getvalue().partition(b"\r\n\r\n")
+        return response_headers, body, log.getvalue(), record.read_text(encoding="utf-8")
+
+    def assert_record(self, record: str, status: int, *, key_matched: bool = True) -> None:
+        self.assertEqual(json.loads(record), {
+            "key_matched": key_matched,
+            "content_type": self.headers.get("Content-Type"),
+            "byte_count": len(self.body),
+            "sha256": hashlib.sha256(self.body).hexdigest(),
+            "status": status,
+        })
+
+    def test_extraction_key_is_loaded_from_its_own_environment_name(self) -> None:
+        with patch.dict(os.environ, {"STUB_API_KEY": self.turn_key, "STUB_EXTRACTION_KEY": self.key}, clear=True):
+            loaded = runpy.run_path(str(STUB_PATH))
+        self.assertEqual(loaded["EXTRACTION_KEY"], self.key)
+        self.assertEqual(loaded["API_KEY"], self.turn_key)
+        with patch.dict(os.environ, {"STUB_API_KEY": self.turn_key}, clear=True):
+            loaded = runpy.run_path(str(STUB_PATH))
+        self.assertEqual(loaded["EXTRACTION_KEY"], "")
+
+    def test_wrong_missing_turn_or_unset_key_refuses_and_records_the_call(self) -> None:
+        # Authentication precedes script selection, even when a script cannot be read.
+        (self.scripts / "process.json").write_text("{", encoding="utf-8")
+        for configured_key, bearer in (
+            (self.key, "Bearer fictitious-wrong-key"),
+            (self.key, f"Bearer {self.turn_key}"),
+            (self.key, None),
+            ("", f"Bearer {self.key}"),
+            ("", "Bearer "),
+            ("", None),
+        ):
+            with self.subTest(configured_key=configured_key, bearer=bearer):
+                self.headers.pop("Authorization", None)
+                if bearer is not None:
+                    self.headers["Authorization"] = bearer
+                with patch.object(STUB, "EXTRACTION_KEY", configured_key):
+                    headers, body, log, record = self.put()
+                self.assertTrue(headers.startswith(b"HTTP/1.1 401 "))
+                self.assertEqual(body, b"unauthorized\n")
+                self.assertEqual(log, "PUT /process status=401 sentinel=no\n")
+                self.assert_record(record, 401, key_matched=False)
+
+    def test_default_reply_is_one_fixed_sentence_and_repeated_calls_get_separate_records(self) -> None:
+        for _ in range(2):
+            headers, body, log, record = self.put()
+            self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
+            self.assertIn(b"Content-Type: application/json", headers)
+            self.assertEqual(json.loads(body), {"page_content": "Stub extracted text.", "metadata": {}})
+            self.assertEqual(log, "PUT /process status=200 sentinel=no\n")
+            self.assert_record(record, 200)
+        self.assertEqual(len(list(self.verdicts.iterdir())), 2)
+
+    def test_staged_success_returns_text_and_records_only_content_free_request_fields(self) -> None:
+        text = "Fictitious extracted passage."
+        self.stage(status=200, text=text)
+        headers, body, log, record = self.put()
+        self.assertTrue(headers.startswith(b"HTTP/1.1 200 "))
+        self.assertIn(b"Content-Type: application/json", headers)
+        self.assertEqual(json.loads(body), {"page_content": text, "metadata": {}})
+        self.assertEqual(log, "PUT /process status=200 sentinel=no\n")
+        self.assert_record(record, 200)
+        for name, value in self.headers.items():
+            if name != "Content-Type":
+                self.assertNotIn(name, record + log)
+                self.assertNotIn(value, record + log)
+        self.assertNotIn(self.key, record + log)
+        self.assertNotIn("Fictitious upload bytes.", record + log)
+        self.assertNotIn(text, record + log)
+
+    def test_staged_refusal_returns_its_plain_text_and_status_for_each_call(self) -> None:
+        text = "Fictitious media refusal."
+        self.stage(status=422, body=text)
+        for content_type in ("audio/wav", "video/webm"):
+            with self.subTest(content_type=content_type):
+                self.headers["Content-Type"] = content_type
+                headers, body, log, record = self.put()
+                self.assertTrue(headers.startswith(b"HTTP/1.1 422 "))
+                self.assertIn(b"Content-Type: text/plain; charset=utf-8", headers)
+                self.assertEqual(body, text.encode())
+                self.assertEqual(log, "PUT /process status=422 sentinel=no\n")
+                self.assert_record(record, 422)
+
+    def test_invalid_script_refuses_with_a_fixed_reply_and_records_the_status(self) -> None:
+        self.stage(status=201, text="Fictitious invalid reply.")
+        headers, body, log, record = self.put()
+        self.assertTrue(headers.startswith(b"HTTP/1.1 500 "))
+        self.assertEqual(body, b"unreadable process script\n")
+        self.assertEqual(log, "PUT /process status=500 sentinel=no\n")
+        self.assert_record(record, 500)
+
+
 class StandardLibraryOnly(unittest.TestCase):
     def test_stub_imports_only_the_declared_standard_library_modules(self) -> None:
         tree = ast.parse(STUB_PATH.read_text(), filename=str(STUB_PATH))
-        allowed = {"http.server", "json", "os", "pathlib", "sys", "time", "urllib.parse"}
+        allowed = {"hashlib", "http.server", "json", "os", "pathlib", "sys", "time", "urllib.parse", "uuid"}
         imports: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):

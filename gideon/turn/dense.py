@@ -11,7 +11,7 @@ import httpx
 
 from gideon.turn.fusion import LegHit
 from gideon.turn.provenance import RequestSpan
-from gideon.turn.states import LegWord, State, TurnFailure
+from gideon.turn.states import LegWord, State, TurnFailure, store_failure
 from gideon.turn.tier import PRECEDENTIAL_VALUES
 
 # exempt: a starting bound, corrected by the M1 reading.
@@ -94,19 +94,19 @@ async def search(
     try:
         key = key_file.read_text(encoding="utf-8").strip()
         if not key:
-            raise TurnFailure(State.STORE_UNAVAILABLE, leg)
+            raise store_failure(leg, credential_empty=True)
         async with asyncio.timeout(timeout):
             started = clock()
             response = await client.post(path, headers={"api-key": key}, json=body)
             span = RequestSpan(started, clock())
     except (TimeoutError, httpx.TimeoutException):
         raise TurnFailure(State.RETRIEVAL_TIMEOUT, leg) from None
-    except (OSError, UnicodeError, httpx.RequestError):
-        raise TurnFailure(State.STORE_UNAVAILABLE, leg) from None
+    except (OSError, UnicodeError, httpx.RequestError) as error:
+        raise store_failure(leg, error=error) from None
     if response.status_code == HTTPStatus.NOT_FOUND:
         raise TurnFailure(State.NO_LIVE_GENERATION, leg)
     if response.status_code != HTTPStatus.OK:
-        raise TurnFailure(State.STORE_UNAVAILABLE, leg)
+        raise store_failure(leg, status_code=response.status_code)
     try:
         reply = response.json()
     except ValueError:

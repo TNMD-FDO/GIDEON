@@ -13,6 +13,7 @@ import yaml  # type: ignore[import-untyped]
 from gideon.host import report
 from gideon.host.render.engine import RERANK
 from gideon.host.sysio import Host, PathLike
+from gideon.turn.plan import PLAN_MAX_SUB_QUERIES, PLAN_MIN_SUB_QUERIES
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,15 @@ class StructuredCase:
     prompt: str
     schema_name: str
     schema: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class PlanCase:
+    """An invented query-plan message and its expected counts by profile."""
+
+    id: str
+    message: str = field(repr=False)
+    sub_queries: Mapping[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +173,7 @@ class Sample:
     smoke: SmokeCase
     needle: NeedleCase
     structured: StructuredCase
+    plan: PlanCase
     frontend: FrontendSection
     research: tuple[ResearchCase, ...]
     supporting: SupportingSection
@@ -226,10 +237,11 @@ SampleLoader.add_constructor(
 # The number of Research cases: a product decision, not a starting value.
 RESEARCH_CASE_COUNT: Final[int] = 8
 
-_ROOT_KEYS: Final = ("version", "needle", "structured", "smoke", "frontend", "research", "supporting")
+_ROOT_KEYS: Final = ("version", "needle", "structured", "plan", "smoke", "frontend", "research", "supporting")
 _SMOKE_KEYS: Final = ("id", "prompt", "max_tokens")
 _NEEDLE_KEYS: Final = ("id", "filler", "planted", "question", "expected", "depth")
 _STRUCTURED_KEYS: Final = ("id", "prompt", "schema_name", "schema")
+_PLAN_KEYS: Final = ("id", "message", "sub_queries")
 _FRONTEND_KEYS: Final = ("positives", "trip")
 _FRONTEND_CASE_KEYS: Final = ("id", "prompt")
 _RESEARCH_CASE_KEYS: Final = ("id", "question", "passages", "citations")
@@ -976,6 +988,46 @@ def _validate_structured(
     return StructuredCase(case_id, prompt, schema_name, schema)
 
 
+def _validate_plan(
+    value: object, errors: list[SampleError], prefix: str = "plan"
+) -> PlanCase | None:
+    """Validate the query-plan case and its expected counts by profile."""
+
+    if not isinstance(value, Mapping):
+        errors.append(_error(prefix, f"expected a mapping (got {_kind(value)})"))
+        return None
+
+    start = len(errors)
+    _walk_unknown(value, _PLAN_KEYS, prefix, errors)
+    case_id = _required_case_id(value, prefix, errors)
+    message = _required_string(value, prefix, "message", errors)
+    if message is not None and not message.strip():
+        errors.append(_error(_path(prefix, "message"), "expected a non-empty string"))
+
+    counts_path = _path(prefix, "sub_queries")
+    sub_queries: dict[str, int] = {}
+    if "sub_queries" not in value:
+        errors.append(_error(counts_path, "missing required key"))
+    elif not isinstance(counts := value["sub_queries"], Mapping) or not counts:
+        errors.append(_error(counts_path, "expected a non-empty mapping"))
+    else:
+        for profile, count in counts.items():
+            if not isinstance(profile, str) or not profile.strip():
+                errors.append(_error(counts_path, "expected non-empty string profile names"))
+            elif type(count) is not int or not PLAN_MIN_SUB_QUERIES <= count <= PLAN_MAX_SUB_QUERIES:
+                got = count if type(count) is int else _kind(count)
+                errors.append(_error(
+                    _path(counts_path, profile),
+                    f"expected an integer from {PLAN_MIN_SUB_QUERIES} to {PLAN_MAX_SUB_QUERIES} (got {got})",
+                ))
+            else:
+                sub_queries[profile] = count
+
+    if len(errors) != start or case_id is None or message is None:
+        return None
+    return PlanCase(case_id, message, sub_queries)
+
+
 ADDITIONAL_PROPERTY: Final = "<additional-property>"
 
 
@@ -1085,6 +1137,7 @@ def _validate_document(
 ) -> tuple[
     NeedleCase | None,
     StructuredCase | None,
+    PlanCase | None,
     SmokeCase | None,
     FrontendSection | None,
     tuple[ResearchCase, ...] | None,
@@ -1092,7 +1145,7 @@ def _validate_document(
     tuple[SampleError, ...],
 ]:
     if not isinstance(document, Mapping):
-        return None, None, None, None, None, None, (
+        return None, None, None, None, None, None, None, (
             _error("document", f"expected a mapping (got {_kind(document)})"),
         )
 
@@ -1116,6 +1169,12 @@ def _validate_document(
         structured = None
     else:
         structured = _validate_structured(root["structured"], errors, "structured")
+
+    if "plan" not in root:
+        errors.append(_error("plan", "missing required key"))
+        plan = None
+    else:
+        plan = _validate_plan(root["plan"], errors, "plan")
 
     if "smoke" not in root:
         errors.append(_error("smoke", "missing required key"))
@@ -1145,13 +1204,14 @@ def _validate_document(
         errors
         or needle is None
         or structured is None
+        or plan is None
         or smoke is None
         or frontend is None
         or research is None
         or supporting is None
     ):
-        return None, None, None, None, None, None, tuple(errors)
-    return needle, structured, smoke, frontend, research, supporting, ()
+        return None, None, None, None, None, None, None, tuple(errors)
+    return needle, structured, plan, smoke, frontend, research, supporting, ()
 
 
 def render_errors(errors: Sequence[SampleError]) -> str:
@@ -1198,12 +1258,13 @@ def load_sample(path: PathLike, *, host: Host) -> SampleLoadResult:
             )
         )
 
-    needle, structured, smoke, frontend, research, supporting, errors = _validate_document(document)
+    needle, structured, plan, smoke, frontend, research, supporting, errors = _validate_document(document)
     if errors:
         return SampleLoadResult(errors=errors)
     assert (
         needle is not None
         and structured is not None
+        and plan is not None
         and smoke is not None
         and frontend is not None
         and research is not None
@@ -1214,6 +1275,7 @@ def load_sample(path: PathLike, *, host: Host) -> SampleLoadResult:
             smoke=smoke,
             needle=needle,
             structured=structured,
+            plan=plan,
             frontend=frontend,
             research=research,
             supporting=supporting,

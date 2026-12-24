@@ -1782,7 +1782,8 @@ def _run_rollback(
     report.start_stage("announce")
     handle, announced = announcesync.raise_announcement(
         io, rendered_dir, command=report.command_name("upgrade --rollback"), hostname=config.hostname,
-        timezone=timezone, now=effective_now if now is not None else datetime.now(UTC),
+        timezone=timezone, kept_turns=config.retention.kept_turns,
+        now=effective_now if now is not None else datetime.now(UTC),
         client_factory=client_factory,
     )
     try:
@@ -1945,10 +1946,20 @@ def _run_rollback(
         return int(not applied_result.ok)
     finally:
         report.start_stage("clear")
-        cleared = announcesync.clear_announcement(
-            io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
-            now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,
-        )
+        # The restore may have replaced the site's retention policy.
+        restored = site.load_site(Path(site_path), host=io)
+        cleared: StageResult | None
+        if restored.errors or restored.config is None:
+            cleared = announcesync.release_announcement(
+                io, handle, reason=f"could not load {site_path}: {site_problem(restored) or 'the site file is invalid.'}",
+                fix=f"Correct {site_path}, then run {report.command('announcements sync')}.",
+            )
+        else:
+            cleared = announcesync.clear_announcement(
+                io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
+                kept_turns=restored.config.retention.kept_turns,
+                now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,
+            )
         if cleared is not None:
             print_stage(cleared)
 
@@ -2156,7 +2167,8 @@ def run_upgrade(
     report.start_stage("announce")
     handle, announced = announcesync.raise_announcement(
         io, rendered_dir, command=report.command_name("upgrade"), hostname=config.hostname,
-        timezone=timezone, now=effective_now if now is not None else datetime.now(UTC),
+        timezone=timezone, kept_turns=config.retention.kept_turns,
+        now=effective_now if now is not None else datetime.now(UTC),
         client_factory=client_factory,
     )
     try:
@@ -2240,6 +2252,7 @@ def run_upgrade(
         report.start_stage("clear")
         cleared = announcesync.clear_announcement(
             io, rendered_dir, handle, hostname=config.hostname, timezone=timezone,
+            kept_turns=config.retention.kept_turns,
             now=effective_now if now is not None else datetime.now(UTC), client_factory=client_factory,
         )
         if cleared is not None:

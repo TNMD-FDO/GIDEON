@@ -17,6 +17,8 @@ docs/5-tuto/ export-ignore
 docs/6-memo/ export-ignore
 .claude/ export-ignore
 CLAUDE.md export-ignore
+AGENTS.md export-ignore
+opencode.json export-ignore
 CONTEXT.md export-ignore
 docs/agents/ export-ignore
 .out-of-scope/ export-ignore
@@ -28,6 +30,9 @@ docs/box-ledger.md export-ignore
 tools/tracker.py export-ignore
 tools/cycles.py export-ignore
 tools/proofs.py export-ignore
+tools/testchanges.py export-ignore
+tools/references.py export-ignore
+tools/replay/ export-ignore
 tools/briefing.py export-ignore
 tools/briefwaits.py export-ignore
 tools/awaits.py export-ignore
@@ -40,6 +45,9 @@ tools/upstream/ export-ignore
 tests/test_tracker.py export-ignore
 tests/test_cycles.py export-ignore
 tests/test_proofs.py export-ignore
+tests/test_testchanges.py export-ignore
+tests/test_references_tool.py export-ignore
+tests/test_replay.py export-ignore
 tests/test_awaits.py export-ignore
 tests/test_tracedreds.py export-ignore
 tests/test_personsteps.py export-ignore
@@ -48,7 +56,9 @@ tests/test_settings.py export-ignore
 tests/test_upstream.py export-ignore
 tests/fixtures/upstream/ export-ignore
 tests/fixtures/brief/ export-ignore
+tests/fixtures/replay/ export-ignore
 tests/test_skills_tree.py export-ignore
+tests/test_harness_map.py export-ignore
 tests/test_evidence_hygiene.py export-ignore
 tests/test_release_git.py export-ignore
 tests/test_release_lock.py export-ignore

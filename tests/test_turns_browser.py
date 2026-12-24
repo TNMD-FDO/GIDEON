@@ -12,9 +12,11 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import unquote
+from uuid import UUID
 
 import yaml  # type: ignore[import-untyped]
 
@@ -827,6 +829,35 @@ class BrowserTurnIntegration(TestCase):
         self.assertEqual(record["browser"]["ended_at"], 0.0)
         self.assertFalse(record["verdict"]["reasoning_stored"])
         self.assertEqual(set(record["browser"]["texts"]), {"0"})
+
+    def test_browser_row_names_the_stored_assistant_message(self) -> None:
+        chat_id = str(UUID(int=0xABCDEF))
+        message_id = str(UUID(int=0xFEDCBA))
+        sentinel = "Fictitious non-UUID message identifier."
+        for stored_id, printed in ((message_id, message_id), (sentinel, "unknown"), (123, "unknown")):
+            with self.subTest(stored_id=stored_id):
+                frontend = FakeFrontend()
+                page = FakePage(frontend, drains=self._drains())
+                page._chat_id = chat_id
+                create_chat = frontend.create_chat
+
+                def store_id(
+                    prompt: str, identifier: str, *, create_chat: Callable[[str, str], None] = create_chat,
+                    frontend: FakeFrontend = frontend, stored_id: object = stored_id,
+                ) -> None:
+                    create_chat(prompt, identifier)
+                    history = cast(dict[str, Any], frontend.chats[identifier])["chat"]["history"]
+                    history["messages"][history["currentId"]]["id"] = stored_id
+
+                with patch.object(frontend, "create_chat", side_effect=store_id):
+                    code, stdout, stderr, _, host = self._run(page=page, args=[])
+                self.assertEqual((code, stderr), (0, ""), stdout)
+                (record,) = [json.loads(value) for key, value in host.files.items() if key.endswith("answered.json")]
+                self.assertEqual(record["assistant"]["id"], stored_id)
+                line = next(line for line in stdout.splitlines() if line.startswith("answered: "))
+                self.assertTrue(line.endswith(f"; chat {chat_id}; message {printed}"), line)
+                self.assertNotIn(sentinel, stdout)
+                self.assertEqual(frontend.chats, {})
 
     def test_observe_refuses_a_banner_whose_content_is_not_found(self) -> None:
         page = FakePage(FakeFrontend(), drains=self._drains(), banners=(("INFO", None),))

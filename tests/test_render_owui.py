@@ -11,12 +11,14 @@ from typing import cast
 from unittest import mock
 
 import yaml  # type: ignore[import-untyped]
+from regenerate_render_fixtures import FIXED_SECRETS
 from test_render import artifact_source_files, declared_source_files, render_templates
 from test_render_qdrant import assert_read_token
 
+from gideon.host import report, secrets
 from gideon.host.courts import load_court_map
 from gideon.host.egress import load_egress_allowlist
-from gideon.host.images import load_image_lock, parse_registry
+from gideon.host.images import NO_PROXY_LOCAL, load_image_lock, parse_registry
 from gideon.host.lock import load_host_lock
 from gideon.host.models import (
     GIGABYTE,
@@ -30,9 +32,11 @@ from gideon.host.render.api import (
     API_INSTRUCTION_PATH,
     API_SERVICE_NAME,
     EXTRACTION_SECRET_NAME,
+    EXTRACTION_SIZE_LIMIT_MB,
     TURN_READER_SECRET_NAME,
     UPLOAD_SECRET_NAME,
     api_base_url,
+    extraction_base_url,
 )
 from gideon.host.render.ci import CI_BASE_URL, ci_compose_document
 from gideon.host.render.compose import NETWORK_NAME, service_names
@@ -50,10 +54,12 @@ from gideon.host.render.opensearch import (
 )
 from gideon.host.render.owui import (
     ALLOWED_ENDPOINTS,
+    AUDIO_STT_PLACEHOLDER_CONTENT_TYPE,
     AUDIT_EXCLUDED_PATHS,
     AUDIT_LOG_FILE,
     BANNERS_ROUTE,
     BREAK_GLASS,
+    CONTENT_EXTRACTION_ENGINE,
     CONTENT_SECURITY_POLICY,
     EVAL_IDENTITY,
     GENERAL_CAPABILITIES,
@@ -74,6 +80,7 @@ from gideon.host.render.owui import (
     MODEL_GRANT_RESOURCE_TYPE,
     OWUI_COLLECTION_NAMES,
     OWUI_COLLECTION_PREFIX,
+    OWUI_DATA_DIR,
     OWUI_SECRET_NAMES,
     PERMISSIONS_TEMPLATE,
     SERVICE_GROUP,
@@ -109,6 +116,7 @@ from gideon.host.render.searxng import searxng_query_url
 from gideon.host.render.services import declared_sources
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.postgres import (
+    POSTGRES_LOG_SETTINGS,
     POSTGRES_SERVER_SETTINGS,
     POSTGRES_SHM_SIZE_BYTES,
     PostgresService,
@@ -144,6 +152,7 @@ SECRETS = {
     "engine_api_key": "engine-api-key",
     "embed_api_key": "embed-api-key",
     "gideon_api_key": "gideon-api-key",
+    EXTRACTION_SECRET_NAME: FIXED_SECRETS[EXTRACTION_SECRET_NAME],
     "searxng_secret_key": "searxng-secret-key",
     "qdrant_api_key": "qdrant-api-key",
     "qdrant_read_only_api_key": "qdrant-read-only-api-key",
@@ -178,11 +187,11 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
     return replace(base, **overrides)  # type: ignore[arg-type]
 
 
-def _frontend_environments() -> dict[str, Mapping[str, str]]:
-    rendered_inputs = inputs()
+def _frontend_environments(site_path: Path = EXAMPLE) -> dict[str, Mapping[str, str]]:
+    rendered_inputs = inputs(site_path)
     return {
         "gpu": owui_environment(rendered_inputs),
-        "no-gpu": owui_environment(inputs(no_gpu=True)),
+        "no-gpu": owui_environment(inputs(site_path, no_gpu=True)),
         "disconnected": owui_environment(rendered_inputs, engine=False),
         "drill": owui_environment(
             rendered_inputs, engine=False, store=False, webui_url=f"http://127.0.0.1:{DRILL_PORT}"
@@ -194,6 +203,45 @@ def _frontend_environments() -> dict[str, Mapping[str, str]]:
 
 
 class Environment(unittest.TestCase):
+    def test_extraction_settings_route_uploads_to_the_hook_on_every_frontend(self) -> None:
+        expected = {
+            "CONTENT_EXTRACTION_ENGINE": CONTENT_EXTRACTION_ENGINE,
+            "EXTERNAL_DOCUMENT_LOADER_URL": extraction_base_url(),
+            "AUDIO_STT_SUPPORTED_CONTENT_TYPES": AUDIO_STT_PLACEHOLDER_CONTENT_TYPE,
+            "RAG_FILE_MAX_SIZE": str(EXTRACTION_SIZE_LIMIT_MB),
+        }
+        self.assertEqual(CONTENT_EXTRACTION_ENGINE, "external")
+        self.assertEqual(AUDIO_STT_PLACEHOLDER_CONTENT_TYPE, "application/x-gideon-no-speech-to-text")
+        for site_path in (EXAMPLE, SECOND):
+            for shape, env in _frontend_environments(site_path).items():
+                with self.subTest(site=site_path.name, shape=shape):
+                    self.assertEqual({name: env[name] for name in expected}, expected)
+                    self.assertNotIn("CONTENT_EXTRACTION_SUPPORTED_MEDIA_MIME_TYPES", env)
+                    self.assertNotIn("EXTERNAL_DOCUMENT_LOADER_HEADERS", env)
+                    self.assertNotIn("EXTERNAL_DOCUMENT_LOADER_API_KEY", env)
+                    self.assertNotIn(SECRETS[EXTRACTION_SECRET_NAME], env.values())
+
+    def test_empty_extraction_url_refuses_with_the_release_fix(self) -> None:
+        with mock.patch("gideon.host.render.owui.extraction_base_url", return_value=""):
+            for no_gpu in (False, True):
+                with self.subTest(no_gpu=no_gpu), self.assertRaises(ValueError) as ctx:
+                    owui_environment(inputs(no_gpu=no_gpu))
+                message = str(ctx.exception)
+                self.assertIn("EXTERNAL_DOCUMENT_LOADER_URL", message)
+                self.assertIn("empty", message)
+                self.assertIn("release is broken", message)
+                self.assertIn(f"Run {report.command('apply')} from a released tag", message)
+
+    def test_every_proxied_frontend_keeps_uploads_off_the_proxy(self) -> None:
+        for shape, env in _frontend_environments(SECOND).items():
+            with self.subTest(shape=shape):
+                expected = f"{NO_PROXY_LOCAL},caddy,postgres,open-webui,{API_SERVICE_NAME}"
+                if shape != "drill":
+                    expected += f",{QDRANT_SERVICE_NAME}"
+                self.assertEqual(env["NO_PROXY"], expected)
+                self.assertNotIn("HTTP_PROXY", env)
+                self.assertNotIn("HTTPS_PROXY", env)
+
     def test_store_settings_apply_on_every_host_independent_of_engine(self) -> None:
         expected = {
             "VECTOR_DB": "qdrant",
@@ -587,7 +635,7 @@ class Environment(unittest.TestCase):
         without_store = owui_environment(second, store=False)["NO_PROXY"]
         self.assertNotIn(QDRANT_SERVICE_NAME, without_store.split(","))
 
-    def test_no_gpu_and_explicitly_disconnected_environments_have_no_connection(self) -> None:
+    def test_disconnected_frontends_omit_chat_connection_but_bypass_proxy_for_uploads(self) -> None:
         no_gpu = owui_environment(inputs(no_gpu=True))
         disconnected = owui_environment(inputs(), engine=False)
         self.assertNotEqual(no_gpu, owui_environment(inputs(no_gpu=True), engine=False))
@@ -615,8 +663,9 @@ class Environment(unittest.TestCase):
         self.assertNotIn("SEARXNG_QUERY_URL", disconnected)
         proxied_no_gpu = owui_environment(inputs(SECOND, no_gpu=True))
         self.assertTrue(
-            proxied_no_gpu["NO_PROXY"].endswith(",caddy,postgres,open-webui,qdrant")
+            proxied_no_gpu["NO_PROXY"].endswith(f",caddy,postgres,open-webui,{API_SERVICE_NAME},qdrant")
         )
+        self.assertIn(API_SERVICE_NAME, proxied_no_gpu["NO_PROXY"].split(","))
         self.assertNotIn(ENGINE_SERVICE_NAME, proxied_no_gpu["NO_PROXY"])
 
 
@@ -645,10 +694,11 @@ class SecretEnv(unittest.TestCase):
 
     def test_env_file_carries_only_the_values_without_a_file_path(self) -> None:
         values = owui_secret_environment(inputs())
-        self.assertEqual(list(values), ["LDAP_APP_PASSWORD", "DATABASE_URL", "WEBUI_ADMIN_PASSWORD", "OPENAI_API_KEYS", "QDRANT_API_KEY"])
+        self.assertEqual(list(values), ["LDAP_APP_PASSWORD", "DATABASE_URL", "WEBUI_ADMIN_PASSWORD", "OPENAI_API_KEYS", "EXTERNAL_DOCUMENT_LOADER_API_KEY", "QDRANT_API_KEY"])
         self.assertEqual(values["LDAP_APP_PASSWORD"], SECRETS["ldap_bind_password"])
         self.assertEqual(values["DATABASE_URL"], "postgresql://openwebui:p%40ss%2Fword@postgres:5432/openwebui")
         self.assertEqual(values["OPENAI_API_KEYS"], SECRETS["gideon_api_key"])
+        self.assertEqual(values["EXTERNAL_DOCUMENT_LOADER_API_KEY"], SECRETS[EXTRACTION_SECRET_NAME])
         assert_read_token(self, values["QDRANT_API_KEY"], SECRETS[QDRANT_SECRET_NAME], OWUI_COLLECTION_NAMES)
         self.assertNotIn(SECRETS["engine_api_key"], values.values())
         self.assertNotIn(SECRETS["embed_api_key"], values.values())
@@ -672,13 +722,14 @@ class SecretEnv(unittest.TestCase):
             proxied_names.index("proxy_auth"),
         )
 
-    def test_no_gpu_env_file_omits_the_connection_key(self) -> None:
+    def test_no_gpu_env_file_carries_the_hook_key_without_the_chat_connection_key(self) -> None:
         values = owui_secret_environment(inputs(no_gpu=True, secrets={
             name: value
             for name, value in SECRETS.items()
             if name not in {"engine_api_key", "embed_api_key", "gideon_api_key"}
         }))
         self.assertNotIn("OPENAI_API_KEYS", values)
+        self.assertEqual(values["EXTERNAL_DOCUMENT_LOADER_API_KEY"], SECRETS[EXTRACTION_SECRET_NAME])
         assert_read_token(self, values["QDRANT_API_KEY"], SECRETS[QDRANT_SECRET_NAME], OWUI_COLLECTION_NAMES)
         self.assertEqual(
             owui_secret_names(inputs(no_gpu=True)),
@@ -702,6 +753,36 @@ class SecretEnv(unittest.TestCase):
             owui_secret_environment(inputs(secrets={"ldap_bind_password": "x"}))
         self.assertIn("postgres_openwebui_password", str(ctx.exception))
 
+    def test_hook_key_is_required_on_every_host_and_with_directory_and_store_off(self) -> None:
+        for site_path, no_gpu in ((EXAMPLE, False), (SECOND, False), (EXAMPLE, True)):
+            for directory, store in ((True, True), (False, False), (True, False), (False, True)):
+                with self.subTest(site=site_path.name, no_gpu=no_gpu, directory=directory, store=store):
+                    base = inputs(site_path, no_gpu=no_gpu)
+                    names = owui_secret_names(base, directory=directory, store=store)
+                    self.assertIn(EXTRACTION_SECRET_NAME, names)
+                    values = owui_secret_environment(base, directory=directory, store=store)
+                    self.assertEqual(values["EXTERNAL_DOCUMENT_LOADER_API_KEY"], base.secrets[EXTRACTION_SECRET_NAME])
+                    missing = dict(base.secrets)
+                    del missing[EXTRACTION_SECRET_NAME]
+                    with self.assertRaisesRegex(ValueError, EXTRACTION_SECRET_NAME):
+                        owui_secret_environment(replace(base, secrets=missing), directory=directory, store=store)
+
+    def test_empty_or_whitespace_hook_key_refuses_with_all_three_recovery_steps(self) -> None:
+        for no_gpu in (False, True):
+            for value in ("", " \t "):
+                with self.subTest(no_gpu=no_gpu, value=value):
+                    base = inputs(no_gpu=no_gpu, secrets={**SECRETS, EXTRACTION_SECRET_NAME: value})
+                    with self.assertRaises(ValueError) as ctx:
+                        owui_secret_environment(base)
+                    message = str(ctx.exception)
+                    self.assertIn(str(secrets.secret_path(EXTRACTION_SECRET_NAME)), message)
+                    self.assertIn("empty or whitespace", message)
+                    remove = message.index("Remove the empty file")
+                    apply = message.index(report.command("apply"))
+                    rotate = message.index(report.command(f"secrets rotate {EXTRACTION_SECRET_NAME}"))
+                    self.assertLess(remove, apply)
+                    self.assertLess(apply, rotate)
+
     def test_artifact_is_a_raw_line_file_at_0600_owned_by_the_frontend(self) -> None:
         artifact = OwuiEnvArtifact()
         self.assertTrue(artifact.secret)
@@ -710,6 +791,7 @@ class SecretEnv(unittest.TestCase):
         env_text = artifact.emit(inputs())
         lines = env_text.splitlines()
         self.assertEqual(lines[0], f"LDAP_APP_PASSWORD={SECRETS['ldap_bind_password']}")
+        self.assertIn(f"EXTERNAL_DOCUMENT_LOADER_API_KEY={SECRETS[EXTRACTION_SECRET_NAME]}", lines)
         token = next(
             line.removeprefix("QDRANT_API_KEY=") for line in lines if line.startswith("QDRANT_API_KEY=")
         )
@@ -724,6 +806,7 @@ class SecretEnv(unittest.TestCase):
                 "postgres_openwebui_password",
                 "gideon_admin_password",
                 "gideon_api_key",
+                EXTRACTION_SECRET_NAME,
                 QDRANT_SECRET_NAME,
             ),
         )
@@ -1181,7 +1264,7 @@ class ComposeShape(unittest.TestCase):
         )
         self.assertEqual(frontend["depends_on"], {"postgres": {"condition": "service_healthy"}})
         self.assertEqual(frontend["env_file"], [{"path": "/etc/gideon/rendered/open-webui/env", "format": "raw"}])
-        self.assertIn("/data/bulk/openwebui:/app/backend/data", frontend["volumes"])
+        self.assertIn(f"{OWUI_DATA_DIR}:/app/backend/data", frontend["volumes"])
         self.assertEqual(
             frontend["secrets"],
             ["webui_secret_key"],
@@ -1195,6 +1278,11 @@ class ComposeShape(unittest.TestCase):
             postgres["command"],
             [
                 "postgres",
+                *(
+                    arg
+                    for name, value in POSTGRES_LOG_SETTINGS.items()
+                    for arg in ("-c", f"{name}={value}")
+                ),
                 "-c",
                 "archive_mode=on",
                 "-c",
@@ -1407,11 +1495,12 @@ class ComposeShape(unittest.TestCase):
         production = yaml.safe_load(rendered.by_path["compose.yaml"].content)
         production_command: list[str] = production["services"]["postgres"]["command"]
         drill_command = cast(list[str], postgres["command"])
+        expected_settings = {**POSTGRES_LOG_SETTINGS, **POSTGRES_SERVER_SETTINGS}
         self.assertEqual(drill_command[0], "postgres")
-        self.assertEqual(drill_command[1::2], ["-c"] * len(POSTGRES_SERVER_SETTINGS))
+        self.assertEqual(drill_command[1::2], ["-c"] * len(expected_settings))
         self.assertEqual(
             drill_command[2::2],
-            [f"{name}={value}" for name, value in POSTGRES_SERVER_SETTINGS.items()],
+            [f"{name}={value}" for name, value in expected_settings.items()],
         )
         production_settings = dict(arg.split("=", 1) for arg in production_command[2::2])
         drill_settings = dict(arg.split("=", 1) for arg in drill_command[2::2])

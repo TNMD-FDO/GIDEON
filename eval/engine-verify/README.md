@@ -88,6 +88,37 @@ refused; `no later than` is a long lead matched through the family's
 80-character gap, so a weekday or any other word between the lead and the date
 still trips.
 
+## Plan case
+
+The `plan` section holds an `id`, an invented `message`, and `sub_queries`, a
+mapping of hardware profile names to expected counts. The command sends the
+same JSON Schema request that Legal uses to prepare its search queries, with
+an empty message history. The turn's plan validator collapses equivalent
+sub-queries before counting them. The row passes when the plan is valid and
+its count matches the expected count for the server's profile. On a profile
+without an expected count, a valid plan passes and the row reports that its
+count was not judged. A single request decides the row, with no re-send: a
+fallback, a different count, or a failed request fails it at once.
+
+To establish a new case, send each invented candidate in file order 20 times.
+For the first candidate whose 20 replies are all valid plans with the same
+count, send 300 more requests using the same message, plan request, generator
+pin, and hardware profile. Freeze the case only when all 320 replies agree.
+If the confirmation returns a different count, varying counts, or a fallback,
+move to the next candidate whose first 20 replies agreed. If confirmation ends
+on a failed request that produced no plan outcome, repeat it when the server
+answers.
+
+Read the committed case's count again whenever the plan request or generator
+pin changes. Make 300 fresh requests for the case on the affected profile. If
+all return valid plans with the expected count, retain the case and update
+its request digest if it has changed. If all return valid plans with one
+different count, supersede the case under a new id after confirming that count
+in a fresh reading of the successor. Varying counts require selecting a new
+case by the same screening and confirmation procedure. A fallback is an
+engine check failure. Released cases are immutable, so adding an expected
+count for another hardware profile also requires a new case id.
+
 ## Research answers
 
 The `research` section holds eight cases in run order. Each case has a unique

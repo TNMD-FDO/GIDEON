@@ -22,6 +22,7 @@ from test_engine_verify import completed, models_text, ps_output, site_text
 from test_evaluation_record import read_psql_set
 from test_judge import engine_output, valid_content
 from test_preflight import FakeHost
+from test_turn_notice import STATUTES_FORMS
 
 from gideon import __version__
 from gideon.cli import main
@@ -31,6 +32,7 @@ from gideon.evaluation import (
     judge,
     kept_answers,
     record,
+    research_qa_slice,
     sampling,
     self_agreement,
     window,
@@ -51,6 +53,8 @@ from gideon.host import (
 from gideon.host.render.engine import GENERATOR
 from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.sysio import Command, Host, PathLike
+from gideon.turn import notice
+from gideon.turn.scope import SearchedCorpus
 
 RENDERED = Path("/fictional-cross-judge/rendered")
 SITE_PATH = Path("/fictional-cross-judge/site.yaml")
@@ -270,6 +274,17 @@ class CrossJudgeCommand(unittest.TestCase):
         self.host = EngineHost(snapshot=sampling.THINKING_SAMPLING)
         self.header = replace(self.header, generator_repo=self.host.pin.repo, generator_revision=self.host.pin.revision)
 
+    def _append_closing_block(self) -> None:
+        """Give the first kept answer all four closing paragraphs."""
+
+        block = notice.closing_block(
+            SearchedCorpus(("Fictitious Moon Court",), "2099-01-02"), ("corpus-2099-01-02",),
+            checked_text=True, cited_text=True, support_level="thin", statutes=STATUTES_FORMS[0][0],
+        )
+        first, *rest = self.answers
+        self.answers = (replace(first, answer=f"{first.answer}\n\n{block}"), *rest)
+        self.text_sentinels += tuple(block.split("\n\n"))
+
     def assert_stage_refusal(
         self, result: tuple[int, str, str], stage: str, detail: str, fix: str,
     ) -> None:
@@ -384,8 +399,9 @@ class CrossJudgeCommand(unittest.TestCase):
         for changes, detail, fix in (
             (None, "source run is unrecorded", "add --rehearsal"),
             ({"slice": "fictional-other-slice"}, "different slice", cross_judge.SLICE),
-            ({"kind": cross_judge.KIND}, "a cross-judge run cannot be used as the source", cross_judge.SLICE),
-            ({"partial": True}, "source run is partial", "complete recorded"),
+            ({"kind": cross_judge.KIND, "research_definition_id": None},
+             "a cross-judge run cannot be used as the source", cross_judge.SLICE),
+            ({"partial": True, "research_definition_id": None}, "source run is partial", "complete recorded"),
             ({"kept_lines": None, "kept_sha256": None}, "no recorded kept pin", "add --rehearsal"),
             ({"kept_lines": pin.lines + 1}, "does not match the recorded pin", "original kept file"),
             ({"gradings": fixture.source_document((first,), pin)["gradings"]}, "graded case set differs", "original kept file"),
@@ -401,6 +417,37 @@ class CrossJudgeCommand(unittest.TestCase):
                 self.assert_stage_refusal(self._grade_for_record(), "read", detail, fix)
                 self.assertEqual(self.host.calls, [READER])
                 self.assertEqual(self.host.lock_events, [])
+
+    def test_grading_refuses_incompatible_source_definitions_even_in_rehearsal(self) -> None:
+        pin = kept_answers.write(self.path, self.header, self.answers)
+        source = fixture.source_document(self.answers, pin)
+        key = research_qa_slice.RUN_KEY
+        first = research_qa_slice.FIRST_STRIPPED_DEFINITION_NUMBER
+        for definition in (None, f"{key}@fictitious", f"{key}@{first - 1}"):
+            for rehearsal in (False, True):
+                for flags in ((), ("--self-agreement", self_agreement.SHIPPED, "--seed", "23")):
+                    with self.subTest(definition=definition, rehearsal=rehearsal, flags=flags):
+                        self.host = EngineHost()
+                        self.host.source_reply = completed(READER, stdout=json.dumps({
+                            **source, "research_definition_id": definition, "kept_lines": pin.lines + 1,
+                        }) + "\n")
+                        result = self._rehearse(*flags) if rehearsal else self._grade_for_record(*flags)
+                        if definition is None:
+                            detail = f"the source run records no {key} definition"
+                        elif definition == f"{key}@{first - 1}":
+                            detail = f"the source run's {definition} does not grade answers without their closing paragraphs"
+                        else:
+                            detail = f"the source run's recorded {key} definition is unreadable"
+                            self.assertNotIn(definition, detail)
+                        repeat = report.command(f"eval run --slice {cross_judge.SLICE} --keep <file>")
+                        self.assert_stage_refusal(
+                            result, "read", detail,
+                            f"Serve the generator that wrote these answers, repeat the source run with {repeat} under this release "
+                            "on its stack and kind, then serve the judge and retry with the new run and file.",
+                        )
+                        self.assertEqual(self.host.calls, [READER])
+                        self.assertEqual(self.host.lock_events, [])
+                        self.assertTrue(self.path.exists())
 
     def test_an_invalid_source_id_refuses_without_a_record_query(self) -> None:
         bad_run = "fictional-invalid-uuid"
@@ -543,6 +590,8 @@ class CrossJudgeCommand(unittest.TestCase):
                 self.assert_lock_released()
 
     def test_rehearsal_uses_the_snapshot_on_retry_and_writes_nothing(self) -> None:
+        inline = self.answers
+        self._append_closing_block()
         pin = kept_answers.write(self.path, self.header, self.answers)
         original = self.path.read_bytes()
         self.host.replies.extend((
@@ -558,10 +607,14 @@ class CrossJudgeCommand(unittest.TestCase):
             f"{self.answers[1].case_id} repeat {self.answers[1].repeat} score 2",
         ])
         self.assertEqual(stdout.splitlines().count("verdict pass"), 1)
-        self.assertIn("paired 2", stdout.splitlines())
+        self.assertEqual(stdout.splitlines()[-3:], [
+            "record: ok — skipped for rehearsal",
+            "source run unrecorded: its definition is unverified, so no paired figure is printed",
+            "verdict pass",
+        ])
         greedy, retry, last = self.host.requests
         prompt = judge.PROMPT_REGISTRY[self.header.judge_prompt]
-        for answer, request in zip(self.answers, (greedy, last), strict=True):
+        for answer, request in zip(inline, (greedy, last), strict=True):
             self.assertEqual(request["model"], self.host.pin.serve.served_name)
             self.assertEqual(request["messages"], [
                 {"role": "system", "content": prompt.system}, {"role": "user", "content": prompt.user_template.format(
@@ -582,7 +635,7 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assert_lock_released()
 
     def test_deadline_discards_the_last_grading_even_when_both_replies_are_valid(self) -> None:
-        kept_answers.write(self.path, self.header, self.answers)
+        self._recorded_source()
         self.host.replies.extend((_reply(1), _reply(0)))
         deadline = window.window_judgement(START, self.host.zone).end
         self.host.finish_at[2] = deadline
@@ -609,7 +662,7 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assert_lock_released()
 
     def test_failed_grading_and_header_only_file_fail_completeness(self) -> None:
-        kept_answers.write(self.path, self.header, self.answers)
+        self._recorded_source()
         self.host.replies.extend((_reply(0), completed(REQUEST, returncode=1, stderr=DIAGNOSTIC)))
         result = self._rehearse()
         self.assert_stage_refusal(result, "grade", "graded 1 of 2 answers, failed 1", "Check the judge's grading failures")
@@ -644,6 +697,8 @@ class CrossJudgeCommand(unittest.TestCase):
 
         self.assertEqual((code, stderr), (0, ""))
         self.assertTrue(stdout.endswith("verdict pass\n"))
+        self.assertIn(cross_judge.DEFINITION_ID, stdout.splitlines())
+        self.assertIn(f"paired {len(self.answers)}", stdout.splitlines())
         self.conditions.assert_called_once_with(START, START)
         write.assert_called_once()
         host, rendered, run, rows = write.call_args.args
@@ -703,6 +758,8 @@ class CrossJudgeCommand(unittest.TestCase):
         self.assert_lock_released()
 
     def test_self_agreement_decodings_send_the_held_sets_and_record_one_run(self) -> None:
+        inline = self.answers
+        self._append_closing_block()
         seed = 23
         for decoding, first_seed, retry_seed in (
             (self_agreement.SHIPPED, None, seed), (self_agreement.SAMPLED, seed, seed + 1),
@@ -719,9 +776,17 @@ class CrossJudgeCommand(unittest.TestCase):
                 self.assertIn(f"{decoding}, seed {seed}, retry seed {retry_seed}", stdout)
                 self.assert_lock_released()
                 fields = set(sampling.THINKING_SAMPLING) | {"seed"}
-                for request, request_seed in zip(self.host.requests, (first_seed, retry_seed, first_seed), strict=True):
+                prompt = judge.PROMPT_REGISTRY[self.header.judge_prompt]
+                for request, request_seed, answer in zip(
+                    self.host.requests, (first_seed, retry_seed, first_seed), (inline[0], inline[0], inline[1]), strict=True,
+                ):
                     expected = {"temperature": 0} if request_seed is None else {**sampling.THINKING_SAMPLING, "seed": request_seed}
                     self.assertEqual({key: request[key] for key in fields if key in request}, expected)
+                    self.assertEqual(request["messages"], [
+                        {"role": "system", "content": prompt.system}, {"role": "user", "content": prompt.user_template.format(
+                            question=answer.question, reference=answer.reference, candidate=answer.answer,
+                        )},
+                    ])
 
                 probe, (writer, sql) = [entry for entry in self.host.statements if entry[0] == WRITER]
                 self.assertEqual(probe, (WRITER, "SELECT 1;\n"))
@@ -772,7 +837,11 @@ class CrossJudgeCommand(unittest.TestCase):
 
         self.assertEqual((code, stderr), (0, ""), stdout + stderr)
         self.assertIn("source run unrecorded, admitted for rehearsal", stdout)
-        self.assertIn(f"record: ok — skipped for rehearsal\n{self_agreement.DEFINITION_ID}\n", stdout)
+        self.assertEqual(stdout.splitlines()[-3:], [
+            "record: ok — skipped for rehearsal",
+            "source run unrecorded: its definition is unverified, so no paired figure is printed",
+            "verdict pass",
+        ])
         self.assertEqual([argv for argv, _ in self.host.statements], [READER])
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(self.host.files, files)
@@ -881,7 +950,8 @@ class CrossJudgeCommand(unittest.TestCase):
                         self.assert_no_kept_text(repr(row))
 
     def test_close_unlinks_the_resolved_file_and_a_second_close_reads_already_absent(self) -> None:
-        pin = self._recorded_source()
+        older = f"{research_qa_slice.RUN_KEY}@{research_qa_slice.FIRST_STRIPPED_DEFINITION_NUMBER - 1}"
+        pin = self._recorded_source(research_definition_id=older)
         count = json.loads(self.host.source_reply.stdout)["cross_judge_count"]
         alias = self.path.with_name("fictional-kept-alias.jsonl")
         alias.symlink_to(self.path)
@@ -907,7 +977,8 @@ class CrossJudgeCommand(unittest.TestCase):
 
     def test_close_refuses_a_different_recorded_pin_and_leaves_the_file(self) -> None:
         other_pin = kept_answers.pin(b"fictional different kept file\n")
-        self._recorded_source(kept_sha256=other_pin.sha256)
+        older = f"{research_qa_slice.RUN_KEY}@{research_qa_slice.FIRST_STRIPPED_DEFINITION_NUMBER - 1}"
+        self._recorded_source(kept_sha256=other_pin.sha256, research_definition_id=older)
         original = self.path.read_bytes()
         for flags in ((), ("--rehearsal",)):
             with self.subTest(flags=flags):

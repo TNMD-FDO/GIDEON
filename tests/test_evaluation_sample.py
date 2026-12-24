@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from dataclasses import replace
@@ -13,7 +14,7 @@ from typing import cast
 from unittest.mock import patch
 
 import test_index_build
-from test_corpus_install import NOW, RENDERED
+from test_corpus_install import NOW, RENDERED, SITE_PATH, FakeHost
 from test_evaluation_set import (
     _judgment,
     _judgment_case,
@@ -152,16 +153,20 @@ class GoldIntake(unittest.TestCase):
         _write_research_cases(self.root, (_research_qa_case(question=PRIVATE), _treatment_case(1, cited)))
         loaded = self.load()
         output, errors = io.StringIO(), io.StringIO()
+        host, site_path = FakeHost(), self.checkout / "fictitious-site.yaml"
         with (
             patch.object(sample, "__file__", str(self.checkout / "gideon/evaluation/sample.py")),
             patch.object(sample.build, "run_index_build", return_value=3) as build,
             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors),
         ):
-            self.assertEqual(sample.run_sample_build(self.args), 3)
-        build.assert_called_once_with(self.args, header=None, sample=SampleInputs(
-            sample.gold_documents(loaded), SAMPLE_FILL_PER_MILLION, loaded.version,
-            cited_clusters=(cited,),
-        ))
+            self.assertEqual(sample.run_sample_build(self.args, host=host, site_path=site_path), 3)
+        build.assert_called_once_with(
+            self.args, checkout=self.checkout, host=host, site_path=site_path, header=sample.context_header.RELEASE_HEADER,
+            report_generation=None, sample=SampleInputs(
+                sample.gold_documents(loaded), SAMPLE_FILL_PER_MILLION, loaded.version,
+                cited_clusters=(cited,),
+            ),
+        )
         self.assertEqual((output.getvalue(), errors.getvalue()), ("", ""))
         self.assertNotIn(PRIVATE, repr(build.call_args))
 
@@ -176,22 +181,33 @@ class GoldIntake(unittest.TestCase):
         space = f"{bare.embedding_space}-h1"
         name = f"{generation_name(bare.collection, label, space)}__sample"
         real_build = partial(
-            sample.build.run_index_build, host=fixture.host, rendered_dir=RENDERED,
-            checkout=fixture.fixture.checkout, work_root=fixture.fixture.work,
+            sample.build.run_index_build, rendered_dir=RENDERED,
+            work_root=fixture.fixture.work,
             sources=(fixture.fixture.source,), clock=lambda: NOW,
             sleep=lambda _seconds: None, monotonic=lambda: 0.0,
         )
         loaded = self.load()
+        shutil.copytree(fixture.fixture.checkout, self.checkout, dirs_exist_ok=True)
+        reported: list[str] = []
         output, errors = io.StringIO(), io.StringIO()
         with (
-            patch.object(sample, "__file__", str(self.checkout / "gideon/evaluation/sample.py")),
             patch.object(sample.build, "run_index_build", new=real_build),
+            patch.object(fixture.host, "read_text", wraps=fixture.host.read_text) as read_text,
+            patch.object(fixture.host, "read_bytes", wraps=fixture.host.read_bytes) as read_bytes,
             contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors),
         ):
-            code = sample.run_sample_build(args, header="h1")
+            code = sample.run_sample_build(
+                args, checkout=self.checkout, host=fixture.host, site_path=SITE_PATH,
+                header="h1", report_generation=reported.append,
+            )
 
         self.assertEqual((code, errors.getvalue()), (0, ""), output.getvalue())
         self.assertEqual(set(fixture.host.generations), {name})
+        self.assertEqual(reported, [name])
+        text_paths = {Path(item.args[0]) for item in read_text.call_args_list}
+        self.assertTrue({self.checkout / path for path in ("models.lock", "courts.yaml", "config/egress.yaml")} <= text_paths)
+        lockfiles = {self.checkout / "corpus/lockfiles" / f"{label}.yaml" for label in fixture.fixture.labels}
+        self.assertTrue(lockfiles <= {Path(item.args[0]) for item in read_bytes.call_args_list})
         self.assertEqual(fixture.host.generations[name].embedding_space, space)
         reads = [directory for directory, sql in fixture.host.statement_directories
                  if "row_to_json(generation)" in sql and worker.bind("v_name", name) in sql]

@@ -305,6 +305,11 @@ class Help(unittest.TestCase):
         self.assertIsNot(args.handler, _stub)
 
     def test_retention_sweep_help_names_its_work_and_remaining_work(self) -> None:
+        group = io.StringIO()
+        with contextlib.redirect_stdout(group), self.assertRaises(SystemExit) as ctx:
+            main(["retention", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(help_entries(group.getvalue())["sweep"], "delete expired chats, their uploads, and feedback rows")
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
             main(["retention", "sweep", "--help"])
@@ -316,15 +321,16 @@ class Help(unittest.TestCase):
             "feedback rows past that interval or left on a swept chat",
             "The next sweep also deletes feedback rows from a chat its user deleted.",
             "one audit row per swept chat",
+            "The sweep also drops operational records older than a year and the frontend audit archives of that age.",
             "Bindings, index points, reference counts",
             "the uploads-root walk",
-            "the files of a chat its user deleted",
-            "the partition drop remain for slice 6",
+            "the files of a chat its user deleted remain for slice 6",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, help_text)
         self.assertNotIn("not implemented", help_text)
         self.assertNotIn("lands in", help_text)
+        self.assertNotIn("the partition drop", help_text)
 
     def test_retention_group_has_no_landing(self) -> None:
         out = io.StringIO()
@@ -443,7 +449,7 @@ class Help(unittest.TestCase):
         self.assertIn("--stack {production,ci}", command.getvalue())
         self.assertIn("--kind {manual,smoke,nightly,candidate,weekly-off}", command.getvalue())
         self.assertIn("--set DIR", command.getvalue())
-        self.assertIn("--ranked FILE", command.getvalue())
+        self.assertIn("--ranked FILE|-", command.getvalue())
         choices = "{" + ",".join(BASELINES) + "}"
         self.assertIn(f"--baseline {choices}", command.getvalue())
         self.assertIn("--generation NAME", command.getvalue())
@@ -462,7 +468,8 @@ class Help(unittest.TestCase):
             run_help,
         )
         self.assertIn("For a kind with its own list, the names narrow that list.", run_help)
-        self.assertIn("--ranked FILE ranked-list JSONL file to score in place of calling /turn", run_help)
+        self.assertIn("--ranked FILE|- ranked-list JSONL file or - for standard input, to score in place of calling /turn", run_help)
+        self.assertIn("--assessed FILE|- model assessor's grades for the judgments report, from a file or - for standard input", run_help)
         self.assertIn(
             f"--baseline {choices} off runs with every model-driven stage off. "
             "plan-off runs with only the query plan off. plan-on runs with the query plan on. "
@@ -515,6 +522,7 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("--run ID", reference.getvalue())
         self.assertIn("recorded evaluation run id", reference.getvalue())
+        self.assertIn("--print", reference.getvalue())
 
     def test_eval_pair_help_explains_the_read_only_comparison(self) -> None:
         group = io.StringIO()
@@ -532,13 +540,30 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         help_text = collapsed(out.getvalue())
         for phrase in (
-            "--run <run id>", "--against <run id>", "--assessed <file>", "paired verdict",
+            "--run <run id>", "--against <run id>", "--assessed <file>|-", "paired verdict", "from a file or - for standard input",
             "unjudged top-ten passages and lost gold", "writes nothing", "gives no pass or fail",
         ):
             self.assertIn(phrase, help_text)
         for text in (entries["pair"], help_text):
             self.assertRegex(text, r"two arms of recorded research-\s?qa-\s?synthesis runs on the judge's grades")
         self.assertNotRegex(entries["pair"] + help_text, r"(?i)\b(?:ADR[- ]?\d+|spec(?: section)? \d+)|§")
+
+    def test_wrapper_internal_error_contains_only_the_type(self) -> None:
+        from gideon.host.cli import _guarded
+
+        sentinel = "fictitious private exception"
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                error = io.StringIO()
+                environment = {report.GIDEON_SESSION_WRAPPER: "1"} if wrapped else {}
+                with patch.dict(os.environ, environment, clear=True), contextlib.redirect_stderr(error):
+                    def fail(args: argparse.Namespace) -> int:
+                        raise RuntimeError(sentinel)
+
+                    self.assertEqual(_guarded("eval pair", fail, argparse.Namespace()), 1)
+                self.assertEqual(len(error.getvalue().splitlines()), 1)
+                self.assertIn("RuntimeError", error.getvalue())
+                self.assertEqual(sentinel in error.getvalue(), not wrapped)
 
     def test_eval_cross_judge_help_lists_the_form_after_pair(self) -> None:
         group = io.StringIO()

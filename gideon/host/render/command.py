@@ -48,6 +48,7 @@ from gideon.host.sysio import Host, PathLike, ReadBytesHost, RealHost
 
 _SITE_PATH: Final = "/etc/gideon/site.yaml"
 _RENDERED_DIR: Final = "/etc/gideon/rendered"
+RENDERED_DIRECTORY_MODE: Final = 0o755
 _TEMPLATE_FIX: Final = (
     "Restore the release checkout's compose template, then re-run render."
 )
@@ -921,6 +922,35 @@ def load_render_inputs(
     )
 
 
+def make_directories(
+    io: Host,
+    root: PathLike,
+    directories: Iterable[PurePosixPath | Path],
+    mode: int,
+    *,
+    include_root: bool,
+) -> None:
+    """Set the mode of each relative directory and its parents below the root.
+
+    Set modes explicitly after mkdir so they hold whatever the caller's umask.
+    """
+
+    below = {
+        path
+        for directory in map(Path, directories)
+        for path in (directory, *directory.parents)
+        if path != Path(".")
+    }
+    base = Path(root)
+    if include_root:
+        io.mkdir(base, mode=mode, parents=True, exist_ok=True)
+        io.chmod(base, mode)
+    for directory in sorted(below):
+        path = base / directory
+        io.mkdir(path, mode=mode, exist_ok=True)
+        io.chmod(path, mode)
+
+
 def render_to_disk(
     io: Host,
     *,
@@ -1030,10 +1060,10 @@ def render_to_disk(
         )
 
     try:
-        io.mkdir(output, mode=0o755, parents=True, exist_ok=True)
+        directories = {Path(rendered_file.relative_path).parent for rendered_file in rendered.files}
+        make_directories(io, output, directories, RENDERED_DIRECTORY_MODE, include_root=True)
         for rendered_file in rendered.files:
             target = output / rendered_file.relative_path
-            io.mkdir(target.parent, mode=0o755, parents=True, exist_ok=True)
             if changes[rendered_file.relative_path] is not FileChange.UNCHANGED:
                 io.write_text(target, rendered_file.content, mode=rendered_file.mode)
         for relative_path in sorted(stale):

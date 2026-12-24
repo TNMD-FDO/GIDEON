@@ -1,4 +1,39 @@
 {
+  "address-split": {
+    "generate": true,
+    "passages": [],
+    "texts": [
+      {
+        "text": "See https:/",
+        "sentences": []
+      },
+      {
+        "text": "/cedar.invalid/receipt.",
+        "sentences": []
+      }
+    ],
+    "answer": {
+      "text": "See https://cedar.invalid/receipt.",
+      "sentences": [],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "See https:/",
+        "See https\\://cedar.invalid/receipt."
+      ],
+      "stored": "See https\\://cedar.invalid/receipt."
+    },
+    "cards": {
+      "streamed": [
+        "See https:/",
+        "See https\\://cedar.invalid/receipt."
+      ],
+      "stored": "See https\\://cedar.invalid/receipt."
+    }
+  },
   "shared-box": {
     "generate": true,
     "passages": [
@@ -13,6 +48,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious Compass, folio 1",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-compass",
           "section_type": "majority",
@@ -150,6 +186,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious Compass, folio 1",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-compass",
           "section_type": "majority",
@@ -307,6 +344,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious Compass, folio 1",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-compass",
           "section_type": "majority",
@@ -471,6 +509,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious Compass, folio 1",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-compass",
           "section_type": "majority",
@@ -691,6 +730,7 @@
         "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
         "badges": [],
         "bare_citation": "Fictitious Reed, folio 8",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-reed",
           "section_type": "majority",
@@ -875,6 +915,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious Compass, folio 1",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-compass",
           "section_type": "majority",
@@ -1049,6 +1090,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious Compass, folio 1",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-compass",
           "section_type": "majority",
@@ -1197,6 +1239,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious Compass, folio 1",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-compass",
           "section_type": "majority",
@@ -1320,6 +1363,7 @@
         "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
         "badges": [],
         "bare_citation": "Fictitious western vane, folio 2",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-west",
           "section_type": "majority",
@@ -1338,6 +1382,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious eastern vane, folio 4",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-east",
           "section_type": "majority",
@@ -1356,6 +1401,7 @@
         "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
         "badges": [],
         "bare_citation": "Fictitious western vane, folio 2",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-west",
           "section_type": "majority",
@@ -1493,6 +1539,7 @@
         "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
         "badges": [],
         "bare_citation": "Fictitious western vane, folio 2",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-west",
           "section_type": "majority",
@@ -1511,6 +1558,7 @@
         "risk_parenthetical": null,
         "badges": [],
         "bare_citation": "Fictitious eastern vane, folio 4",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-east",
           "section_type": "majority",
@@ -1529,6 +1577,7 @@
         "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
         "badges": [],
         "bare_citation": "Fictitious western vane, folio 2",
+        "writing_label": null,
         "payload": {
           "doc_id": "fictitious-west",
           "section_type": "majority",
@@ -1697,6 +1746,467 @@
         ":::source{subject=\"Fictitious Weathervane [1]\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane [1]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Weathervane [2]\"}\nThe fictitious eastern vane is tin.[2]\n:::\n\n:::source{subject=\"Fictitious Weathervane [1]\"}\nThe fictitious western vane is polished.[1]\n:::"
       ],
       "stored": ":::source{subject=\"Fictitious Weathervane [1]\"}\nThe fictitious western vane is copper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Weathervane [1]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Weathervane [2]\"}\nThe fictitious eastern vane is tin.[2]\n:::\n\n:::source{subject=\"Fictitious Weathervane [1]\"}\nThe fictitious western vane is polished.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [3] | Fictitious western vane, folio 2 | Published |\n| [2] | Fictitious eastern vane, folio 4 | Published |\n| [1] | Fictitious western vane, folio 2 | Published |"
+    }
+  },
+  "labelled-writings": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-labelled-chunk-1",
+        "pool_rank": 1,
+        "name": "Fictitious Beacon (6th Cir. 2099) [1]",
+        "citation": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]",
+        "document": "The fictitious majority described the dock.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-beacon",
+          "section_type": "majority",
+          "case": "fictitious-beacon",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-labelled-chunk-2",
+        "pool_rank": 2,
+        "name": "Fictitious Beacon (6th Cir. 2099) [2]",
+        "citation": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]",
+        "document": "The fictitious concurrence described the ferry.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
+        "badges": [],
+        "bare_citation": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)",
+        "writing_label": "(Quillwhistle, J., concurring)",
+        "payload": {
+          "doc_id": "fictitious-beacon",
+          "section_type": "concurrence",
+          "case": "fictitious-beacon",
+          "writing": "concurrence:author:Quillwhistle"
+        }
+      },
+      {
+        "number": 3,
+        "chunk_id": "fictitious-labelled-chunk-3",
+        "pool_rank": 3,
+        "name": "Fictitious Beacon (6th Cir. 2099) [3]",
+        "citation": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [fn 2] [3]",
+        "document": "Its fictitious footnote identified the keeper.",
+        "risk_state": "negative",
+        "risk_parenthetical": "(overruled in part — see Fictitious Marsh)",
+        "badges": [],
+        "bare_citation": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring) [fn 2]",
+        "writing_label": "(Quillwhistle, J., concurring)",
+        "payload": {
+          "doc_id": "fictitious-beacon",
+          "section_type": "footnote",
+          "case": "fictitious-beacon",
+          "writing": "concurrence:author:Quillwhistle"
+        }
+      },
+      {
+        "number": 4,
+        "chunk_id": "fictitious-labelled-chunk-4",
+        "pool_rank": 4,
+        "name": "Fictitious Lantern (6th Cir. 2099) [4]",
+        "citation": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]",
+        "document": "The fictitious dissent described the gate.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)",
+        "writing_label": "(dissenting opinion)",
+        "payload": {
+          "doc_id": "fictitious-lantern",
+          "section_type": "dissent",
+          "case": "fictitious-lantern",
+          "writing": "dissent:document:fictitious-lantern"
+        }
+      },
+      {
+        "number": 5,
+        "chunk_id": "fictitious-labelled-chunk-5",
+        "pool_rank": 5,
+        "name": "999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]",
+        "citation": "999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]",
+        "document": "The fictitious plurality described the pier.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)",
+        "writing_label": "(plurality opinion)",
+        "payload": {
+          "doc_id": "fictitious-nameless",
+          "section_type": "plurality",
+          "case": "fictitious-nameless",
+          "writing": "plurality"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious majority described the dock.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 43,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 42,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]",
+                "form": "full",
+                "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious concurrence described the ferry.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 48,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 47,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]",
+                "form": "full",
+                "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " Its fictitious footnote identified the keeper.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 47,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 46,
+                "passage": 3,
+                "before": " ",
+                "text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]",
+                "form": "short",
+                "bare_text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2]",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious dissent described the gate.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 43,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 42,
+                "passage": 4,
+                "before": " ",
+                "text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]",
+                "form": "full",
+                "bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious plurality described the pier.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 45,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 44,
+                "passage": 5,
+                "before": " ",
+                "text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]",
+                "form": "full",
+                "bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious majority described the dock. The fictitious concurrence described the ferry. Its fictitious footnote identified the keeper. The fictitious dissent described the gate. The fictitious plurality described the pier.",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 43,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 42,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]",
+              "form": "full",
+              "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 44,
+          "end": 91,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 90,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]",
+              "form": "full",
+              "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 92,
+          "end": 138,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 137,
+              "passage": 3,
+              "before": " ",
+              "text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]",
+              "form": "short",
+              "bare_text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2]",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 139,
+          "end": 181,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 180,
+              "passage": 4,
+              "before": " ",
+              "text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]",
+              "form": "full",
+              "bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 182,
+          "end": 226,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 225,
+              "passage": 5,
+              "before": " ",
+              "text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]",
+              "form": "full",
+              "bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious majority described the dock Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1].",
+        "The fictitious majority described the dock Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]. The fictitious concurrence described the ferry Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2].",
+        "The fictitious majority described the dock Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]. The fictitious concurrence described the ferry Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]. Its fictitious footnote identified the keeper Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3].",
+        "The fictitious majority described the dock Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]. The fictitious concurrence described the ferry Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]. Its fictitious footnote identified the keeper Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]. The fictitious dissent described the gate Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4].",
+        "The fictitious majority described the dock Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]. The fictitious concurrence described the ferry Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]. Its fictitious footnote identified the keeper Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]. The fictitious dissent described the gate Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]. The fictitious plurality described the pier 999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]."
+      ],
+      "stored": "The fictitious majority described the dock Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]. The fictitious concurrence described the ferry Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]. Its fictitious footnote identified the keeper Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]. The fictitious dissent described the gate Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]. The fictitious plurality described the pier 999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Beacon (6th Cir. 2099)\"}\nThe fictitious majority described the dock.[1]\n:::",
+        ":::source{subject=\"Fictitious Beacon (6th Cir. 2099) [1]\"}\nThe fictitious majority described the dock.[1]\n:::\n\n:::source{subject=\"Fictitious Beacon (6th Cir. 2099) (Quillwhistle, J., concurring) [2]\"}\nThe fictitious concurrence described the ferry.[2]\n:::\n\n> [!CAUTION]\n> Fictitious Beacon (6th Cir. 2099) [2]: treatment signal (overruled in part — see Fictitious Marsh).",
+        ":::source{subject=\"Fictitious Beacon (6th Cir. 2099) [1]\"}\nThe fictitious majority described the dock.[1]\n:::\n\n:::source{subject=\"Fictitious Beacon (6th Cir. 2099) (Quillwhistle, J., concurring) [2]\"}\nThe fictitious concurrence described the ferry.[2] Its fictitious footnote identified the keeper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Beacon (6th Cir. 2099) [2]: treatment signal (overruled in part — see Fictitious Marsh).",
+        ":::source{subject=\"Fictitious Beacon (6th Cir. 2099) [1]\"}\nThe fictitious majority described the dock.[1]\n:::\n\n:::source{subject=\"Fictitious Beacon (6th Cir. 2099) (Quillwhistle, J., concurring) [2]\"}\nThe fictitious concurrence described the ferry.[2] Its fictitious footnote identified the keeper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Beacon (6th Cir. 2099) [2]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Lantern (6th Cir. 2099) (dissenting opinion)\"}\nThe fictitious dissent described the gate.[4]\n:::",
+        ":::source{subject=\"Fictitious Beacon (6th Cir. 2099) [1]\"}\nThe fictitious majority described the dock.[1]\n:::\n\n:::source{subject=\"Fictitious Beacon (6th Cir. 2099) (Quillwhistle, J., concurring) [2]\"}\nThe fictitious concurrence described the ferry.[2] Its fictitious footnote identified the keeper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Beacon (6th Cir. 2099) [2]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Lantern (6th Cir. 2099) (dissenting opinion)\"}\nThe fictitious dissent described the gate.[4]\n:::\n\n:::source{subject=\"999 F.3d 88 (6th Cir. 2099) (plurality opinion)\"}\nThe fictitious plurality described the pier.[5]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Beacon (6th Cir. 2099) [1]\"}\nThe fictitious majority described the dock.[1]\n:::\n\n:::source{subject=\"Fictitious Beacon (6th Cir. 2099) (Quillwhistle, J., concurring) [2]\"}\nThe fictitious concurrence described the ferry.[2] Its fictitious footnote identified the keeper.[3]\n:::\n\n> [!CAUTION]\n> Fictitious Beacon (6th Cir. 2099) [2]: treatment signal (overruled in part — see Fictitious Marsh).\n\n:::source{subject=\"Fictitious Lantern (6th Cir. 2099) (dissenting opinion)\"}\nThe fictitious dissent described the gate.[4]\n:::\n\n:::source{subject=\"999 F.3d 88 (6th Cir. 2099) (plurality opinion)\"}\nThe fictitious plurality described the pier.[5]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) | Published |\n| [2] | Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring) | Published |\n| [3] | Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring) [fn 2] | Published |\n| [4] | Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) | Published |\n| [5] | 999 F.3d 88 (6th Cir. 2099) (plurality opinion) | Published |"
+    }
+  },
+  "joined-quotation": {
+    "generate": true,
+    "typed": "The rule says “(a) retain the fictitious ledger;\n\n(b) inspect the amber lantern;\n\n(c) return the paper flag.” [SRC:1]",
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fixture-chunk",
+        "pool_rank": 1,
+        "name": "Fictitious Harbor [1]",
+        "citation": "Fictitious Harbor v. Beacon [1]",
+        "document": "“(a) retain the fictitious ledger;\n\n“ (b) inspect the amber lantern;\n\n“(c) return the paper flag.”",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Harbor v. Beacon",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fixture-doc",
+          "section_type": "majority",
+          "case": "fictitious-harbor",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The rule says “(a) retain the fictitious ledger;\n\n(b) inspect the amber lantern;\n\n(c) return the paper flag.”",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 109,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 109,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Harbor v. Beacon [1]",
+                "form": "full",
+                "bare_text": "Fictitious Harbor v. Beacon",
+                "unpinciteable_line": null
+              }
+            ],
+            "quotations": [
+              {
+                "start": 14,
+                "end": 109,
+                "whole": true
+              }
+            ],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The rule says “(a) retain the fictitious ledger;\n\n(b) inspect the amber lantern;\n\n(c) return the paper flag.”",
+      "end": "complete",
+      "timings_ms": {},
+      "sentences": [
+        {
+          "start": 0,
+          "end": 109,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 109,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Harbor v. Beacon [1]",
+              "form": "full",
+              "bare_text": "Fictitious Harbor v. Beacon",
+              "unpinciteable_line": null
+            }
+          ],
+          "quotations": [
+            {
+              "start": 14,
+              "end": 109,
+              "whole": true
+            }
+          ],
+          "reason": null
+        }
+      ],
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The rule says “(a) retain the fictitious ledger;\n\n(b) inspect the amber lantern;\n\n(c) return the paper flag.” Fictitious Harbor v. Beacon [1]"
+      ],
+      "stored": "The rule says “(a) retain the fictitious ledger;\n\n(b) inspect the amber lantern;\n\n(c) return the paper flag.” Fictitious Harbor v. Beacon [1]",
+      "history": "The rule says “(a) retain the fictitious ledger;\n\n(b) inspect the amber lantern;\n\n(c) return the paper flag.” Fictitious Harbor v. Beacon [1]"
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Harbor\"}\nThe rule says[1]\n\n> (a) retain the fictitious ledger;\n>\n> (b) inspect the amber lantern;\n>\n> (c) return the paper flag.\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Harbor\"}\nThe rule says[1]\n\n> (a) retain the fictitious ledger;\n>\n> (b) inspect the amber lantern;\n>\n> (c) return the paper flag.\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Harbor v. Beacon | Published |",
+      "history": "Fictitious Harbor. The rule says[1] “(a) retain the fictitious ledger; (b) inspect the amber lantern; (c) return the paper flag.”\n"
     }
   }
 }

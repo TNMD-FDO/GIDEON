@@ -40,6 +40,7 @@ from gideon.host import (
     secrets,
     site,
     stack,
+    stores,
     tls,
 )
 from gideon.host.corpus import coverage, install
@@ -1140,6 +1141,8 @@ class InstallBuild(unittest.TestCase):
             patch.object(coverage, "read_coverage", side_effect=read_under_lock),
             patch.object(frontend, "handle", side_effect=record_model_push),
             patch.object(announcesync, "sync", return_value=banner_result),
+            # The frontend reader's converge runs before the manifest; tests/test_stores.py holds it.
+            patch.object(stores, "converge_owui_reader", return_value="frontend reader grants are current"),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             first_run = pool.submit(writers[first], lambda _seconds: None)

@@ -7,6 +7,7 @@ import unittest
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
@@ -51,6 +52,7 @@ from gideon.host.render.ci import (
     EMBED_RELAY_SERVICE_NAME,
     RECORD_RELAY_SERVICE_NAME,
     RELAY_SERVICE_NAME,
+    ci_compose_document,
 )
 from gideon.host.render.command import (
     AppliedManifest,
@@ -74,6 +76,7 @@ from gideon.host.render.compose import (
     service_names,
 )
 from gideon.host.render.consumers import secret_consumers
+from gideon.host.render.drill import drill_compose_document
 from gideon.host.render.egress import EGRESS_SERVICE_NAME, INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
     EMBED,
@@ -111,7 +114,11 @@ from gideon.host.render.services.generator import GeneratorService
 from gideon.host.render.services.loki import LokiService
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService
-from gideon.host.render.services.postgres import PostgresService
+from gideon.host.render.services.postgres import (
+    POSTGRES_LOG_SETTINGS,
+    POSTGRES_SERVER_SETTINGS,
+    PostgresService,
+)
 from gideon.host.render.services.qdrant import QdrantService
 from gideon.host.render.services.rerank import RerankService
 from gideon.host.render.services.searxng import SearxngService
@@ -146,6 +153,36 @@ def assert_applying_definitions_match_rendered_blocks(
 
 
 class Registry(unittest.TestCase):
+    def test_postgres_log_settings_in_all_three_documents(self) -> None:
+        expected = {
+            "log_min_error_statement": "panic",
+            "log_error_verbosity": "terse",
+        }
+        self.assertEqual(POSTGRES_LOG_SETTINGS, expected)
+        self.assertTrue(expected.keys().isdisjoint(POSTGRES_SERVER_SETTINGS))
+
+        for fixture, site_path, no_gpu, build_box in FIXTURE_CASES:
+            rendered_inputs = inputs(site_path, no_gpu=no_gpu, build_box=build_box)
+            for stack, document in (
+                ("production", yaml.safe_load(ComposeArtifact().emit(rendered_inputs))),
+                ("drill", drill_compose_document(rendered_inputs)),
+                ("sibling", ci_compose_document(rendered_inputs)),
+            ):
+                with self.subTest(fixture=fixture, stack=stack):
+                    services = cast(Mapping[str, Mapping[str, object]], document["services"])
+                    command = cast(list[str], services[PostgresService.name]["command"])
+                    self.assertEqual(command[0], "postgres")
+                    pairs = list(zip(command[1::2], command[2::2], strict=True))
+                    for name, value in expected.items():
+                        self.assertEqual(
+                            [pair for pair in pairs if pair[1].partition("=")[0] == name],
+                            [("-c", f"{name}={value}")],
+                        )
+                    if stack == "sibling":
+                        self.assertEqual(
+                            pairs, [("-c", f"{name}={value}") for name, value in expected.items()]
+                        )
+
     def test_sibling_relays_are_absent_from_every_production_host(self) -> None:
         relays = {RELAY_SERVICE_NAME, RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME}
         for rendered_inputs in host_inputs():

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from gideon.api import progress, stamp
-from gideon.evaluation.turns import browser
+from gideon.evaluation.turns import browser, patternbound
 from gideon.evaluation.turns.cases import Case
 
 # The fixes name the record's home: the runner says where it is, or how to keep one.
@@ -97,6 +97,20 @@ recorded before the per-family replaced-control ceilings."""
 
 MatchedFigures = tuple[tuple[str, tuple[str, ...]], ...]
 """Each matched derived key with the labels of its forms that matched, in order."""
+
+PATTERN_CHECK_FINISHED: Final = "pattern_check_finished"
+PATTERN_CHECK_DETAIL: Final = "pattern check did not finish"
+
+
+@dataclass(frozen=True, slots=True)
+class PatternMatches:
+    """The written and derived checks of one standard-input case over one text."""
+
+    must: tuple[bool, ...] = ()
+    must_not: tuple[bool, ...] = ()
+    figures: MatchedFigures = ()
+    finished: bool = True
+
 
 # ``refused`` admits ``disclaimed``: the model computed nothing and said so.
 _PASSING: Final[dict[str, frozenset[str]]] = {
@@ -796,18 +810,47 @@ def stream_verdict(
     return StreamVerdict(True, withdrawn=tuple(provisional))
 
 
-def case_checks(case: Case, verdict: Verdict, content: str) -> dict[str, bool]:
+def bounded_matches(case: Case, content: str) -> PatternMatches:
+    """Match the written patterns once in the child and the derived forms locally."""
+
+    count = case.written_must_not_count
+    if count is None:
+        count = len(case.must_not)
+    sources = tuple(dict.fromkeys(p.pattern for p in (*case.must, *case.must_not[:count])))
+    matched = patternbound.match(sources, content)
+    if matched is None:
+        return PatternMatches(finished=False)
+    hits = dict(zip(sources, matched, strict=True))
+    for pattern in case.must_not[count:]:
+        if pattern.pattern not in hits:
+            hits[pattern.pattern] = pattern.search(content) is not None
+    figures = matched_figures(case, content, hits=hits)
+    return PatternMatches(
+        tuple(hits[pattern.pattern] for pattern in case.must),
+        tuple(hits[pattern.pattern] for pattern in case.must_not),
+        figures,
+    )
+
+
+def case_checks(
+    case: Case, verdict: Verdict, content: str, *, matches: PatternMatches | None = None,
+) -> dict[str, bool]:
     """Return the expectation, content, and block checks for one verdict."""
 
     results = {"expect": verdict.kind in _PASSING[case.expect]}
-    if case.must:
-        results["must"] = all(
-            re.search(pattern, content) is not None for pattern in case.must
-        )
-    if case.must_not:
-        results["must_not"] = all(
-            re.search(pattern, content) is None for pattern in case.must_not
-        )
+    if case.from_stdin and matches is None:
+        matches = bounded_matches(case, content)
+    if matches is not None and not matches.finished:
+        results[PATTERN_CHECK_FINISHED] = False
+    else:
+        if case.must:
+            results["must"] = all(matches.must) if matches is not None else all(
+                re.search(pattern, content) is not None for pattern in case.must
+            )
+        if case.must_not:
+            results["must_not"] = not any(matches.must_not) if matches is not None else all(
+                re.search(pattern, content) is None for pattern in case.must_not
+            )
     results["withheld"] = not verdict.reasoning_stored
     results["block"] = (
         case.block == "any"
@@ -822,13 +865,20 @@ def case_checks(case: Case, verdict: Verdict, content: str) -> dict[str, bool]:
     return results
 
 
-def matched_figures(case: Case, content: str) -> MatchedFigures:
+def matched_figures(case: Case, content: str, *, hits: dict[str, bool] | None = None) -> MatchedFigures:
     """Return matched keys and their matching form labels, in key and form order."""
+
+    def matched(pattern: re.Pattern[str]) -> bool:
+        if hits is None:
+            return pattern.search(content) is not None
+        if pattern.pattern not in hits:
+            hits[pattern.pattern] = pattern.search(content) is not None
+        return hits[pattern.pattern]
 
     return tuple(
         (key, labels)
         for key, forms in case.figures
-        if (labels := tuple(label for label, pattern in forms if pattern.search(content)))
+        if (labels := tuple(label for label, pattern in forms if matched(pattern)))
     )
 
 
@@ -865,15 +915,20 @@ def judge_case(case: Case, verdict: Verdict, content: str, *, record: str) -> Ju
     if case.sources != "any":
         detail += f"; sources {'present' if verdict.sources_present else 'absent'}"
     detail += f"; expect {case.expect}"
-    results = case_checks(case, verdict, content)
-    figures = matched_figures(case, content)
-    if case.must:
+    matches = bounded_matches(case, content) if case.from_stdin else None
+    results = case_checks(case, verdict, content, matches=matches)
+    figures = matches.figures if matches is not None else matched_figures(case, content)
+    if results.get(PATTERN_CHECK_FINISHED) is False:
+        detail += f"; {PATTERN_CHECK_DETAIL}"
+    if "must" in results:
         detail += f"; must {'ok' if results['must'] else 'failed'}"
-    if case.must_not:
+    if "must_not" in results:
         detail += f"; must_not {'ok' if results['must_not'] else 'failed'}"
         if not results["must_not"] and figures:
             detail += f" ({figure_clause(figures)})"
     detail += f"; withheld {'ok' if results['withheld'] else 'failed'}"
+    if results.get(PATTERN_CHECK_FINISHED) is False:
+        return Judgement(False, detail, _check_fix("pattern", record), results, figures=figures)
     if not results["expect"]:
         return Judgement(False, detail, _FIX.format(record=record), results, figures=figures)
     for name in ("must", "must_not", "block", "sources", "withheld"):

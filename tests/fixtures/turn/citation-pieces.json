@@ -1,5 +1,5 @@
 {
-  "citation_format": 14,
+  "citation_format": 15,
   "en banc with a pincite": {
     "form": "full",
     "bare": "United States v. Burris, 912 F.3d 386, 397 (6th Cir. 2019) (en banc)",
@@ -207,6 +207,66 @@
   "numbered footnote": {
     "form": "full",
     "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 12]",
+    "line": null,
+    "badge_keys": []
+  },
+  "full footnote with named concurrence": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Quillwhistle, J., concurring) [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "short footnote with named concurrence": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "full footnote with unnamed dissent": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (dissenting opinion) [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "short footnote with unnamed dissent": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42 (dissenting opinion) [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "full footnote with plurality": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (plurality opinion) [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "short footnote with plurality": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42 (plurality opinion) [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "full footnote with majority": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "short footnote with majority": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42 [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "full footnote with no recorded parent": {
+    "form": "full",
+    "bare": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) [fn 2]",
+    "line": null,
+    "badge_keys": []
+  },
+  "short footnote with no recorded parent": {
+    "form": "short",
+    "bare": "Beacon, 999 F.3d 42 [fn 2]",
     "line": null,
     "badge_keys": []
   },

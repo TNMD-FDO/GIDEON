@@ -60,6 +60,10 @@ REPAIR_INSTRUCTION: Final = (
     "Use empty text if you cannot rewrite a sentence as requested."
 )
 _REPAIR_REASON_LINES: Final[Mapping[tuple[str, str], str]] = MappingProxyType({
+    ("web_link", "address"): "Remove the web address and keep any source tag that supports the sentence.",
+    ("web_link", "construct"): (
+        "Remove the link and its address, keep the sentence's own words, and keep any source tag that supports the sentence."
+    ),
     ("tag_resolution", "outside_final_set"): (
         "A source tag points to an unavailable passage. Include a tag for a supplied passage that supports the rewrite."
     ),

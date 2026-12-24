@@ -44,6 +44,7 @@ from gideon.host.images import load_image_lock, parse_registry, reference
 from gideon.host.lock import load_host_lock
 from gideon.host.models import HardwareProfile, load_models_lock, select_profile
 from gideon.host.render import ARTIFACTS, RenderInputs
+from gideon.host.render.api import EXTRACTION_SECRET_NAME
 from gideon.host.render.caddy import render_search_hop
 from gideon.host.render.facts import HostFacts
 from gideon.host.render.owui import (
@@ -99,6 +100,10 @@ FRONTEND_ENV_KEYS: tuple[str, ...] = (
     "BYPASS_EMBEDDING_AND_RETRIEVAL",
     "RAG_EMBEDDING_MODEL",
     "HF_HUB_OFFLINE",
+    "CONTENT_EXTRACTION_ENGINE",
+    "EXTERNAL_DOCUMENT_LOADER_URL",
+    "AUDIO_STT_SUPPORTED_CONTENT_TYPES",
+    "RAG_FILE_MAX_SIZE",
     "ENABLE_VERSION_UPDATE_CHECK",
     "GLOBAL_LOG_LEVEL",
     "AUDIT_LOG_LEVEL",
@@ -185,6 +190,7 @@ def render_inputs() -> RenderInputs:
             "engine_api_key": "engine-api-key",
             "embed_api_key": "embed-api-key",
             "gideon_api_key": "gideon-api-key",
+            EXTRACTION_SECRET_NAME: "fictitious-extraction-key",
             "searxng_secret_key": "searxng-secret-key",
             "qdrant_api_key": "qdrant-api-key",
             "qdrant_read_only_api_key": "qdrant-read-only-api-key",
@@ -368,6 +374,7 @@ class SentinelStack:
         path.write_text(
             f"DATABASE_URL={database_url}\n"
             f"WEBUI_ADMIN_PASSWORD={self.passwords['gideon_admin_password']}\n"
+            f"EXTERNAL_DOCUMENT_LOADER_API_KEY={self.inputs.secrets[EXTRACTION_SECRET_NAME]}\n"
         )
         path.chmod(0o600)
 
@@ -399,6 +406,7 @@ class SentinelStack:
             "SEARXNG_IMAGE": images["searxng"],
             "CONTRACT_PORT": str(PORT),
             "ALLOWED_ENDPOINTS": ",".join(ALLOWED_ENDPOINTS),
+            "CONTRACT_EXTRACTION_KEY": self.inputs.secrets[EXTRACTION_SECRET_NAME],
             "STUB_MODE": "ok",
             "STUB_SENTINEL": "",
             "STUB_MODEL_ID": _manifest_model_id(self.manifest),
@@ -412,6 +420,7 @@ class SentinelStack:
                 raise ValueError(f"Rendered frontend environment is missing: {name}.")
             values[name] = value
         values["SEARXNG_QUERY_URL"] = searxng_query_url()
+        values["EXTERNAL_DOCUMENT_LOADER_URL"] = f"http://{STUB_ADDRESS}"
         (self.directory / ".env").write_text(
             "".join(f"{name}={value}\n" for name, value in values.items())
         )
@@ -460,6 +469,23 @@ class SentinelStack:
         result = self.compose("logs", "--no-color", service)
         self.require_success(result, f"read logs for {service}")
         return f"{result.stdout}\n{result.stderr}"
+
+    def json_logs(self, service: str) -> list[Mapping[str, object]]:
+        result = self.compose("logs", "--no-color", "--no-log-prefix", service)
+        if result.returncode != 0:
+            raise AssertionError(
+                f"{service}: could not read JSON logs (exit {result.returncode}). "
+                "Fix: check the throwaway Compose stack's log access."
+            )
+        records: list[Mapping[str, object]] = []
+        for line in f"{result.stdout}\n{result.stderr}".splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(record, Mapping):
+                records.append(record)
+        return records
 
     def audit(self, path: str) -> str:
         result = self.compose("exec", "-T", "open-webui", "cat", path)
@@ -889,12 +915,31 @@ class SearchSentinelContract(unittest.TestCase):
         self.managed_turn(sentinel)
         observed = enumerate_logs(self.stack, sentinel)
         self.assert_zero_counts(observed)
-        hop_host = urlsplit(searxng_query_url()).netloc
-        redacted_access = sum(
-            hop_host in line and "q=redacted" in line
-            for line in self.stack.logs("caddy").splitlines()
+        hop = urlsplit(searxng_query_url())
+        hop_uris = []
+        for record in self.stack.json_logs("caddy"):
+            logger = record.get("logger")
+            request = record.get("request")
+            if (
+                isinstance(logger, str)
+                and (logger == "http.log.access" or logger.startswith("http.log.access."))
+                and isinstance(request, Mapping)
+                and request.get("host") == hop.netloc
+            ):
+                hop_uris.append(request.get("uri"))
+        redacted_access = hop_uris.count(f"{hop.path}?redacted")
+        self.assertGreater(
+            redacted_access, 0,
+            f"caddy: expected a redacted search hop access line, got {redacted_access}",
         )
-        self.assertGreater(redacted_access, 0, "caddy: expected a redacted search access line")
+        unredacted_access = sum(
+            not isinstance(uri, str) or ("?" in uri and uri.partition("?")[2] != "redacted")
+            for uri in hop_uris
+        )
+        self.assertEqual(
+            unredacted_access, 0,
+            f"caddy: expected no unredacted search hop access lines, got {unredacted_access}",
+        )
         evidence = self.stack.logs("stub")
         for marker in (
             "POST /v1/chat/completions status=200",

@@ -12,7 +12,7 @@ from test_turn_history import FIXTURE, fixture_findings
 from test_turn_hold import PARAGRAPH_CONFIG, citation_inputs
 
 from gideon.extraction.contract import OBJECT_TYPES
-from gideon.turn import freeform, research
+from gideon.turn import freeform, links, research
 from gideon.turn.citation import CanonicalSpan, TagReader, TextPiece
 from gideon.turn.details import FigureType
 from gideon.turn.history import USER_ROLE, HistoryEntry, prior_turn_messages
@@ -199,6 +199,7 @@ class LegalPrompt(unittest.TestCase):
         for name, check, vocabulary in (
             ("free_citations", "free_citation", freeform.FreeCitationReason),
             ("nested_citations", "nested_citation", freeform.NestedCitationReason),
+            ("web_links", "web_link", links.LinkReason),
         ):
             with self.subTest(check=check):
                 record = fixture[name]

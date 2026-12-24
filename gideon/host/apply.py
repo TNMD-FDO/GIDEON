@@ -516,7 +516,7 @@ def _models_stage(
             "models",
             False,
             egress.render_errors(allowlist_result.errors),
-            "Correct config/egress.yaml, then re-run apply.",
+            f"{egress.ALLOWLIST_FIX} Then re-run apply.",
         )
 
     try:
@@ -1023,6 +1023,9 @@ def _apply_manifest_stage(
             ready.fix,
         )
 
+    reader = stores.converge_owui_reader(io, rendered_dir)
+    if isinstance(reader, report.Problem):
+        return StageResult("apply-manifest", False, reader.problem, reader.fix)
     manifest = _load_frontend_manifest(io, rendered_dir)
     if isinstance(manifest, report.Problem):
         return StageResult("apply-manifest", False, manifest.problem, manifest.fix)
@@ -1075,11 +1078,12 @@ def _apply_manifest_stage(
     config = context.inputs.site
     synced = announcesync.sync(
         io, rendered_dir, hostname=config.hostname, timezone=ZoneInfo(config.office.timezone),
+        kept_turns=config.retention.kept_turns,
         now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
     )
     if isinstance(synced, report.Problem):
         return StageResult("apply-manifest", False, synced.problem, synced.fix)
-    return StageResult("apply-manifest", True, _manifest_detail(result, synced.changes, legal), "")
+    return StageResult("apply-manifest", True, f"{_manifest_detail(result, synced.changes, legal)}; {reader}", "")
 
 
 def _verify_stage(
@@ -1648,7 +1652,7 @@ def run_apply(
     actual_egress = (
         checkout / "config" / "egress.yaml" if egress_path is None else egress_path
     )
-    raised: tuple[announcesync.RaiseHandle, str, ZoneInfo] | None = None
+    raised: tuple[announcesync.RaiseHandle, str, ZoneInfo, str] | None = None
 
     def announce(context: _ApplyContext) -> StageResult:
         nonlocal raised
@@ -1661,9 +1665,10 @@ def run_apply(
         timezone = ZoneInfo(config.office.timezone)
         handle, row = announcesync.raise_announcement(
             io, rendered_dir, command=report.command_name("apply"), hostname=config.hostname,
-            timezone=timezone, now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
+            timezone=timezone, kept_turns=config.retention.kept_turns,
+            now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
         )
-        raised = (handle, config.hostname, timezone)
+        raised = (handle, config.hostname, timezone, config.retention.kept_turns)
         return StageResult(row.name, row.ok, f"{row.detail} (disrupted services: {', '.join(disrupted)})", row.fix)
 
     try:
@@ -1693,10 +1698,10 @@ def run_apply(
     finally:
         try:
             if raised is not None:
-                handle, hostname, timezone = raised
+                handle, hostname, timezone, kept_turns = raised
                 start_stage("clear")
                 cleared = announcesync.clear_announcement(
-                    io, rendered_dir, handle, hostname=hostname, timezone=timezone,
+                    io, rendered_dir, handle, hostname=hostname, timezone=timezone, kept_turns=kept_turns,
                     now=now if now is not None else datetime.now(UTC), client_factory=client_factory,
                 )
                 if cleared is not None:

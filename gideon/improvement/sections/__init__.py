@@ -5,7 +5,8 @@ scope, printed everywhere. Rows contain only ids, section numbers, register
 tags, figure names, and numbers. Sections never read the build-box marker, and
 this module's query seam is the report's only path to Postgres. Two sections
 share Legal's ratings from the kept turns or the frontend through ``once``.
-The context also shares one lazy release tag read across the report.
+The context also shares lazy reads of release tags and the kept-turns setting.
+Section reports carry named integer counts for recorders beside their printed rows.
 The row states, the window with its cutoff and UTC format, and the metrics-row
 parse loop live here so that no section imports another section module.
 """
@@ -47,10 +48,11 @@ class Row:
 
 @dataclass(frozen=True, slots=True)
 class SectionReport:
-    """A section header detail and its ordered rows."""
+    """A section header detail, its ordered rows, and its counts for recorders."""
 
     detail: str
     rows: tuple[Row, ...]
+    counts: Mapping[str, int] = field(default_factory=dict)
 
 
 def _unbound_candidates() -> Problem:
@@ -60,12 +62,20 @@ def _unbound_candidates() -> Problem:
     )
 
 
+def _unbound_kept_turns() -> Problem:
+    return Problem(
+        "the kept-turns reading is not bound",
+        "Bind the kept-turns reader in the report context, then retry.",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Context:
     """Read-only inputs shared with every improvement section.
 
     ``feedback`` reads Legal's ratings from the kept turns or the frontend.
     ``candidates`` reads the count and age of accepted candidates still waiting.
+    ``kept_turns`` reads the site's kept-turns retention setting.
     ``now`` supplies the seconds clock used by time-windowed sections.
     ``release_tags`` reads the checkout's release tag commits once when
     needed by a measure.
@@ -81,6 +91,9 @@ class Context:
     now: Callable[[], float]
     candidates: Callable[[], Mapping[str, tuple[int | float, ...]] | Problem] = field(
         default=_unbound_candidates, kw_only=True,
+    )
+    kept_turns: Callable[[], str | Problem] = field(
+        default=_unbound_kept_turns, kw_only=True,
     )
     release_tags: Callable[[], Mapping[str, str] | Problem] = field(
         init=False, repr=False, compare=False,

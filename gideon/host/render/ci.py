@@ -7,7 +7,9 @@ read-write. Both corpus connections sign in to production's record as the
 sibling reader, whose grants and row policies admit the public corpus alone.
 Production's password for that role and its model-server keys are the only
 files mounted from production's secrets directory; each service's own record
-is the sibling's Postgres, under the sibling's own passwords.
+is the sibling's Postgres, under the sibling's own passwords. Its server
+command carries only the two log settings, with archiving off and image-default
+sizes.
 """
 
 import hashlib
@@ -29,6 +31,7 @@ from gideon.host.render.api import (
     API_SECRET_NAME,
     API_SERVICE_NAME,
     API_UPLOAD_STORE_ROOT_ENV,
+    EXTRACTION_SECRET_NAME,
 )
 from gideon.host.render.compose import (
     NETWORK_NAME,
@@ -79,7 +82,7 @@ from gideon.host.render.services.model_server import has_reranker
 from gideon.host.render.services.open_webui import OpenWebuiService
 from gideon.host.render.services.opensearch import OpensearchService, opensearch_service
 from gideon.host.render.services.parse import ParseService
-from gideon.host.render.services.postgres import PostgresService
+from gideon.host.render.services.postgres import PostgresService, postgres_argv
 from gideon.host.render.services.qdrant import QdrantService
 from gideon.host.render.services.worker import WorkerService
 from gideon.host.render.stackroots import CI_ROOT, CI_STACK, PRODUCTION_STACK
@@ -90,6 +93,7 @@ from gideon.host.render.worker import (
     CORPUS_DATABASE_ROLE_ENV,
     CORPUS_PASSWORD_FILE_ENV,
     EMBED_URL_ENV,
+    SERVING_CEILING_CHUNKS_ENV,
     UPLOAD_STORE_ROOT_ENV,
     WORK_ROOT,
     WORKER_DATABASE_NAME,
@@ -169,6 +173,7 @@ CI_SECRET_NAMES: Final[tuple[str, ...]] = (
     "postgres_openwebui_password",
     "gideon_admin_password",
     API_SECRET_NAME,
+    EXTRACTION_SECRET_NAME,
     QDRANT_SECRET_NAME,
 )
 # The sibling mints its own lexical-store password and transport pair, and all
@@ -183,6 +188,13 @@ CI_SKIPPED_SECRETS: Final[tuple[str, ...]] = (
     RERANK_SECRET_NAME,
     "grafana_admin_password",
     SEARXNG_SECRET_NAME,
+)
+# The sibling mints its own hook key; a fresh one reaches both of its consumers
+# only when their containers are made again, which down and up do.
+CI_EXTRACTION_KEY_FIX: Final[str] = (
+    "Remove the empty file, then run sudo python3 -m tools.cistack down and "
+    "sudo python3 -m tools.cistack up, which mints a new key for the sibling's "
+    "hook and frontend."
 )
 CI_WIPE_PATHS: Final[tuple[str, ...]] = (
     f"{CI_ROOT}/postgres",
@@ -280,7 +292,8 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     """Build the sibling's document from the service definitions, stating its differences.
 
     Each block is its definition's with only the keys the sibling changes
-    replaced or dropped; nothing here touches the host.
+    replaced or dropped; nothing here touches the host. Postgres starts with
+    the two log settings alone, without archiving or production's sizes.
     """
 
     target = registry_target(inputs, "CI Compose")
@@ -294,7 +307,7 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
     postgres = dict(postgres_definition.block(inputs, target))
     postgres["volumes"] = [f"{CI_ROOT}/postgres:/var/lib/postgresql"]
     postgres["networks"] = [NETWORK_NAME]
-    del postgres["command"]
+    postgres["command"] = postgres_argv(archive=False, sizes=False)
 
     open_webui_definition = OpenWebuiService()
     open_webui = dict(open_webui_definition.block(inputs, target))
@@ -399,6 +412,9 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
         CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_CORPUS_SECRET_NAME}",
         EMBED_URL_ENV: embed_relay_url,
         UPLOAD_STORE_ROOT_ENV: CI_CAS_ROOT,
+        SERVING_CEILING_CHUNKS_ENV: str(
+            memory_overrides[QdrantService.name] // inputs.profile.chunk_guards.resident_bytes_per_chunk
+        ),
     }
     worker_secrets = worker["secrets"]
     assert isinstance(worker_secrets, list)
@@ -457,7 +473,9 @@ def ci_compose_document(inputs: RenderInputs) -> Mapping[str, object]:
 def ci_env_file(inputs: RenderInputs) -> str:
     """Render the sibling's Open WebUI env file without directory settings."""
 
-    return owui_env_file_text(owui_secret_environment(inputs, directory=False))
+    return owui_env_file_text(
+        owui_secret_environment(inputs, directory=False, empty_key_fix=CI_EXTRACTION_KEY_FIX)
+    )
 
 
 def ci_instruction(inputs: RenderInputs) -> str:

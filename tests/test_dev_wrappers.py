@@ -1,20 +1,26 @@
 """Run fixed wrappers with recording tools and throwaway release trees."""
 
+import hashlib
 import inspect
 import itertools
 import json
 import os
+import pwd
+import selectors
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
-import tarfile
+import textwrap
 import unittest
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from conftest import disable_git_auto_maintenance
 from test_boxstate import (
     CONTAINER_ID,
     COUNT_SINCE,
@@ -31,12 +37,31 @@ from test_boxstate import (
     priority_journal,
     sudo_start,
 )
-from test_upgrade import git
+from test_evaluation_set import _case, _write
+from test_harnesswrap import FORMS
+from test_siblingtree import (
+    HARNESS_FORMS,
+    PROGRAM_REFUSALS,
+    RECORD_INPUT,
+    _SiblingFixture,
+    release_key,
+    signed_tag,
+)
 
-from gideon.host import boxstate, logs, releasetag, report, siblingtree, sysio
+from gideon.evaluation import datafile, evalset
+from gideon.host import (
+    boxstate,
+    harnesswrap,
+    logs,
+    releasetag,
+    report,
+    siblingtree,
+    sysio,
+)
 from gideon.host.render.ci import CI_PROJECT
 from gideon.host.render.compose import PROJECT_NAME, container_name
 from gideon.host.render.systemd import NIGHTLY_SERVICE_UNIT, NightlyTimerArtifact
+from gideon.host.steps import StepFailure
 from gideon.host.steps import devwrappers as wrappers
 from gideon.host.steps.command import COMMAND_PATH, command_text
 
@@ -97,7 +122,7 @@ class WrapperTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.copy = self.root / "release copy"
+        self.copy = self.root / "tree-example"
         self.caller = self.root / "caller"
         self.caller.mkdir()
         (self.copy / "gideon").mkdir(parents=True)
@@ -107,6 +132,15 @@ class WrapperTests(unittest.TestCase):
             "print(json.dumps(dict(args=sys.argv[1:], cwd=os.getcwd(), env=dict(os.environ), "
             "stdin=sys.stdin.read(), bytecode=sys.dont_write_bytecode, user_site=site.ENABLE_USER_SITE)))\n"
         )
+        (self.copy / "tools/turns").mkdir(parents=True)
+        (self.copy / "tools/__init__.py").write_text("")
+        (self.copy / "tools/turns/__init__.py").write_text("")
+        shutil.copyfile(self.copy / "gideon/__main__.py", self.copy / "tools/turns/__main__.py")
+        (self.copy / releasetag.MARKER).write_text("v9875.0.0\n" + "a" * 40 + "\n")
+        for item in (self.copy, *self.copy.rglob("*")):
+            item.chmod(0o755 if item.is_dir() else 0o644)
+        self.current = self.root / "current"
+        self.current.symlink_to(self.copy.name)
         self.install_home = self.root / "install home"
         shutil.copytree(self.copy, self.install_home)
         self.guard_file = self.install_home / "gideon/host/report.py"
@@ -117,6 +151,10 @@ class WrapperTests(unittest.TestCase):
         planted_code = f"from pathlib import Path\nPath({str(self.planted)!r}).write_text('ran')\n"
         (self.caller / "gideon/__init__.py").write_text(planted_code)
         (self.caller / "sitecustomize.py").write_text(planted_code)
+        for name in ("python3", "git"):
+            planted_tool = self.caller / name
+            planted_tool.write_text(f"#!/bin/sh\nprintf ran > {shlex.quote(str(self.planted))}\n")
+            planted_tool.chmod(0o755)
         (self.caller / "json").mkdir()
         (self.caller / "json/__init__.py").write_text(planted_code)
         self.pythonpath = self.root / "pythonpath"
@@ -137,12 +175,17 @@ class WrapperTests(unittest.TestCase):
         self.unit_file = units[self.scheduled[0]][0]
         self.valid = {"tables-read": (), "window-show": (), "logs": (self.scheduled[0],), "locks": (),
                       "ci-up": ("--worktree", "/example/.claude/worktrees/example"),
-                      "ci-smoke": ("--worktree", "/example/.claude/worktrees/example"), "ci-down": (), "status": (),
+                      "ci-smoke": ("--worktree", "/example/.claude/worktrees/example"), "ci-down": (),
+                      "ci-turns": ("--worktree", "/example/.claude/worktrees/example"),
+                      "ci-eval-run": ("--worktree", "/example/.claude/worktrees/example", "--slice", "smoke"),
+                      "ci-sample-build": ("--worktree", "/example/.claude/worktrees/example", "--promote"), "status": (),
+                      "ci-program": ("--worktree", "/example/.claude/worktrees/example", "gideon-api"),
                       "apply": (), "render-diff": (), "host-provision": ("--only", "example-step", "--dry-run", "--list"),
                       "upgrade": ("v9875.4.3-rc.1",),
                       "journal-starts": (), "nightly-rows": (), "containers": (),
                       "log-counts": (self.service, "--since", COUNT_SINCE),
                       "nightly-stop": ("--until", TIMER_UNTIL.strftime("%Y-%m-%d %H:%M")), "nightly-start": ()}
+        self.valid.update({verb: form[0] for verb, form in FORMS.items()})
         self.lock_paths = tuple(str(self.root / f"example-{index}.lock") for index in range(len(wrappers.LOCK_PATHS)))
         self.journal_log = self.root / "journal-called"
         self.systemctl_log = self.root / "systemctl-called"
@@ -178,7 +221,10 @@ class WrapperTests(unittest.TestCase):
         if spec.grammar == "locks":
             self.wrapper.write_text(wrappers.locks_text(spec, paths=self.lock_paths))
             argv = lock_argv(self.wrapper, uid, *arguments)
-        elif spec.grammar in {"ci-up", "ci-smoke", "ci-down"}:
+        elif spec.grammar in harnesswrap.VERBS:
+            self.write_harness(spec, uid=os.getuid() if uid == "0" else os.getuid() + 1)
+            argv = [sys.executable, "-I", str(self.wrapper), *arguments]
+        elif spec.grammar.startswith("ci-"):
             self.wrapper.write_text(wrappers.wrapper_text(spec))
             argv = lock_argv(self.wrapper, uid, *arguments)
         elif spec.grammar in {"nightly-stop", "nightly-start"}:
@@ -215,8 +261,69 @@ class WrapperTests(unittest.TestCase):
                                                                      "nightly-stop", "nightly-start"} else self.caller),
                  "PYTHONSTARTUP": str(self.caller / "sitecustomize.py"), "PYTHONUSERBASE": str(self.caller),
                  report.GIDEON_SESSION_WRAPPER: "fictitious inherited value"},
-            input="fictitious input\n", text=True, capture_output=True, check=False,
+            input="fictitious input\n", text=True, capture_output=True, check=False, timeout=5,
         )
+
+    def write_harness(self, spec: wrappers.WrapperSpec, *, uid: int, python: str = sys.executable) -> None:
+        source = wrappers.wrapper_text(spec)
+        ending = f"raise SystemExit(main({spec.grammar!r}, sys.argv[1:]))\n"
+        self.assertTrue(source.endswith(ending))
+        self.wrapper.write_text(source.removesuffix(ending) +
+            f"raise SystemExit(main({spec.grammar!r}, sys.argv[1:], release_copy=Path({str(self.current)!r}), "
+            f"python={python!r}, root={os.getuid()}, geteuid=lambda: {uid}))\n")
+
+    def test_harness_texts_run_from_the_copy(self) -> None:
+        for verb, (words, expected, passes) in FORMS.items():
+            with self.subTest(verb=verb):
+                spec = self.specs[verb]
+                self.assertEqual(wrappers.wrapper_text(spec), "#!/usr/bin/python3 -I\n" + wrappers._HEADER
+                                 + Path(harnesswrap.__file__).read_text().rstrip()
+                                 + f"\nraise SystemExit(main({verb!r}, sys.argv[1:]))\n")
+                result = self.invoke(spec, *words)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                document = json.loads(result.stdout)
+                self.assertEqual(document["args"], list(expected[1:]))
+                self.assertEqual(document["cwd"], str(self.copy))
+                self.assertEqual(document["env"], harnesswrap.CHILD_ENV)
+                self.assertEqual(document["stdin"], "fictitious input\n" if passes else "")
+                self.assertTrue(document["bytecode"])
+                self.assertFalse(document["user_site"])
+                self.assertFalse(self.planted.exists())
+
+    def test_unreadable_harness_text_has_a_provision_fix(self) -> None:
+        with patch.object(harnesswrap, "__file__", str(self.root)), self.assertRaises(StepFailure) as raised:
+            wrappers.wrapper_text(self.specs["turns"])
+        self.assertIn("cannot read the release's harness wrapper source", raised.exception.detail)
+        self.assertIn("Restore the harness wrapper source", raised.exception.fix)
+
+    def test_turns_replacement_receives_the_signal_in_the_same_process(self) -> None:
+        standin = self.root / "standin"
+        standin.write_text(f"#!{sys.executable}\n"
+            "import os, signal\n"
+            "def stop(signum, frame):\n"
+            "    print(f'stopped {os.getpid()}', flush=True)\n"
+            "    raise SystemExit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "print(f'ready {os.getpid()}', flush=True)\n"
+            "signal.pause()\n")
+        standin.chmod(0o755)
+        self.write_harness(self.specs["turns"], uid=os.getuid(), python=str(standin))
+        with subprocess.Popen([sys.executable, "-I", str(self.wrapper)], cwd=self.caller,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as process:
+            try:
+                assert process.stdout is not None
+                with selectors.DefaultSelector() as ready:
+                    ready.register(process.stdout, selectors.EVENT_READ)
+                    self.assertTrue(ready.select(timeout=3), "stand-in did not become ready")
+                    self.assertEqual(process.stdout.readline().strip(), f"ready {process.pid}")
+                process.send_signal(signal.SIGTERM)
+                stdout, stderr = process.communicate(timeout=3)
+                self.assertEqual((process.returncode, stdout, stderr), (0, f"stopped {process.pid}\n", ""))
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=3)
 
     def assert_refused(self, spec: wrappers.WrapperSpec, result: subprocess.CompletedProcess[str], problem: str) -> None:
         self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
@@ -245,7 +352,7 @@ class WrapperTests(unittest.TestCase):
 
     def test_failed_identity_tool_refuses_even_if_it_prints_zero(self) -> None:
         for spec in wrappers.WRAPPERS:
-            if spec.command:
+            if spec.command and spec.grammar not in harnesswrap.VERBS:
                 with self.subTest(wrapper=spec.name):
                     self.assert_refused(spec, self.invoke(spec, *self.valid[spec.grammar], id_exit=1), "caller is not root")
 
@@ -255,7 +362,8 @@ class WrapperTests(unittest.TestCase):
             if spec.command and spec.tree == "copy":
                 with self.subTest(wrapper=spec.name):
                     result = self.invoke(spec, *self.valid[spec.grammar])
-                    self.assert_refused(spec, result, "the release copy")
+                    self.assert_refused(spec, result, "the whole release copy" if spec.grammar in harnesswrap.VERBS
+                                        else "the release copy")
                     self.assertIn("host provision --only dev-wrappers", result.stderr)
 
     def test_missing_install_home_refuses_with_the_checkout_fix(self) -> None:
@@ -301,11 +409,13 @@ class WrapperTests(unittest.TestCase):
                 self.assertNotIn(str(wrappers.SNAPSHOT_HOME), installed)
                 self.assertNotIn(str(COMMAND_PATH), installed)
 
-    def test_only_the_install_home_texts_name_the_invocation_and_the_three_mutators_search_for_it(self) -> None:
+    def test_installed_and_harness_texts_name_the_invocation_and_mutators_search_for_it(self) -> None:
         for spec in wrappers.WRAPPERS:
             with self.subTest(wrapper=spec.name):
                 text = wrappers.wrapper_text(spec)
-                self.assertEqual(report.GIDEON_SESSION_WRAPPER in text, spec.tree == "install-home")
+                self.assertEqual(report.GIDEON_SESSION_WRAPPER in text, (
+                    spec.tree == "install-home" or spec.grammar in harnesswrap.VERBS or spec.grammar.startswith("ci-")
+                ))
                 guarded = spec.grammar in {"apply", "host-provision", "upgrade"}
                 self.assertEqual(spec.requires_session_guard, guarded)
                 searches = [line for line in text.splitlines() if " -F -q -- " in line]
@@ -491,18 +601,21 @@ class WrapperTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
     def test_each_sibling_wrapper_is_bound_to_the_standalone_program(self) -> None:
-        for grammar in ("ci-up", "ci-smoke", "ci-down"):
+        for grammar in ("ci-up", "ci-smoke", "ci-down", "ci-turns", "ci-eval-run", "ci-sample-build", "ci-program"):
             with self.subTest(grammar=grammar):
                 spec = self.specs[grammar]
                 verb = spec.grammar.removeprefix("ci-")
                 self.assertEqual(spec.command, ())
+                self.assertEqual(spec.passes_stdin, verb in {"turns", "eval-run", "program"})
                 text = wrappers.wrapper_text(spec)
                 self.assertEqual(text, "#!/usr/bin/python3 -I\n" + wrappers._HEADER
                                  + Path(siblingtree.__file__).read_text().rstrip()
                                  + f"\nraise SystemExit(main({verb!r}, sys.argv[1:]))\n")
                 self.assert_refused(spec, self.invoke(spec, *self.valid[grammar]), "caller has no resolvable non-root sudo account")
-                if grammar in {"ci-up", "ci-smoke"}:
-                    self.assert_refused(spec, self.invoke(spec, "--tag", "v9875.1.0"), "caller has no resolvable non-root sudo account")
+                if grammar != "ci-down":
+                    positionals = ("gideon-api",) if verb == "program" else ()
+                    self.assert_refused(spec, self.invoke(spec, "--tag", "v9875.1.0", *positionals),
+                                        "caller has no resolvable non-root sudo account")
                     self.assert_refused(spec, self.invoke(spec, "--tag", "v9875.01.0"), "arguments")
                 self.assert_refused(spec, self.invoke(spec, "--checkout", "/example"), "arguments")
                 result = subprocess.run([sys.executable, "-I", str(self.wrapper), "--unknown"],
@@ -521,6 +634,7 @@ class WrapperTests(unittest.TestCase):
             else ("-m", "tools.cistack", item.grammar.removeprefix("ci-"))
             for item in wrappers.WRAPPERS if item.command or item.grammar.startswith("ci-")
         }
+        wrapper_runs["gideon-dev-turns"] = ("-m", "tools.turns")
         facts = {"wrapper_runs": wrapper_runs}
         text = wrappers.wrapper_text(spec)
         self.assertEqual(text, "#!/usr/bin/python3 -I\n" + wrappers._HEADER
@@ -650,34 +764,341 @@ class WrapperTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
-class ArchiveCommitTests(unittest.TestCase):
-    def test_archive_exports_the_read_commit_into_a_private_file(self) -> None:
-        with TemporaryDirectory() as temp, patch.dict(os.environ, {
-            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-        }):
-            root = Path(temp)
-            checkout = root / "example checkout"
-            checkout.mkdir()
-            git(checkout, "init", "-q")
-            payload = checkout / "example.txt"
-            payload.write_text("first commit\n")
-            git(checkout, "add", "example.txt")
-            identity = ("-c", "user.name=Example", "-c", "user.email=example@example.invalid")
-            git(checkout, *identity, "commit", "-qm", "first")
-            commit = git(checkout, "rev-parse", "HEAD")
-            payload.write_text("second commit\n")
-            git(checkout, *identity, "commit", "-qam", "second")
-            staging = root / "staging"
-            staging.mkdir(mode=0o700)
-            archive = staging / "archive $(example) 'quoted'.tar"
-            with self.assertRaises(ValueError):
-                releasetag.archive_commit(sysio.RealHost(), checkout, releasetag.CheckoutOwner("root", 0),
-                                          "v9875.1.0", archive)
-            self.assertFalse(archive.exists())
-            result = releasetag.archive_commit(sysio.RealHost(), checkout, releasetag.CheckoutOwner("root", 0), commit, archive)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
-            with tarfile.open(archive) as exported:
-                member = exported.extractfile("example.txt")
-                assert member is not None
-                self.assertEqual(member.read(), b"first commit\n")
+class SiblingHarnessWrapper(_SiblingFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.tool_log = self.base / "tools-called"
+        self.planted = self.base / "planted"
+        self.words, = (words for verb, words, _ in HARNESS_FORMS if verb == "turns")
+        hostile = f"from pathlib import Path\nPath({str(self.planted)!r}).touch()\n"
+        for name in ("json.py", "sitecustomize.py"):
+            (self.worktree / name).write_text(hostile)
+        entry = self.worktree / "tools/cistack/__main__.py"
+        entry.parent.mkdir(parents=True)
+        entry.write_text(hostile)
+        self.environment = {
+            "SUDO_UID": str(self.caller.uid), "PATH": str(self.worktree), "HOME": str(self.worktree),
+            "PYTHONPATH": str(self.worktree), "PYTHONUSERBASE": str(self.worktree), "LANG": "C",
+        }
+        self.bind_wrapper("turns")
+
+    def bind_wrapper(self, verb: str) -> None:
+        self.spec, = (spec for spec in wrappers.WRAPPERS if spec.grammar == f"ci-{verb}")
+        self.wrapper = self.base / self.spec.name
+        self.assertTrue(self.spec.passes_stdin)
+        source = wrappers.wrapper_text(self.spec)
+        ending = f"raise SystemExit(main({verb!r}, sys.argv[1:]))\n"
+        self.assertEqual(source, "#!/usr/bin/python3 -I\n" + wrappers._HEADER
+                         + Path(siblingtree.__file__).read_text().rstrip() + "\n" + ending)
+        # Supply the temporary tree and recording tools through the program's
+        # ordinary seams, keeping the bound verb and the isolated text intact.
+        recording = textwrap.dedent(f"""\
+            def record(argv, kwargs):
+                with Path({str(self.tool_log)!r}).open("a") as stream:
+                    stream.write(json.dumps({{"argv": argv, "cwd": str(kwargs.get("cwd"))}}) + "\\n")
+            def run_tool(argv, **kwargs):
+                record(argv, kwargs)
+                if argv[0] == {str(self.docker)!r}:
+                    assert argv[1] == "ps", argv
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                assert argv[0] == "/usr/bin/git", argv
+                if os.getuid() != 0:
+                    for name in ("user", "group", "extra_groups"):
+                        kwargs.pop(name, None)
+                return subprocess.run(argv, **kwargs)
+            def launch(argv, **kwargs):
+                record(argv, kwargs)
+                return subprocess.Popen(argv, **kwargs)
+        """)
+        account = (self.caller.name, "x", self.caller.uid, self.caller.gid, "", str(self.caller.home), "/bin/sh")
+        self.wrapper.write_text(source.removesuffix(ending) + recording +
+            f"raise SystemExit(main({verb!r}, sys.argv[1:], release_copy=Path({str(self.release)!r}), "
+            f"state_home=Path({str(self.state)!r}), walk_root=Path({str(self.base)!r}), "
+            f"compose=Path({str(self.compose)!r}), docker=Path({str(self.docker)!r}), "
+            f"python=Path({sys.executable!r}), root=Caller({self.root.uid}, {self.root.gid}, "
+            f"{self.root.name!r}, Path({str(self.root.home)!r})), "
+            f"getpwuid=lambda uid: pwd.struct_passwd({account!r}), run=run_tool, popen=launch))\n")
+        self.wrapper.chmod(0o755)
+
+    def run_wrapper(self, *words: str, data: bytes = b"fictitious input\0\n") -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([str(self.wrapper), *words], cwd=self.worktree, env=self.environment,
+                              input=data, capture_output=True, check=False, timeout=5)
+
+    def test_wrapper_by_path_runs_the_installed_harness_over_the_copy(self) -> None:
+        self.assert_wrapper_run("turns", self.words)
+
+    def test_program_wrapper_by_path_forwards_each_service_and_its_input(self) -> None:
+        self.bind_wrapper("program")
+        for verb, words, _ in HARNESS_FORMS:
+            if verb == "program":
+                with self.subTest(service=words[0]):
+                    self.assert_wrapper_run(verb, words)
+
+    def assert_wrapper_run(self, verb: str, words: tuple[str, ...]) -> None:
+        self.tool_log.unlink(missing_ok=True)
+        self.release_entry.write_text(RECORD_INPUT + textwrap.dedent(f"""\
+            from pathlib import Path
+            copy = Path(sys.argv[3])
+            Path({str(self.compose)!r}).write_text(json.dumps({{
+                "services": {{"example": {{"volumes": [f"{{copy}}/gideon:/example:ro"]}}}}
+            }}))
+        """))
+        data = b"fictitious input\0\n"
+        result = self.run_wrapper("--worktree", str(self.worktree), *words, data=data)
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        copy, = (self.state / siblingtree.TREES_HOME.name / self.worktree.name).iterdir()
+        expected = [verb, "--checkout", str(copy), *words, "-"]
+        self.assertEqual(json.loads(result.stdout), {
+            "argv": expected, "env": harnesswrap.CHILD_ENV, "input": hashlib.sha256(data).hexdigest(),
+        })
+        calls = [json.loads(line) for line in self.tool_log.read_text().splitlines()]
+        launch, = (call for call in calls if call["argv"][0] == sys.executable)
+        self.assertEqual(launch, {"argv": [sys.executable, "-B", "-s", "-m", "tools.cistack", *expected],
+                                  "cwd": str(self.release)})
+        self.assertFalse(self.planted.exists())
+
+    def test_program_wrapper_refusals_precede_every_tool(self) -> None:
+        self.bind_wrapper("program")
+        for source in (("--worktree", str(self.worktree)), ("--tag", "v9876.0.0")):
+            for words in PROGRAM_REFUSALS:
+                with self.subTest(source=source[0], words=words):
+                    self.assert_sibling_refused(self.run_wrapper(*source, *words), "arguments")
+        self.assert_sibling_refused(
+            self.run_wrapper("--worktree", str(self.worktree), "postgres", data=b"x" * (datafile.MAX_BYTES + 1)),
+            "standard input exceeds the byte bound",
+        )
+
+    def test_wrapper_refusals_precede_every_tool(self) -> None:
+        source = ("--worktree", str(self.worktree))
+        cases = [
+            (), ("--worktree",), ("--tag", "fictitious-tag"),
+            *(source + (word,) for word in (
+                "--keep", "--out", "--beside", "--challenger", "--stack", "--set", "--checkout", "--browser",
+                "--no-instruction", "--unfiltered", "--unknown", "example", "--repeat=2", "-",
+            )),
+            source + ("--case",), source + ("--over", siblingtree.PUSH_TREE_NAME),
+            source + ("--service", "--service"), source + ("--model", "general", "--model", "legal"),
+            *(source + self.words[:index] + ("/example/private",) + self.words[index:]
+              for index in range(len(self.words) + 1)),
+        ]
+        spec = siblingtree.VERBS["turns"]
+        for flag in spec.valued_flags:
+            cases.extend(source + (flag, value) for value in ("", "--example-option"))
+        for words in cases:
+            with self.subTest(words=words):
+                result = self.run_wrapper(*words)
+                self.assert_sibling_refused(result, "arguments")
+        result = self.run_wrapper(*source, *self.words, data=b"x" * (datafile.MAX_BYTES + 1))
+        self.assert_sibling_refused(result, "standard input exceeds the byte bound")
+        result = self.run_wrapper("--worktree", "relative")
+        self.assert_sibling_refused(result, "path must be absolute")
+
+    def assert_sibling_refused(self, result: subprocess.CompletedProcess[bytes], detail: str) -> None:
+        error = result.stderr.decode()
+        self.assertEqual((result.returncode, result.stdout), (2, b""), error)
+        self.assertTrue(error.startswith(f"{self.spec.name}: {detail}"), error)
+        self.assertIn(" Fix: ", error)
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertFalse(self.tool_log.exists())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.planted.exists())
+
+    def test_stop_at_the_wrapper_reaches_both_group_members(self) -> None:
+        grandchild = textwrap.dedent("""\
+            import os, signal, time
+            def stop(signum, frame):
+                print(f"grandchild stopped {signum}", flush=True)
+                raise SystemExit(0)
+            signal.signal(signal.SIGTERM, stop)
+            print(f"ready {os.getpid()} {os.getpgrp()}", flush=True)
+            time.sleep(8)
+        """)
+        self.release_entry.write_text(textwrap.dedent(f"""\
+            import signal, subprocess, sys, time
+            def stop(signum, frame):
+                print(f"child stopped {{signum}}", flush=True)
+                raise SystemExit(0)
+            signal.signal(signal.SIGTERM, stop)
+            subprocess.Popen([sys.executable, "-c", {grandchild!r}])
+            time.sleep(8)
+        """))
+        with subprocess.Popen(
+            [str(self.wrapper), "--worktree", str(self.worktree)], cwd=self.worktree, env=self.environment,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as process:
+            group = None
+            try:
+                assert process.stdout is not None
+                with selectors.DefaultSelector() as ready:
+                    ready.register(process.stdout, selectors.EVENT_READ)
+                    self.assertTrue(ready.select(timeout=3), "stand-in group did not become ready")
+                    mark, descendant, group_word = process.stdout.readline().split()
+                self.assertEqual(mark, "ready")
+                group = int(group_word)
+                self.assertNotEqual(group, process.pid)
+                self.assertEqual(os.getpgid(int(descendant)), group)
+                self.assert_locked()
+                process.send_signal(signal.SIGTERM)
+                stdout, stderr = process.communicate(timeout=3)
+                self.assertEqual(process.returncode, 1, stderr)
+                self.assertCountEqual(stdout.splitlines(), [
+                    f"child stopped {int(signal.SIGTERM)}", f"grandchild stopped {int(signal.SIGTERM)}",
+                ])
+                self.assertEqual(stderr, f"{self.spec.name}: interrupted. Fix: Retry the wrapper.\n")
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(group, 0)
+            finally:
+                if process.poll() is None:
+                    if group is not None:
+                        with suppress(ProcessLookupError):
+                            os.killpg(group, signal.SIGKILL)
+                    process.kill()
+                    process.wait(timeout=3)
+
+
+class OwnerExportHost(sysio.RealHost):
+    """Run the real Git and filesystem calls as the temporary tree's owner."""
+
+    def run(self, argv, **kwargs):
+        words = list(argv)
+        if words[0] == "/bin/sh":
+            if words[5:7] == ["sudo", "-u"]:
+                assert words[7] == pwd.getpwuid(os.getuid()).pw_name
+                del words[5:8]
+        elif words[0] == "/usr/bin/chown":
+            words[words.index("root:root")] = f"{os.getuid()}:{os.getgid()}"
+        elif words[0] == "/usr/bin/find":
+            words[words.index("-uid") + 1] = str(os.getuid())
+            words[words.index("-gid") + 1] = str(os.getgid())
+        if kwargs.get("env") is not None:
+            env = {**kwargs["env"], "GIT_CONFIG_GLOBAL": os.devnull}
+            disable_git_auto_maintenance(env)
+            kwargs["env"] = env
+        return super().run(words, **{**kwargs, "timeout": 5})
+
+    def chown(self, path, uid, gid):
+        assert (uid, gid) == (0, 0)
+        super().chown(path, os.getuid(), os.getgid())
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "git and ssh-keygen are required")
+class WholeTagTests(unittest.TestCase):
+    tag = "v9875.1.0"
+
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        self.home = self.root / "copies"
+        self.home.mkdir()
+        (self.home / "tree-old").mkdir()
+        (self.home / "current").symlink_to("tree-old")
+        self.key = self.root / "example-key"
+        release_key(self.key)
+        self.git("init", "-q")
+        for path in wrappers._ENTRYPOINTS:
+            target = self.checkout / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("fictitious entrypoint\n")
+        signers = self.checkout / releasetag.RELEASE_SIGNERS
+        signers.parent.mkdir()
+        signers.write_text('fictitious-release namespaces="git" ' + self.key.with_suffix(".pub").read_text())
+        self.set_path = Path("eval/sets/eval-v9")
+        _write(self.checkout / self.set_path, "build-gates/cases.jsonl", _case("extraction-001"))
+        _write(self.checkout / self.set_path, "slices/example/cases.ids", "extraction-001")
+        (self.checkout / ".gitattributes").write_text(
+            "eval/sets/eval-v9/slices/example export-ignore\nexample.txt export-subst\n")
+        (self.checkout / "example.txt").write_text("fictitious $Format:%H$\n")
+
+    def git(self, *words: str) -> str:
+        env = dict(releasetag.ROOT_GIT_ENV, HOME=str(self.root), GIT_CONFIG_GLOBAL=os.devnull)
+        disable_git_auto_maintenance(env)
+        result = subprocess.run(["git", "-c", "user.name=Example", "-c", "user.email=example@example.invalid",
+                                 *words], cwd=self.checkout, capture_output=True, text=True, check=False, timeout=5,
+                                env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def commit(self) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-qm", "fictitious tree")
+        return self.git("rev-parse", "HEAD").strip()
+
+    def export(self, commit: str) -> Path:
+        state = wrappers._State(releasetag.CheckoutOwner(pwd.getpwuid(os.getuid()).pw_name, os.getuid()),
+                                self.tag, commit, False, self.home / "tree-old", True, (), ())
+        with patch.object(wrappers, "INSTALL_HOME", self.checkout), patch.object(wrappers, "SNAPSHOT_HOME", self.home):
+            wrappers._export(OwnerExportHost(), state)
+        return (self.home / "current").resolve()
+
+    def test_equal_tracked_bytes_and_eval_set(self) -> None:
+        commit = self.commit()
+        signed_tag(self.git, self.key, self.tag, commit)
+        copy = self.export(commit)
+        self.assertTrue(copy.name.startswith("tree-"))
+        paths = self.git("ls-tree", "-r", "--name-only", "-z", commit).split("\0")[:-1]
+        actual = {p.relative_to(copy).as_posix() for p in copy.rglob("*") if p.is_file()}
+        self.assertEqual(actual, set(paths) | {releasetag.MARKER})
+        for name in paths:
+            self.assertEqual((copy / name).read_bytes(), (self.checkout / name).read_bytes())
+        self.assertEqual((copy / releasetag.MARKER).read_text(), f"{self.tag}\n{commit}\n")
+        before = evalset.load_set(self.checkout / self.set_path)
+        after = evalset.load_set(copy / self.set_path)
+        self.assertIsNotNone(before.loaded, before.findings)
+        self.assertIsNotNone(after.loaded, after.findings)
+        assert before.loaded and after.loaded
+        self.assertEqual(len(before.loaded.cases_by_id), len(after.loaded.cases_by_id))
+        self.assertEqual(before.loaded.digest, after.loaded.digest)
+        self.assertFalse(any(self.home.glob(".export-*")))
+
+    def assert_unpublished(self, commit: str) -> None:
+        with self.assertRaises(StepFailure) as failure:
+            self.export(commit)
+        self.assertIn("host provision --only dev-wrappers", failure.exception.fix)
+        self.assertEqual(os.readlink(self.home / "current"), "tree-old")
+        self.assertFalse(any(self.home.glob(".export-*")))
+
+    def test_unsigned_tag(self) -> None:
+        commit = self.commit()
+        self.git("tag", "-a", "-m", "fictitious unsigned tag", self.tag)
+        self.assert_unpublished(commit)
+
+    def test_lightweight_tag(self) -> None:
+        commit = self.commit()
+        self.git("tag", self.tag)
+        self.assert_unpublished(commit)
+
+    def test_other_key(self) -> None:
+        commit = self.commit()
+        other = self.root / "foreign-key"
+        release_key(other)
+        signed_tag(self.git, other, self.tag, commit)
+        self.assert_unpublished(commit)
+
+    def test_link(self) -> None:
+        (self.checkout / "example-link").symlink_to("example.txt")
+        commit = self.commit()
+        signed_tag(self.git, self.key, self.tag, commit)
+        self.assert_unpublished(commit)
+
+    def test_submodule_entry(self) -> None:
+        commit = self.commit()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{commit},example-submodule")
+        self.git("commit", "-qm", "fictitious gitlink")
+        commit = self.git("rev-parse", "HEAD").strip()
+        signed_tag(self.git, self.key, self.tag, commit)
+        self.assert_unpublished(commit)
+
+    def test_reserved_marker(self) -> None:
+        (self.checkout / releasetag.MARKER).write_text("fictitious marker")
+        commit = self.commit()
+        signed_tag(self.git, self.key, self.tag, commit)
+        self.assert_unpublished(commit)
+
+    def test_control_character(self) -> None:
+        (self.checkout / "example\rfile").write_text("fictitious file")
+        commit = self.commit()
+        signed_tag(self.git, self.key, self.tag, commit)
+        self.assert_unpublished(commit)

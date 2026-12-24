@@ -14,7 +14,7 @@ import httpx
 from gideon.turn import dense, lexical
 from gideon.turn.fusion import LegHit
 from gideon.turn.provenance import RequestSpan, TurnTimings, retrieval_milliseconds
-from gideon.turn.states import State, TurnFailure
+from gideon.turn.states import CREDENTIAL_EMPTY, State, TurnFailure
 
 FIXTURES = Path(__file__).with_name("fixtures") / "turn"
 VECTOR = [0.2, 0.4]
@@ -205,6 +205,7 @@ class Legs(unittest.TestCase):
                     with self.assertRaises(TurnFailure) as failure:
                         self.search(leg, self.reply_transport({"detail": "Fictitious backend diagnostics"}, status))
                     self.assertEqual((failure.exception.state, failure.exception.word), (state, leg))
+                    self.assertEqual(failure.exception.cause, str(status) if state == State.STORE_UNAVAILABLE else None)
             with self.subTest(leg=leg):
                 with self.assertRaises(TurnFailure) as expired:
                     self.search(leg, httpx.MockTransport(stall), timeout=0)
@@ -212,8 +213,8 @@ class Legs(unittest.TestCase):
         vector_path = f"/collections/{INDEX}/points/query/groups"
         self.assertEqual(cancelled, [vector_path, f"/{INDEX}/_search", vector_path])
 
-    def test_vector_legs_refuse_transport_errors_timeouts_and_invalid_json(self) -> None:
-        for leg in ("dense", "controlling"):
+    def test_legs_refuse_transport_errors_timeouts_and_invalid_json(self) -> None:
+        for leg in ("dense", "lexical", "controlling"):
             for error, state in (
                 (httpx.ConnectError, State.STORE_UNAVAILABLE),
                 (httpx.ReadTimeout, State.RETRIEVAL_TIMEOUT),
@@ -222,27 +223,34 @@ class Legs(unittest.TestCase):
                 with self.subTest(leg=leg, error=error):
                     def respond(request: httpx.Request, error: type[httpx.RequestError] | None = error) -> httpx.Response:
                         if error is not None:
-                            raise error("Fictitious diagnostics", request=request)
+                            raise error(f"Fictitious diagnostics at {request.url}", request=request)
                         return httpx.Response(200, content="Fictitious invalid JSON")
 
                     with self.assertRaises(TurnFailure) as raised:
                         self.search(leg, httpx.MockTransport(respond))
                     self.assertEqual((raised.exception.state, raised.exception.word), (state, leg))
+                    failure = raised.exception
+                    self.assertEqual(failure.cause, httpx.ConnectError.__name__ if error is httpx.ConnectError else None)
+                    for value in (failure.cause, repr(failure), repr(failure.to_body())):
+                        self.assertNotIn("http://store.example.invalid", value or "")
 
-    def test_vector_legs_refuse_missing_blank_or_unreadable_keys(self) -> None:
+    def test_legs_refuse_missing_blank_or_unreadable_credentials(self) -> None:
         def unexpected(_: httpx.Request) -> httpx.Response:
             self.fail("The store should not receive an unauthenticated request.")
 
-        for contents in (b" \n", b"\xff", None):
+        for contents, cause in (
+            (b" \n", CREDENTIAL_EMPTY), (b"\xff", UnicodeDecodeError.__name__), (None, FileNotFoundError.__name__),
+        ):
             if contents is None:
                 self.secret.unlink()
             else:
                 self.secret.write_bytes(contents)
-            for leg in ("dense", "controlling"):
+            for leg in ("dense", "lexical", "controlling"):
                 with self.subTest(leg=leg, contents=contents):
                     with self.assertRaises(TurnFailure) as raised:
                         self.search(leg, httpx.MockTransport(unexpected))
                     self.assertEqual((raised.exception.state, raised.exception.word), (State.STORE_UNAVAILABLE, leg))
+                    self.assertEqual(raised.exception.cause, cause)
 
     def test_retrieval_timing_counts_store_overlap_once_and_excludes_disjoint_gaps(self) -> None:
         vector = self.reply_transport(self.vector_reply)

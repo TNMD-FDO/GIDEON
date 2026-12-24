@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, astuple, fields, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -677,6 +678,70 @@ class HttpAdapters(unittest.TestCase):
             with self.subTest(result=result), self.assertRaises(dense.DenseFailure) as raised:
                 self.store(answer(result)).set_payload(NAME, identifiers[:1], payload)
             self.assertEqual(raised.exception.reason, "store")
+
+    def test_collection_names_and_whole_collection_exact_count(self) -> None:
+        names = ("fictitious-scratch", "fictitious-corpus", "fictitious-scratch")
+        replies = iter((
+            response({"collections": [{"name": name} for name in names]}),
+            response({"count": 17}),
+            response({"count": 0}),
+            response({}, status=404),
+            response({"collections": []}),
+        ))
+        store = self.store(lambda request: next(replies))
+        self.assertEqual(store.collection_names(), tuple(sorted(set(names))))
+        self.assertEqual(store.point_count(names[0]), 17)
+        self.assertEqual(store.point_count(names[1]), 0)
+        self.assertIsNone(store.point_count(names[0]))
+        self.assertEqual(store.collection_names(), ())
+        self.assertEqual([
+            (request.method, request.url.path, dict(request.url.params),
+             json.loads(request.content) if request.content else None)
+            for request in self.requests
+        ], [
+            ("GET", "/collections", {}, None),
+            *(("POST", f"/collections/{name}/points/count", {}, {"exact": True}) for name in names),
+            ("GET", "/collections", {}, None),
+        ])
+
+    def test_collection_listing_refuses_malformed_replies_and_names(self) -> None:
+        results: tuple[object, ...] = (
+            None, [], {}, {"collections": {}}, {"collections": [None]},
+            {"collections": [{}]}, {"collections": [{"name": 1}]},
+            *({"collections": [{"name": name}]} for name in ("", ".", "..", "fictitious/path", "fictitious name")),
+        )
+        for result in results:
+            with self.subTest(result=result), self.assertRaises(dense.DenseFailure) as raised:
+                self.store(answer(result)).collection_names()
+            self.assertEqual(raised.exception.reason, "store")
+
+    def test_whole_collection_count_refuses_invalid_counts_and_unsafe_names(self) -> None:
+        results: tuple[object, ...] = (
+            None, [], {}, {"count": None}, {"count": -1}, {"count": True}, {"count": 1.5}, {"count": "7"},
+        )
+        for result in results:
+            with self.subTest(result=result), self.assertRaises(dense.DenseFailure) as raised:
+                self.store(answer(result)).point_count("fictitious-corpus")
+            self.assertEqual((raised.exception.reason, raised.exception.error), ("store", "InvalidCount"))
+        self.requests.clear()
+        for name in ("", ".", "..", "fictitious/path", "fictitious name"):
+            with self.subTest(name=name), self.assertRaises(dense.DenseFailure) as raised:
+                self.store(answer({})).point_count(name)
+            self.assertEqual(raised.exception.reason, "store")
+        self.assertFalse(self.requests)
+
+    def test_collection_reads_refuse_http_and_envelope_failures(self) -> None:
+        for respond in (
+            answer({"status": "error", "result": {}}, envelope=False),
+            answer({}, status=500),
+            lambda request: httpx.Response(200, text="FICTITIOUS_INVALID_REPLY"),
+        ):
+            store = self.store(respond)
+            for read in (store.collection_names, partial(store.point_count, "fictitious-corpus")):
+                with self.subTest(read=read), self.assertRaises(dense.DenseFailure) as raised:
+                    read()
+                self.assertEqual(raised.exception.reason, "store")
+                self.assertNotIn("FICTITIOUS_INVALID_REPLY", str(raised.exception))
 
     def test_filtered_count_and_delete_match_every_payload_term(self) -> None:
         name = "matters__m1__fictitious-space"

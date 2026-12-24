@@ -5,8 +5,9 @@ and ``/v1/chat/completions``; SearXNG consumes
 ``/json`` through its JSON engine, ``/search`` through the shipped Bing module,
 and ``/brave/search`` through the shipped Brave module; the frontend's failure
 path uses ``/searxng/search``, and its loader
-consumes ``/page/<n>``. The Legal Pipe consumes ``POST /turn``. Every request
-is logged without its query string before the first response byte.
+consumes ``/page/<n>``. The Legal Pipe consumes ``POST /turn`` and the
+frontend's extraction loader consumes ``PUT /process``. Every request is
+logged without its query string before the first response byte.
 
 Stage one turn by writing ``scripts/next.json`` with a unique ``name`` and
 ``expect`` fields for ``email``, ``user_id``, ``chat_id``, ``message_id``,
@@ -21,12 +22,21 @@ header values in request order or an empty list if the header is absent. The
 values are chat ids only. The stream closes when its groups finish or a gate
 times out. Script selection uses the staged file, so an incorrect request id
 can be recorded.
+
+Stage extraction replies in ``scripts/process.json`` with a ``status`` and
+either ``text`` for a 200 or a plain-text ``body`` for a 4xx or 5xx refusal.
+Without a script the stub returns one fixed sentence. The route requires the
+bearer from ``STUB_EXTRACTION_KEY``. Each call writes a separate
+``verdicts/process-<id>.json`` recording ``key_matched``, ``content_type``,
+``byte_count``, ``sha256``, and ``status`` before responding.
 """
 
+import hashlib
 import json
 import os
 import sys
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -41,6 +51,7 @@ MODE = os.environ.get("STUB_MODE", "ok")
 SENTINEL = os.environ.get("STUB_SENTINEL", "stub-sentinel")
 MODEL_ID = os.environ.get("STUB_MODEL_ID", "stub-model")
 API_KEY = os.environ.get("STUB_API_KEY", "")
+EXTRACTION_KEY = os.environ.get("STUB_EXTRACTION_KEY", "")
 TURN_DIR = Path(os.environ.get("STUB_TURN_DIR", "/stub/turns"))
 TURN_GATE_TIMEOUT = 60.0
 _TURN_HEADERS = {
@@ -49,6 +60,7 @@ _TURN_HEADERS = {
     "chat_id": "X-OpenWebUI-Chat-Id",
 }
 _STREAM_SENTENCE = "Stub completion."
+_PROCESS_SENTENCE = "Stub extracted text."
 _NOT_FOUND = b"not found\n"
 
 
@@ -69,8 +81,30 @@ def _await_gate(path: Path) -> bool:
     return True
 
 
+def _process_reply() -> tuple[int, bytes, str]:
+    """Read the staged extraction reply, or use the fixed successful reply."""
+
+    try:
+        try:
+            script = json.loads((TURN_DIR / "scripts" / "process.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            script = {"status": 200, "text": _PROCESS_SENTENCE}
+        status = script["status"]
+        if type(status) is not int or (status != 200 and not 400 <= status <= 599):
+            raise ValueError("Invalid extraction status.")
+        text = script["text" if status == 200 else "body"]
+        if not isinstance(text, str):
+            raise ValueError("Invalid extraction reply text.")
+        if status == 200:
+            body = json.dumps({"page_content": text, "metadata": {}}, separators=(",", ":")).encode()
+            return status, body, "application/json"
+        return status, text.encode(), "text/plain; charset=utf-8"
+    except (OSError, ValueError, TypeError, KeyError):
+        return 500, b"unreadable process script\n", "text/plain; charset=utf-8"
+
+
 class StubHandler(BaseHTTPRequestHandler):
-    """Serve the scripted turn, engine, SearXNG, and page endpoints."""
+    """Serve the scripted turn, extraction, engine, SearXNG, and page endpoints."""
 
     protocol_version = "HTTP/1.1"
 
@@ -307,6 +341,42 @@ class StubHandler(BaseHTTPRequestHandler):
             json.dumps(response, separators=(",", ":")).encode(),
             "application/json",
         )
+
+    def do_PUT(self) -> None:
+        route, query = _route_and_query(self.path)
+        if route != "/process":
+            self.close_connection = True
+            self._send_logged(route, query, 404, _NOT_FOUND, "text/plain; charset=utf-8")
+            return
+
+        key_matched = bool(EXTRACTION_KEY) and self.headers.get_all("Authorization") == [
+            f"Bearer {EXTRACTION_KEY}"
+        ]
+        # Even a refused key gets a record of the bytes received.
+        length = int(self.headers.get("Content-Length", "0"))
+        raw_body = self.rfile.read(length)
+        if key_matched:
+            status, response, content_type = _process_reply()
+        else:
+            status, response, content_type = 401, b"unauthorized\n", "text/plain; charset=utf-8"
+
+        record = {
+            "key_matched": key_matched,
+            "content_type": self.headers.get("Content-Type"),
+            "byte_count": len(raw_body),
+            "sha256": hashlib.sha256(raw_body).hexdigest(),
+            "status": status,
+        }
+        verdict = TURN_DIR / "verdicts" / f"process-{uuid.uuid4().hex}.json"
+        temporary = verdict.with_suffix(".tmp")
+        try:
+            verdict.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            temporary.replace(verdict)
+        except OSError:
+            self._send_logged(route, query, 500, b"unwritable process record\n", "text/plain; charset=utf-8")
+            return
+        self._send_logged(route, query, status, response, content_type)
 
 
 def main() -> None:

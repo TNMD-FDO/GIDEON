@@ -6,9 +6,10 @@ lifecycle holds the contract lock through teardown. The stub replays events
 under gates while the test reads each checkpoint from the stored chat.
 The answer fixtures exercise both looks and history across a Valve change.
 The evaluation identity also runs a turn through its service-group grant.
-It sends the managed turn's new-chat form, and the stub records the chat id
-the frontend assigns. The contract also holds the chat ownership check and
-the parent message id forwarded on a follow-up.
+It sends the managed turn's new-chat form, and replies into that chat with
+its stored history. The stub records the chat id the frontend assigns.
+The contract also holds the chat ownership check and the parent message id
+forwarded on a follow-up.
 """
 
 import json
@@ -297,7 +298,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         passages = b"".join(
             events.passage(
                 number, chunk, number, name=name, citation=citation, document=document, payload=_passage_payload(chunk),
-                bare_citation=bare_citation, badges=badges,
+                bare_citation=bare_citation, badges=badges, writing_label=None,
                 risk_state="negative" if number == 1 else None, risk_parenthetical=_RISK_PARENTHETICAL if number == 1 else None,
             )
             for number, (chunk, name, citation, document, bare_citation, badges) in enumerate(_PASSAGES, 1)
@@ -406,7 +407,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         }
         passage = events.passage(
             1, chunk, 1, name=name, citation=citation, document=document, payload=_passage_payload(chunk),
-            bare_citation=bare_citation, badges=badges,
+            bare_citation=bare_citation, badges=badges, writing_label=None,
             risk_state="negative", risk_parenthetical=_RISK_PARENTHETICAL, treatment_panel=panel,
         )
         text = _SUPPORTED + "."
@@ -566,6 +567,58 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                 "email": True, "user_id": True, "message_id": True, "parent_message_id": True, "history": True,
                 "received_chat_id": [chat_id],
             })
+
+            history = owuiturn.chat_history(self.client, chat_id, assistant_id)
+            self.assertEqual(history, [
+                {"role": "user", "content": _PROMPT}, {"role": "assistant", "content": _MARKED_FINAL},
+            ])
+            listed_model = owuiturn.require_listed_model(
+                self.client, LEGAL_PIPE_ID, rendered_dir=self.stack.directory,
+            )
+            if isinstance(listed_model, Problem):
+                self.fail(f"{listed_model.problem} {listed_model.fix}")
+            next_user_id, next_assistant_id = str(uuid4()), str(uuid4())
+            expected = {
+                "email": self.account.email, "user_id": self.account.id, "chat_id": chat_id,
+                "message_id": next_assistant_id, "parent_message_id": assistant_id,
+                "history": [{"role": "user", "text": _PROMPT}, {"role": "assistant", "text": _MARKED_HISTORY}],
+            }
+            answer = "Fictitious answer to the managed follow-up."
+            name, gates = self._stage_script((_Group(events.answer(answer, "complete", {})),), expected)
+            for gate in gates:
+                gate.touch()
+            send_problem = owuiturn.managed_turn(
+                self.client, listed_model=listed_model, prompt=_FOLLOW_UP, user_id=next_user_id,
+                assistant_id=next_assistant_id, timestamp=int(time.time()), chat_id=chat_id,
+                parent_message_id=assistant_id, history_messages=history,
+            )
+            self.assertIsNone(send_problem)
+            followed = owuiturn.read_turn_chat(
+                self.client, chat_id, user_id=next_user_id, assistant_id=next_assistant_id,
+            )
+            self.assertEqual(followed.chat_id, chat_id, followed.problem)
+            self.assertIsNone(followed.problem)
+            stored = followed.stored
+            assert stored is not None and stored.assistant is not None and stored.user is not None
+            self.assertIsNone(stored.problem)
+            self.assertEqual(stored.user.get("content"), _FOLLOW_UP)
+            self.assertEqual(stored.assistant.get("model"), LEGAL_PIPE_ID)
+            self._assert_stored_answer(stored.assistant, answer)
+            self.assertEqual(stored.assistant.get("parentId"), next_user_id)
+            self.assertEqual(stored.user.get("parentId"), assistant_id)
+            verdict = self.stack.turn_verdicts / f"{name}.json"
+            self.assertTrue(verdict.is_file(), "The stub did not write a verdict for the follow-up.")
+            self.assertEqual(json.loads(verdict.read_text(encoding="utf-8")), dict.fromkeys(expected, True))
+
+            messages = owuiturn.candidate_messages(self.client, chat_id)
+            assert messages is not None
+            chain = (user_id, assistant_id, next_user_id, next_assistant_id)
+            self.assertEqual(set(messages), set(chain))
+            for message_id, parent_id in zip(chain, (None, *chain[:-1]), strict=True):
+                message = messages[message_id]
+                assert isinstance(message, Mapping)
+                self.assertEqual(message.get("parentId"), parent_id)
+            self.assertEqual(owuiturn.chat_ids(self.client), ids_before | {chat_id})
         finally:
             self.assertIsNone(owuiturn.delete_chat(self.client, chat_id), "Legal contract chat cleanup failed")
         self.assertEqual(owuiturn.chat_ids(self.client), ids_before)
@@ -639,8 +692,8 @@ class LegalPipeContract(manifest_contract.FrontendContract):
                     turn = self._play(_fixture_group(case))
                     self._assert_answer(turn, _fixture_text(case, look, "stored"))
 
-    def _assert_history_after_switch(self, before: str, after: str) -> None:
-        case = self.answer_looks["cited"]
+    def _assert_history_after_switch(self, name: str, before: str, after: str) -> None:
+        case = self.answer_looks[name]
         group = _fixture_group(case)
         self._set_look(before)
         first = self._play(group)
@@ -658,10 +711,14 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self._assert_answer(followup, _fixture_text(case, after, "stored"))
 
     def test_follow_up_reads_inline_history_after_switching_to_cards(self) -> None:
-        self._assert_history_after_switch("inline", "cards")
+        for name in ("cited", "addresses"):
+            with self.subTest(case=name):
+                self._assert_history_after_switch(name, "inline", "cards")
 
     def test_follow_up_reads_cards_history_after_switching_to_inline(self) -> None:
-        self._assert_history_after_switch("cards", "inline")
+        for name in ("cited", "addresses"):
+            with self.subTest(case=name):
+                self._assert_history_after_switch(name, "cards", "inline")
 
     def test_invalid_look_is_refused_and_the_saved_choice_stays(self) -> None:
         response = self.client.request("POST", _LOOK_UPDATE_PATH, {"look": "fictitious-look"})

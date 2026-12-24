@@ -18,6 +18,7 @@ from gideon.host.render.grafana import (
     INCIDENT_REPEAT,
     INCIDENT_WINDOW_DAYS,
     TURN_SLO_MEASURES,
+    GrafanaContactPointsArtifact,
     GrafanaCorpusArtifact,
     GrafanaGenerationArtifact,
     GrafanaOverviewArtifact,
@@ -745,17 +746,46 @@ class RuleTable(unittest.TestCase):
 
 
 class WeeklyNudge(unittest.TestCase):
+    def test_email_and_waiting_count(self) -> None:
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        section = text.partition("\n## 10. The weekly nudge\n")[2].split("\n## ", 1)[0]
+        site_inputs = inputs()
+        points = yaml.safe_load(GrafanaContactPointsArtifact().emit(site_inputs))["contactPoints"]
+        nudge = next(point for point in points if point["name"] == "nudge")["receivers"][0]["settings"]
+        subject = nudge["subject"].replace(site_inputs.site.office.short_name, "<office>")
+        message = re.sub(r"{{.*?}}", "<count>", nudge["message"])
+        self.assertIn(f"subject `{subject}`", section)
+        self.assertIn(f"```text\n{message}```", section)
+        self.assertIn("while either count is above zero", section)
+        self.assertIn("Any server that keeps rated turns can receive the nudge.", section)
+        self.assertIn("no email is sent when both counts return to zero", section)
+        self.assertIn("kept turns awaiting their first review or whose content has changed since their last review", section)
+        self.assertIn("A turn back in the queue solely because its adopted question block is missing does not contribute to the count.", section)
+        self.assertIn("`gideon feedback review --reviewer <role-id>`, which also reports lost blocks.", section)
+        self.assertIn("Run `gideon proposals` to read the current proposals and the current counts in its `review` section.", section)
+
     def test_upstream_notice_count_and_tally_refresh(self) -> None:
         text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
         section = text.partition("\n## 10. The weekly nudge\n")[2].split("\n## ", 1)[0]
         self.assertIn("On the build box, an open upstream notice is a `fired` row and counts in the nudge", section)
-        self.assertIn("On other hosts it is listed as `not fired` and contributes zero to the count.", section)
+        self.assertIn("On other servers it is listed as `not fired` and contributes zero to the count.", section)
         tally_time = PROPOSALS_TALLY_CALENDAR.split()[-1].removesuffix(":00")
         self.assertIn(
-            "The nudge uses the newest recorded tally, so after an upgrade it keeps the previous count "
-            f"until the next {tally_time} run or an immediate refresh with `gideon proposals --record`.",
+            "After upgrading from a release whose tally lacks the waiting count, the rule reads zero rated answers waiting "
+            f"and the recorded fired count until the next {tally_time} run or an earlier refresh with `gideon proposals --record`.",
             section,
         )
+        self.assertIn("the newest tally at least one minute older than the rule's evaluation time", section)
+        self.assertIn("it reads a newly recorded tally within two minutes of its write", section)
+
+    def test_inducing_nudge_is_for_the_build_box_and_clears_when_both_counts_are_zero(self) -> None:
+        text = OBSERVABILITY_RUNBOOK.read_text(encoding="utf-8")
+        section = text.split("\n## 7.", 1)[1].split("\n## 8.", 1)[0]
+        self.assertIn("Induce the weekly nudge on the build box alone.", section)
+        self.assertIn("Lowering the `learned-components` bounds fires a product proposal, which the report skips on receiving offices' servers.", section)
+        self.assertIn("Skip this test at a receiving office.", section)
+        self.assertIn("The rule reads Normal within two minutes only when that tally holds `fired: 0` and `waiting: 0`.", section)
+        self.assertIn("A rated answer still waiting or another fired proposal, such as an open upstream notice, keeps the rule firing.", section)
 
 
 if __name__ == "__main__":

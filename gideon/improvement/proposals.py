@@ -24,6 +24,7 @@ from gideon.improvement.sections.challenger import CHALLENGER_SECTION
 from gideon.improvement.sections.demand import DEMAND_SECTION
 from gideon.improvement.sections.feedback import FEEDBACK_SECTION
 from gideon.improvement.sections.guardrail import GUARDRAIL_SECTION
+from gideon.improvement.sections.review import REVIEW_SECTION
 from gideon.improvement.sections.shape import SHAPE_SECTION
 from gideon.improvement.sections.triggers import TRIGGERS_SECTION
 from gideon.improvement.sections.upstream import UPSTREAM_SECTION
@@ -31,6 +32,7 @@ from gideon.improvement.sections.upstream import UPSTREAM_SECTION
 SECTIONS: Final[tuple[Section, ...]] = (
     TRIGGERS_SECTION,
     FEEDBACK_SECTION,
+    REVIEW_SECTION,
     GUARDRAIL_SECTION,
     SHAPE_SECTION,
     UPSTREAM_SECTION,
@@ -171,7 +173,12 @@ def run_proposals(
     def query(sql: str) -> tuple[str, ...] | Problem:
         return read_rows(io, rendered, sql)
 
-    now = time.time
+    # One instant per run, so every section and reader cuts a window's edge on the same side.
+    instant = time.time()
+
+    def now() -> float:
+        return instant
+
     context = Context(
         host=io,
         checkout_root=checkout,
@@ -181,6 +188,7 @@ def run_proposals(
         query=query,
         feedback=once(ratings.source(io, site_path, query, now, client_factory).read),
         candidates=once(candidateswait.source(io, candidates_path, site_path, now).read),
+        kept_turns=once(ratings.keeping(io, site_path)),
         now=now,
     )
     registered = SECTIONS if sections is None else tuple(sections)

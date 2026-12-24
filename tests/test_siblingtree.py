@@ -3,34 +3,86 @@
 import ast
 import fcntl
 import grp
+import hashlib
 import inspect
 import io
 import json
+import multiprocessing
 import os
 import pwd
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import textwrap
+import time
 import unittest
 from collections.abc import Callable
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from conftest import disable_git_auto_maintenance
 
 from gideon.evaluation import command as evaluation
-from gideon.evaluation import evalset, reference
+from gideon.evaluation import datafile, evalset, reference
+from gideon.evaluation.turns.run import STOP_SWEEP_SECONDS
 from gideon.host import courts, releasetag, report, siblingtree, stores, sysio
 from gideon.host.render import ARTIFACTS, ci, command
 from gideon.host.render.services import declared_sources
 from gideon.host.render.systemd import NIGHTLY_SET_SLICES
 from gideon.host.render.yamlout import dump
 from gideon.host.steps import devwrappers
+from gideon.turn.research import SAMPLING_IDS
+from tools.cistack import program
 from tools.cistack import run as cistack
 
 ROOT = Path(__file__).resolve().parent.parent
+HARNESS_FORMS = (
+    ("eval-run", ("--slice", "smoke", "--slice", "judgments", "--kind", "candidate", "--force", "--decision",
+                  "--unsigned", "--tuning", "--against", "12345678-1234-1234-1234-123456789abc",
+                  "--width", "123", "--baseline", "off", "--override", "fictional=1",
+                  "--override", "other_fictional=true", "--thinking-budget", "off", "--sampling", SAMPLING_IDS[0],
+                  "--generation", "caselaw__corpus-2030-01-02__fictional", "--over", "example-other", "--ranked"), True),
+    ("eval-run", ("--assessed",), True),
+    ("eval-run", ("--kind", "smoke"), False),
+    ("turns", ("--service", "--model", "legal", "--stream", "--repeat", "2", "--concurrent", "3",
+               "--case", "example", "--case", "another-example", "--force", "--dry-run", "--answers",
+               "--over", "example-other"), True),
+    ("sample-build", ("--lockfile", "corpus-2030-01-02", "--promote", "--over", "example-other"), False),
+    *(("program", (service,), True) for service in program.SERVICES),
+)
+PROGRAM_REFUSALS = (
+    (), (ci.RELAY_SERVICE_NAME,), ("qdrant",), ("opensearch",),
+    (f"{ci.CI_PROJECT}-gideon-api-1",), ("a" * 64,), ("/example/program.py",), ("--privileged",),
+    ("gideon-api", "--over", "example-other"), ("gideon-api", "postgres"),
+    ("gideon-api", "gideon-api"), ("gideon-api", "-"),
+)
+RECORD_INPUT = textwrap.dedent("""\
+    import hashlib
+    import json
+    import os
+    import sys
+    print(json.dumps({
+        "argv": sys.argv[1:], "env": dict(os.environ),
+        "input": hashlib.sha256(sys.stdin.buffer.read()).hexdigest(),
+    }))
+""")
+
+
+def release_key(key: Path) -> None:
+    result = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                            capture_output=True, text=True, check=False, timeout=5)
+    if result.returncode:
+        raise AssertionError(result.stderr)
+
+
+def signed_tag(git: Callable[..., str], key: Path, tag: str, commit: str) -> None:
+    git("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
+        "tag", "-s", "-m", "fictitious signed release", tag, commit)
 
 
 class _SiblingFixture(unittest.TestCase):
@@ -51,6 +103,8 @@ class _SiblingFixture(unittest.TestCase):
         self.release_entry = self.release / "tools/cistack/__main__.py"
         self.release_entry.parent.mkdir(parents=True)
         self.release_entry.write_text("")
+        self.release_program = self.release_entry.with_name("program.py")
+        self.release_program.write_text("")
         self.primary.mkdir()
         self.git(self.primary, "init", "-q")
         (self.primary / "example").write_text("fictitious tracked text")
@@ -70,6 +124,7 @@ class _SiblingFixture(unittest.TestCase):
             for path in (self.primary, *self.primary.rglob("*")):
                 os.chown(path, self.caller.uid, self.caller.gid)
         self.calls: list[tuple[list[str], dict[str, Any]]] = []
+        self.popen = Mock(side_effect=AssertionError("unexpected harness child"))
         self.git_directories: list[Path] = []
         self.child_code = 0
         self.render_child = True
@@ -86,8 +141,10 @@ class _SiblingFixture(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def git(self, cwd: Path, *words: str) -> str:
-        result = subprocess.run(["git", *words], cwd=cwd, env=dict(siblingtree.CHILD_ENV, HOME=str(self.base)),
-                                capture_output=True, text=True, check=False)
+        env = dict(siblingtree.CHILD_ENV, HOME=str(self.base))
+        disable_git_auto_maintenance(env)
+        result = subprocess.run(["git", *words], cwd=cwd, env=env,
+                                capture_output=True, text=True, check=False, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
@@ -151,6 +208,7 @@ class _SiblingFixture(unittest.TestCase):
                 (self.caller.name, "x", uid, self.caller.gid, "", str(self.caller.home), "/bin/sh")
             ),
             "run": self.record,
+            "popen": self.popen,
         }
         options.update(overrides)
         stderr = io.StringIO()
@@ -185,6 +243,7 @@ class _SiblingFixture(unittest.TestCase):
         self.assertIn(problem, error)
         self.assertIn(" Fix: ", error)
         self.assertTrue(all(argv[0] == "/usr/bin/git" for argv, _ in self.calls))
+        self.popen.assert_not_called()
         if git_calls is not None:
             self.assertEqual(len(self.calls), git_calls)
         # Once taken, the lock file survives so another wrapper cannot race a replacement.
@@ -193,9 +252,295 @@ class _SiblingFixture(unittest.TestCase):
         self.calls.clear()
         return error
 
+    def assert_harness_forms(self, source: tuple[str, str], *, tag_copy: Path | None = None) -> None:
+        for verb, words, passes in HARNESS_FORMS:
+            with self.subTest(verb=verb, words=words, source=source[0]), TemporaryFile() as output:
+                data = b"x" * datafile.MAX_BYTES if verb == "turns" else b"fictitious input\0\n"
+                launches: list[Path] = []
+                forwarded = (*words, "-") if passes else words
+                expected_env = {
+                    "PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8",
+                    "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "GIDEON_SESSION_WRAPPER": "1",
+                }
+
+                def launch(argv, *, verb=verb, forwarded=forwarded, expected_env=expected_env,
+                           passes=passes, launches=launches, **kwargs):
+                    self.assert_locked()
+                    copy = tag_copy or next((self.state / siblingtree.TREES_HOME.name / self.worktree.name).iterdir())
+                    self.assertEqual(argv, [sys.executable, "-B", "-s", "-m", "tools.cistack",
+                                            verb, "--checkout", str(copy), *forwarded])
+                    self.assertEqual(kwargs["cwd"], tag_copy or self.release)
+                    self.assertEqual(kwargs["env"], expected_env)
+                    self.assertTrue(kwargs["start_new_session"])
+                    if passes:
+                        info = os.fstat(kwargs["stdin"].fileno())
+                        self.assertEqual((info.st_uid, stat.S_IMODE(info.st_mode), info.st_nlink),
+                                         (self.root.uid, 0o600, 0))
+                    else:
+                        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                    self.write_document(copy)
+                    launches.append(copy)
+                    return subprocess.Popen(argv, stdout=output, **kwargs)
+
+                source_input = io.BytesIO(data)
+                with patch.dict(os.environ, {"PYTHONPATH": "/example/hostile", "PATH": "/example/hostile"}):
+                    self.assertEqual(self.invoke(*source, *words, verb=verb, stdin=source_input,
+                                                 python=Path(sys.executable), popen=launch), (0, ""))
+                self.assertEqual(len(launches), 1)
+                output.seek(0)
+                record = json.load(output)
+                self.assertEqual(record, {"argv": [verb, "--checkout", str(launches[0]), *forwarded],
+                                          "env": expected_env,
+                                          "input": hashlib.sha256(data if passes else b"").hexdigest()})
+                self.assertEqual(source_input.tell(), len(data) if passes else 0)
+
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")
 class WorktreeTests(_SiblingFixture):
+    def test_harness_words_refuse_before_opening_the_source(self) -> None:
+        with patch.object(siblingtree, "_worktree") as worktree, patch.object(siblingtree, "_primary") as primary:
+            for verb in siblingtree.VERBS:
+                for bad_source in ((), ("--worktree",), ("--tag", "example"), ("--checkout", str(self.worktree))):
+                    self.refused(*bad_source, verb=verb, problem="grammar", git_calls=0)
+                positionals = ("gideon-api",) if verb == "program" else ()
+                self.refused("--worktree", str(self.worktree), *positionals, verb=verb, problem="caller is not root",
+                             git_calls=0, geteuid=lambda: self.root.uid + 1)
+                self.refused("--worktree", str(self.worktree), *positionals, verb=verb, problem="sudo account",
+                             git_calls=0, environ={})
+            for source in (("--worktree", str(self.worktree)), ("--tag", "v9876.0.0")):
+                for verb, spec in siblingtree.VERBS.items():
+                    for word in ("--keep", "--out", "--beside", "--challenger", "--stack", "--set", "--checkout",
+                                 "--browser", "fictional-positional", "--fictional=value", "-"):
+                        self.refused(*source, word, verb=verb, problem="grammar", git_calls=0)
+                    for flag in spec.valued_flags:
+                        for value in ("", "--fictional-option", "/example/private"):
+                            self.refused(*source, flag, value, verb=verb, problem="grammar", git_calls=0)
+                        self.refused(*source, flag, verb=verb, problem="grammar", git_calls=0)
+                        self.refused(*source, flag + "=fictional", verb=verb, problem="grammar", git_calls=0)
+                    for flag in spec.switches | spec.stdin_flags:
+                        self.refused(*source, flag, flag, verb=verb, problem="grammar", git_calls=0)
+                    for flag in spec.stdin_flags:
+                        self.refused(*source, flag, "-", verb=verb, problem="grammar", git_calls=0)
+                    for slug in (".", "..", siblingtree.PUSH_TREE_NAME, "example slug"):
+                        self.refused(*source, "--over", slug, verb=verb, problem="grammar", git_calls=0)
+                for verb, words, _ in HARNESS_FORMS:
+                    spec = siblingtree.VERBS[verb]
+                    for index in range(len(words) + 1):
+                        self.refused(*source, *words[:index], "/example/private", *words[index:],
+                                     verb=verb, problem="grammar", git_calls=0)
+                    for flag in spec.valued_flags.keys() - spec.repeatable_flags:
+                        if flag in words:
+                            index = words.index(flag)
+                            self.refused(*source, *words, *words[index:index + 2],
+                                         verb=verb, problem="grammar", git_calls=0)
+                for kind in ("nightly", "weekly-off"):
+                    self.refused(*source, "--kind", kind, verb="eval-run", problem="grammar", git_calls=0)
+                for flag in ("--unfiltered", "--no-instruction"):
+                    self.refused(*source, flag, verb="turns", problem="grammar", git_calls=0)
+                self.refused(*source, "--ranked", "--assessed", verb="eval-run", problem="grammar", git_calls=0)
+                self.refused(*source, "--lockfile", "fictional", verb="sample-build", problem="grammar", git_calls=0)
+            worktree.assert_not_called()
+            primary.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_program_refuses_service_words_before_caller_input_or_staging(self) -> None:
+        spec = siblingtree.VERBS["program"]
+        [pattern] = spec.positionals
+        self.assertEqual(set(pattern.pattern.split("|")), set(program.SERVICES))
+        with patch.object(siblingtree, "_caller") as caller:
+            for source in (("--worktree", str(self.worktree)), ("--tag", "v9876.0.0")):
+                for words in PROGRAM_REFUSALS:
+                    with self.subTest(source=source[0], words=words):
+                        stdin = Mock(spec=io.BytesIO)
+                        error = self.refused(*source, *words, verb="program", problem="grammar", git_calls=0, stdin=stdin)
+                        for service in program.SERVICES:
+                            self.assertIn(service, error)
+                        stdin.read.assert_not_called()
+            caller.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_harness_input_refused_before_opening_or_staging(self) -> None:
+        for source in (("--worktree", str(self.worktree)), ("--tag", "v9876.0.0")):
+            for verb, words, passes in HARNESS_FORMS:
+                if not passes:
+                    continue
+                with (
+                    self.subTest(source=source[0], verb=verb, words=words),
+                    patch.object(siblingtree, "_worktree") as worktree,
+                    patch.object(siblingtree, "_primary") as primary,
+                ):
+                    for extra in (1, 2):
+                        oversized = io.BytesIO(b"x" * (datafile.MAX_BYTES + extra))
+                        self.refused(*source, *words, verb=verb, problem="byte bound", git_calls=0, stdin=oversized)
+                        self.assertEqual(oversized.tell(), datafile.MAX_BYTES + 1)
+                    broken = Mock(spec=io.BytesIO)
+                    broken.read.side_effect = OSError("fictitious private failure")
+                    self.refused(*source, *words, verb=verb, problem="cannot read standard input", git_calls=0,
+                                 stdin=broken)
+                    worktree.assert_not_called()
+                    primary.assert_not_called()
+                    self.assertFalse(self.state.exists())
+
+    def test_harness_child_vectors_worktree(self) -> None:
+        self.release_entry.write_text(RECORD_INPUT)
+        planted = self.worktree / "tools/cistack/__main__.py"
+        planted.parent.mkdir(parents=True)
+        planted.write_text("raise AssertionError('worktree code ran')\n")
+        self.assert_harness_forms(("--worktree", str(self.worktree)))
+
+    def test_program_requires_the_installed_release_to_carry_the_verb(self) -> None:
+        self.release_program.unlink()
+        planted = self.worktree / "tools/cistack/program.py"
+        planted.parent.mkdir(parents=True)
+        planted.write_text("raise AssertionError('worktree program ran')\n")
+        status, error = self.invoke("--worktree", str(self.worktree), "gideon-api", verb="program",
+                                    stdin=io.BytesIO(b"fictitious program"))
+        self.assertEqual(status, 1, error)
+        self.assertIn("lacks the program verb", error)
+        self.assertIn("Fix: Upgrade to a release", error)
+        self.assertEqual(len(error.splitlines()), 1)
+        self.popen.assert_not_called()
+        self.assertTrue(all(argv[0] == "/usr/bin/git" for argv, _ in self.calls))
+        copy, = (self.state / siblingtree.TREES_HOME.name / self.worktree.name).iterdir()
+        self.assertFalse((copy / "tools/cistack/program.py").exists())
+
+    def test_harness_copy_refusals_start_no_child(self) -> None:
+        with patch.object(siblingtree, "_copy_worktree", wraps=siblingtree._copy_worktree) as copy:
+            self.refused("--worktree", "relative", verb="turns", stdin=io.BytesIO(b"example"),
+                         problem="path", git_calls=0)
+            copy.assert_not_called()
+        planted = self.worktree / siblingtree.TREES[0] / "planted"
+        planted.symlink_to(self.release_entry)
+        self.refused("--worktree", str(self.worktree), verb="sample-build", problem=planted.name)
+        planted.unlink()
+        listed = self.worktree / siblingtree.FILES[0]
+        original = listed.stat()
+        real_fstat = os.fstat
+
+        def foreign(fd: int) -> os.stat_result:
+            details = real_fstat(fd)
+            if details.st_ino != original.st_ino:
+                return details
+            fields = list(details)
+            fields[4] = self.caller.uid + 100
+            return os.stat_result(fields)
+
+        with patch.object(siblingtree.os, "fstat", side_effect=foreign):
+            self.refused("--worktree", str(self.worktree), verb="eval-run", problem=listed.name)
+
+    def test_harness_child_failure_stands_and_unavailable_tool_refuses(self) -> None:
+        self.release_entry.write_text("raise SystemExit(7)\n")
+        with patch.object(siblingtree, "_prune") as prune:
+            self.assertEqual(self.invoke("--worktree", str(self.worktree), verb="sample-build",
+                                         python=Path(sys.executable), popen=subprocess.Popen), (7, ""))
+            status, error = self.invoke("--worktree", str(self.worktree), verb="sample-build",
+                                        python=self.base / "missing-python", popen=subprocess.Popen)
+            self.assertEqual(status, 1)
+            self.assertIn("cannot run tools.cistack. Fix:", error)
+            prune.assert_not_called()
+
+    def test_harness_stop_drains_group_before_releasing_lock(self) -> None:
+        for signum, kill in ((signal.SIGTERM, False), (signal.SIGINT, False),
+                             (signal.SIGHUP, False), (signal.SIGTERM, True)):
+            with self.subTest(signum=signum, kill=kill):
+                directory = self.base / f"stop-{signum}-{kill}"
+                directory.mkdir()
+                self.assert_harness_stop(directory, signum, kill=kill)
+
+    def assert_harness_stop(self, directory: Path, signum: int, *, kill: bool) -> None:
+        grandchild = textwrap.dedent(f"""\
+            import os, signal, time
+            from pathlib import Path
+            directory = Path({str(directory)!r})
+            def stop(signum, frame):
+                with (directory / "grandchild-signals").open("a") as stream:
+                    stream.write(str(signum) + "\\n")
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, stop)
+            (directory / "grandchild").write_text(str(os.getpid()))
+            until = time.monotonic() + 8
+            while not (directory / "release").exists() and time.monotonic() < until:
+                time.sleep(0.02)
+            (directory / "finished").touch()
+        """)
+        self.release_entry.write_text(textwrap.dedent(f"""\
+            import os, signal, subprocess, sys, time
+            from pathlib import Path
+            directory = Path({str(directory)!r})
+            def stop(signum, frame):
+                (directory / "child-signal").write_text(str(signum))
+                sys.exit(0)
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                signal.signal(sig, stop)
+            subprocess.Popen([sys.executable, "-c", {grandchild!r}])
+            (directory / "child").write_text(str(os.getpid()))
+            time.sleep(8)
+        """))
+
+        def call_wrapper() -> None:
+            with (
+                patch.object(siblingtree, "STOP_SECONDS", 1.5 if kill else 5),
+                patch.object(siblingtree, "_prune", side_effect=AssertionError("stopped child pruned")),
+            ):
+                result = self.invoke("--worktree", str(self.worktree), verb="turns", stdin=io.BytesIO(b"example"),
+                                     python=Path(sys.executable), popen=subprocess.Popen)
+            (directory / "result").write_text(json.dumps(result))
+
+        def wait_for(predicate: Callable[[], bool]) -> None:
+            until = time.monotonic() + 5
+            while not predicate():
+                self.assertLess(time.monotonic(), until, "timed out waiting for the harness process")
+                time.sleep(0.02)
+
+        wrapper = multiprocessing.get_context("fork").Process(target=call_wrapper)
+        wrapper.start()
+        group = None
+        try:
+            wait_for(lambda: all((directory / name).exists() and (directory / name).stat().st_size
+                                 for name in ("child", "grandchild")))
+            group = int((directory / "child").read_text())
+            descendant = int((directory / "grandchild").read_text())
+            self.assertEqual(os.getpgid(descendant), group)
+            self.assert_locked()
+            assert wrapper.pid is not None
+            os.kill(wrapper.pid, signum)
+            wait_for(lambda: (directory / "child-signal").exists() and (directory / "grandchild-signals").exists())
+            wait_for(lambda: not Path(f"/proc/{group}").exists())
+            self.assert_locked()
+            self.assertTrue(wrapper.is_alive())
+            self.assertTrue(Path(f"/proc/{descendant}").exists())
+            received = signal.SIGTERM if signum == signal.SIGHUP else signum
+            self.assertEqual((directory / "child-signal").read_text(), str(int(received)))
+            os.kill(wrapper.pid, signal.SIGINT if signum != signal.SIGINT else signal.SIGTERM)
+            if not kill:
+                time.sleep(0.2)
+                self.assert_locked()
+                (directory / "release").touch()
+            wrapper.join(5)
+            self.assertEqual(wrapper.exitcode, 0)
+            status, error = json.loads((directory / "result").read_text())
+            self.assertEqual(status, 1)
+            self.assertEqual(len(error.splitlines()), 1)
+            self.assertIn("interrupted. Fix:", error)
+            self.assertEqual((directory / "grandchild-signals").read_text().splitlines(), [str(int(received))])
+            self.assertEqual((directory / "finished").exists(), not kill)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(group, 0)
+            self.assertFalse(Path(f"/proc/{descendant}").exists())
+            with (self.state / siblingtree.LOCK_PATH.name).open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            if wrapper.is_alive():
+                (directory / "release").touch()
+                if group is not None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(group, signal.SIGKILL)
+                wrapper.join(3)
+                if wrapper.is_alive():
+                    wrapper.kill()
+                    wrapper.join(3)
+            wrapper.close()
+
     def test_grammar_and_caller_refuse_before_git(self) -> None:
         for words in ((), ("--worktree",), ("--checkout", str(self.worktree)),
                       ("--worktree", str(self.worktree), "--wipe"), ("--tag", "example")):
@@ -724,6 +1069,295 @@ class PushTests(_SiblingFixture):
         self.assertEqual(stdout.getvalue(), "\n".join(report.stage_line(row) for row in rows) + "\n")
 
 
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class RefusalTests(_SiblingFixture):
+    def test_group_write_requires_the_callers_gid(self) -> None:
+        directories = (self.primary, self.worktree.parent, self.worktree)
+        gid = max(path.stat().st_gid for path in directories) + 100
+        self.caller = siblingtree.Caller(self.caller.uid, gid, self.caller.name, self.caller.home)
+
+        def group(gid: int) -> grp.struct_group:
+            return grp.struct_group(("example-group", "x", gid, [self.caller.name]))
+
+        def accounts() -> list[pwd.struct_passwd]:
+            return [pwd.struct_passwd((self.caller.name, "x", self.caller.uid, self.caller.gid,
+                                       "", str(self.caller.home), "/bin/sh"))]
+
+        for directory in directories:
+            directory.chmod(0o775)
+        self.refused("--worktree", str(self.worktree), problem="unsafe ownership or permissions on the path",
+                     git_calls=0, getgrgid=group, getpwall=accounts)
+        self.assertFalse(self.state.exists())
+        for directory in directories:
+            directory.chmod(0o755)
+        self.converge(getgrgid=group, getpwall=accounts)
+
+    def test_group_write_refuses_an_unresolvable_group(self) -> None:
+        for directory in (self.primary, self.worktree.parent, self.worktree):
+            directory.chmod(0o775)
+        for exception in (KeyError, OverflowError):
+            with self.subTest(exception=exception):
+                getgrgid = Mock(side_effect=exception)
+                self.refused("--worktree", str(self.worktree), problem="unsafe ownership or permissions on the path",
+                             git_calls=0, getgrgid=getgrgid)
+                getgrgid.assert_called_once_with(self.caller.gid)
+                self.assertFalse(self.state.exists())
+
+    def assert_unsafe_state_directory(self, path: Path) -> None:
+        before = path.lstat()
+        contents = set(path.iterdir()) if stat.S_ISDIR(before.st_mode) else path.read_bytes()
+        lock = self.state / siblingtree.LOCK_PATH.name
+        lock_inode = None if path == self.state else lock.stat().st_ino
+        self.calls.clear()
+        status, error = self.invoke("--worktree", str(self.worktree))
+        self.assertEqual(status, 1, error)
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertIn(f"unsafe state directory {str(path)!r}.", error)
+        self.assertIn(" Fix: ", error)
+        self.assertEqual([argv for argv, _ in self.calls],
+                         [["/usr/bin/git", "worktree", "list", "--porcelain", "-z"]])
+        self.popen.assert_not_called()
+        after = path.lstat()
+        self.assertEqual((after.st_ino, after.st_mode, after.st_uid, after.st_gid),
+                         (before.st_ino, before.st_mode, before.st_uid, before.st_gid))
+        if stat.S_ISDIR(before.st_mode):
+            self.assertEqual(set(path.iterdir()), contents)
+        else:
+            self.assertEqual(path.read_bytes(), contents)
+        if path == self.state:
+            self.assertFalse(lock.exists())
+        else:
+            self.assertEqual(lock.stat().st_ino, lock_inode)
+            self.assertFalse(list((self.state / siblingtree.STAGING_HOME.name).iterdir()))
+
+    def assert_wrong_state_owner_refused(self, path: Path) -> None:
+        real_lstat = Path.lstat
+        for field in (stat.ST_UID, stat.ST_GID):
+            def foreign(entry: Path, field: int = field) -> os.stat_result:
+                details = real_lstat(entry)
+                if entry != path:
+                    return details
+                fields = list(details)
+                fields[field] += 100
+                return os.stat_result(fields)
+
+            with self.subTest(field=field), patch.object(Path, "lstat", foreign):
+                self.assert_unsafe_state_directory(path)
+
+    def test_state_home_refuses_wrong_modes(self) -> None:
+        self.state.mkdir()
+        for mode in (0o700, 0o775):
+            with self.subTest(mode=mode):
+                self.state.chmod(mode)
+                self.assert_unsafe_state_directory(self.state)
+                self.assertFalse(list(self.state.iterdir()))
+
+    def test_state_home_refuses_a_regular_file(self) -> None:
+        self.state.write_bytes(b"fictitious state file")
+        self.state.chmod(0o755)
+        self.assert_unsafe_state_directory(self.state)
+
+    def test_state_home_refuses_wrong_owner(self) -> None:
+        self.state.mkdir()
+        self.state.chmod(0o755)
+        self.assert_wrong_state_owner_refused(self.state)
+        self.assertFalse(list(self.state.iterdir()))
+
+    def test_reused_copy_refuses_wrong_modes(self) -> None:
+        copy = self.converge()
+        for mode in (0o700, 0o775):
+            with self.subTest(mode=mode):
+                copy.chmod(mode)
+                self.assert_unsafe_state_directory(copy)
+
+    def test_reused_copy_refuses_a_regular_file(self) -> None:
+        copy = self.converge()
+        shutil.rmtree(copy)
+        copy.write_bytes(b"fictitious replacement file")
+        copy.chmod(0o755)
+        self.assert_unsafe_state_directory(copy)
+
+    def test_reused_copy_refuses_wrong_owner(self) -> None:
+        copy = self.converge()
+        self.assert_wrong_state_owner_refused(copy)
+
+    def assert_byte_ceiling(self) -> Path:
+        sizes = [(self.worktree / name).stat().st_size for name in siblingtree.FILES]
+        sizes.extend(path.stat().st_size for name in siblingtree.TREES
+                     for path in (self.worktree / name).rglob("*") if path.is_file())
+        total = sum(sizes)
+        self.assertLess(max(sizes), total - 1)
+        self.refused("--worktree", str(self.worktree), problem="tree exceeds the byte ceiling.",
+                     git_calls=1, max_bytes=total - 1)
+        return self.converge(max_bytes=total)
+
+    def test_byte_ceiling_across_files(self) -> None:
+        self.assert_byte_ceiling()
+
+    def test_byte_ceiling_across_blocks(self) -> None:
+        listed = self.worktree / siblingtree.FILES[0]
+        listed.write_bytes(b"x" * (3 * 65536))
+        copy = self.assert_byte_ceiling()
+        self.assertEqual((copy / listed.relative_to(self.worktree)).read_bytes(), listed.read_bytes())
+
+    def test_entry_ceiling_across_listed_inputs(self) -> None:
+        total = sum(len(Path(name).parts) for name in (*siblingtree.FILES, *siblingtree.TREES))
+        total += sum(1 for name in siblingtree.TREES for _ in (self.worktree / name).rglob("*"))
+        self.refused("--worktree", str(self.worktree), problem="tree exceeds the entry ceiling.",
+                     git_calls=1, max_entries=total - 1)
+        self.converge(max_entries=total)
+
+    def nested_entry_with_decoy(self) -> Path:
+        nested = self.worktree / siblingtree.TREES[0] / "example-child" / "example-grandchild" / "nested.txt"
+        nested.parent.mkdir(parents=True)
+        decoy = self.base / "decoy"
+        decoy.mkdir()
+        decoy_file = decoy / nested.name
+        decoy_file.write_bytes(b"fictitious decoy bytes")
+        if os.getuid() == 0:
+            for path in (nested.parent.parent, nested.parent, decoy, decoy_file):
+                os.chown(path, self.caller.uid, self.caller.gid)
+        # A recursive read that loses its descriptor sees only the decoy file.
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(decoy)
+        return nested
+
+    def test_nested_tree_copies_through_the_checked_descriptor(self) -> None:
+        nested = self.nested_entry_with_decoy()
+        nested.write_bytes(b"fictitious nested bytes")
+        if os.getuid() == 0:
+            os.chown(nested, self.caller.uid, self.caller.gid)
+        copy = self.converge()
+        source_tree = self.worktree / siblingtree.TREES[0]
+        copied_tree = copy / siblingtree.TREES[0]
+        self.assertEqual({path.relative_to(copied_tree) for path in copied_tree.rglob("*")},
+                         {path.relative_to(source_tree) for path in source_tree.rglob("*")})
+        self.assertEqual((copy / nested.relative_to(self.worktree)).read_bytes(), nested.read_bytes())
+        for path in (copied_tree, *copied_tree.rglob("*")):
+            info = path.stat()
+            self.assertEqual((info.st_uid, info.st_gid), (self.root.uid, self.root.gid))
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o755 if path.is_dir() else 0o644)
+
+    def test_nested_tree_refuses_unsafe_entries(self) -> None:
+        nested = self.nested_entry_with_decoy()
+        problem = f"unsafe tree entry {str(nested.relative_to(self.worktree))!r}."
+        nested.symlink_to(self.release_entry)
+        if os.getuid() == 0:
+            os.chown(nested, self.caller.uid, self.caller.gid, follow_symlinks=False)
+        self.refused("--worktree", str(self.worktree), problem=problem, git_calls=1)
+        nested.unlink()
+        os.mkfifo(nested)
+        if os.getuid() == 0:
+            os.chown(nested, self.caller.uid, self.caller.gid)
+        self.refused("--worktree", str(self.worktree), problem=problem, git_calls=1)
+        nested.unlink()
+        nested.write_bytes(b"fictitious foreign file bytes")
+        if os.getuid() == 0:
+            os.chown(nested, self.caller.uid, self.caller.gid)
+        real_fstat = os.fstat
+        inode = nested.stat().st_ino
+
+        def foreign(fd: int) -> os.stat_result:
+            details = real_fstat(fd)
+            if details.st_ino != inode:
+                return details
+            fields = list(details)
+            fields[stat.ST_UID] = max(self.caller.uid, self.root.uid) + 100
+            return os.stat_result(fields)
+
+        with patch.object(siblingtree.os, "fstat", side_effect=foreign):
+            self.refused("--worktree", str(self.worktree), problem=problem, git_calls=1)
+
+    def test_worktree_path_refuses_a_parent_component(self) -> None:
+        path = self.worktree.parent / ".." / self.worktree.parent.name / self.worktree.name
+        self.refused("--worktree", str(path), problem="path must be absolute and already normal.", git_calls=0)
+        self.assertFalse(self.state.exists())
+
+    def test_worktree_path_refuses_forbidden_characters(self) -> None:
+        for suffix in ("\n", "\r", "\0"):
+            with self.subTest(suffix=suffix):
+                self.refused("--worktree", str(self.worktree) + suffix,
+                             problem="path must be absolute and already normal.", git_calls=0)
+                self.assertFalse(self.state.exists())
+
+    def test_worktree_path_refuses_a_relative_path(self) -> None:
+        path = self.worktree.relative_to(self.base)
+        self.refused("--worktree", str(path), problem="path must be absolute and already normal.", git_calls=0)
+        self.assertFalse(self.state.exists())
+
+    def test_tag_and_push_paths_must_be_absolute_and_normal(self) -> None:
+        path = self.primary / ".." / self.primary.name
+        with self.subTest(source="tag"):
+            self.refused("--tag", "v9875.4.3", getcwd=lambda: str(path),
+                         problem="path must be absolute and already normal.", git_calls=0)
+            self.assertFalse(self.state.exists())
+        with self.subTest(source="push"):
+            self.refused(verb="smoke", push_checkout=self.worktree.relative_to(self.base),
+                         problem="path must be absolute and already normal.", git_calls=0)
+            self.assertFalse(self.state.exists())
+
+    def test_git_launch_failure_refuses_before_staging(self) -> None:
+        def failed(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            self.calls.append((argv, kwargs))
+            self.assertEqual(argv, ["/usr/bin/git", "worktree", "list", "--porcelain", "-z"])
+            raise FileNotFoundError("fictitious git executable")
+
+        self.refused("--worktree", str(self.worktree), problem="cannot run git.", code=1, git_calls=1, run=failed)
+        self.assertFalse(self.state.exists())
+
+    def assert_child_launch_failure(self, verb: str, *words: str) -> list[str]:
+        def failed(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "/usr/bin/python3":
+                self.calls.append((argv, kwargs))
+                self.assert_locked()
+                raise FileNotFoundError("fictitious tools.cistack executable")
+            return self.record(argv, **kwargs)
+
+        self.calls.clear()
+        status, error = self.invoke(*words, verb=verb, run=failed)
+        self.assertEqual(status, 1, error)
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertIn(f"gideon-dev-ci-{verb}: cannot run tools.cistack.", error)
+        self.assertIn(" Fix: ", error)
+        self.popen.assert_not_called()
+        self.assertFalse(list((self.state / siblingtree.STAGING_HOME.name).iterdir()))
+        self.assertTrue((self.state / siblingtree.LOCK_PATH.name).is_file())
+        argv, _ = self.child_call()
+        return argv
+
+    def assert_published_copy_survives_child_failure(self, verb: str) -> None:
+        argv = self.assert_child_launch_failure(verb, "--worktree", str(self.worktree))
+        self.assertEqual([called[0] for called, _ in self.calls], ["/usr/bin/git", "/usr/bin/python3"])
+        copy = Path(argv[-1])
+        self.assertEqual(argv, ["/usr/bin/python3", "-B", "-s", "-m", "tools.cistack", verb, "--checkout", str(copy)])
+        self.assertEqual(copy.parent, self.state / siblingtree.TREES_HOME.name / self.worktree.name)
+        self.assertEqual(list(copy.parent.iterdir()), [copy])
+        for name in siblingtree.FILES:
+            self.assertEqual((copy / name).read_bytes(), (self.worktree / name).read_bytes())
+        for name in siblingtree.TREES:
+            self.assertEqual((copy / name / "example.txt").read_bytes(), (self.worktree / name / "example.txt").read_bytes())
+        inode = copy.stat().st_ino
+        self.assertEqual(self.converge(verb=verb), copy)
+        self.assertEqual(copy.stat().st_ino, inode)
+
+    def test_up_child_launch_failure_keeps_the_copy(self) -> None:
+        self.assert_published_copy_survives_child_failure("up")
+
+    def test_smoke_child_launch_failure_keeps_the_copy(self) -> None:
+        self.assert_published_copy_survives_child_failure("smoke")
+
+    def test_down_child_launch_failure_keeps_the_earlier_copy(self) -> None:
+        copy = self.converge()
+        inode = copy.stat().st_ino
+        argv = self.assert_child_launch_failure("down")
+        self.assertEqual([called for called, _ in self.calls], [argv])
+        self.assertEqual(argv, ["/usr/bin/python3", "-B", "-s", "-m", "tools.cistack", "down"])
+        self.assertEqual(list(copy.parent.iterdir()), [copy])
+        self.assertEqual(copy.stat().st_ino, inode)
+        self.assertEqual(self.invoke(verb="down"), (0, ""))
+        self.assertEqual(copy.stat().st_ino, inode)
+
+
 @unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "git and ssh-keygen are required")
 class TagTests(_SiblingFixture):
     tag = "v9875.4.3-rc.1"
@@ -738,9 +1372,7 @@ class TagTests(_SiblingFixture):
         self.release_key = self.base / "release-key"
         self.foreign_key = self.base / "foreign-key"
         for key in (self.release_key, self.foreign_key):
-            result = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
-                                    capture_output=True, text=True, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            release_key(key)
         self.signers = self.release / releasetag.RELEASE_SIGNERS
         self.signers.parent.mkdir()
         self.signers.write_text('fictitious-release namespaces="git" '
@@ -777,8 +1409,7 @@ class TagTests(_SiblingFixture):
                 os.chown(path, self.caller.uid, self.caller.gid, follow_symlinks=False)
 
     def sign(self, key: Path) -> None:
-        self.primary_git("-c", "gpg.format=ssh", "-c", f"user.signingkey={key}",
-                         "tag", "-s", "-m", "fictitious signed release", self.tag, self.commit)
+        signed_tag(self.primary_git, key, self.tag, self.commit)
         self.hand_back_primary()
 
     def export(self, *, verb: str = "up", **overrides: Any) -> Path:
@@ -787,6 +1418,36 @@ class TagTests(_SiblingFixture):
         argv, _ = self.child_call(checkout=copy)
         self.assertEqual(argv, ["/usr/bin/python3", "-B", "-s", "-m", "tools.cistack", verb, "--checkout", str(copy)])
         return copy
+
+    def test_harness_child_vectors_tag(self) -> None:
+        entry = self.primary / "tools/cistack/__main__.py"
+        entry.write_text(RECORD_INPUT)
+        entry.with_name("program.py").write_text("")
+        self.primary_git("add", "tools/cistack/__main__.py", "tools/cistack/program.py")
+        self.primary_git("commit", "-qm", "fictitious recording entrypoint")
+        self.commit = self.primary_git("rev-parse", "HEAD").strip()
+        self.sign(self.release_key)
+        copy = self.state / siblingtree.TAGS_HOME.name / self.tag / self.commit
+        self.assert_harness_forms(("--tag", self.tag), tag_copy=copy)
+
+    def test_program_requires_the_signed_tag_to_carry_the_verb(self) -> None:
+        self.sign(self.release_key)
+        status, error = self.invoke("--tag", self.tag, "postgres", verb="program",
+                                    stdin=io.BytesIO(b"SELECT 1;\n"))
+        self.assertEqual(status, 1, error)
+        self.assertIn("lacks the program verb", error)
+        self.assertIn("Fix: Use a signed release tag", error)
+        self.assertEqual(len(error.splitlines()), 1)
+        self.popen.assert_not_called()
+        self.assertTrue(all(argv[0] == "/usr/bin/git" for argv, _ in self.calls))
+        copy = self.state / siblingtree.TAGS_HOME.name / self.tag / self.commit
+        self.assertTrue(copy.is_dir())
+        self.assertFalse((copy / "tools/cistack/program.py").exists())
+
+    def test_unsigned_tag_refuses_harness_child(self) -> None:
+        self.primary_git("tag", "-a", "-m", "fictitious unsigned release", self.tag, self.commit)
+        self.hand_back_primary()
+        self.refused("--tag", self.tag, verb="eval-run", problem="no SSH signature")
 
     def test_signed_tag_exports_the_tracked_paths_and_reuses_the_verified_tree(self) -> None:
         self.sign(self.release_key)
@@ -970,8 +1631,196 @@ class TagTests(_SiblingFixture):
                 path.write_bytes(original)
                 path.chmod(0o644)
 
+    def refuse_altered_tag_export(self, alter: Callable[[Path], None], *, problem: str) -> Path:
+        candidates = []
+
+        def altered(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            result = self.record(argv, **kwargs)
+            if argv[0] == "/usr/bin/git" and "checkout-index" in argv:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                prefix, = (word.removeprefix("--prefix=") for word in argv if word.startswith("--prefix="))
+                candidate = Path(prefix)
+                self.assertTrue(candidate.is_relative_to(self.state / siblingtree.STAGING_HOME.name))
+                alter(candidate)
+                candidates.append(candidate)
+            return result
+
+        self.sign(self.release_key)
+        self.refused("--tag", self.tag, problem=problem, run=altered)
+        self.assertEqual(set(self.state.iterdir()), {self.state / siblingtree.LOCK_PATH.name})
+        candidate, = candidates
+        return candidate
+
+    def create_tag_link_target(self) -> Path:
+        target = self.base / "example-link-target"
+        target.write_bytes(b"fictitious link target bytes")
+        target.chmod(0o600)
+        return target
+
+    def test_first_tag_export_refuses_a_link(self) -> None:
+        target = self.create_tag_link_target()
+        original = target.read_bytes()
+        mode = stat.S_IMODE(target.stat().st_mode)
+
+        def alter(tree: Path) -> None:
+            link = tree / "example"
+            link.unlink()
+            link.symlink_to(target)
+
+        with patch.object(siblingtree.os, "chown", wraps=os.chown) as chown:
+            candidate = self.refuse_altered_tag_export(alter, problem="tag tree holds an unsafe or untracked entry.")
+        self.assertNotIn(candidate / "example", [Path(call.args[0]) for call in chown.call_args_list])
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_first_tag_export_refuses_an_untracked_file(self) -> None:
+        def alter(tree: Path) -> None:
+            path = tree / "example-extra"
+            path.write_bytes(b"fictitious untracked bytes")
+            path.chmod(0o644)
+
+        self.refuse_altered_tag_export(alter, problem="tag tree holds an unsafe or untracked entry.")
+
+    def test_first_tag_export_refuses_a_missing_file(self) -> None:
+        self.refuse_altered_tag_export(lambda tree: (tree / "example").unlink(),
+                                      problem="tag tree is missing a tracked entry.")
+
+    def assert_tag_refusal_with_existing_state(self, *, problem: str, code: int = 2, **overrides: Any) -> str:
+        lock = self.state / siblingtree.LOCK_PATH.name
+        lock_inode = lock.stat().st_ino
+        self.calls.clear()
+        status, error = self.invoke("--tag", self.tag, **overrides)
+        self.assertEqual(status, code, error)
+        self.assertEqual(len(error.splitlines()), 1)
+        self.assertTrue(error.startswith("gideon-dev-ci-up: "), error)
+        self.assertIn(problem, error)
+        self.assertIn(" Fix: ", error)
+        self.assertTrue(self.calls)
+        self.assertTrue(all(argv[0] == "/usr/bin/git" for argv, _ in self.calls))
+        self.popen.assert_not_called()
+        self.assertFalse(list((self.state / siblingtree.STAGING_HOME.name).iterdir()))
+        self.assertEqual(lock.stat().st_ino, lock_inode)
+        return error
+
+    def assert_reused_tag_refusal(self, copy: Path, *, problem: str) -> str:
+        inode = copy.stat().st_ino
+        error = self.assert_tag_refusal_with_existing_state(problem=problem)
+        self.assertFalse(any("checkout-index" in argv for argv, _ in self.calls))
+        self.assertEqual(copy.stat().st_ino, inode)
+        return error
+
+    def test_reused_tag_export_refuses_a_link(self) -> None:
+        self.sign(self.release_key)
+        copy = self.export()
+        target = self.create_tag_link_target()
+        original = target.read_bytes()
+        mode = stat.S_IMODE(target.stat().st_mode)
+        link = copy / "example"
+        link.unlink()
+        link.symlink_to(target)
+        error = self.assert_reused_tag_refusal(copy, problem="tag tree holds an unsafe or untracked entry.")
+        self.assertNotIn("tag tree has unsafe ownership or modes.", error)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.readlink(), target)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), mode)
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_reused_tag_export_refuses_an_untracked_file(self) -> None:
+        self.sign(self.release_key)
+        copy = self.export()
+        path = copy / "example-extra"
+        data = b"fictitious untracked bytes"
+        path.write_bytes(data)
+        path.chmod(0o644)
+        inode = path.stat().st_ino
+        error = self.assert_reused_tag_refusal(copy, problem="tag tree holds an unsafe or untracked entry.")
+        self.assertNotIn("tag tree has unsafe ownership or modes.", error)
+        self.assertEqual(path.stat().st_ino, inode)
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+    def test_reused_tag_export_refuses_a_missing_file(self) -> None:
+        self.sign(self.release_key)
+        copy = self.export()
+        path = copy / "example"
+        path.unlink()
+        self.assert_reused_tag_refusal(copy, problem="tag tree is missing a tracked entry.")
+        self.assertNotIn(path, set(copy.iterdir()))
+
+    def test_tag_git_launch_failure_removes_staging(self) -> None:
+        self.sign(self.release_key)
+
+        def failed(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:3] == ["/usr/bin/git", "bundle", "list-heads"]:
+                self.calls.append((argv, kwargs))
+                self.assert_locked()
+                self.assertNotIn("user", kwargs)
+                self.assertTrue(Path(kwargs["cwd"]).resolve().is_relative_to(self.state / siblingtree.STAGING_HOME.name))
+                raise FileNotFoundError("fictitious git executable")
+            return self.record(argv, **kwargs)
+
+        self.refused("--tag", self.tag, problem="cannot run git.", code=1, git_calls=2, run=failed)
+        self.assertEqual(set(self.state.iterdir()), {self.state / siblingtree.LOCK_PATH.name})
+
+    def test_tag_repository_creation_failure_removes_staging(self) -> None:
+        self.sign(self.release_key)
+
+        def failed(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:3] == ["/usr/bin/git", "init", "--bare"]:
+                self.calls.append((argv, kwargs))
+                self.assert_locked()
+                return subprocess.CompletedProcess(argv, 1, "", "fictitious repository creation failure")
+            return self.record(argv, **kwargs)
+
+        self.refused("--tag", self.tag, problem="cannot create the private tag repository.",
+                     code=1, git_calls=3, run=failed)
+        self.assertEqual(set(self.state.iterdir()), {self.state / siblingtree.LOCK_PATH.name})
+
+    def fail_tag_tree_write(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "/usr/bin/git" and "checkout-index" in argv:
+            self.calls.append((argv, kwargs))
+            self.assert_locked()
+            self.assertTrue((self.state / siblingtree.TREES_HOME.name).is_dir())
+            self.assertTrue((self.state / siblingtree.TAGS_HOME.name / self.tag).is_dir())
+            return subprocess.CompletedProcess(argv, 1, "", "fictitious tag tree write failure")
+        return self.record(argv, **kwargs)
+
+    def test_tag_tree_write_failure_removes_made_directories(self) -> None:
+        self.sign(self.release_key)
+        self.refused("--tag", self.tag, problem="cannot write the release tag's tree.",
+                     code=1, run=self.fail_tag_tree_write)
+        self.assertEqual(set(self.state.iterdir()), {self.state / siblingtree.LOCK_PATH.name})
+
+    def test_tag_tree_write_failure_removes_only_what_it_made(self) -> None:
+        self.sign(self.release_key)
+        copy = self.converge()
+        trees = self.state / siblingtree.TREES_HOME.name
+        tags = self.state / siblingtree.TAGS_HOME.name
+        inodes = {path: path.stat().st_ino for path in (trees, tags, copy)}
+        self.assertFalse((tags / self.tag).exists())
+        self.assert_tag_refusal_with_existing_state(problem="cannot write the release tag's tree.",
+                                                    code=1, run=self.fail_tag_tree_write)
+        self.assertEqual({path: path.stat().st_ino for path in inodes}, inodes)
+        self.assertFalse((tags / self.tag).exists())
+        self.assertFalse(list(tags.iterdir()))
+
+    def test_reused_tag_export_refuses_a_non_utf8_marker(self) -> None:
+        self.sign(self.release_key)
+        copy = self.export()
+        marker = copy / siblingtree.MARKER
+        data = b"fictitious marker\xff"
+        marker.write_bytes(data)
+        marker.chmod(0o644)
+        self.assert_reused_tag_refusal(copy, problem="the tag tree has an invalid release marker.")
+        self.assertEqual(marker.read_bytes(), data)
+        self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o644)
+
 
 class BoundaryTests(unittest.TestCase):
+    def test_harness_bounds_match_the_readers(self) -> None:
+        self.assertEqual(siblingtree.MAX_STDIN_BYTES, datafile.MAX_BYTES)
+        self.assertGreater(siblingtree.STOP_SECONDS, STOP_SWEEP_SECONDS)
+
     def test_tag_grammar_matches_the_release_tag_parser(self) -> None:
         for word in ("v0.0.0", "v9875.4.3-rc.1", "v1.2.3-0", "v1.2.3-001a",
                      "v1.2.3-rc-2.10", "v01.2.3", "v1.02.3", "v1.2.03", "v1.2.3-01",
@@ -1024,7 +1873,8 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(siblingtree.WRAPPER_HOME, devwrappers.WRAPPER_HOME)
         self.assertEqual(siblingtree.RELEASE_COPY, devwrappers.SNAPSHOT_HOME / "current")
         self.assertEqual(siblingtree.RELEASE_SIGNERS, releasetag.RELEASE_SIGNERS)
-        self.assertEqual(siblingtree.MARKER, devwrappers.MARKER)
+        self.assertEqual(siblingtree.MARKER, releasetag.MARKER)
+        self.assertEqual(devwrappers.MARKER, releasetag.MARKER)
         self.assertEqual(siblingtree.CI_COMPOSE, Path(cistack.CI_ROOT) / "compose.yaml")
 
     def test_standalone_module_imports_only_the_standard_library(self) -> None:

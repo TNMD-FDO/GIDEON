@@ -2,11 +2,13 @@
 
 import ast
 import json
+import re
 import sys
 import unittest
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
@@ -224,6 +226,18 @@ class AnswerGates(unittest.TestCase):
             "near": set(answer_gates._FIND_NEAR),
         })
 
+    def test_parent_label_before_the_footnote_badge_keeps_the_same_reading(self) -> None:
+        for case_id in ("unbracketed-footnote-label", "footnote-label-before-display-badges"):
+            case = self.data["cases"][case_id]
+            passages, chunks, report = self._case_evidence(case_id)
+            for label in ("(Quillwhistle, J., concurring)", "(dissenting opinion)"):
+                with self.subTest(case=case_id, label=label):
+                    answer = case["answer"].replace("[fn 18]", f"{label} [fn 18]")
+                    reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report)
+                    self.assertFalse(reading.failed)
+                    self.assertEqual(reading.metrics()["citation_precision"], case["expected"]["citation_precision"])
+                    self.assertEqual(reading.metrics(), self.read_case(case_id)[0].metrics())
+
     def test_reporter_fold(self) -> None:
         for spelling in ("Fed. Appx.", "F. App'x", "F. App’x"):
             with self.subTest(spelling=spelling):
@@ -265,13 +279,52 @@ class AnswerGates(unittest.TestCase):
     def test_quotation_reading_matches_check_two_for_single_hits(self) -> None:
         path = FIXTURE.parent.parent / "turn" / "quote-rule.json"
         fixture = json.loads(path.read_text(encoding="utf-8"))
+
+        def render_tags(text: str) -> str:
+            return re.sub(r"\[SRC:([0-9]+)\]", r"[\1]", text)
+
         for case in fixture["cases"]:
+            if any(
+                passage is not None and re.search(r'[\r\n][^\S\r\n]*["“”]', passage["text"])
+                for passage in case["spans"].values()
+            ):
+                # The paragraph-mark cases exercise pairing as well as placement.
+                # Read the tagged passages for check 2's verdict, and keep the
+                # measure's own any-passage verification for the other-hit case.
+                sources = {
+                    int(number): answer_gates._fold_passage(passage["text"])
+                    for number, passage in case["spans"].items() if passage is not None
+                }
+                sentence = case["sentence"]
+                quotations = answer_gates._quotations(render_tags(sentence))
+                verified = answer_gates._verified_quotes(quotations, sources.values())
+                for entry in case["entries"]:
+                    with self.subTest(case=case["name"], ordinal=entry["ordinal"]):
+                        span = len(render_tags(sentence[:entry["start"] + 1])), len(render_tags(sentence[:entry["end"] - 1]))
+                        quote = quotations.get(span)
+                        placement: tuple[tuple[int, int], ...] = ()
+                        hit_number = None
+                        if quote is not None:
+                            for number in entry["tag_numbers"]:
+                                if number in sources and (placement := next(answer_gates._quote_placements(quote, sources[number]), ())):
+                                    hit_number = number
+                                    break
+                        self.assertEqual("passed" if placement else "failed", entry["verdict"])
+                        self.assertEqual(hit_number, entry["hit_number"])
+                        offset = case["spans"][str(hit_number)]["start"] if hit_number is not None else 0
+                        self.assertEqual([[offset + left, offset + right] for left, right in placement], entry["matched_ranges"])
+                        if entry["reason"] == "in_other_passage":
+                            self.assertIn(span, verified)
+                        # With no late close to refuse, the pairs inside an open quotation stand as before.
+                        if entry["reason"] == "unclosed" and quote is not None:
+                            self.assertFalse(any(span[0] <= left <= right <= span[1] for left, right in verified))
+                continue
             if len(case["spans"]) != 1:
                 continue
             (passage,) = case["spans"].values()
             source = (
                 None if passage is None
-                else answer_gates._fold_quote(*answer_gates._cut_quotation_markers(passage["text"]))
+                else answer_gates._fold_passage(passage["text"])
             )
             offset = 0 if passage is None else passage["start"]
             for entry in case["entries"]:
@@ -281,6 +334,91 @@ class AnswerGates(unittest.TestCase):
                     placement = () if source is None else next(answer_gates._quote_placements(quote, source), ())
                     self.assertEqual("passed" if placement else "failed", entry["verdict"])
                     self.assertEqual([[offset + left, offset + right] for left, right in placement], entry["matched_ranges"])
+
+    def test_reopening_mark_and_its_space_may_be_skipped(self) -> None:
+        for before in ("Fictitious lanterns glow—", "Fictitious lanterns glow."):
+            passage = before + "\n\n“ (a) Imaginary ferries wait."
+            source = answer_gates._fold_passage(passage)
+            for joint, passes in (("“ (a)", True), ("“(a)", True), ("(a)", True), ("“ (b)", False)):
+                for separator in (" ", "\n\n"):
+                    with self.subTest(before=before, joint=joint, separator=separator):
+                        answer = f"“{before}{separator}{joint} Imaginary ferries wait.” [1]"
+                        quote, = answer_gates._quotations(answer).values()
+                        placement = next(answer_gates._quote_placements(quote, source), ())
+                        self.assertEqual(placement, ((0, len(passage)),) if passes else ())
+        for mark in (" “", "\n‘", "\n [7] “"):
+            with self.subTest(mark=mark):
+                source = answer_gates._fold_passage("Fictitious lanterns glow." + mark + " (a) Imaginary ferries wait.")
+                quote, = answer_gates._quotations("“Fictitious lanterns glow. “(a) Imaginary ferries wait.” [1]").values()
+                self.assertEqual(tuple(answer_gates._quote_placements(quote, source)), ())
+
+    def test_late_close_requires_the_mark_in_each_literal_with_gaps(self) -> None:
+        first = 'Fictitious café [7] glows.\n "Imaginary ferries wait.'
+        middle = "Violet flags fly."
+        last = '"Paper beacons shine'
+        gap = " " + "x" * (answer_gates.BRACKET_GAP_LIMIT - len(" \n ")) + "\n "
+        prefix = first + ' Omitted text.\n "' + middle
+        passage = prefix + gap + last
+        answer = '“Fictitious café glows. “Imaginary ferries wait. … Violet flags fly. [recorded] “Paper beacons shine,” [1].'
+        quote, = answer_gates._quotations(answer).values()
+        self.assertEqual(next(answer_gates._quote_placements(quote, answer_gates._fold_passage(passage))), (
+            (0, len(first)), (len(prefix) - len(middle), len(prefix)),
+            (len(prefix) + len(gap), len(passage)),
+        ))
+        for invalid in (prefix + "x" + gap + last, passage.replace('\n "', ' "')):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(tuple(answer_gates._quote_placements(quote, answer_gates._fold_passage(invalid))), ())
+        # A mark in an alteration cannot supply a required literal mark.
+        quote, = answer_gates._quotations('“Fictitious [“recorded] lanterns glow” [1]').values()
+        self.assertEqual(tuple(answer_gates._quote_placements(quote, answer_gates._fold_passage('Fictitious\n "recorded lanterns glow'))), ())
+
+    def test_late_close_can_match_a_later_occurrence_with_eligible_marks(self) -> None:
+        ordinary = 'Fictitious café glows. "Imaginary ferries wait.'
+        reopening = 'Fictitious café [7] glows.\n  "Imaginary ferries wait.'
+        source = answer_gates._fold_passage(ordinary + "\n" + reopening)
+        quote, = answer_gates._quotations('“Fictitious café glows. “Imaginary ferries wait.” [1]').values()
+        self.assertEqual(tuple(answer_gates._quote_placements(quote, source)), (
+            ((len(ordinary) + 1, len(ordinary) + 1 + len(reopening)),),
+        ))
+
+    def test_reopening_matching_keeps_viable_alignments_without_backtracking(self) -> None:
+        text = 'A"""B'
+        marks = frozenset({1, 3})
+        source = answer_gates._FoldedQuotation(text, tuple((i, i + 1) for i in range(len(text))), marks, marks)
+        for required, passes in (({1}, True), ({2}, True), ({1, 2}, False)):
+            with self.subTest(required=required):
+                quote = answer_gates._read_quotation('A""B', 0, frozenset(required))
+                self.assertEqual(next(answer_gates._quote_placements(quote, source), ()), ((0, len(text)),) if passes else ())
+        text = "Fictitious" + '"' * 80 + "lanterns"
+        marks = frozenset(range(len("Fictitious"), len("Fictitious") + 80))
+        source = answer_gates._FoldedQuotation(text, tuple((i, i + 1) for i in range(len(text))), marks, marks)
+        quote = answer_gates._read_quotation("Fictitious" + '"' * 40 + "lanterns", 0)
+        self.assertEqual(next(answer_gates._quote_placements(quote, source)), ((0, len(text)),))
+        quote = answer_gates._read_quotation("Imaginary" + '"' * 40 + "lanterns", 0)
+        self.assertEqual(tuple(answer_gates._quote_placements(quote, source)), ())
+
+    def test_a_stray_mark_leaves_the_quotations_around_it(self) -> None:
+        paired, late = "“Amber glows.”", "“Amber glows.\n\n“Ferry waits.”"
+        for stray in ('A 5" lantern hung.', "A “stray note stood [1]."):
+            for quoted in (paired, late):
+                with self.subTest(stray=stray, quoted=quoted):
+                    answer = f"{stray} The log says {quoted} [1]. It adds {paired} [1]."
+                    self.assertEqual(
+                        tuple(answer[start - 1:end + 1] for start, end in answer_gates._quotations(answer)), (quoted, paired),
+                    )
+
+    def test_refused_late_close_cannot_verify_its_inner_pair(self) -> None:
+        answer = '“Fictitious term “Id.” has changed Fictitious Beacon, 812 Fict. 51 [1].'
+        source = answer_gates._fold_passage('Fictitious term “Id.” has changed')
+        quotations = answer_gates._quotations(answer)
+        self.assertEqual(tuple(answer[slice(*span)] for span in quotations), ("Fictitious term “Id.",))
+        self.assertEqual(answer_gates._verified_quotes(quotations, (source,)), frozenset())
+        passage = _Passage(1, "fictitious-chunk", "fictitious-doc", 'Fictitious term “Id.” has changed')
+        reading = answer_gates.measure(
+            answer, "Fictitious question.", (passage,), {},
+            report=answer_gates.ReportCounts(full=1, short=0, pinned=0, ranged=0, unpinciteable_lines=0),
+        )
+        self.assertIn("free-short-form", reading.fabrication.codes)
 
     def test_quotation_bracket_bound_matches_check_two(self) -> None:
         self.assertEqual(answer_gates.BRACKET_GAP_LIMIT, quotes.BRACKET_GAP_LIMIT)
@@ -659,6 +797,40 @@ class AnswerGates(unittest.TestCase):
         chunks[passage.chunk_id] = replace(chunk, pages=(replace(row, char_end=end), *rest))
         reading = answer_gates.measure(answer, case["question"], passages, chunks, report=report, placed_citations=placed)
         self.assertEqual(reading.pincite_precision.codes, ("off-page",))
+
+    def test_verified_paragraph_quotation_locates_pages_within_a_larger_chunk(self) -> None:
+        quoted = "“Amber glows.\n\n“Ferry waits.\n\n“Flags fly.”"
+        prefix = "Fictitious prior discussion of § 987654. "
+        text = prefix + quoted + " Fictitious later discussion."
+        passage = _Passage(1, "fictitious-chunk", "fictitious-doc", text)
+        start = 123
+        middle_start = start + len(prefix)
+        middle_end = middle_start + len(quoted)
+        end = start + len(text)
+        chunk = answer_gates.ChunkFacts(
+            passage.doc_id, "1000.0.0", start, end, sha256(text.encode()).hexdigest(),
+            answer_gates.OpinionFacts(("812 Fict. 51",), None),
+            (
+                answer_gates.PageRow("54", start, middle_start, "fictitious"),
+                answer_gates.PageRow("55", middle_start, middle_end, "fictitious"),
+                answer_gates.PageRow("56", middle_end, end, "fictitious"),
+            ),
+        )
+        answer = f"The log describes § 987654: {quoted} Fictitious Beacon, 812 Fict. 51, 55 [1]."
+        report = answer_gates.ReportCounts(full=1, short=0, pinned=1, ranged=0, unpinciteable_lines=0)
+        chunks = {passage.chunk_id: chunk}
+        reading = answer_gates.measure(answer, "Fictitious question.", (passage,), chunks, report=report)
+        self.assertFalse(reading.failed)
+        self.assertEqual(reading.pincite_precision.metrics(), {"counted": True, "tallies": {"pinned": 1}, "codes": []})
+        paragraphs = answer_gates._paragraphs
+        with patch.object(answer_gates, "_paragraphs", side_effect=lambda text, _: paragraphs(text, frozenset())):
+            without_join = answer_gates.measure(answer, "Fictitious question.", (passage,), chunks, report=report)
+        self.assertEqual(without_join.pincite_precision.codes, ("off-page",))
+        self.assertEqual(without_join.fabrication.codes, ("free-exact-object",))
+        changed = answer.replace("Ferry waits", "Ferry sinks")
+        rejected = answer_gates.measure(changed, "Fictitious question.", (passage,), chunks, report=report)
+        self.assertEqual(rejected.pincite_precision.codes, ("off-page",))
+        self.assertEqual(rejected.fabrication.codes, ("free-exact-object",))
 
     def test_a_count_discrepancy_counts_and_fails_an_otherwise_unread_case(self) -> None:
         case_id = "hash-differs-quotation-would-match"

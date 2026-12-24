@@ -167,7 +167,7 @@ CITE_TYPES: Final = (
     "state_code", "case_cite", "law_cite", "journal_cite", "unknown",
 )
 CITE_FORMS: Final = ("full", "short", "id", "supra", "reference")
-PATTERN_SET_ID: Final = "treatment/patterns@5"
+PATTERN_SET_ID: Final = "treatment/patterns@6"
 # On at 0.996 measured precision; the build's materialization reads
 # the switch here, held equal to the worker's, which never imports the host.
 SIGNAL_PATTERN: Final[bool] = True
@@ -231,6 +231,7 @@ OPENSEARCH_USER_ENV: Final[str] = "GIDEON_WORKER_OPENSEARCH_USER"
 OPENSEARCH_PASSWORD_FILE_ENV: Final[str] = "GIDEON_WORKER_OPENSEARCH_PASSWORD_FILE"
 QDRANT_URL_ENV: Final[str] = "GIDEON_WORKER_QDRANT_URL"
 QDRANT_KEY_FILE_ENV: Final[str] = "GIDEON_WORKER_QDRANT_KEY_FILE"
+SERVING_CEILING_CHUNKS_ENV: Final[str] = "GIDEON_WORKER_SERVING_CEILING_CHUNKS"
 EMBED_URL_ENV: Final[str] = "GIDEON_WORKER_EMBED_URL"
 EMBED_MODEL_ENV: Final[str] = "GIDEON_WORKER_EMBED_MODEL"
 EMBED_SPACE_ENV: Final[str] = "GIDEON_WORKER_EMBED_SPACE"

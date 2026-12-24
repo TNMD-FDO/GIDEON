@@ -1,11 +1,14 @@
 """The ranked-list file contract for the judgments evaluation door."""
 
 import hashlib
+import io
 import json
 import tempfile
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
+from gideon.evaluation import datafile
 from gideon.evaluation.ranked import read
 
 QUERY = "judgments-001"
@@ -56,6 +59,22 @@ def _located(findings: object) -> tuple[tuple[int | None, str | None, str], ...]
 
 class RankedReader(TestCase):
     """The reader accepts the closed ranked-list shape and reports all faults."""
+
+    def test_standard_input_bound_and_nested_json(self) -> None:
+        data = _line(QUERY, [])
+        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data))):
+            result = read("-", (QUERY,))
+        self.assertTrue(result.ok, result.findings)
+        self.assertEqual(result.sha256, hashlib.sha256(data).hexdigest())
+        nested = b'{"fictional":' + b"[" * (datafile.MAX_BYTES // 4) + b"0" + b"]" * (datafile.MAX_BYTES // 4) + b"}\n"
+        for body, rule in (
+            (b"x" * (datafile.MAX_BYTES + 1), f"file exceeds the {datafile.MAX_BYTES}-byte bound"),
+            (nested, "line is not one JSON object"),
+        ):
+            with self.subTest(rule=rule), patch("sys.stdin", io.TextIOWrapper(io.BytesIO(body))):
+                finding, = read("-", (QUERY,)).findings
+                self.assertEqual(finding.rule, rule)
+                self.assertNotIn("fictional", finding.text())
 
     def test_valid_lists_allow_empty_and_unbounded_rank(self) -> None:
         entries = [_entry(index) for index in range(51)]

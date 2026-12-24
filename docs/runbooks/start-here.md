@@ -11,7 +11,7 @@ Each item gives a command, when there is one, and the runbook section with its s
 - When a page with subject `[GIDEON <office>] FIRING: <rule>` arrives, run `gideon status`, then follow the rule's row. [docs/runbooks/observability.md §4](observability.md)
 - `Upstream watch notice` pages only the maintaining office. Run `gideon proposals` to see what to cut. Receiving offices owe nothing. The release ships the lockfile. [docs/runbooks/release-files.md §10](release-files.md)
 - Planned restore or driver move: `window set --silence` per rule it trips; backup-target windows: by hand. [docs/runbooks/observability.md §5](observability.md)
-- `Proposals waiting` is the maintaining office's Monday nudge. Run `gideon proposals` and bring fired rows to the developer for a ruling. [docs/runbooks/observability.md §10](observability.md); [docs/runbooks/release-files.md §7](release-files.md)
+- `Proposals waiting`: fired `gideon proposals` rows go to the developer for a ruling; rated answers to `gideon feedback review --reviewer <role-id>`. [docs/runbooks/observability.md §10](observability.md); [docs/runbooks/release-files.md §7](release-files.md)
 
 ## 3. Once a week
 

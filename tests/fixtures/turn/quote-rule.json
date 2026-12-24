@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "bracket_gap_limit": 100,
   "cases": [
     {
@@ -690,6 +690,160 @@
       "entries": [
         {"ordinal": 1, "start": 14, "end": 34, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"},
         {"ordinal": 2, "start": 47, "end": 67, "tag_numbers": [2], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "four paragraphs on one line with reopening marks kept",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Violet flags fly. \"Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 111, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 320]], "reason": null}
+      ]
+    },
+    {
+      "name": "four paragraphs on one line with reopening marks dropped",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. Imaginary ferries wait. Violet flags fly. Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 108, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 320]], "reason": null}
+      ]
+    },
+    {
+      "name": "four paragraphs separated by blank lines with marks kept",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow.\n\n\"Imaginary ferries wait.\n\n\"Violet flags fly.\n\n\"Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 114, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 320]], "reason": null}
+      ]
+    },
+    {
+      "name": "four paragraphs on consecutive lines with marks kept",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow.\n\"Imaginary ferries wait.\n\"Violet flags fly.\n\"Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 111, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 320]], "reason": null}
+      ]
+    },
+    {
+      "name": "four paragraphs on consecutive lines with marks dropped",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow.\nImaginary ferries wait.\nViolet flags fly.\nPaper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 108, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 320]], "reason": null}
+      ]
+    },
+    {
+      "name": "four paragraphs with some reopening marks dropped",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. Violet flags fly. \"Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 110, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 320]], "reason": null}
+      ]
+    },
+    {
+      "name": "four paragraphs with a changed word",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. Imaginary ferries wait. Orange flags fly. Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 108, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "four paragraphs with a skipped paragraph",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. Violet flags fly. Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 84, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "four paragraphs with an added paragraph",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. Imaginary ferries wait. Imaginary bells ring. Violet flags fly. Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 130, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
+    },
+    {
+      "name": "four paragraphs with an invented interior mark",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Violet \"flags fly. \"Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 112, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "unclosed"}
+      ]
+    },
+    {
+      "name": "four paragraphs with a nested quotation",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags bear the word \"harbor\".\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Violet flags bear the word \"harbor\". \"Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 130, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 339]], "reason": null}
+      ]
+    },
+    {
+      "name": "four paragraphs with curly marks",
+      "spans": {"1": {"start": 211, "text": "Before.\n“Fictitious lanterns glow.\n\n  “Imaginary ferries wait.\n\n  “Violet flags fly.\n\n  “Paper beacons shine.”\nAfter."}},
+      "sentence": "The register says “Fictitious lanterns glow. “Imaginary ferries wait. “Violet flags fly. “Paper beacons shine.” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 111, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 320]], "reason": null}
+      ]
+    },
+    {
+      "name": "four paragraphs missing the outer close after a nested quotation",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons bear the word \"harbor\" each night.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Violet flags fly. \"Paper beacons bear the word \"harbor\" each night. [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 126, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "unclosed"}
+      ]
+    },
+    {
+      "name": "faithful late close tagged to another passage",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}, "2": {"start": 307, "text": "Unrelated fictitious register."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Violet flags fly. \"Paper beacons shine.\" [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 111, "tag_numbers": [2], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "in_other_passage"}
+      ]
+    },
+    {
+      "name": "late close with a changed word",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Orange flags fly. \"Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 111, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "unclosed"}
+      ]
+    },
+    {
+      "name": "four paragraphs with no closing mark before the tag",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Violet flags fly. \"Paper beacons shine. [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 119, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "unclosed"}
+      ]
+    },
+    {
+      "name": "four paragraphs with a tag between opening and closing marks",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. [SRC:1] \"Violet flags fly. \"Paper beacons shine.\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 128, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "unclosed"}
+      ]
+    },
+    {
+      "name": "two late closes with their own tags",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}, "2": {"start": 307, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Violet flags fly. \"Paper beacons shine.\" [SRC:1] and \"Fictitious lanterns glow. \"Imaginary ferries wait. \"Violet flags fly. \"Paper beacons shine.\" [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 111, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 320]], "reason": null},
+        {"ordinal": 2, "start": 124, "end": 217, "tag_numbers": [2], "verdict": "passed", "hit_number": 2, "matched_ranges": [[316, 416]], "reason": null}
+      ]
+    },
+    {
+      "name": "two balanced quotations from four paragraphs under one tag",
+      "spans": {"1": {"start": 211, "text": "Before.\n\"Fictitious lanterns glow.\n\n  \"Imaginary ferries wait.\n\n  \"Violet flags fly.\n\n  \"Paper beacons shine.\"\nAfter."}},
+      "sentence": "The register says \"Fictitious lanterns glow.\" and “Paper beacons shine.” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 18, "end": 45, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 245]], "reason": null},
+        {"ordinal": 2, "start": 50, "end": 72, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[300, 320]], "reason": null}
       ]
     }
   ]

@@ -23,8 +23,9 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `risk_parenthetical` | String or `null` | The rendered treatment parenthetical. |
 | `badges` | Array of strings | The applicable badge keys in display order. The array can be empty. |
 | `bare_citation` | String | The full-form citation with any section label retained and the treatment parenthetical, badges, and passage marker omitted. |
+| `writing_label` | String or `null` | The citation's section label for a concurrence, dissent, concurrence-dissent, plurality, syllabus, or headmatter, including the author when shown. A footnote whose recorded parent is one of these sections carries its parent's label without the footnote mark. All other sections carry `null`. |
 | `treatment_panel` | Object or `null` | The panel's `heading` string and `paragraphs` array of strings in display order. |
-| `payload` | Object | Retrieval metadata for this passage, including its `doc_id` and `section_type`. Passages from the same case share `case`. Passages from the same writing within that case share `writing`. Group passages into sources by `case` and `writing` together. |
+| `payload` | Object | Retrieval metadata for this passage, including its `doc_id` and `section_type`. Passages from the same case share `case`. Passages from the same writing within that case share `writing`. A footnote with a labelled parent takes its parent's `writing`. All other footnotes use the value “footnote”. Group passages into sources by `case` and `writing` together. |
 
 The two risk fields are `null` together when there is no signal to display. When the fields are set, `citation` still includes the same parenthetical.
 
@@ -166,6 +167,8 @@ The entries follow the order of the Removal reasons table below. The server incl
 | `quotations` | Array of quotation entries | The verified quotations for the span, in order. The array is empty for untagged sentences, placeholders, and removed sentences. |
 | `reason` | String or `null` | A reason word for a removed sentence. The value is `null` for a displayed sentence or a placeholder. |
 
+A sentence span can hold line breaks and blank lines when its quotation runs over several paragraphs under one source tag.
+
 ### Sentence kinds
 
 | Kind | Meaning |
@@ -198,6 +201,7 @@ Each removed span carries one reason. If several checks fail, the server uses th
 | `citation_written_out` | wrote out a citation itself instead of pointing to a passage |
 | `case_only_mentioned` | named a case that the cited opinion only mentions |
 | `figure_not_in_passage` | gave a date or number that is not in the passage it cited |
+| `web_address_written` | gave a web address that is not in your question or in a passage it quoted |
 | `leaned_on_removed` | depended on a sentence Legal removed |
 
 ## Citation entries
@@ -247,7 +251,7 @@ function utf16Index(text, codePointOffset) {
 
 ## Clean text and `before`
 
-The server removes resolved source tags from the prose and puts the rendered citations in `sentences`. Whitespace immediately before a run of tags moves to the run's first citation as `before`. A joined neighbour uses `; ` for `before`, which replaces the whitespace between the tags. A citation kept separate carries its own preceding whitespace. Whitespace after the run stays in the clean text. The renderer leaves a failed tag as typed, and verification can hold or remove its sentence.
+The server removes resolved source tags from the prose and puts the rendered citations in `sentences`. Whitespace immediately before a run of tags moves to the run's first citation as `before`. A joined neighbour uses `; ` for `before`, which replaces the whitespace between the tags. A citation kept separate carries its own preceding whitespace. Whitespace after the run stays in the clean text. The renderer leaves a failed tag as typed, and verification can hold or remove its sentence. Each frontend applies its own display rule so an address in an answer's text never becomes a link.
 
 ## Inline composition
 
@@ -286,6 +290,7 @@ The rule reads the words between the outer marks and ignores surrounding whitesp
 
 1. A quotation is whole when it begins with a sentence opening and closes with `.`, `?`, `!`, or `…` before any closing marks or brackets. A single period that belongs to an abbreviation does not end a sentence.
 2. A quotation is also whole when an end mark inside it is followed by whitespace and another sentence opening. For this interior break, a single period after an abbreviation or an uppercase-initial word of five letters or fewer does not count. This keeps a period inside a reporter or court abbreviation from causing a quotation to display as a whole sentence.
+3. A quotation is also whole when its words, after the surrounding whitespace is ignored, hold a line break.
 
 | Quoted words | `whole` | Reason |
 |---|---|---|

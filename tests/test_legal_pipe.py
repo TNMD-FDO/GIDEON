@@ -9,6 +9,7 @@ import re
 import sys
 import unittest
 from collections.abc import AsyncIterator, Iterable, Iterator
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,7 +40,14 @@ from gideon.host.render.api import (
 )
 from gideon.turn import admission, chip, endpoint, events, notice, research
 from gideon.turn.answer import AnswerMechanics, _sentence_payloads, stream_state
-from gideon.turn.citation import build_citation_parts
+from gideon.turn.citation import (
+    LABELLED_SECTIONS,
+    NAMED_SECTIONS,
+    SECTION_LABELS,
+    CanonicalSpan,
+    build_citation_parts,
+    writing_label,
+)
 from gideon.turn.finalset import FinalHit
 from gideon.turn.passages import Passage
 from gideon.turn.states import State, TurnFailure
@@ -62,6 +70,7 @@ CARDS_PASSAGE: dict[str, Any] = {
     "document": "Fictitious court text.",
     "payload": {"doc_id": "fictitious-document", "section_type": "majority", "case": "99001", "writing": "majority"},
     "badges": ["persuasive", "fictitious-future-badge"], "bare_citation": "",
+    "writing_label": None,
     "risk_state": None, "risk_parenthetical": None,
 }
 
@@ -96,6 +105,20 @@ def answer_look_frames(case: dict[str, Any]) -> tuple[bytes, ...]:
         *(events.encode("text", event) for event in case["texts"]),
         events.encode("answer", case["answer"]),
     )
+
+
+def joined_quotation_payloads(case: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    passage, = case["passages"]
+    text = passage["document"]
+    hit = replace(CITATION_HIT, span=CanonicalSpan(CITATION_HIT.chunk_id, CITATION_HIT.doc_id, 0, len(text), text))
+    mechanics = AnswerMechanics(
+        stream_state(QUESTION, guardrail.EVAL_SOURCE), (hit,), test_turn_hold.PARAGRAPH_CONFIG,
+        **test_turn_hold.citation_inputs(),
+    )
+    terminal = mechanics.process(payload({"content": case["typed"]}, finish_reason="stop"))
+    answer = terminal.answer_event({})
+    assert terminal.outcome == "finished" and terminal.end == "complete" and answer is not None
+    return [event_data(event, "text") for event in terminal.events], event_data(answer, "answer")
 
 
 class FileRules(unittest.TestCase):
@@ -349,6 +372,57 @@ class Request(unittest.TestCase):
 
 
 class Marking(unittest.TestCase):
+    def test_link_escape_pairs_go_forward_and_back(self) -> None:
+        for name, pair in turn_fixture("link-escapes.json").items():
+            with self.subTest(pair=name):
+                text, escaped = pair["text"], pair["escaped"]
+                self.assertEqual(PIPE._escape_links(text), escaped)
+                self.assertEqual(PIPE._undo_link_escapes(escaped), text)
+                self.assertEqual(PIPE._insert_marks(text, []), escaped)
+                self.assertEqual(PIPE._cards_body(text, [], {}, {}), escaped)
+                self.assertEqual(PIPE._strip_history(escaped), text)
+
+    def test_link_escape_round_trips_backslash_runs(self) -> None:
+        slash = "\\"
+        sites = (
+            ("http", ":", "//"), ("https", ":", "//"), ("ftp", ":", "//"),
+            ("HTTP", ":", "//"), ("HtTpS", ":", "//"), ("FTP", ":", "//"),
+            ("www", ".", ""), ("WwW", ".", ""),
+            ("clerk", "@", "a"), ("clerk+", "@", "a"), ("clerk.", "@", "1"),
+            ("<custom+form", ":", ""), ("<HTTPS", ":", "//"),
+            ("[entry]", "(", ""), ("[label]", ":", ""),
+        )
+        for (context, site, following), before, at, after in product(sites, range(9), range(9), range(9)):
+            with self.subTest(context=context, site=site, before=before, at=at, after=after):
+                prefix = f"Fictitious {slash * before}{context}"
+                suffix = f"{site}{following}{slash * after}cedar.invalid"
+                text = prefix + slash * at + suffix
+                escaped = prefix + slash * (2 * at + 1) + suffix
+                self.assertEqual(PIPE._escape_links(text), escaped)
+                self.assertEqual(PIPE._undo_link_escapes(escaped), text)
+                if at % 2 == 0:
+                    self.assertEqual(PIPE._undo_link_escapes(text), text)
+
+    def test_scheme_sites_are_escaped_after_marks_and_card_layout(self) -> None:
+        pair = turn_fixture("link-escapes.json")["https"]
+        paragraph, escaped = pair["text"], pair["escaped"]
+        text = "\n\n".join((paragraph, paragraph, paragraph))
+        start = len(paragraph) + 2
+        end = start + len(paragraph)
+        _, passage = PIPE._read_passage(CARDS_PASSAGE | {"name": paragraph}, keep=True)
+        citation = PIPE._CheckedCitation(end, passage.number, " ", paragraph + " [1]")
+        span = PIPE._CheckedSpan(start, end, "source_claim", "sentence", (), (citation,), ())
+        passages = {passage.number: passage}
+        names = PIPE._card_names(passages)
+        self.assertEqual(
+            PIPE._insert_marks(text, [span]),
+            "\n\n".join((escaped, escaped + " " + escaped + " [1]", escaped)),
+        )
+        self.assertEqual(
+            PIPE._cards_body(text, [span], passages, names),
+            "\n\n".join((escaped, f':::source{{subject="{paragraph}"}}\n{escaped}[1]\n:::', escaped)),
+        )
+
     def test_an_empty_full_form_falls_back_to_the_bare_citation_then_the_card_name(self) -> None:
         _, passage = PIPE._read_passage(CARDS_PASSAGE | {"bare_citation": "Fictitious bare form"}, keep=True)
         entry = PIPE._CheckedCitation(0, passage.number, "", "", "full", "", None)
@@ -751,23 +825,25 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         reporter = "Fictitious Quay v. Lantern, 999 F.4th 41 (6th Cir. 2099)"
         case = "99001"
         opinions = (
-            ("fixture-slip", "majority", "majority", reporter),
-            ("fixture-combined", "majority", "majority", reporter),
-            ("fixture-typed-court", "per_curiam", "majority", f"{reporter} (per curiam)"),
-            ("fixture-combined", "dissent", "dissent:author:Quillwhistle", f"{reporter} (Quillwhistle, J., dissenting)"),
-            ("fixture-combined", "dissent", "dissent:author:Mosswicket", f"{reporter} (Mosswicket, J., dissenting)"),
+            ("fixture-slip", "majority", "majority", reporter, None),
+            ("fixture-combined", "majority", "majority", reporter, None),
+            ("fixture-typed-court", "per_curiam", "majority", f"{reporter} (per curiam)", None),
+            ("fixture-combined", "dissent", "dissent:author:Quillwhistle", f"{reporter} (Quillwhistle, J., dissenting)",
+             "(Quillwhistle, J., dissenting)"),
+            ("fixture-combined", "dissent", "dissent:author:Mosswicket", f"{reporter} (Mosswicket, J., dissenting)",
+             "(Mosswicket, J., dissenting)"),
         )
         frames = []
         spans: list[events.SentencePayload] = []
         sentences = []
         start = 0
-        for number, (doc_id, section, writing, bare) in enumerate(opinions, 1):
+        for number, (doc_id, section, writing, bare, label) in enumerate(opinions, 1):
             text = f"The fictitious record states point {number}."
             end = start + len(text)
             short = number in (2, 3)
             frames.append(events.passage(
                 number, f"fixture-chunk-{number}", number, name=f"{name} [{number}]", citation=f"{bare} [{number}]",
-                bare_citation=bare, document=text,
+                bare_citation=bare, document=text, writing_label=label,
                 payload={"doc_id": doc_id, "section_type": section, "case": case, "writing": writing},
             ))
             shown_bare = "Fictitious Quay, 999 F.4th 41" if short else bare
@@ -789,16 +865,109 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         )
         cards = "\n\n".join((
             f':::source{{subject="{name} [1]"}}\n{sentences[0]}[1] {sentences[1]}[2] {sentences[2]}[3]\n:::',
-            f':::source{{subject="{name} [4]"}}\n{sentences[3]}[4]\n:::',
-            f':::source{{subject="{name} [5]"}}\n{sentences[4]}[5]\n:::',
+            f':::source{{subject="{name} {opinions[3][4]} [4]"}}\n{sentences[3]}[4]\n:::',
+            f':::source{{subject="{name} {opinions[4][4]} [5]"}}\n{sentences[4]}[5]\n:::',
         ))
         self.assertEqual(self.drawings(), [cards])
         self.assertEqual(stored, "\n".join((
             cards, "", "| Source | Citation | Notes |", "| --- | --- | --- |",
-            *(f"| [{number}] | {bare} | Published |" for number, (_, _, _, bare) in enumerate(opinions, 1)),
+            *(f"| [{number}] | {bare} | Published |" for number, (_, _, _, bare, _) in enumerate(opinions, 1)),
         )))
         sources = [item["data"]["metadata"][1] for item in self.emitted if item["type"] == "source"]
         self.assertEqual([(entry["case"], entry["writing"]) for entry in sources], [(case, row[2]) for row in opinions])
+
+    async def test_each_labelled_section_and_unlabelled_footnote_reaches_the_card_header(self) -> None:
+        text = "The fictitious writing discusses the dock."
+        name = "Fictitious Quay (2099)"
+        cases = (
+            *((section, author, None) for section, author in product(sorted(LABELLED_SECTIONS), ("Quillwhistle", None))),
+            ("footnote", None, "majority"),
+            ("footnote", None, None),
+        )
+        for section, author, parent in cases:
+            with self.subTest(section=section, author=author, parent=parent):
+                self.emitted.clear()
+                hit = replace(
+                    CITATION_HIT, number=1, section_type=section, section_author=author,
+                    parent_section_type=parent, footnote_label="2" if section == "footnote" else None,
+                )
+                label = SECTION_LABELS[section]
+                if author and section in NAMED_SECTIONS:
+                    label = f"({author}, J., {NAMED_SECTIONS[section]})"
+                parts = build_citation_parts(hit)
+                metadata = CARDS_PASSAGE["payload"] | {"section_type": section, "writing": section}
+                passage = events.passage(
+                    1, hit.chunk_id, 1, name=f"{name} [1]", citation=parts.whole,
+                    document=text, payload=metadata, bare_citation=parts.bare, writing_label=writing_label(hit),
+                )
+                span: events.SentencePayload = {
+                    "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
+                    "citations": [{"offset": len(text) - 1, "passage": 1, "before": " ", "text": parts.whole,
+                                   "form": "full", "bare_text": parts.bare, "unpinciteable_line": None}],
+                    "quotations": [], "reason": None,
+                }
+                stored, = await self.invoke(
+                    passage, events.phase("generate", 1, line="Fictitious writing"),
+                    events.text(text, [span]), events.answer(text, "complete", {}, sentences=[span]), look="cards",
+                )
+                subject = f"{name} {label}" if label else name
+                card = f':::source{{subject="{subject}"}}\n{text}[1]\n:::'
+                self.assertEqual(self.drawings(), [card])
+                self.assertEqual(stored, "\n".join((
+                    card, "", "| Source | Citation | Notes |", "| --- | --- | --- |",
+                    f"| [1] | {parts.bare} | Published |",
+                )))
+                if section == "footnote":
+                    self.assertEqual(parts.section, "[fn 2]")
+
+    async def test_labelled_card_keeps_the_alert_table_fallback_and_source_names(self) -> None:
+        label = "(dissenting opinion)"
+        name = "Fictitious Quay"
+        risk = "(overruled in part — see Fictitious Marsh)"
+        text = "The fictitious dissent describes the dock."
+        passage = CARDS_PASSAGE | {
+            "name": f"{name} [1]", "citation": f"{name} {risk} {label} [1]", "writing_label": label,
+            "risk_state": "negative", "risk_parenthetical": risk, "badges": [],
+            "payload": CARDS_PASSAGE["payload"] | {"section_type": "dissent", "writing": "dissent:document:fictitious-document"},
+        }
+        span: events.SentencePayload = {
+            "start": 0, "end": len(text), "kind": "source_claim", "shown": "sentence", "details": (),
+            "citations": [{"offset": len(text) - 1, "passage": 1, "before": " ", "text": passage["citation"],
+                           "form": "full", "bare_text": "", "unpinciteable_line": None}],
+            "quotations": [], "reason": None,
+        }
+        frames = (
+            events.encode("passage", passage), events.phase("generate", 1, line="Fictitious writing"),
+            events.text(text, [span]), events.answer(text, "complete", {}, sentences=[span]),
+        )
+        await self.invoke(*frames, look="inline")
+        inline_source, = (entry for entry in self.emitted if entry["type"] == "source")
+        self.emitted.clear()
+        stored, = await self.invoke(*frames, look="cards")
+        self.assertEqual(stored, "\n".join((
+            f':::source{{subject="{name} {label}"}}', f"{text}[1]", ":::", "",
+            "> [!CAUTION]", f"> {name}: treatment signal {risk}.", "",
+            "| Source | Citation | Notes |", "| --- | --- | --- |", f"| [1] | {name} | Published |",
+        )))
+        self.assertEqual([entry for entry in self.emitted if entry["type"] == "source"], [inline_source])
+        self.assertEqual(inline_source["data"]["source"]["name"], passage["name"])
+
+    async def test_only_cards_require_a_null_or_nonempty_string_writing_label(self) -> None:
+        valid = CARDS_PASSAGE | {"writing_label": "(dissenting opinion)"}
+        terminal = events.answer("Fictitious answer.", "complete", {})
+        baseline = await self.invoke(events.encode("passage", valid), terminal, look="inline")
+        inline_source, = self.emitted
+        for reason, passage in malformed_fields(valid, {"writing_label": ("", 42, False, {}, [])}):
+            with self.subTest(reason=reason):
+                frame = events.encode("passage", passage)
+                self.emitted.clear()
+                self.assertEqual(await self.invoke(frame, AssertionError("Bad label must stop the read."), look="cards"),
+                                 [error(PIPE._STREAM_ERROR)])
+                self.assertEqual(self.emitted, [])
+                self.assertTrue(self.stream.closed)
+                self.assertEqual(await self.invoke(frame, terminal, look="inline"), baseline)
+                self.assertEqual(self.emitted, [inline_source])
+                self.assertTrue(self.stream.closed)
 
     async def test_malformed_cards_passage_fields_fail_closed(self) -> None:
         shared = malformed_fields(CARDS_PASSAGE, {
@@ -1133,6 +1302,66 @@ class Calls(unittest.IsolatedAsyncioTestCase):
                         if look == "cards":
                             assert_no_green_state(self, stored)
 
+    async def test_existing_answer_fixtures_hold_no_site_in_the_text_the_pipe_escapes(self) -> None:
+        for fixture in ("answer-looks.json", "answer-drawings.json"):
+            for name, case in turn_fixture(fixture).items():
+                if name in ("addresses", "address-split"):
+                    continue
+                for look in LOOKS:
+                    with self.subTest(fixture=fixture, case=name, look=look):
+                        self.emitted.clear()
+                        with patch.object(PIPE, "_escape_links", wraps=PIPE._escape_links) as escape:
+                            await self.invoke(*answer_look_frames(case), look=look)
+                        for call in escape.call_args_list:
+                            self.assertIsNone(PIPE._LINK_SITE.search(call.args[0]))
+
+    async def test_labelled_writings_keep_their_source_names_and_share_the_parent_card(self) -> None:
+        case = turn_fixture("answer-looks.json")["labelled-writings"]
+        passages = case["passages"]
+        stored, = await self.invoke(*answer_look_frames(case), look="cards")
+        self.assertEqual(stored, case["cards"]["stored"])
+        self.assertEqual(
+            [entry["data"]["source"]["name"] for entry in self.emitted if entry["type"] == "source"],
+            [passage["name"] for passage in passages],
+        )
+        subjects = [
+            match[1] for line in stored.splitlines() if (match := PIPE._CARD_SUBJECT.fullmatch(line)) is not None
+        ]
+        majority, parent, footnote, dissent, nameless = passages
+        self.assertEqual(subjects, [
+            majority["name"],
+            f'{parent["name"].removesuffix(" [2]")} {parent["writing_label"]} [2]',
+            f'{dissent["name"].removesuffix(" [4]")} {dissent["writing_label"]}',
+            nameless["bare_citation"],
+        ])
+        self.assertIn(f'{parent["document"]}[2] {footnote["document"]}[3]', stored)
+        self.assertIn(f'| [3] | {footnote["bare_citation"]} | Published |', stored)
+        self.assertEqual(subjects[-1].count(nameless["writing_label"]), 1)
+
+    def test_joined_quotation_fixtures_match_the_real_hold(self) -> None:
+        for fixture in ("answer-looks.json", "answer-drawings.json"):
+            with self.subTest(fixture=fixture):
+                case = turn_fixture(fixture)["joined-quotation"]
+                texts, answer = joined_quotation_payloads(case)
+                self.assertEqual((texts, answer), (case["texts"], case["answer"]))
+                sentence, = answer["sentences"]
+                quotation, = sentence["quotations"]
+                citation, = sentence["citations"]
+                self.assertTrue(quotation["whole"])
+                self.assertEqual(citation["offset"], quotation["end"])
+                words = answer["text"][quotation["start"] + 1:quotation["end"] - 1]
+                paragraphs = words.split("\n\n")
+                self.assertEqual(len(paragraphs), 3)
+                cards, = case["cards"]["streamed"]
+                self.assertEqual(cards.count(":::source{"), 1)
+                self.assertEqual(cards.count(f"[{citation['passage']}]"), 1)
+                self.assertEqual(
+                    [line for line in cards.splitlines() if line.startswith(">")],
+                    ["> " + paragraphs[0], ">", "> " + paragraphs[1], ">", "> " + paragraphs[2]],
+                )
+                inline, = case["inline"]["streamed"]
+                self.assertEqual(inline, answer["text"] + citation["before"] + citation["text"])
+
     async def test_sentence_and_paragraph_splits_finish_with_the_same_drawing(self) -> None:
         cases = turn_fixture("answer-drawings.json")
         by_paragraph, by_sentence = cases["paragraph-split"], cases["sentence-split"]
@@ -1279,7 +1508,7 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         names = PIPE._shown_names(spans, passages, PIPE._card_names(passages))
         cited = {key for span in spans for key in PIPE._card_sources(span, passages)}
         signals = {
-            names[key]: f"> {names[key]}: treatment signal {passage.risk_parenthetical}."
+            PIPE._labelled_name(names[key], passage.writing_label): f"> {names[key]}: treatment signal {passage.risk_parenthetical}."
             for key, passage in PIPE._first_passages(passages).items()
             if key in cited and passage.risk_parenthetical is not None
         }

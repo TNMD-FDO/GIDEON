@@ -3,8 +3,8 @@
 Synopsis
 
     eval run [--slice <name>]... [--set <dir>]
-        [--ranked <file> | --baseline off|plan-off|plan-on|rerank-off|floor-0|rescore-off]
-        [--override <KEY=VALUE>]... [--assessed <file>] [--generation <name>]
+        [--ranked <file>|- | --baseline off|plan-off|plan-on|rerank-off|floor-0|rescore-off]
+        [--override <KEY=VALUE>]... [--assessed <file>|-] [--generation <name>]
         [--stack production|ci] [--kind manual|smoke|nightly|candidate|weekly-off]
         [--decision --against <run id>] [--challenger] [--unsigned | --tuning]
         [--thinking-budget <n>|off] [--sampling <id>] [--keep <file>] [--width <n>] [--force]
@@ -48,9 +48,11 @@ stderr through ``challenger.render_findings`` before its failed row.
 Rows
 
 - ``ranked`` under ``--ranked`` gives the query and passage counts and the
-  file's SHA-256. Its fixes omit the supplied path.
+  data's SHA-256. It names standard input when supplied as ``-``. Its fixes
+  omit the supplied path.
 - ``assessed`` under ``--assessed`` gives the query and line counts, prompt,
-  model and file's SHA-256. Its fixes omit the supplied path.
+  model and data's SHA-256. It names standard input when supplied as ``-``.
+  Its fixes omit the supplied path.
 - ``comparand`` identifies the recorded run named by ``--against``, any run
   of the same slice and set version: its slice, set version, repeat count
   (with completion if partial), result count and whether the set digest
@@ -117,6 +119,8 @@ Refusals
 
 Flag refusals before any row include the following.
 
+- ``--ranked -`` beside ``--assessed -``. Only one file a call may arrive on
+  standard input.
 - A missing slice outside the list kinds and challenger mode, a repeated
   slice name, or multiple names outside the nightly and list kinds.
 - ``--decision`` without ``--against``, its converse, or a decision with
@@ -238,6 +242,7 @@ from gideon.evaluation import (
     sampling,
     span_grounding,
     stacks,
+    treeconfig,
     width,
     window,
 )
@@ -294,6 +299,7 @@ from gideon.host import (
     images,
     models,
     nogpu,
+    releasetag,
     report,
     site,
     stack,
@@ -445,14 +451,22 @@ class _Request:
     width: int | None = None
     admission: window.WindowJudgement | None = None
     unnamed: bool = False
+    reader: treeconfig.Reader = treeconfig.IN_PROCESS
 
     @property
-    def query_plan_on(self) -> bool:
-        return baselines.query_plan_on(self.retrieval_overrides)
+    def query_plan_on(self) -> bool | Problem:
+        return baselines.query_plan_on(self.retrieval_overrides, reader=self.reader)
 
-    def run_surfaces(self, slice_spec: SliceSpec) -> frozenset[CallSurface]:
+    def run_surfaces(self, slice_spec: SliceSpec) -> frozenset[CallSurface] | Problem:
+        has_ranked = self.ranked_path is not None
+        plan_on: bool | Problem = False
+        if (CallSurface.RESEARCH in slice_spec.surfaces and CallSurface.ENGINE not in slice_spec.surfaces
+                and not (slice_spec.accepts_ranked and has_ranked)):
+            plan_on = self.query_plan_on
+        if isinstance(plan_on, Problem):
+            return plan_on
         return slice_spec.run_surfaces(
-            has_ranked=self.ranked_path is not None, query_plan_on=self.query_plan_on,
+            has_ranked=has_ranked, query_plan_on=plan_on,
         )
 
     def effective_width(self, slice_spec: SliceSpec) -> int:
@@ -473,18 +487,17 @@ class _Request:
         if self.mode.kind == WEEKLY_KIND:
             # A pass retry runs the same configuration once by hand.
             command_flags = command_flags.replace(self.mode.kind_flags, "", 1)
-        if (
-            self.mode.owns_list and slice_spec is not None
-            and CallSurface.ENGINE not in self.run_surfaces(slice_spec)
-        ):
-            # One engine-free pass is a list the engine-free rule refuses --force on.
-            command_flags = command_flags.replace(" --force", "", 1)
+        if self.mode.owns_list and slice_spec is not None:
+            surfaces = self.run_surfaces(slice_spec)
+            if not isinstance(surfaces, Problem) and CallSurface.ENGINE not in surfaces:
+                # One engine-free pass is a list the engine-free rule refuses --force on.
+                command_flags = command_flags.replace(" --force", "", 1)
         keep_flag = _keep_flag(self.keep_path)
         if self.mode.challenger:
             return _challenger_retry(command_flags + keep_flag)
         ranked_flag = (
             " --ranked <file>"
-            if slice_spec is not None and CallSurface.RANKED_FILE in self.run_surfaces(slice_spec)
+            if slice_spec is not None and slice_spec.accepts_ranked and self.ranked_path is not None
             else ""
         )
         assessed_flag = (
@@ -538,6 +551,7 @@ class _Seams:
     conditions: ConditionsReader
     sleep: Callable[[float], None]
     lock_claim: "_EngineLockClaim"
+    reader: treeconfig.Reader = treeconfig.IN_PROCESS
 
 
 @dataclass(frozen=True, slots=True)
@@ -1171,7 +1185,12 @@ def provenance(
     checkout_text = str(checkout)
     try:
         if not io.exists(checkout / ".git"):
-            return (None, None), None
+            marker = releasetag.read_marker(checkout)
+            if isinstance(marker, Problem):
+                return None, marker.fix
+            if marker is None:
+                return (None, None), None
+            return (marker.commit, False), None
         commit = io.run(git_argv(checkout, "rev-parse", "HEAD"))
     except (OSError, subprocess.SubprocessError):
         return None, git_fix(checkout_text)
@@ -1360,6 +1379,8 @@ def _selection_flag_problem(
 def _flag_problem(
     request: _Request,
     slice_spec: SliceSpec | None,
+    *,
+    surfaces: frozenset[CallSurface] | None = None,
 ) -> Problem | None:
     """Refuse a flag the named slice cannot honour.
 
@@ -1377,13 +1398,15 @@ def _flag_problem(
             f"Choose a decision slice ({names}), then run "
             f"{report.command('eval run --slice <name> --decision --against <run id>')} and retry.",
         )
-    surfaces = request.run_surfaces(slice_spec)
-    if request.force and not request.mode.owns_list and CallSurface.ENGINE not in surfaces:
+    resolved_surfaces = request.run_surfaces(slice_spec) if surfaces is None else surfaces
+    if isinstance(resolved_surfaces, Problem):
+        return resolved_surfaces
+    if request.force and not request.mode.owns_list and CallSurface.ENGINE not in resolved_surfaces:
         return Problem(
             f"--force is not valid for slice {slice_name!r}, which does not reach the engine",
             f"Remove --force when running --slice {slice_name}, then retry.",
         )
-    if request.generation_name is not None and CallSurface.STORES not in surfaces:
+    if request.generation_name is not None and CallSurface.STORES not in resolved_surfaces:
         return Problem(
             f"--generation is not valid for slice {slice_name!r}, which reads no generation",
             f"Remove --generation when running --slice {slice_name}, then retry.",
@@ -1393,7 +1416,7 @@ def _flag_problem(
 
 def _baseline_flag_problem(
     args: argparse.Namespace, names: tuple[str, ...], flags: str, arm_flags: str,
-    retrieval_overrides: Mapping[str, JSONValue] | None,
+    retrieval_overrides: Mapping[str, JSONValue] | None, *, reader: treeconfig.Reader,
 ) -> Problem | None:
     """Validate the arm's flags against the whole run before a nightly suite can start."""
 
@@ -1408,7 +1431,15 @@ def _baseline_flag_problem(
     def fix(retry_arm: str, overrides: Mapping[str, JSONValue] | None) -> str:
         retry_flags = flags
         if getattr(args, "force", False):
-            query_plan_on = baselines.query_plan_on(overrides)
+            query_plan_on: bool | Problem = False
+            if any(
+                (spec := SLICE_RUNNERS.get(name)) is not None and CallSurface.RESEARCH in spec.surfaces
+                and CallSurface.ENGINE not in spec.surfaces
+                for name in names
+            ):
+                query_plan_on = baselines.query_plan_on(overrides, reader=reader)
+            if isinstance(query_plan_on, Problem):
+                return query_plan_on.fix
             # Neither retry prints --ranked. A slice that does not call /turn
             # cannot accept the file, and the ranked refusal drops it.
             if not all(
@@ -1448,18 +1479,20 @@ def _baseline_flag_problem(
             name: value for name, value in (retrieval_overrides or {}).items()
             if name != key and (baseline is not None or name not in baseline_keys)
         }
-        retry_arm = baselines.arm_flags(baseline, remaining)
+        retry_arm = baselines.arm_flags(baseline, remaining, reader=reader)
         return fix(retry_arm or "", remaining if retry_arm is not None else None)
 
     for name in names:
         spec = SLICE_RUNNERS.get(name)
-        if spec is None:
+        if spec is None or CallSurface.RESEARCH not in spec.surfaces or (
+            spec.accepts_ranked and getattr(args, "ranked", None) is not None
+        ):
             continue
         for required_name, required in ((name, spec.required_overrides), *spec.part_required_overrides.items()):
             if not required:
                 continue
             merged = baselines.merge_required_overrides(
-                required_name, retrieval_overrides, required, retry_without=fix_required,
+                required_name, retrieval_overrides, required, retry_without=fix_required, reader=reader,
             )
             if isinstance(merged, Problem):
                 return merged
@@ -1739,11 +1772,11 @@ def _sibling_index_job_problem(
 
 
 def _prepare_generation(
-    request: _Request, seams: _Seams, slice_spec: SliceSpec,
+    request: _Request, seams: _Seams, slice_spec: SliceSpec, surfaces: frozenset[CallSurface],
 ) -> GenerationAccess | _Skipped | None | StageResult:
     """Resolve the stores surface and report a skip or refusal when needed."""
 
-    if CallSurface.STORES not in request.run_surfaces(slice_spec):
+    if CallSurface.STORES not in surfaces:
         return None
     name = cast(str | None, request.generation_name)
     # The resolver's fixes name --generation themselves, so the retry drops the
@@ -1875,14 +1908,14 @@ def _prepare_research(
     reranker = has_reranker(profile, no_gpu=False)
     expected_hash = baselines.expected_config_hash(
         retrieval_overrides, reranker=reranker, thinking_budget=request.thinking_budget,
-        sampling=request.sampling,
+        sampling=request.sampling, reader=seams.reader,
     )
     if isinstance(expected_hash, Problem):
         return expected_hash
     if request.mode.kind == WEEKLY_KIND and request.baseline is not None:
         shipped_hash = baselines.expected_config_hash(
             slice_spec.required_overrides or None, reranker=reranker, thinking_budget=request.thinking_budget,
-            sampling=request.sampling,
+            sampling=request.sampling, reader=seams.reader,
         )
         if isinstance(shipped_hash, Problem):
             return shipped_hash
@@ -1891,13 +1924,13 @@ def _prepare_research(
 
     part_facts: dict[str, PartRunFacts] = {}
     for name, requirement in slice_spec.part_required_overrides.items():
-        part_overrides = baselines.merge_required_overrides(name, retrieval_overrides, requirement)
+        part_overrides = baselines.merge_required_overrides(name, retrieval_overrides, requirement, reader=seams.reader)
         if isinstance(part_overrides, Problem):
             return part_overrides
         assert part_overrides is not None
         part_hash = baselines.expected_config_hash(
             part_overrides, reranker=reranker, thinking_budget=request.thinking_budget,
-            sampling=request.sampling,
+            sampling=request.sampling, reader=seams.reader,
         )
         if isinstance(part_hash, Problem):
             return part_hash
@@ -1914,7 +1947,7 @@ def _research_preconditions(
     """Check the Research door and prepare its run facts and stage detail."""
 
     retrieval_overrides = baselines.merge_required_overrides(
-        cast(str, request.slice_name), request.retrieval_overrides, slice_spec.required_overrides,
+        cast(str, request.slice_name), request.retrieval_overrides, slice_spec.required_overrides, reader=seams.reader,
     )
     if isinstance(retrieval_overrides, Problem):
         return retrieval_overrides
@@ -2030,6 +2063,9 @@ def _prepare_on_box(
     """
 
     surfaces = request.run_surfaces(slice_spec)
+    if isinstance(surfaces, Problem):
+        print_stage(StageResult("preconditions", False, surfaces.problem, surfaces.fix))
+        return None
     if seams.host.geteuid() != 0:
         print_stage(
             StageResult(
@@ -2101,7 +2137,7 @@ def _prepare_on_box(
                     "preconditions", False, job_problem.problem, job_problem.fix
                 ))
                 return None
-        resolved_generation = _prepare_generation(request, seams, slice_spec)
+        resolved_generation = _prepare_generation(request, seams, slice_spec, surfaces)
         if isinstance(resolved_generation, StageResult):
             print_stage(resolved_generation)
             return None
@@ -2357,7 +2393,7 @@ def _prepare_on_box(
             sentinel=run.new_sentinel(),
         )
 
-    resolved_generation = _prepare_generation(request, seams, slice_spec)
+    resolved_generation = _prepare_generation(request, seams, slice_spec, surfaces)
     if isinstance(resolved_generation, StageResult):
         print_stage(resolved_generation)
         return None
@@ -2493,17 +2529,19 @@ def _prepare_ranked(
         ranked_result = ranked.read(ranked_path, active_slice_ids(loaded, slice_name))
         if not ranked_result.ok:
             print_findings(ranked_result.findings)
+            detail = "ranked list from standard input refused" if ranked_path == "-" else "ranked file refused"
             print_stage(
-                StageResult("ranked", False, "ranked file refused", ranked.RANKED_FIX)
+                StageResult("ranked", False, detail, ranked.RANKED_FIX)
             )
             return None
         assert ranked_result.ranked is not None and ranked_result.sha256 is not None
         passage_count = sum(len(values) for values in ranked_result.ranked.values())
+        source = "standard input, " if ranked_path == "-" else ""
         print_stage(
             StageResult(
                 "ranked",
                 True,
-                f"{len(ranked_result.ranked)} queries, {passage_count} passages, SHA-256 {ranked_result.sha256}",
+                f"{source}{len(ranked_result.ranked)} queries, {passage_count} passages, SHA-256 {ranked_result.sha256}",
                 "",
             )
         )
@@ -2545,16 +2583,18 @@ def _prepare_assessed(
     result = assessments.read(request.assessed_path, active_slice_ids(loaded, slice_name))
     if not result.ok:
         print_findings(result.findings)
+        detail = "assessments from standard input refused" if request.assessed_path == "-" else "assessments file refused"
         print_stage(StageResult(
-            "assessed", False, "assessments file refused", assessments.ASSESSMENTS_FIX,
+            "assessed", False, detail, assessments.ASSESSMENTS_FIX,
         ))
         return None
     supplied_assessments = result.assessments
     assert supplied_assessments is not None and result.sha256 is not None
     line_count = sum(len(grades) for grades in supplied_assessments.grades.values())
+    source = "standard input, " if request.assessed_path == "-" else ""
     print_stage(StageResult(
         "assessed", True,
-        f"{len(supplied_assessments.grades)} queries, {line_count} lines, "
+        f"{source}{len(supplied_assessments.grades)} queries, {line_count} lines, "
         f"prompt {supplied_assessments.prompt}, model {supplied_assessments.model}, SHA-256 {result.sha256}",
         "",
     ))
@@ -2637,9 +2677,13 @@ def _record(
         print_stage(_SET_SKIP_ROW)
         return _RecordOutcome(True, False)
 
+    surfaces = request.run_surfaces(slice_spec)
+    if isinstance(surfaces, Problem):
+        print_stage(StageResult("record", False, surfaces.problem, surfaces.fix))
+        return _RecordOutcome(False, False)
     engine_conditions = (
         seams.conditions(prepared.started, finished)
-        if CallSurface.ENGINE in request.run_surfaces(slice_spec)
+        if CallSurface.ENGINE in surfaces
         else None
     )
     overrides = prepared.overrides
@@ -3301,16 +3345,17 @@ def _run_list(
 
     width_flag = request.width_flag(entry.slice for entry in passes)
     retry = _suite_command(names, request.command_flags + width_flag + _keep_flag(request.keep_path))
+    arm_fix = f"Correct the arm in the checkout's run list, then run {report.command(retry)}."
     requests: list[_Request] = []
     surfaces: set[CallSurface] = set()
     for entry in passes:
-        merged = baselines.merge_overrides(entry.arm, ())
+        merged = baselines.merge_overrides(entry.arm, (), reader=seams.reader)
         spec = SLICE_RUNNERS[entry.slice]
         required = merged if isinstance(merged, Problem) else baselines.merge_required_overrides(
-            entry.slice, merged, spec.required_overrides,
+            entry.slice, merged, spec.required_overrides, reader=seams.reader, retry_without=lambda _: arm_fix,
         )
         if isinstance(required, Problem):
-            fix = f"Correct the arm in the checkout's run list, then run {report.command(retry)}."
+            fix = arm_fix if seams.reader is treeconfig.IN_PROCESS else required.fix
             print(refusal(_COMMAND, required.problem, fix), file=sys.stderr)
             return 1
         arm_flags = "" if entry.arm is None else f" --baseline {entry.arm}"
@@ -3319,7 +3364,11 @@ def _run_list(
             retrieval_overrides=cast(Mapping[str, JSONValue] | None, merged),
             arm_flags=arm_flags, command_flags=arm_flags + request.command_flags,
         )
-        problem = _flag_problem(selected, spec)
+        selected_surfaces = selected.run_surfaces(spec)
+        if isinstance(selected_surfaces, Problem):
+            print(refusal(_COMMAND, selected_surfaces.problem, selected_surfaces.fix), file=sys.stderr)
+            return 1
+        problem = _flag_problem(selected, spec, surfaces=selected_surfaces)
         if problem is not None:
             retry = _suite_command(
                 names, request.paths.flag_fragment + request.mode.kind_flags + width_flag + _keep_flag(request.keep_path),
@@ -3327,7 +3376,7 @@ def _run_list(
             print(refusal(_COMMAND, problem.problem, f"Run {report.command(retry)}, then retry."), file=sys.stderr)
             return 1
         requests.append(selected)
-        surfaces.update(selected.run_surfaces(spec))
+        surfaces.update(selected_surfaces)
     if CallSurface.ENGINE in surfaces:
         admission = _admit_list(request, seams, retry)
         if admission is None:
@@ -3358,6 +3407,7 @@ def run_eval(
     models_root: PathLike = weights.MODELS_ROOT,
     sleep: Callable[[float], None] = time.sleep,
     raise_signal: Callable[[int], None] = signal.raise_signal,
+    reader: treeconfig.Reader | None = None,
 ) -> int:
     """Run ``eval run``'s ordered stages and return the exit code.
 
@@ -3368,7 +3418,13 @@ def run_eval(
     The record stage reads engine conditions over an engine-reaching pass's span.
     """
 
+    if getattr(args, "ranked", None) == "-" and getattr(args, "assessed", None) == "-":
+        print(refusal(
+            _COMMAND, "--ranked - cannot be combined with --assessed -", "Use one file a call on standard input.",
+        ), file=sys.stderr)
+        return 1
     checkout = Path(__file__).parents[2] if checkout_root is None else Path(checkout_root)
+    reader = treeconfig.IN_PROCESS if reader is None else reader
     io = RealHost() if host is None else host
     now = (lambda: datetime.now(UTC)) if clock is None else clock
     new_run_id = (lambda: str(uuid4())) if run_id_factory is None else run_id_factory
@@ -3427,7 +3483,12 @@ def run_eval(
     baseline = getattr(args, "baseline", None)
     raw_pairs: tuple[tuple[str, str], ...] = tuple(getattr(args, "override", None) or ())
     pairs = tuple((key, baselines.read_override_value(text)) for key, text in raw_pairs)
-    merged = baselines.merge_overrides(baseline, pairs)
+    # A slice that cannot run an arm keeps the local flag-check ordering without
+    # asking a served tree that the pass will never call.
+    arm_reader = reader if names and all(
+        (spec := SLICE_RUNNERS.get(name)) is not None and CallSurface.RESEARCH in spec.surfaces for name in names
+    ) and getattr(args, "ranked", None) is None else treeconfig.IN_PROCESS
+    merged = baselines.merge_overrides(baseline, pairs, reader=arm_reader)
     if isinstance(merged, Problem):
         print(refusal(_COMMAND, merged.problem, merged.fix), file=sys.stderr)
         return 1
@@ -3474,7 +3535,7 @@ def run_eval(
                     "challenger",
                     False,
                     "committed challenger refused",
-                    challenger_result.findings[0].fix,
+                    challenger.CHALLENGER_FIX,
                 )
             )
             return 1
@@ -3511,7 +3572,9 @@ def run_eval(
         print(refusal(_COMMAND, flag_problem.problem, flag_problem.fix), file=sys.stderr)
         return 1
     if not mode.owns_list:
-        baseline_problem = _baseline_flag_problem(args, names, command_flags + width_flag, arm_flags, retrieval_overrides)
+        baseline_problem = _baseline_flag_problem(
+            args, names, command_flags + width_flag, arm_flags, retrieval_overrides, reader=reader,
+        )
         if baseline_problem is not None:
             print(refusal(_COMMAND, baseline_problem.problem, baseline_problem.fix), file=sys.stderr)
             return 1
@@ -3530,7 +3593,9 @@ def run_eval(
     paths = stacks.resolve_stack(stack_name, rendered_dir)
     actual_models = checkout / "models.lock" if models_path is None else models_path
     set_root = checkout / SET_ROOT if supplied_root is None else Path(supplied_root)
-    selected_court_path = courts.default_courts_path() if court_path is None else Path(court_path)
+    selected_court_path = courts.default_courts_path() if checkout_root is None else checkout / "courts.yaml"
+    if court_path is not None:
+        selected_court_path = Path(court_path)
     request = _Request(
         slice_name=(
             subject.slice_name
@@ -3558,6 +3623,7 @@ def run_eval(
         paired_problem=paired_problem,
         width=requested_width,
         unnamed=mode.owns_list and not names,
+        reader=reader,
     )
     seams = _Seams(
         host=io,
@@ -3571,6 +3637,7 @@ def run_eval(
         conditions=read_engine_conditions if conditions is None else conditions,
         sleep=sleep,
         lock_claim=_EngineLockClaim(),
+        reader=reader,
     )
 
     def drain_and_raise(signum: int) -> None:

@@ -2,6 +2,7 @@ LDAP_APP_PASSWORD=bind-$-'"#password
 DATABASE_URL=postgresql://openwebui:postgres-openwebui-password@postgres:5432/openwebui
 WEBUI_ADMIN_PASSWORD=gideon-admin-password
 OPENAI_API_KEYS=gideon-api-key
+EXTERNAL_DOCUMENT_LOADER_API_KEY=fictitious-extraction-key
 QDRANT_API_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY2Nlc3MiOlt7ImNvbGxlY3Rpb24iOiJvd3VpX21lbW9yaWVzIiwiYWNjZXNzIjoiciJ9LHsiY29sbGVjdGlvbiI6Im93dWlfa25vd2xlZGdlIiwiYWNjZXNzIjoiciJ9LHsiY29sbGVjdGlvbiI6Im93dWlfZmlsZXMiLCJhY2Nlc3MiOiJyIn0seyJjb2xsZWN0aW9uIjoib3d1aV93ZWItc2VhcmNoIiwiYWNjZXNzIjoiciJ9LHsiY29sbGVjdGlvbiI6Im93dWlfaGFzaC1iYXNlZCIsImFjY2VzcyI6InIifV19.P-tgDvDGEMTodFP6u_y1WNgPpJ3w0S_aQ3jps3KKBPw
 HTTP_PROXY=http://proxy-user:p%40%24%24-%27%22%23password@proxy.exd.example.internal:3128
 HTTPS_PROXY=http://proxy-user:p%40%24%24-%27%22%23password@proxy.exd.example.internal:3128

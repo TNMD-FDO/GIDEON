@@ -1,4 +1,7 @@
-"""Compare synthesis grades under cross-judge@1.
+"""Compare synthesis grades under cross-judge@2.
+
+Both judges grade the kept answer without its closing paragraphs, by
+``research_qa_slice``'s rule.
 
 Pair completed gradings by case and repeat. Count grading failures separately
 for each judge and for both judges. For pairs with two scores, take the
@@ -7,6 +10,7 @@ directions and compute the mean signed difference. Table rows are the
 answering judge's grades and columns are the cross-judge's grades.
 """
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -15,9 +19,18 @@ from typing import Final, TypeGuard, cast
 from uuid import UUID
 
 from gideon import __version__
-from gideon.evaluation import conditions, judge, kept_answers, record, self_agreement
+from gideon.evaluation import (
+    conditions,
+    judge,
+    kept_answers,
+    record,
+    research_qa_slice,
+    self_agreement,
+    slices,
+)
 from gideon.evaluation.panel_record import RunGrading
 from gideon.evaluation.rankmetrics2 import render_figure
+from gideon.host import report
 from gideon.host.render.ci import CI_STACK, PRODUCTION_STACK
 from gideon.host.report import Problem
 from gideon.host.staging import DIGEST_PATTERN
@@ -25,14 +38,15 @@ from gideon.host.sysio import Host, PathLike
 from gideon.host.worker import bind
 
 # exempt: identifiers for this reading and its source slice.
-DEFINITION_ID: Final = "cross-judge@1"
+DEFINITION_ID: Final = "cross-judge@2"
 KIND: Final = "cross-judge"
 OVERRIDE_KEY: Final = "cross_judge"
 SLICE: Final = "research-qa-synthesis"
 
 _SOURCE_SQL: Final = f"""WITH selected_run AS (
     SELECT run_id, slice, kind, stack, partial, eval_set_version, set_digest, generation_id,
-           corpus_lockfile, repeats, started_at, kept_lines, kept_sha256
+           corpus_lockfile, repeats, started_at, kept_lines, kept_sha256,
+           overrides -> '{research_qa_slice.RUN_KEY}' ->> '{slices.DEFINITION_KEY}' AS research_definition_id
     FROM public.eval_runs
     WHERE run_id = :'source_run'::uuid
     ORDER BY started_at DESC
@@ -78,6 +92,7 @@ class SourceRun:
     repeats: int
     started_at: datetime
     kept_pin: kept_answers.KeptPin | None
+    research_definition_id: str | None
     gradings: tuple[RunGrading, ...]
     cross_judge_count: int
 
@@ -122,20 +137,22 @@ def _decode_grading(row: object) -> RunGrading | None:
 def _decode_source_run(row: dict[str, object]) -> SourceRun | None:
     if row.keys() != {
         "run_id", "slice", "kind", "stack", "partial", "eval_set_version", "set_digest", "generation_id",
-        "corpus_lockfile", "repeats", "started_at", "kept_lines", "kept_sha256", "gradings", "cross_judge_count",
+        "corpus_lockfile", "repeats", "started_at", "kept_lines", "kept_sha256", "research_definition_id",
+        "gradings", "cross_judge_count",
     }:
         return None
     run_id, slice_name, kind, stack = row["run_id"], row["slice"], row["kind"], row["stack"]
     partial, version, digest = row["partial"], row["eval_set_version"], row["set_digest"]
     generation, corpus, repeats = row["generation_id"], row["corpus_lockfile"], row["repeats"]
     started, raw_gradings, count = _timestamp(row["started_at"]), row["gradings"], row["cross_judge_count"]
+    definition = row["research_definition_id"]
     if (
         not _text(run_id) or (slice_name is not None and not _text(slice_name))
         or not _text(kind) or not isinstance(stack, str) or stack not in (PRODUCTION_STACK, CI_STACK)
         or type(partial) is not bool or not _text(version) or not _digest(digest)
         or (generation is not None and not _text(generation)) or (corpus is not None and not _text(corpus))
         or type(repeats) is not int or repeats < 1 or started is None or not isinstance(raw_gradings, list)
-        or type(count) is not int or count < 0
+        or type(count) is not int or count < 0 or (definition is not None and not isinstance(definition, str))
     ):
         return None
     kept_pin = None
@@ -153,7 +170,7 @@ def _decode_source_run(row: dict[str, object]) -> SourceRun | None:
         gradings[grading.case_id, grading.repeat] = grading
     return SourceRun(
         run_id, slice_name, kind, stack, partial, version, digest, generation, corpus, repeats,
-        started, kept_pin, tuple(gradings.values()), count,
+        started, kept_pin, definition, tuple(gradings.values()), count,
     )
 
 
@@ -176,9 +193,20 @@ def read_source_run(host: Host, rendered_dir: PathLike, run_id: str) -> SourceRu
     return rows[0]
 
 
+def _definition_problem(definition_id: str | None) -> str | None:
+    if definition_id is None:
+        return f"the source run records no {research_qa_slice.RUN_KEY} definition"
+    match = re.fullmatch(rf"{re.escape(research_qa_slice.RUN_KEY)}@([0-9]+)", definition_id)
+    if match is None:
+        return f"the source run's recorded {research_qa_slice.RUN_KEY} definition is unreadable"
+    if int(match[1]) >= research_qa_slice.FIRST_STRIPPED_DEFINITION_NUMBER:
+        return None
+    return f"the source run's {definition_id} does not grade answers without their closing paragraphs"
+
+
 def hold_source_run(
     run: SourceRun | None, header: kept_answers.KeptHeader, answers: Iterable[kept_answers.KeptAnswer],
-    pin: kept_answers.KeptPin, *, rehearsal: bool,
+    pin: kept_answers.KeptPin, *, rehearsal: bool, grading: bool,
 ) -> Problem | None:
     """Hold the source run's identity, pin, and grading facts against the kept file."""
 
@@ -192,6 +220,13 @@ def hold_source_run(
         return Problem(f"a {run.kind} run cannot be used as the source", _RUN_FIX)
     if run.partial:
         return Problem("the recorded source run is partial", _RUN_FIX)
+    if grading and (definition := _definition_problem(run.research_definition_id)):
+        repeat_command = report.command(f"eval run --slice {SLICE} --keep <file>")
+        return Problem(
+            definition,
+            f"Serve the generator that wrote these answers, repeat the source run with {repeat_command} under this release "
+            "on its stack and kind, then serve the judge and retry with the new run and file.",
+        )
     if run.kept_pin is None and not rehearsal:
         return Problem("the source run has no recorded kept pin", "Use a source run with a kept pin or add --rehearsal, then retry.")
     if run.kept_pin is not None and run.kept_pin != pin:

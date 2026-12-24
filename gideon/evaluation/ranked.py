@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from gideon.evaluation import datafile
 from gideon.evaluation.evalset import JUDGMENT_ID_PATTERN, Finding
 from gideon.evaluation.judgments import coordinate_findings
 from gideon.evaluation.rankmetrics import Coordinates
@@ -74,14 +75,12 @@ def _ordered_findings(findings: Iterable[Finding]) -> tuple[Finding, ...]:
 
 
 def read(path: str | Path, allowed_query_ids: Iterable[str]) -> RankedReadResult:
-    """Read a ranked-list file for the supplied active query ids."""
+    """Read ranked lists for the supplied active query ids from a file or standard input."""
 
-    file_path = Path(path)
     file = RANKED_LABEL
-    try:
-        data = file_path.read_bytes()
-    except OSError:
-        return RankedReadResult(findings=(_finding(file, None, 0, "file cannot be read"),))
+    data = datafile.read(path)
+    if isinstance(data, str):
+        return RankedReadResult(findings=(_finding(file, None, 0, data),))
 
     digest = hashlib.sha256(data).hexdigest()
     findings: list[Finding] = []
@@ -99,7 +98,7 @@ def read(path: str | Path, allowed_query_ids: Iterable[str]) -> RankedReadResult
     for line, line_text in enumerate(text.splitlines(), start=1):
         try:
             value = json.loads(line_text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             findings.append(_finding(file, None, line, "line is not one JSON object"))
             continue
         if not isinstance(value, dict):

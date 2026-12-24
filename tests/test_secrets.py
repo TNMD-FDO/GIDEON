@@ -215,6 +215,7 @@ class Registry(unittest.TestCase):
                 EXTRACTION_SECRET_NAME,
                 UPLOAD_SECRET_NAME,
                 "postgres_gideon_ro_sibling_password",
+                "postgres_gideon_ro_owui_password",
             ],
         )
         self.assertEqual(MINTED_KIND, ["gideon_admin_api_key", "gideon_eval_api_key"])
@@ -310,6 +311,7 @@ class Registry(unittest.TestCase):
                 EXTRACTION_SECRET_NAME: "rewrite",
                 UPLOAD_SECRET_NAME: "role",
                 "postgres_gideon_ro_sibling_password": "role",
+                "postgres_gideon_ro_owui_password": "role",
                 "gideon_admin_api_key": "remint",
                 "gideon_eval_api_key": "remint",
             },
@@ -522,10 +524,11 @@ class Ensure(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            result.created[-7:], (
+            result.created[-8:], (
                 *PAIR_NAMES, "opensearch_metrics_password", OPENSEARCH_TURN_SECRET_NAME,
                 EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME,
                 "postgres_gideon_ro_sibling_password",
+                "postgres_gideon_ro_owui_password",
             ),
         )
         self.assertEqual(host.files[f"{SECRETS_DIR}/webui_secret_key"], "keep-me\n")

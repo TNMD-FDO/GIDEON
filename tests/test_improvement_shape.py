@@ -89,12 +89,23 @@ def _context(
     )
 
 
+def _printed_counts(detail: str) -> tuple[int, int, int | None]:
+    match = re.search(r"up (\d+), down (\d+), down share (\d+%|-)", detail)
+    assert match is not None
+    share = None if match[3] == "-" else int(match[3].removesuffix("%"))
+    return int(match[1]), int(match[2]), share
+
+
 class TurnShape(unittest.TestCase):
     def _render(self, reading: SectionRatings, query: Mock) -> SectionReport:
         report = shape.SHAPE_SECTION.render(_context(reading, query))
         assert isinstance(report, SectionReport)
         self.assertEqual(tuple(row.name for row in report.rows), ROW_NAMES)
         self.assertEqual({row.state for row in report.rows}, {"counted"})
+        for row in report.rows:
+            with self.subTest(row=row.name):
+                up, down, share = _printed_counts(row.detail)
+                self.assertEqual(shape.down_share(up, down), share)
         printed = repr(report)
         for record in reading.records:
             self.assertNotIn(record.message_id, printed)

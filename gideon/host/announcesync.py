@@ -1,4 +1,4 @@
-"""Sync Open WebUI's banners with the standing window, command, and model notices."""
+"""Sync Open WebUI's banners with the standing window, command, model, and kept-turn notices."""
 
 import os
 import sys
@@ -111,12 +111,13 @@ def sync(
     *,
     hostname: str,
     timezone: tzinfo,
+    kept_turns: str,
     now: datetime,
     client_factory: Callable[..., owui.Client] | None = None,
     timeout: float | None = None,
     install_home: PathLike = servedpins.INSTALL_HOME,
 ) -> SyncResult | Problem:
-    """Reconcile window, command, and model banners and verify the holder after read-back."""
+    """Reconcile window, command, model, and kept-turn banners and verify the holder after read-back."""
 
     make_client = client_factory
     if make_client is None:
@@ -130,7 +131,7 @@ def sync(
         holder = announcements.command_holder(io)
         desired = announcements.standing(
             io, rendered_dir, holder=holder, now=now, timezone=timezone, timeout=timeout,
-            install_home=install_home,
+            kept_turns=kept_turns, install_home=install_home,
         )
         if isinstance(desired, Problem):
             return desired
@@ -158,6 +159,7 @@ def raise_announcement(
     command: str,
     hostname: str,
     timezone: tzinfo,
+    kept_turns: str,
     now: datetime,
     client_factory: Callable[..., owui.Client] | None = None,
 ) -> tuple[RaiseHandle, StageResult]:
@@ -180,14 +182,14 @@ def raise_announcement(
     try:
         result = sync(
             io, rendered_dir, hostname=hostname, timezone=timezone, now=now,
-            client_factory=client_factory, timeout=_HOOK_TIMEOUT,
+            kept_turns=kept_turns, client_factory=client_factory, timeout=_HOOK_TIMEOUT,
         )
     except BaseException:
         # An interrupt after the post leaves no handle with the caller, so the
         # raise takes its own banner down before it lets the interrupt go on.
         clear_announcement(
             io, rendered_dir, handle, hostname=hostname, timezone=timezone, now=now,
-            client_factory=client_factory,
+            kept_turns=kept_turns, client_factory=client_factory,
         )
         raise
     if isinstance(result, Problem):
@@ -208,6 +210,7 @@ def clear_announcement(
     *,
     hostname: str,
     timezone: tzinfo,
+    kept_turns: str,
     now: datetime,
     client_factory: Callable[..., owui.Client] | None = None,
 ) -> StageResult | None:
@@ -223,7 +226,7 @@ def clear_announcement(
         )
     result = sync(
         io, rendered_dir, hostname=hostname, timezone=timezone, now=now,
-        client_factory=client_factory, timeout=_HOOK_TIMEOUT,
+        kept_turns=kept_turns, client_factory=client_factory, timeout=_HOOK_TIMEOUT,
     )
     if isinstance(result, Problem):
         detail = f"lock released, banner left to the next announcements sync firing: {result.problem}"
@@ -232,6 +235,21 @@ def clear_announcement(
     else:
         detail = f"cleared {handle.id}"
     return StageResult("clear", True, detail, "")
+
+
+def release_announcement(
+    io: LockingHost, handle: RaiseHandle, *, reason: str, fix: str,
+) -> StageResult | None:
+    """Release this raise's lock without a sync, for a caller with no readable policy."""
+
+    if handle.lock is None:
+        return None
+    try:
+        backuplock.release(io, lock=handle.lock)
+        detail = "lock released"
+    except OSError:
+        detail = "the lock could not be released"
+    return StageResult("clear", True, f"{detail}, banner list left standing: {reason}", fix)
 
 
 def run_announcements_sync(
@@ -269,7 +287,7 @@ def run_announcements_sync(
 
     result = sync(
         io, rendered_dir, hostname=config.hostname, timezone=timezone, now=instant, client_factory=client_factory,
-        install_home=install_home,
+        kept_turns=config.retention.kept_turns, install_home=install_home,
     )
     if isinstance(result, Problem) and not isinstance(result, _BannerProblem):
         report.print_stage(StageResult("standing", False, result.problem, result.fix))

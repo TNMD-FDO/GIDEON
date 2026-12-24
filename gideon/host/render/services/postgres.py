@@ -35,11 +35,24 @@ POSTGRES_SERVER_SETTINGS: Final[Mapping[str, str]] = {
     "max_connections": "200",
 }
 
+# What a failed write may put in the server's log, for every table and every
+# writer of every cluster: a data-handling rule, not sizing, so every command
+# carries it. The panic threshold keeps a failed statement's text out of the
+# log, and terse verbosity its DETAIL, HINT, QUERY, and CONTEXT lines, a
+# failing row's values among them. Two residuals stay: an error whose primary
+# message quotes its value, and a superuser's own session setting either back.
+POSTGRES_LOG_SETTINGS: Final[Mapping[str, str]] = {
+    "log_min_error_statement": "panic",
+    "log_error_verbosity": "terse",
+}
 
-def postgres_argv(*, archive: bool) -> list[str]:
-    """Return the server command with the release settings and optional archiving."""
+
+def postgres_argv(*, archive: bool, sizes: bool) -> list[str]:
+    """Return the server command with unconditional log settings, optional archiving and sizes."""
 
     argv = ["postgres"]
+    for name, value in POSTGRES_LOG_SETTINGS.items():
+        argv.extend(("-c", f"{name}={value}"))
     if archive:
         argv.extend([
             "-c",
@@ -49,8 +62,9 @@ def postgres_argv(*, archive: bool) -> list[str]:
             "-c",
             "archive_timeout=300",
         ])
-    for name, value in POSTGRES_SERVER_SETTINGS.items():
-        argv.extend(("-c", f"{name}={value}"))
+    if sizes:
+        for name, value in POSTGRES_SERVER_SETTINGS.items():
+            argv.extend(("-c", f"{name}={value}"))
     return argv
 
 
@@ -73,7 +87,7 @@ class PostgresService(ServiceDefinition):
                 "PGDATA": PGDATA,
                 "TZ": inputs.site.office.timezone,
             },
-            "command": postgres_argv(archive=True),
+            "command": postgres_argv(archive=True, sizes=True),
             "volumes": [
                 "/data/fast/postgres:/var/lib/postgresql",
                 f"{REPOSITORY_PATH}:{REPOSITORY_PATH}",

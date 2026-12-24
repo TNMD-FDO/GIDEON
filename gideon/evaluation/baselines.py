@@ -29,9 +29,9 @@ from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
+import gideon.evaluation.treeconfig as treeconfig
 from gideon.host.report import Problem
-from gideon.turn.config import OverrideRefusal, effective_config
-from gideon.turn.research import ThinkingArm, effective_research_config, turn_hash
+from gideon.turn.research import ThinkingArm
 
 BASELINES: Final[Mapping[str, Mapping[str, str | int]]] = MappingProxyType({
     "off": MappingProxyType({
@@ -75,15 +75,15 @@ def read_override_value(text: str) -> object:
         return text
 
 
-def _whitelist_problem(refusal: OverrideRefusal) -> Problem:
+def _whitelist_problem(state: treeconfig.RefusalState) -> Problem:
     return Problem(
-        f"the checkout's retrieval configuration refused the overrides ({refusal.state})",
+        f"the checkout's retrieval configuration refused the overrides ({state})",
         "Use overrides allowed by this checkout's retrieval whitelist, then retry.",
     )
 
 
 def merge_overrides(
-    baseline: str | None, pairs: Sequence[tuple[str, object]],
+    baseline: str | None, pairs: Sequence[tuple[str, object]], *, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
 ) -> Mapping[str, object] | None | Problem:
     """Combine a known baseline and explicit pairs, validating with the reranker present."""
 
@@ -94,24 +94,27 @@ def merge_overrides(
             "Name each key once as --override <KEY=VALUE>.",
         )
     baseline_overrides = None if baseline is None else BASELINES[baseline]
-    if not overrides:
-        return baseline_overrides
+    if not overrides and baseline_overrides is None:
+        return None
+    merged: Mapping[str, object] = overrides
     if baseline_overrides is not None:
         if baseline_overrides.keys() & overrides.keys():
             return Problem(
                 "an override key is set by both --baseline and --override",
                 "Drop the --override for a key the --baseline word sets, or drop the word.",
             )
-        overrides = {**baseline_overrides, **overrides}
-    effective = effective_config(overrides, reranker=True)
-    if isinstance(effective, OverrideRefusal):
+        merged = {**baseline_overrides, **overrides} if overrides else baseline_overrides
+    effective = reader.read(treeconfig.Request(merged, reranker=True))
+    if isinstance(effective, Problem):
+        return effective
+    if isinstance(effective, str):
         return _whitelist_problem(effective)
-    return overrides
+    return merged
 
 
 def merge_required_overrides[Value](
     slice_name: str, arm: Mapping[str, Value] | None, required: Mapping[str, Value],
-    *, retry_without: Callable[[str], str] | None = None,
+    *, retry_without: Callable[[str], str] | None = None, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
 ) -> Mapping[str, Value] | None | Problem:
     """Add a slice's requirements to a validated arm, or name the conflicting key."""
 
@@ -123,8 +126,10 @@ def merge_required_overrides[Value](
             fix = f"Remove the flag that sets {key!r}, then retry." if retry_without is None else retry_without(key)
             return Problem(f"slice {slice_name!r} requires {key}={value!r}, but the arm sets {supplied[key]!r}", fix)
     overrides = {**supplied, **required}
-    effective = effective_config(overrides, reranker=True)
-    return _whitelist_problem(effective) if isinstance(effective, OverrideRefusal) else overrides
+    effective = reader.read(treeconfig.Request(overrides, reranker=True))
+    if isinstance(effective, Problem):
+        return effective
+    return _whitelist_problem(effective) if isinstance(effective, str) else overrides
 
 
 def override_flag(key: str, value: object) -> str:
@@ -137,14 +142,16 @@ def override_flag(key: str, value: object) -> str:
     return f" --override {shlex.quote(f'{key}={rendered}')}"
 
 
-def arm_flags(baseline: str | None, overrides: Mapping[str, object]) -> str | None:
+def arm_flags(
+    baseline: str | None, overrides: Mapping[str, object], *, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
+) -> str | None:
     """Rebuild an arm's flags from its word and merged set, or None when no flags rebuild it."""
 
     if baseline is not None and baseline not in BASELINES:
         return None
     baseline_overrides = {} if baseline is None else BASELINES[baseline]
     pairs = tuple((key, value) for key, value in overrides.items() if key not in baseline_overrides)
-    merged = merge_overrides(baseline, pairs)
+    merged = merge_overrides(baseline, pairs, reader=reader)
     if merged is None or isinstance(merged, Problem) or dict(merged) != dict(overrides):
         return None
     word = "" if baseline is None else f" --baseline {baseline}"
@@ -160,20 +167,26 @@ def baseline_label(baseline: str | None, override_keys: tuple[str, ...]) -> str:
     return overrides if baseline is None else f"baseline {baseline}, {overrides}"
 
 
-def query_plan_on(overrides: Mapping[str, object] | None) -> bool:
+def query_plan_on(
+    overrides: Mapping[str, object] | None, *, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
+) -> bool | Problem:
     """Return whether valid overrides leave the checkout's query plan on."""
 
-    effective = effective_config(overrides, reranker=True)
-    return not isinstance(effective, OverrideRefusal) and effective["query_plan"] == "on"
+    effective = reader.read(treeconfig.Request(overrides, reranker=True))
+    if isinstance(effective, Problem):
+        return effective
+    return isinstance(effective, treeconfig.Answer) and effective.query_plan == "on"
 
 
 def expected_config_hash(
     overrides: Mapping[str, object] | None, *, reranker: bool, thinking_budget: ThinkingArm = None,
-    sampling: str | None = None,
+    sampling: str | None = None, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
 ) -> str | Problem:
     """Return the hash the checkout expects, or a content-free override refusal."""
 
-    effective = effective_config(overrides, reranker=reranker)
-    if isinstance(effective, OverrideRefusal):
+    effective = reader.read(treeconfig.Request(overrides, reranker, thinking_budget, sampling))
+    if isinstance(effective, Problem):
+        return effective
+    if isinstance(effective, str):
         return _whitelist_problem(effective)
-    return turn_hash(effective, effective_research_config(thinking_budget, sampling=sampling))
+    return effective.config_hash

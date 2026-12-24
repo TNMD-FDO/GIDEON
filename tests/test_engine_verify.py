@@ -58,6 +58,7 @@ from gideon.host.report import Problem
 from gideon.host.secrets import SECRET_REGISTRY
 from gideon.host.stack import exec_argv, logs_fix
 from gideon.host.sysio import Command, PathLike
+from gideon.turn import plan
 from gideon.turn.events import EndWord
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,6 +100,33 @@ def completed(
     stderr: str = "",
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(list(argv), returncode, stdout, stderr)
+
+
+def schema_name(body: Mapping[str, object]) -> str | None:
+    response_format = body.get("response_format")
+    if isinstance(response_format, Mapping):
+        schema = response_format.get("json_schema")
+        if isinstance(schema, Mapping) and isinstance(schema.get("name"), str):
+            return schema["name"]
+    return None
+
+
+def plan_document(count: int) -> dict[str, Any]:
+    return {
+        "intent": "doctrinal",
+        "case_names": [],
+        "sub_queries": [f"fictitious plan query {index}" for index in range(count)],
+    }
+
+
+def plan_completion(content: str | None, *, finish_reason: str = "stop") -> str:
+    return (
+        json.dumps({
+            "choices": [{"finish_reason": finish_reason, "message": {"content": content}}],
+            "usage": {"prompt_tokens": 19, "completion_tokens": 11},
+        })
+        + "\n@gideon-engine-verify http_code=200 time_starttransfer=0.30 time_total=1.70\n"
+    )
 
 
 def site_text(profile: str = "1x1v-1d") -> str:
@@ -275,6 +303,7 @@ class FakeHost:
         structured_finish: str | None | list[str | None] = "stop",
         structured_status: int = 200,
         structured_error: str = "",
+        plan_reply: subprocess.CompletedProcess[str] | None = None,
         embed_returncode: int = 0,
         embed_status: int = 200,
         embed_error: str = "fixture embed failure",
@@ -316,6 +345,7 @@ class FakeHost:
         self.structured_finish = structured_finish.copy() if isinstance(structured_finish, list) else structured_finish
         self.structured_status = structured_status
         self.structured_error = structured_error
+        self.plan_reply = plan_reply
         self.embed_returncode = embed_returncode
         self.embed_status = embed_status
         self.embed_error = embed_error
@@ -650,6 +680,10 @@ class FakeHost:
                 )
             if input is not None and json.loads(input).get("stream") is False:
                 request = json.loads(input)
+                if schema_name(request) == "query_plan":
+                    if self.plan_reply is not None:
+                        return self.plan_reply
+                    return completed(command, stdout=plan_completion(json.dumps(plan_document(plan.PLAN_MIN_SUB_QUERIES))))
                 if isinstance(request.get("response_format"), Mapping):
                     return completed(command, stdout=self._structured_reply())
                 return completed(
@@ -1078,6 +1112,19 @@ class CommandTests(unittest.TestCase):
                 host.needle_content = sample.needle.expected
         return host
 
+    def make_judged_plan_host(self) -> FakeHost:
+        """Give the fictitious hardware profile a count from the loaded sample."""
+
+        host = self.make_host()
+        locked = models.load_models_lock(MODELS_PATH, host=host).lock
+        assert locked is not None
+        document = yaml.safe_load(host.files[SAMPLE_PATH])
+        count = next(iter(document["plan"]["sub_queries"].values()))
+        document["plan"]["sub_queries"] = {locked.reference: count}
+        host.files[SAMPLE_PATH] = yaml.safe_dump(document, sort_keys=False)
+        host.plan_reply = completed((), stdout=plan_completion(json.dumps(plan_document(count))))
+        return host
+
     def make_frontend(
         self, *, behaviors: Mapping[str, Mapping[str, object]] | None = None,
         signin_error: OwuiError | None = None,
@@ -1134,10 +1181,19 @@ class CommandTests(unittest.TestCase):
         ]
 
     def structured_requests(self, host: FakeHost) -> list[dict[str, Any]]:
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
         return [
             json.loads(body) for argv, body, _ in host.runs
             if "exec" in argv and ENGINE_SERVICE_NAME in argv and body is not None
-            and isinstance(json.loads(body).get("response_format"), Mapping)
+            and schema_name(json.loads(body)) == sample.structured.schema_name
+        ]
+
+    def plan_requests(self, host: FakeHost) -> list[tuple[tuple[str, ...], str, float | None]]:
+        return [
+            (argv, body, timeout) for argv, body, timeout in host.runs
+            if "exec" in argv and ENGINE_SERVICE_NAME in argv and body is not None
+            and schema_name(json.loads(body)) == "query_plan"
         ]
 
     def research_requests(self, host: FakeHost) -> list[dict[str, Any]]:
@@ -1199,6 +1255,7 @@ class CommandTests(unittest.TestCase):
                 "needle-128k",
                 "needle-256k",
                 "structured",
+                "plan",
                 "smoke",
                 *(
                     f"{engine.FRONTEND_ROW_PREFIX}{case.id}"
@@ -2902,20 +2959,20 @@ class CommandTests(unittest.TestCase):
         self.assertIsInstance(kept["outcomes"], list)
         self.assertEqual(kept["outcomes"], ["stop"])
 
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
         structured_runs = [
             run
             for run in host.runs
             if "exec" in run[0]
             and ENGINE_SERVICE_NAME in run[0]
             and run[1] is not None
-            and isinstance(json.loads(run[1]).get("response_format"), Mapping)
+            and schema_name(json.loads(run[1])) == sample.structured.schema_name
         ]
         self.assertEqual(len(structured_runs), 1)
         request_text = structured_runs[0][1]
         assert request_text is not None
         request = json.loads(request_text)
-        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
-        assert sample is not None
         self.assertEqual(
             request["response_format"],
             {
@@ -3040,6 +3097,199 @@ class CommandTests(unittest.TestCase):
         self.assertIn("smoke: ok", output)
         self.assertNotIn("fixture invalid JSON", repr(backend.rows[0].detail))
 
+    def test_plan_request_and_audit_figures_for_a_judged_count(self) -> None:
+        """The row posts the turn's plan request and keeps the closed figures."""
+
+        host = self.make_judged_plan_host()
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        locked = models.load_models_lock(MODELS_PATH, host=host).lock
+        assert sample is not None and locked is not None
+        profile = locked.profile(locked.reference)
+        assert profile is not None
+        generator = profile.model(GENERATOR.role)
+        assert generator is not None
+        expected = sample.plan.sub_queries[profile.name]
+
+        code, output, backend = self.run_command(host)
+        self.assertEqual(code, 0, output)
+        requests = self.plan_requests(host)
+        self.assertEqual(len(requests), 1)
+        argv, body, timeout = requests[0]
+        self.assertEqual(argv, tuple(exec_argv(
+            RENDERED, GENERATOR.service_name, "sh", "-c", engine.ENGINE_CURL_SCRIPT,
+            "gideon-engine-verify", f"/run/secrets/{GENERATOR.secret_name}",
+            f"http://{GENERATOR.service_name}:{GENERATOR.port}/v1/chat/completions",
+            str(engine.STRUCTURED_TIMEOUT_SECONDS), GENERATOR.key_file_words,
+        )))
+        self.assertEqual(timeout, engine.STRUCTURED_TIMEOUT_SECONDS + engine.RUN_TIMEOUT_MARGIN_SECONDS)
+        messages, _ = plan.plan_messages((), sample.plan.message)
+        self.assertEqual(json.loads(body), plan.request_body(generator.serve.served_name, messages))
+        self.assertIn(
+            f"plan: ok — {plan.PLAN_VERSION} returned {expected} sub-queries, 11 completion tokens, answer in 1.7 s",
+            output,
+        )
+        self.assertLess(output.index("structured:"), output.index("plan:"))
+        self.assertLess(output.index("plan:"), output.index("smoke:"))
+        checks = self.kept_checks(backend)
+        names = list(checks)
+        self.assertEqual(names[names.index("structured"):names.index("structured") + 3], ["structured", "plan", "smoke"])
+        figures = {
+            "ok": True,
+            "http_status": 200,
+            "prompt_tokens": 19,
+            "completion_tokens": 11,
+            "elapsed_seconds": 1.7,
+            "first_byte_seconds": 0.3,
+            "mode": "on",
+            "reason": None,
+            "detail": None,
+            "intent": "doctrinal",
+            "sub_queries": expected,
+            "expected_sub_queries": expected,
+            "plan_version": plan.PLAN_VERSION,
+        }
+        self.assertEqual(checks["plan"], figures)
+        self.assertEqual(list(checks["plan"]), list(figures))
+
+    def test_plan_passes_without_judging_an_unread_profile(self) -> None:
+        host = self.make_host()
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        locked = models.load_models_lock(MODELS_PATH, host=host).lock
+        assert sample is not None and locked is not None
+        self.assertNotIn(locked.reference, sample.plan.sub_queries)
+
+        code, output, backend = self.run_command(host)
+        self.assertEqual(code, 0, output)
+        self.assertIn("; the count was not judged, since no count was read on this profile", output)
+        figures = self.kept_checks(backend)["plan"]
+        self.assertTrue(figures["ok"])
+        self.assertEqual(figures["mode"], "on")
+        self.assertEqual(figures["sub_queries"], plan.PLAN_MIN_SUB_QUERIES)
+        self.assertIsNone(figures["expected_sub_queries"])
+        self.assertEqual(len(self.plan_requests(host)), 1)
+
+    def test_plan_fallbacks_fail_after_one_request_with_the_engine_fix(self) -> None:
+        variants = (
+            ("fictitious free text", "stop", "unparsable", None),
+            (json.dumps(plan_document(plan.PLAN_MIN_SUB_QUERIES - 1)), "stop", "invalid", "sub_query_count"),
+            (None, "length", "truncated", None),
+        )
+        for content, finish, reason, detail in variants:
+            with self.subTest(reason=reason):
+                host = self.make_host(plan_reply=completed((), stdout=plan_completion(content, finish_reason=finish)))
+                observed: list[engine.StageResult] = []
+                code, output, backend = self.run_command(host, observe=observed.append)
+                row = next(row for row in observed if row.name == "plan")
+                self.assertEqual(code, 1, output)
+                self.assertFalse(row.ok)
+                self.assertIn(reason, row.detail)
+                if detail is not None:
+                    self.assertIn(detail, row.detail)
+                self.assertEqual(row.fix, engine._engine_fix(RENDERED, GENERATOR))
+                self.assertEqual(len(self.plan_requests(host)), 1)
+                figures = self.kept_checks(backend)["plan"]
+                self.assertFalse(figures["ok"])
+                self.assertEqual(figures["mode"], "fallback")
+                self.assertEqual(figures["reason"], reason)
+                self.assertEqual(figures["detail"], detail)
+                self.assertIsNone(figures["intent"])
+                self.assertIsNone(figures["sub_queries"])
+                self.assertEqual(figures["plan_version"], plan.PLAN_VERSION)
+                self.assertIn("smoke: ok", output)
+                self.assertIn("audit: ok", output)
+                self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+
+    def test_plan_count_change_fails_once_with_the_superseded_case_fix_and_no_text(self) -> None:
+        host = self.make_judged_plan_host()
+        locked = models.load_models_lock(MODELS_PATH, host=host).lock
+        assert locked is not None
+        document = yaml.safe_load(host.files[SAMPLE_PATH])
+        name_mark = "Fictitious Plan Case Name"
+        document["plan"]["message"] = f"Invented question about {name_mark}."
+        host.files[SAMPLE_PATH] = yaml.safe_dump(document, sort_keys=False)
+        sample = enginesample.load_sample(SAMPLE_PATH, host=host).sample
+        assert sample is not None
+        expected = sample.plan.sub_queries[locked.reference]
+        count = plan.PLAN_MAX_SUB_QUERIES if expected == plan.PLAN_MIN_SUB_QUERIES else plan.PLAN_MIN_SUB_QUERIES
+        response = plan_document(count)
+        response["case_names"] = [name_mark]
+        host.plan_reply = completed((), stdout=plan_completion(json.dumps(response)))
+
+        observed: list[engine.StageResult] = []
+        code, output, backend = self.run_command(host, observe=observed.append)
+        row = next(row for row in observed if row.name == "plan")
+        self.assertEqual(code, 1, output)
+        self.assertFalse(row.ok)
+        self.assertIn(f"returned {count} sub-queries, expected {expected}", row.detail)
+        self.assertIn(f"Run {report.command('engine verify')} by hand", row.fix)
+        self.assertIn(f"the plan returns {count} sub-queries on every run", row.fix)
+        self.assertIn("supersede the case under a new id", row.fix)
+        self.assertEqual(len(self.plan_requests(host)), 1)
+        figures = self.kept_checks(backend)["plan"]
+        self.assertFalse(figures["ok"])
+        self.assertEqual(figures["mode"], "on")
+        self.assertEqual(figures["sub_queries"], count)
+        self.assertEqual(figures["expected_sub_queries"], expected)
+        self.assertIn("smoke: ok", output)
+        self.assertIn("audit: ok", output)
+
+        profile = locked.profile(locked.reference)
+        assert profile is not None
+        generator = profile.model(GENERATOR.role)
+        assert generator is not None
+        direct = engine.plan_check(
+            self.make_host(plan_reply=host.plan_reply), RENDERED, case=sample.plan,
+            profile_name=locked.reference, served_name=generator.serve.served_name,
+            engine_fix=engine._engine_fix(RENDERED, GENERATOR),
+        )
+        self.assertFalse(direct.ok)
+        for marker in (sample.plan.message, name_mark, *response["sub_queries"]):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, output)
+                self.assertNotIn(marker, repr(observed))
+                self.assertNotIn(marker, repr(direct))
+                self.assertNotIn(marker, repr(backend.rows[0].detail))
+                self.assertNotIn(marker, row.fix)
+
+    def test_plan_request_failures_leave_mode_unread_and_keep_no_reply_text(self) -> None:
+        marker = "fictitious plan error body marker"
+        variants = (
+            (completed((), returncode=7, stdout=plan_completion(marker), stderr="fixture curl failed"),
+             None, f"{GENERATOR.words} request failed: non-zero exit 7 (fixture curl failed)"),
+            (completed((), stdout=json.dumps({"error": {"message": marker}})
+                       + "\n@gideon-engine-verify http_code=400 time_starttransfer=0.20 time_total=0.30\n"),
+             400, f"{GENERATOR.words} returned HTTP 400"),
+            (completed((), stdout=marker
+                       + "\n@gideon-engine-verify http_code=503 time_starttransfer=0.20 time_total=0.30\n"),
+             503, f"{GENERATOR.words} returned HTTP 503"),
+            (completed((), stdout=marker
+                       + "\n@gideon-engine-verify http_code=200 time_starttransfer=0.20 time_total=0.30\n"),
+             200, f"{GENERATOR.words} response body is not valid JSON"),
+        )
+        for reply, status, detail in variants:
+            with self.subTest(status=status):
+                host = self.make_host(plan_reply=reply)
+                observed: list[engine.StageResult] = []
+                code, output, backend = self.run_command(host, observe=observed.append)
+                row = next(row for row in observed if row.name == "plan")
+                self.assertEqual(code, 1, output)
+                self.assertFalse(row.ok)
+                self.assertEqual(row.detail, detail)
+                self.assertEqual(row.fix, engine._engine_fix(RENDERED, GENERATOR))
+                self.assertEqual(len(self.plan_requests(host)), 1)
+                figures = self.kept_checks(backend)["plan"]
+                self.assertFalse(figures["ok"])
+                self.assertEqual(figures["http_status"], status)
+                for key in ("mode", "reason", "detail", "intent", "sub_queries", "prompt_tokens", "completion_tokens"):
+                    self.assertIsNone(figures[key])
+                self.assertEqual(figures["plan_version"], plan.PLAN_VERSION)
+                self.assertNotIn(marker, output)
+                self.assertNotIn(marker, repr(observed))
+                self.assertNotIn(marker, repr(backend.rows[0].detail))
+                self.assertIn("smoke: ok", output)
+                self.assertIn("audit: ok", output)
+                self.assertEqual(backend.rows[0].detail["outcome"], "failed")
+
     def test_needle_failure_variants_keep_running_smoke_and_audit(self) -> None:
         variants = (
             ({"needle_content": ""}, "not recalled", engine._engine_fix(RENDERED, GENERATOR)),
@@ -3061,7 +3311,7 @@ class CommandTests(unittest.TestCase):
                 self.assertIn("smoke: ok", output)
                 checks = backend.rows[0].detail["checks"]
                 assert isinstance(checks, Mapping)
-                self.assertEqual(list(checks)[5], "smoke")
+                self.assertEqual(list(checks)[6], "smoke")
 
     def test_tokenize_failure_fails_all_needles_but_runs_smoke(self) -> None:
         host = self.make_host(tokenize_failure=True)
@@ -3081,7 +3331,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(
             list(checks),
             [
-                "sequence-cap", "needle-32k", "needle-128k", "needle-256k", "structured", "smoke",
+                "sequence-cap", "needle-32k", "needle-128k", "needle-256k", "structured", "plan", "smoke",
                 *expected_frontend, *(f"{engine.RESEARCH_ROW_PREFIX}{case.id}" for case in sample.research),
                 "embed-vectors", "embed-throughput", "embed-latency", "rerank-2-triple",
                 "rerank-2-flags", "rerank-2-latency", "rerank-2-throughput",

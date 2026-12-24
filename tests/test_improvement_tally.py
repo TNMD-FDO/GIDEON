@@ -13,6 +13,7 @@ from test_improvement_feedback import SITE_PATH, SITE_TEXT
 from test_improvement_proposals import REGISTRY_PATH, ReadOnlyHost
 
 from gideon.host import site
+from gideon.host.report import Problem
 from gideon.host.sysio import Command, Host, PathLike
 from gideon.improvement import (
     candidatesfile,
@@ -21,7 +22,7 @@ from gideon.improvement import (
     tally,
     triggers,
 )
-from gideon.improvement.sections import Row, SectionReport, demand, feedback
+from gideon.improvement.sections import Row, SectionReport, demand, feedback, review
 from gideon.improvement.sections import triggers as triggers_section
 
 CHECKOUT = Path("/tmp/fictional-checkout")
@@ -55,7 +56,7 @@ class GitHost:
 class TallyCase(unittest.TestCase):
     """A tally carries the report's counts and trigger figures alone."""
 
-    def test_detail_has_only_six_keys_and_the_trigger_section_rows(self) -> None:
+    def test_detail_has_only_seven_keys_and_the_trigger_section_rows(self) -> None:
         says = "Fictional prose that must not enter the audit row."
         trigger = triggers.Trigger(
             id="fictional-trigger",
@@ -72,6 +73,7 @@ class TallyCase(unittest.TestCase):
             triggers_section.evaluate_trigger(trigger, {"fictional_figure": (2,)})
         )
         demand_row = Row("court/fictional-missing-court/lookup", "counted", "2 turns")
+        review_row = Row("waiting", "counted", "Fictional review row text")
         walk = proposals.WalkResult(
             outcomes=(
                 proposals.SectionOutcome(
@@ -80,6 +82,10 @@ class TallyCase(unittest.TestCase):
                 proposals.SectionOutcome(
                     feedback.FEEDBACK_SECTION,
                     SectionReport("fictional ratings", (Row("fictional-office", "rated", "3"),)),
+                ),
+                proposals.SectionOutcome(
+                    review.REVIEW_SECTION,
+                    SectionReport("fictional review header", (review_row,), counts={"waiting": 3}),
                 ),
                 proposals.SectionOutcome(
                     demand.DEMAND_SECTION, SectionReport("fictional demand", (demand_row,))
@@ -91,7 +97,9 @@ class TallyCase(unittest.TestCase):
         )
         detail = tally.tally_detail(walk, False)
         self.assertEqual(set(detail), set(tally.DETAIL_KEYS))
+        self.assertEqual(set(detail), {"fired", "waiting", "sections", "skipped", "refused", "triggers", "git_dirty"})
         self.assertEqual(detail["fired"], 1)
+        self.assertEqual(detail["waiting"], 3)
         self.assertEqual(detail["sections"], len(walk.outcomes))
         self.assertEqual(detail["skipped"], 0)
         self.assertEqual(detail["refused"], 0)
@@ -104,6 +112,8 @@ class TallyCase(unittest.TestCase):
         self.assertNotIn("fictional-office", encoded)
         self.assertNotIn(demand_row.name, encoded)
         self.assertNotIn(demand_row.detail, encoded)
+        self.assertNotIn(review_row.detail, encoded)
+        self.assertNotIn("fictional review header", encoded)
 
         def strings(value: object) -> Sequence[str]:
             if isinstance(value, str):
@@ -119,6 +129,28 @@ class TallyCase(unittest.TestCase):
 
         for value in strings(detail):
             self.assertFalse(any(character in value for character in "\r\n\x00"))
+
+    def test_waiting_is_zero_when_rendered_empty_and_null_when_refused_or_absent(self) -> None:
+        other = proposals.SectionOutcome(
+            demand.DEMAND_SECTION, SectionReport("fictional counts", (), counts={"waiting": 9}),
+        )
+        cases = (
+            (
+                "rendered",
+                (proposals.SectionOutcome(review.REVIEW_SECTION, SectionReport("", (), counts={"waiting": 0})),),
+                0, 0,
+            ),
+            (
+                "refused",
+                (proposals.SectionOutcome(review.REVIEW_SECTION, Problem("Fictional read failed.", "Retry.")),),
+                1, None,
+            ),
+            ("absent", (), 0, None),
+        )
+        for name, outcomes, refused, expected in cases:
+            with self.subTest(name=name):
+                walk = proposals.WalkResult((other, *outcomes), fired=0, skipped=0, refused=refused)
+                self.assertEqual(tally.tally_detail(walk, None)["waiting"], expected)
 
     def test_eval_set_cut_tally_keeps_both_figures_and_no_question_text(self) -> None:
         registry = triggers.load_trigger_registry(REGISTRY_PATH).registry

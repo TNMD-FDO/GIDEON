@@ -6,16 +6,23 @@ import hashlib
 import io
 import json
 import os
+import runpy
 import shlex
+import signal
+import stat
 import subprocess
 import sys
+import textwrap
 import unittest
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
-from unittest.mock import patch
+from tempfile import TemporaryDirectory
+from types import ModuleType
+from typing import Any, cast
+from unittest.mock import Mock, patch
+from uuid import UUID
 
 import yaml  # type: ignore[import-untyped]
 from derivedstores_fake import (
@@ -32,15 +39,19 @@ from test_owui import Frontend, factory_for
 from test_render import artifact_source_files, trial_inputs
 from test_render_ci import inputs
 
-from gideon.host import cas, nogpu, owui, report, worker
+from gideon.cli import build_parser
+from gideon.evaluation import datafile, treeconfig
+from gideon.evaluation import sample as evaluation_sample
+from gideon.host import cas, nogpu, owui, report, siblingtree, worker
 from gideon.host import stack as host_stack
-from gideon.host.index import matters
+from gideon.host.index import matters, promote
 from gideon.host.index.record import GenerationRow
 from gideon.host.index.sample import sample_name
 from gideon.host.render import ARTIFACTS, RenderInputs
 from gideon.host.render.api import (
     API_COURTS_PATH,
     API_INSTRUCTION_PATH,
+    API_MOUNT_TARGET,
     API_SERVICE_NAME,
     EXTRACTION_SECRET_NAME,
     UPLOAD_SECRET_NAME,
@@ -52,6 +63,7 @@ from gideon.host.render.ci import (
     CI_OPENSEARCH_DATA_ROOT,
     CI_OPENSEARCH_RENDERED_DIR,
     CI_PORT,
+    CI_PROJECT,
     CI_QDRANT_DATA_ROOT,
     CI_ROOT,
     CI_SECRETS_DIR,
@@ -70,7 +82,9 @@ from gideon.host.render.ci import (
     ci_instruction,
     ci_manifest,
     ci_relays,
+    ci_service_names,
 )
+from gideon.host.render.command import RENDERED_DIRECTORY_MODE
 from gideon.host.render.compose import container_name, network_name
 from gideon.host.render.egress import INTERNAL_NETWORK_NAME
 from gideon.host.render.engine import (
@@ -92,17 +106,20 @@ from gideon.host.render.parse import (
     PARSE_PRIVATE_DIR_MODE,
     PARSE_SPOOL_ROOT_MODE,
     PARSE_UID,
+    parse_service_names,
     parse_spool_paths,
 )
+from gideon.host.render.qdrant import QDRANT_SERVICE_NAME
 from gideon.host.render.relay import RELAY_CONTAINER_PATH, RELAY_SOURCE
 from gideon.host.render.searxng import SEARXNG_SECRET_NAME
 from gideon.host.render.worker import DIR_MODE, WORKER_SERVICE_NAME
 from gideon.host.report import StageResult
 from gideon.host.secrets import PRODUCTION_SECRETS_DIR, EnsureResult
+from gideon.host.siblingtree import PUSH_TREE_NAME, TREES_HOME
 from gideon.host.steps.command import INSTALL_HOME
-from gideon.host.sysio import Command, PathLike
+from gideon.host.sysio import BoundedOutputHost, Command, PathLike, RealHost
 from gideon.worker import corpuscheck
-from tools.cistack import cli
+from tools.cistack import cli, program
 from tools.cistack import run as cistack_run
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -156,7 +173,8 @@ class FakeHost:
             },
         }
         self.stats: dict[str, os.stat_result | OSError] = {}
-        self.read_errors: dict[str, OSError] = {}
+        self.lstats: dict[str, os.stat_result | OSError] = {}
+        self.read_errors: dict[str, OSError | UnicodeError] = {}
         self.directories: set[str] = {CI_ROOT, CI_SECRETS_DIR, cistack_run.backuplock.LOCK_DIR}
         self.commands: list[tuple[str, ...]] = []
         self.inputs: list[tuple[tuple[str, ...], str | None]] = []
@@ -194,6 +212,22 @@ class FakeHost:
         )
         if command[0] in self.failing_programs:
             return completed(command, returncode=1, stderr="fixture failure\n")
+        if command[:2] == ("mv", "-T"):
+            _, _, source, target = command
+            self.events.append(("mv", source))
+
+            def moved(path: str) -> str:
+                if path == source or path.startswith(source + "/"):
+                    return target + path[len(source):]
+                return path
+
+            self.files = {moved(path): value for path, value in self.files.items()}
+            self.directories = {moved(path) for path in self.directories}
+            # The path records follow the moved directories; events keep the calls' order and paths.
+            self.mkdirs = [(moved(path), mode) for path, mode in self.mkdirs]
+            self.chowns = [(moved(path), uid, gid) for path, uid, gid in self.chowns]
+            self.chmods = [(moved(path), mode) for path, mode in self.chmods]
+            return completed(command)
         if command == tuple(host_stack.exec_argv(CI_ROOT, WORKER_SERVICE_NAME, "python", "-m", "gideon.worker.corpuscheck")):
             if isinstance(self.corpus_check_result, OSError):
                 raise self.corpus_check_result
@@ -292,7 +326,7 @@ class FakeHost:
             raise FileNotFoundError(key)
         prefix = key.rstrip("/") + "/"
         children: set[str] = set()
-        for candidate in (*self.files, *self.directories):
+        for candidate in (*self.files, *self.directories, *self.lstats):
             if not candidate.startswith(prefix):
                 continue
             remainder = candidate.removeprefix(prefix)
@@ -315,6 +349,15 @@ class FakeHost:
             raise FileNotFoundError(os.fspath(path))
         mode = 0o040755 if key in self.directories else 0o100644
         return os.stat_result((mode, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key in self.lstats:
+            value = self.lstats[key]
+            if isinstance(value, OSError):
+                raise value
+            return value
+        return self.stat(path)
 
     def hold_backup_lock(self, record: str) -> None:
         path = cistack_run.backuplock.BACKUP_LOCK.path
@@ -386,6 +429,25 @@ def ci_stack() -> cistack_run.CiStack:
         base_url=f"http://127.0.0.1:{CI_PORT}",
         checkout=ROOT,
     )
+
+
+class RealRenderHost(RealHost):
+    """Render files and directories locally with a fictitious service group and owners."""
+
+    def __init__(self, project_dir: Path) -> None:
+        super().__init__()
+        self.project_dir = project_dir
+        self.chowns: list[tuple[str, int, int]] = []
+
+    def run(self, argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if tuple(argv) == ("getent", "group", "gideon"):
+            return completed(argv, stdout="gideon:x:1001:\n")
+        assert tuple(argv[:2]) == ("mv", "-T") and len(argv) == 4
+        assert all(Path(path).parent == self.project_dir for path in argv[2:])
+        return super().run(argv, **kwargs)
+
+    def chown(self, path: PathLike, uid: int, gid: int) -> None:
+        self.chowns.append((os.fspath(path), uid, gid))
 
 
 class Preconditions(unittest.TestCase):
@@ -569,23 +631,47 @@ class Preconditions(unittest.TestCase):
         self.assertIn((CI_OPENSEARCH_DATA_ROOT, 0o700), host.mkdirs)
         self.assertIn((CI_OPENSEARCH_RENDERED_DIR, 0o755), host.mkdirs)
         self.assertIn((f"{CI_OPENSEARCH_RENDERED_DIR}/security", 0o755), host.mkdirs)
+        rendered_directories = sorted((
+            f"{CI_ROOT}/open-webui", f"{CI_ROOT}/{API_SERVICE_NAME}",
+            CI_OPENSEARCH_RENDERED_DIR, f"{CI_OPENSEARCH_RENDERED_DIR}/security",
+        ))
+        rendered_modes = [(path, RENDERED_DIRECTORY_MODE) for path in rendered_directories]
+        self.assertEqual([entry for entry in host.chmods if entry[0] in rendered_directories], rendered_modes)
         service_gid = cistack_run.secrets.service_group_gid(host)
         assert service_gid is not None
         self.assertIn((CI_QDRANT_DATA_ROOT, 0, service_gid), host.chowns)
         self.assertIn((CI_OPENSEARCH_DATA_ROOT, OPENSEARCH_UID, OPENSEARCH_GID), host.chowns)
-        roots = ((CI_WORK_ROOT, DIR_MODE), (CI_CAS_ROOT, cas.DIRECTORY_MODE),
-                 (CI_CASELAW_CAS_ROOT, cas.DIRECTORY_MODE))
-        for root, mode in roots:
+        roots = (
+            (CI_QDRANT_DATA_ROOT, 0o750, 0, service_gid),
+            (CI_OPENSEARCH_DATA_ROOT, 0o700, OPENSEARCH_UID, OPENSEARCH_GID),
+            (CI_WORK_ROOT, DIR_MODE, 0, service_gid),
+            (CI_CAS_ROOT, cas.DIRECTORY_MODE, 0, service_gid),
+            (CI_CASELAW_CAS_ROOT, cas.DIRECTORY_MODE, 0, service_gid),
+        )
+        for root, mode, uid, gid in roots:
+            temporary = root + cistack_run._MAKING_SUFFIX
+            self.assertIn(root, host.directories)
+            self.assertNotIn(temporary, host.directories)
             self.assertEqual([entry for entry in host.mkdirs if entry[0] == root], [(root, mode)])
-            self.assertEqual([entry for entry in host.chowns if entry[0] == root], [(root, 0, service_gid)])
+            self.assertEqual([entry for entry in host.chowns if entry[0] == root], [(root, uid, gid)])
             self.assertEqual([entry for entry in host.chmods if entry[0] == root], [(root, mode)])
+            self.assertEqual(
+                [event for event in host.events if event[1] == temporary],
+                [(verb, temporary) for verb in ("mkdir", "chown", "chmod", "mv")],
+            )
+            self.assertIn(("mv", "-T", temporary, root), host.commands)
         host.writes.clear()
+        host.events.clear()
         self.assertTrue(cistack_run._render_stage(ci_stack(), host, render_inputs).ok)
         self.assertEqual(len(host.writes), 5 + len(opensearch_artifacts))
-        for root, mode in roots:
+        self.assertEqual([entry for entry in host.chmods if entry[0] in rendered_directories], rendered_modes * 2)
+        for root, mode, uid, gid in roots:
+            temporary = root + cistack_run._MAKING_SUFFIX
             self.assertEqual([entry for entry in host.mkdirs if entry[0] == root], [(root, mode)])
-            self.assertEqual([entry for entry in host.chowns if entry[0] == root], [(root, 0, service_gid)])
+            self.assertEqual([entry for entry in host.chowns if entry[0] == root], [(root, uid, gid)])
             self.assertEqual([entry for entry in host.chmods if entry[0] == root], [(root, mode)])
+            self.assertFalse(any(path == temporary for _, path in host.events))
+            self.assertEqual(host.commands.count(("mv", "-T", temporary, root)), 1)
 
     def test_render_leaves_existing_data_roots_untouched(self) -> None:
         host = FakeHost()
@@ -603,6 +689,174 @@ class Preconditions(unittest.TestCase):
         self.assertFalse(any(path in roots for path, _ in host.mkdirs))
         self.assertFalse(any(path in roots for path, _, _ in host.chowns))
         self.assertFalse(any(path in roots for path, _ in host.chmods))
+
+    def test_real_render_sets_directory_modes_under_restrictive_umask(self) -> None:
+        expected_modes = {
+            f"{CI_ROOT}/open-webui": RENDERED_DIRECTORY_MODE,
+            f"{CI_ROOT}/{API_SERVICE_NAME}": RENDERED_DIRECTORY_MODE,
+            CI_OPENSEARCH_RENDERED_DIR: RENDERED_DIRECTORY_MODE,
+            f"{CI_OPENSEARCH_RENDERED_DIR}/security": RENDERED_DIRECTORY_MODE,
+            CI_QDRANT_DATA_ROOT: 0o750,
+            CI_OPENSEARCH_DATA_ROOT: 0o700,
+            CI_WORK_ROOT: DIR_MODE,
+            CI_CAS_ROOT: cas.DIRECTORY_MODE,
+            CI_CASELAW_CAS_ROOT: cas.DIRECTORY_MODE,
+            CI_SPOOL_ROOT: PARSE_SPOOL_ROOT_MODE,
+            **dict.fromkeys(CI_SPOOL_DIRECTORIES, PARSE_PRIVATE_DIR_MODE),
+        }
+        with TemporaryDirectory() as directory:
+            project = Path(directory)
+            sibling = replace(ci_stack(), project_dir=project, secrets_dir=project / "secrets")
+            host = RealRenderHost(project)
+            render_inputs = inputs()
+            previous_umask = os.umask(0o077)
+            try:
+                result = cistack_run._render_stage(sibling, host, render_inputs)
+                self.assertTrue(result.ok, result.detail)
+                for path, mode in expected_modes.items():
+                    rendered = project / Path(path).relative_to(CI_ROOT)
+                    with self.subTest(path=path):
+                        self.assertTrue(rendered.is_dir())
+                        self.assertEqual(stat.S_IMODE(rendered.stat().st_mode), mode)
+                narrowed = project / Path(CI_OPENSEARCH_RENDERED_DIR).name / "security"
+                narrowed.chmod(0o700)
+                result = cistack_run._render_stage(sibling, host, render_inputs)
+                self.assertTrue(result.ok, result.detail)
+                self.assertEqual(stat.S_IMODE(narrowed.stat().st_mode), RENDERED_DIRECTORY_MODE)
+            finally:
+                os.umask(previous_umask)
+
+    def test_render_finishes_new_root_after_interrupted_creation(self) -> None:
+        root = CI_QDRANT_DATA_ROOT
+        temporary = root + cistack_run._MAKING_SUFFIX
+        for failure in ("chmod", "chown", "mv"):
+            with self.subTest(failure=failure):
+                host = FakeHost()
+                render_inputs = inputs()
+                if failure == "mv":
+                    host.failing_programs.add("mv")
+                    result = cistack_run._render_stage(ci_stack(), host, render_inputs)
+                    host.failing_programs.clear()
+                    self.assertIn(f"mv -T {temporary} {root}", result.detail)
+                    self.assertIn("fixture failure", result.detail)
+                else:
+                    operation = getattr(host, failure)
+
+                    def interrupted(path: PathLike, *args: int, operation: Callable[..., None] = operation) -> None:
+                        if os.fspath(path) == temporary:
+                            raise OSError("fictitious interruption")
+                        operation(path, *args)
+
+                    with patch.object(host, failure, interrupted):
+                        result = cistack_run._render_stage(ci_stack(), host, render_inputs)
+                    self.assertIn("fictitious interruption", result.detail)
+
+                self.assertFalse(result.ok)
+                self.assertEqual(result.name, "render")
+                self.assertIn("CI render files could not be written", result.detail)
+                self.assertEqual(result.fix, cistack_run._RENDER_FIX)
+                self.assertFalse(host.exists(root))
+                self.assertIn(temporary, host.directories)
+                self.assertEqual(host.listdir(temporary), [])
+                host.mkdirs.clear()
+                host.chowns.clear()
+                host.chmods.clear()
+                host.events.clear()
+
+                result = cistack_run._render_stage(ci_stack(), host, render_inputs)
+
+                self.assertTrue(result.ok, result.detail)
+                self.assertIn(root, host.directories)
+                self.assertFalse(host.exists(temporary))
+                self.assertEqual(
+                    [event for event in host.events if event[1] == temporary],
+                    [(verb, temporary) for verb in ("mkdir", "chown", "chmod", "mv")],
+                )
+                service_gid = cistack_run.secrets.service_group_gid(host)
+                assert service_gid is not None
+                self.assertIn((root, 0, service_gid), host.chowns)
+                self.assertIn((root, 0o750), host.chmods)
+                self.assertIn(("mv", "-T", temporary, root), host.commands)
+
+    def test_render_finishes_an_empty_temporary_for_an_absent_root(self) -> None:
+        host = FakeHost()
+        root = CI_WORK_ROOT
+        temporary = root + cistack_run._MAKING_SUFFIX
+        host.directories.add(temporary)
+
+        result = cistack_run._render_stage(ci_stack(), host, inputs())
+
+        self.assertTrue(result.ok, result.detail)
+        self.assertIn(root, host.directories)
+        self.assertFalse(host.exists(temporary))
+        service_gid = cistack_run.secrets.service_group_gid(host)
+        assert service_gid is not None
+        self.assertIn((root, 0, service_gid), host.chowns)
+        self.assertIn((root, DIR_MODE), host.chmods)
+        self.assertIn(("mv", "-T", temporary, root), host.commands)
+
+    def test_render_refuses_unsafe_temporaries_before_any_write(self) -> None:
+        temporary = CI_CASELAW_CAS_ROOT + cistack_run._MAKING_SUFFIX
+        for kind in ("link", "file", "nonempty directory"):
+            with self.subTest(kind=kind):
+                host = FakeHost()
+                if kind == "link":
+                    host.lstats[temporary] = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                elif kind == "file":
+                    host.files[temporary] = "fictitious contents"
+                else:
+                    host.directories.add(temporary)
+                    host.files[f"{temporary}/entry"] = "fictitious contents"
+
+                result = cistack_run._render_stage(ci_stack(), host, inputs())
+
+                self.assertEqual(result, StageResult(
+                    "render", False, f"CI data root temporary is not an empty directory: {temporary}",
+                    f"Inspect and remove {temporary} as root, then run {cistack_run._UP_COMMAND} again.",
+                ))
+                self.assertEqual(host.events, [])
+                self.assertEqual(host.commands, [])
+                self.assertEqual((host.mkdirs, host.chowns, host.chmods, host.writes), ([], [], [], []))
+                self.assertFalse(host.exists(CI_CASELAW_CAS_ROOT))
+
+    def test_real_render_refuses_temporary_symlink_without_touching_its_target(self) -> None:
+        with TemporaryDirectory() as directory:
+            project = Path(directory) / "ci"
+            project.mkdir()
+            target = Path(directory) / "target"
+            target.mkdir()
+            target.chmod(0o711)
+            temporary = project / (Path(CI_CASELAW_CAS_ROOT).name + cistack_run._MAKING_SUFFIX)
+            temporary.symlink_to(target, target_is_directory=True)
+            sibling = replace(ci_stack(), project_dir=project, secrets_dir=project / "secrets")
+            host = RealRenderHost(project)
+
+            result = cistack_run._render_stage(sibling, host, inputs())
+
+            self.assertEqual(result, StageResult(
+                "render", False, f"CI data root temporary is not an empty directory: {temporary}",
+                f"Inspect and remove {temporary} as root, then run {cistack_run._UP_COMMAND} again.",
+            ))
+            self.assertTrue(temporary.is_symlink())
+            self.assertEqual(list(project.iterdir()), [temporary])
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o711)
+            self.assertEqual(host.chowns, [])
+
+    def test_render_refuses_temporary_beside_existing_root_as_foreign(self) -> None:
+        host = FakeHost()
+        root = CI_CASELAW_CAS_ROOT
+        temporary = root + cistack_run._MAKING_SUFFIX
+        host.directories.update((root, temporary))
+
+        result = cistack_run._render_stage(ci_stack(), host, inputs())
+
+        self.assertEqual(result, StageResult(
+            "render", False, f"foreign file(s) under CI data root: {temporary}", cistack_run._FOREIGN_FIX,
+        ))
+        self.assertEqual(host.events, [])
+        self.assertEqual(host.commands, [])
+        self.assertIn(root, host.directories)
+        self.assertIn(temporary, host.directories)
 
     def test_render_owns_the_spool_directories_and_repairs_an_interrupted_converge(self) -> None:
         host = FakeHost()
@@ -1023,6 +1277,97 @@ class SmokeCommand(unittest.TestCase):
                         self.assertEqual(len(host.commands), 1)
                         self.assertNotIn(lock_path, host.locks)
 
+    def test_push_smoke_skips_a_worktree_mount_before_the_job_query(self) -> None:
+        """A cycle's sibling proof holds the sibling between its stages, the engine lock free (run 51096959096)."""
+        push = replace(ci_stack(), checkout=TREES_HOME / PUSH_TREE_NAME / ("a" * 64))
+        mounted = TREES_HOME / "the-siblings-harnesses-run-as-the-sessions-account" / ("b" * 64)
+        for quoted in (False, True):
+            with self.subTest(quoted=quoted):
+                host = FakeHost()
+                source = f"{mounted}/gideon:{API_MOUNT_TARGET}:ro"
+                host.files[f"{CI_ROOT}/compose.yaml"] = (
+                    f'services:\n  gideon-api:\n    volumes:\n    - {json.dumps(source) if quoted else source}\n'
+                )
+                host.job_returncode = 2
+                before_files = host.files.copy()
+                output = io.StringIO()
+
+                with contextlib.redirect_stdout(output):
+                    code = cistack_run.smoke(
+                        push, host, site_path=SITE_PATH, sleep=lambda _: None,
+                        run_eval=lambda *args, **kwargs: self.fail("evaluated over a held sibling"),
+                    )
+
+                self.assertEqual(code, 0)
+                self.assertEqual(output.getvalue().splitlines(), [
+                    "preconditions: ok — engine lock taken",
+                    "skipped: ok — the sibling mounts the tree copy of "
+                    "the-siblings-harnesses-run-as-the-sessions-account, a cycle's sibling proof; "
+                    "the sibling untouched, nothing evaluated, nothing recorded",
+                ])
+                self.assertEqual(host.job_read_locks, [])
+                self.assertEqual(host.commands, [])
+                self.assertEqual(host.files, before_files)
+                self.assertEqual(host.writes, [])
+                self.assertNotIn(cistack_run.backuplock.ENGINE_LOCK.path, host.locks)
+
+    def test_push_smoke_on_an_idle_sibling_still_refuses_a_failed_job_query(self) -> None:
+        """Only a worktree's tree copy reads as held; the push's own, a tag's, or a checkout's mount is idle."""
+        push = replace(ci_stack(), checkout=TREES_HOME / PUSH_TREE_NAME / ("a" * 64))
+        worktree = replace(ci_stack(), checkout=TREES_HOME / "a-cycle" / ("c" * 64))
+        held = f"{TREES_HOME}/another-cycle/{'b' * 64}/gideon:{API_MOUNT_TARGET}:ro"
+        for label, stack, source in (
+            ("push copy", push, f"{TREES_HOME}/{PUSH_TREE_NAME}/{'d' * 64}/gideon:{API_MOUNT_TARGET}:ro"),
+            ("tag export", push, f"/var/lib/gideon-dev/tags/v1.2.3/{'e' * 40}/gideon:{API_MOUNT_TARGET}:ro"),
+            ("release tree", push, f"/opt/gideon/gideon:{API_MOUNT_TARGET}:ro"),
+            ("primary", push, f"/home/dev/src/GIDEON/gideon:{API_MOUNT_TARGET}:ro"),
+            ("no document", push, None),
+            ("a worktree's own smoke", worktree, held),
+        ):
+            with self.subTest(label):
+                host = FakeHost()
+                if source is not None:
+                    host.files[f"{CI_ROOT}/compose.yaml"] = (
+                        f"services:\n  gideon-api:\n    volumes:\n    - {source}\n"
+                    )
+                else:
+                    # The job query runs only over a rendered document, so its failure needs one.
+                    host.files[f"{CI_ROOT}/compose.yaml"] = "services: {}\n"
+                host.job_returncode = 2
+                output = io.StringIO()
+
+                with contextlib.redirect_stdout(output):
+                    code = cistack_run.smoke(stack, host, site_path=SITE_PATH, sleep=lambda _: None)
+
+                self.assertEqual(code, 1)
+                detail, _, _ = output.getvalue().strip().partition(" Fix: ")
+                self.assertEqual(detail, "preconditions: refuse — index job query failed (exit 2)")
+                self.assertEqual(host.job_read_locks, [True])
+                self.assertNotIn(cistack_run.backuplock.ENGINE_LOCK.path, host.locks)
+
+    def test_push_smoke_refuses_an_unreadable_sibling_document(self) -> None:
+        push = replace(ci_stack(), checkout=TREES_HOME / PUSH_TREE_NAME / ("a" * 64))
+        host = FakeHost()
+        host.files[f"{CI_ROOT}/compose.yaml"] = "services: {}\n"
+        host.read_errors[f"{CI_ROOT}/compose.yaml"] = PermissionError("fixture denial")
+        output = io.StringIO()
+
+        with contextlib.redirect_stdout(output):
+            code = cistack_run.smoke(
+                push, host, site_path=SITE_PATH, sleep=lambda _: None,
+                run_eval=lambda *args, **kwargs: self.fail("evaluated over an unread sibling"),
+            )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            output.getvalue().strip(),
+            "preconditions: refuse — the sibling's rendered document could not be read: fixture denial "
+            "Fix: Restore read access to the sibling's rendered compose.yaml, then retry.",
+        )
+        self.assertEqual(host.job_read_locks, [])
+        self.assertEqual(host.commands, [])
+        self.assertNotIn(cistack_run.backuplock.ENGINE_LOCK.path, host.locks)
+
     def test_smoke_converges_then_calls_eval_with_selected_checkout(self) -> None:
         host = FakeHost()
         events: list[str] = []
@@ -1102,6 +1447,1276 @@ class SmokeCommand(unittest.TestCase):
         self.assertIn("tools.cistack smoke", output.getvalue())
         self.assertIn("ps -p", output.getvalue())
         self.assertEqual(host.commands, [])
+
+
+class HarnessHost(FakeHost):
+    """Record the frame's document and container reads with its normal lock seam."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.containers: dict[str, tuple[str, list[dict[str, str]]]] = {}
+        self.mount_reply: dict[str, subprocess.CompletedProcess[str] | OSError] = {}
+
+    def stat(self, path: PathLike) -> os.stat_result:
+        if str(path) == cistack_run.backuplock.BACKUP_LOCK.path:
+            self.events.append(("backup-lock", ""))
+        return super().stat(path)
+
+    def read_text(self, path: PathLike, *, encoding: str = "utf-8") -> str:
+        if str(path) == f"{CI_ROOT}/compose.yaml":
+            self.events.append(("document", ""))
+        return super().read_text(path, encoding=encoding)
+
+    def read_bytes(self, path: PathLike) -> bytes:
+        return self.read_text(path).encode("utf-8")
+
+    def run(self, argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = super().run(argv, **kwargs)
+        command = tuple(argv)
+        if command[:3] == ("docker", "network", "inspect"):
+            self.events.append(("network", command[3]))
+        elif command[:2] == ("docker", "ps"):
+            self.events.append(("containers", ""))
+            result = completed(command, stdout="\n".join(self.containers))
+        elif command[:3] == ("docker", "container", "inspect"):
+            self.events.append(("mounts", ""))
+            rows = []
+            for container in command[5:]:
+                service, mounts = self.containers[container]
+                rows.append(json.dumps(service) + "\t" + json.dumps(mounts))
+            result = completed(command, stdout="\n".join(rows))
+        else:
+            return result
+        override = self.mount_reply.get(self.events[-1][0])
+        if isinstance(override, OSError):
+            raise override
+        return override if override is not None else result
+
+    def mount(self, checkout: Path, *, document: bool = True, running: bool = True) -> None:
+        source = str(checkout / "gideon")
+        if document:
+            self.files[f"{CI_ROOT}/compose.yaml"] = yaml.safe_dump({"services": {
+                API_SERVICE_NAME: {"volumes": [f"{source}:{API_MOUNT_TARGET}:ro"]},
+                WORKER_SERVICE_NAME: {"volumes": [{"type": "bind", "source": source, "target": API_MOUNT_TARGET}]},
+                "postgres": {"volumes": ["/example/data:/example/target:ro"]},
+            }})
+        if running:
+            self.containers = {
+                f"{index:064x}": (service, [
+                    {"Type": "bind", "Source": source, "Destination": API_MOUNT_TARGET},
+                ] if service != "postgres" else [
+                    {"Type": "bind", "Source": "/example/data", "Destination": "/example/target"},
+                ])
+                for index, service in enumerate((API_SERVICE_NAME, WORKER_SERVICE_NAME, "postgres"), 1)
+            }
+
+
+class ProgramHost(HarnessHost):
+    """Serve the sibling's mounts and a container's bounded program reply."""
+
+    def __init__(self, checkout: Path) -> None:
+        super().__init__()
+        self.mount(checkout)
+        self.bounded_calls: list[tuple[tuple[str, ...], bytes, int, float]] = []
+        self.program_code = 0
+        self.program_output = b"fictitious program output\n"
+        self.program_started = True
+        self.program_error: subprocess.SubprocessError | None = None
+        self.cleanup_calls: list[tuple[tuple[str, ...], float | None]] = []
+        self.cleanup_reply = completed([], stdout="0|0\n")
+        self.cleanup_error: subprocess.SubprocessError | None = None
+        self.before_program: Callable[[], None] | None = None
+        self.after_inspection: Callable[[int], None] | None = None
+
+    def mount(self, checkout: Path, *, document: bool = True, running: bool = True) -> None:
+        source = str(checkout / "gideon")
+        source_services = {API_SERVICE_NAME, WORKER_SERVICE_NAME, *parse_service_names()}
+        if document:
+            self.files[f"{CI_ROOT}/compose.yaml"] = yaml.safe_dump({"services": {
+                name: {"volumes": [f"{source}:{API_MOUNT_TARGET}:ro"] if name in source_services else []}
+                for name in ci_service_names()
+            }})
+        if running:
+            self.containers = {
+                f"{index:064x}": (name, [
+                    {"Type": "bind", "Source": source, "Destination": API_MOUNT_TARGET},
+                ] if name in source_services else [])
+                for index, name in enumerate(ci_service_names(), 1)
+            }
+
+    def run(self, argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = super().run(argv, **kwargs)
+        command = tuple(argv)
+        if command[:4] == ("docker", "exec", "--user", "postgres"):
+            self.cleanup_calls.append((command, kwargs.get("timeout")))
+            self.events.append(("cleanup", ""))
+            if self.cleanup_error is not None:
+                raise self.cleanup_error
+            if command[4] not in self.containers:
+                return completed(argv, returncode=1)
+            return self.cleanup_reply
+        if command[:3] == ("docker", "container", "inspect") and self.after_inspection is not None:
+            self.after_inspection(self.events.count(("mounts", "")))
+        return result
+
+    def run_bounded(
+        self, argv: Command, *, input: bytes, limit: int, timeout: float,
+    ) -> subprocess.CompletedProcess[bytes]:
+        command = tuple(argv)
+        self.commands.append(command)
+        self.events.append(("program", ""))
+        self.bounded_calls.append((command, input, limit, timeout))
+        if self.before_program is not None:
+            self.before_program()
+        if self.program_error is not None:
+            raise self.program_error
+        if command[3:5] == ("--user", "postgres"):
+            target = command[5]
+            words = shlex.split(command[-1])
+            start = words[words.index("-c", words.index("psql")) + 1].removeprefix("\\echo ")
+        else:
+            target = command[3]
+            start = command[-1]
+        if target not in self.containers:
+            return subprocess.CompletedProcess(list(argv), 1, b"", b"")
+        reply = start.encode("ascii") + b"\n" + self.program_output if self.program_started else self.program_output
+        if len(reply) > limit:
+            raise ValueError("child reply exceeds its byte bound")
+        return subprocess.CompletedProcess(list(argv), self.program_code, reply, b"")
+
+    def container(self, service: str) -> str:
+        [container] = [container for container, (name, _) in self.containers.items() if name == service]
+        return container
+
+
+class ProgramCommand(unittest.TestCase):
+    def setUp(self) -> None:
+        self.checkout = TREES_HOME / "example-cycle" / ("a" * 64)
+        self.other = TREES_HOME / "another-cycle" / ("b" * 64)
+        self.source = b"print('fictitious program output')\n"
+
+    def call(
+        self, host: ProgramHost, service: str = API_SERVICE_NAME, *, source: bytes | None = None,
+        trailing: bool = True,
+    ) -> tuple[int, str]:
+        output = io.StringIO()
+        with (
+            io.TextIOWrapper(io.BytesIO(self.source if source is None else source)) as stdin,
+            patch.object(sys, "stdin", stdin),
+            contextlib.redirect_stdout(output),
+        ):
+            status = cli.main(
+                ["program", "--checkout", str(self.checkout), service, *(["-"] if trailing else [])],
+                host=host,
+            )
+        self.assertEqual(host.lock_events, [])
+        self.assertEqual(host.writes, [])
+        return status, output.getvalue()
+
+    def assert_no_program(self, host: ProgramHost) -> None:
+        self.assertEqual(host.bounded_calls, [])
+        self.assertFalse(any(command[:2] == ("docker", "exec") for command in host.commands))
+
+    def test_each_python_service_runs_by_checked_id_between_mount_reads(self) -> None:
+        services = set(ci_service_names()) - {
+            QDRANT_SERVICE_NAME, OPENSEARCH_SERVICE_NAME,
+            RELAY_SERVICE_NAME, RECORD_RELAY_SERVICE_NAME, EMBED_RELAY_SERVICE_NAME, RERANK_RELAY_SERVICE_NAME,
+        }
+        self.assertEqual(set(program.SERVICES), services)
+        self.assertEqual(program.SERVICES["postgres"], "postgres")
+        python_services = services - {"postgres"}
+        self.assertEqual({name for name, kind in program.SERVICES.items() if kind == "python"}, python_services)
+        listing = (
+            "docker", "ps", "--quiet", "--no-trunc", "--filter", f"label=com.docker.compose.project={CI_PROJECT}",
+        )
+        for service in sorted(python_services):
+            with self.subTest(service=service):
+                host = ProgramHost(self.checkout)
+                container = host.container(service)
+                status, output = self.call(host, service, trailing=service != API_SERVICE_NAME)
+                self.assertEqual(status, 0, output)
+                [(argv, source, limit, timeout)] = host.bounded_calls
+                start = argv[-1]
+                self.assertRegex(start, r"^[0-9a-f]+$")
+                self.assertEqual(argv, ("docker", "exec", "-i", container, "python", "-I", "-c",
+                                        program.PYTHON_SUPERVISOR, start))
+                self.assertEqual(source, self.source)
+                self.assertEqual(limit, program.MAX_OUTPUT_BYTES + len(start.encode("ascii") + b"\n"))
+                self.assertEqual(timeout, program.TIMEOUT_SECONDS + program.DEADLINE_GRACE_SECONDS)
+                self.assertEqual(host.commands.count(listing), 3)
+                self.assertEqual([event for event, _ in host.events], [
+                    "document", "containers", "mounts", "containers", "mounts", "program",
+                    "document", "containers", "mounts",
+                ])
+                first, reply, row, last = output.splitlines()
+                self.assertTrue(first.startswith("mount: ok — "))
+                self.assertEqual(reply, host.program_output.decode().rstrip("\n"))
+                self.assertEqual(row, f"program: ok — {service}: status 0; {len(host.program_output)} bytes")
+                self.assertEqual(last, first)
+                self.assertEqual(host.cleanup_calls, [])
+
+    def assert_postgres_calls(self, host: ProgramHost, source: bytes) -> None:
+        container = host.container("postgres")
+        [(argv, sent, limit, timeout)] = host.bounded_calls
+        self.assertEqual(argv[:-1], ("docker", "exec", "-i", "--user", "postgres", container, "sh", "-c"))
+        launch = argv[-1]
+        words = shlex.split(launch)
+        client_name = words[0].removeprefix("PGAPPNAME=")
+        start = words[words.index("-c", words.index("psql")) + 1].removeprefix("\\echo ")
+        self.assertRegex(client_name, r"^[0-9a-f]+$")
+        self.assertRegex(start, r"^[0-9a-f]+$")
+        self.assertNotEqual(client_name, start)
+        self.assertEqual(launch, (
+            f"PGAPPNAME='{client_name}' PGOPTIONS='-c statement_timeout={program.TIMEOUT_SECONDS}s' "
+            f"exec timeout {program.TIMEOUT_SECONDS}s psql -X -w -v ON_ERROR_STOP=1 -U postgres -d gideon "
+            f"-c '\\echo {start}' -f - 2>&1"
+        ))
+        self.assertEqual(sent, source)
+        self.assertEqual(limit, program.MAX_OUTPUT_BYTES + len(start.encode("ascii") + b"\n"))
+        self.assertEqual(timeout, program.TIMEOUT_SECONDS + program.DEADLINE_GRACE_SECONDS)
+        [(cleanup, cleanup_timeout)] = host.cleanup_calls
+        self.assertEqual(cleanup, (
+            "docker", "exec", "--user", "postgres", container, "timeout", f"{program.DEADLINE_GRACE_SECONDS}s",
+            "psql", "-X", "-w", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "gideon", "-tA", "-c",
+            "WITH sessions AS MATERIALIZED (SELECT pid FROM pg_catalog.pg_stat_activity "
+            f"WHERE application_name = '{client_name}' AND pid <> pg_catalog.pg_backend_pid()), "
+            "terminations AS MATERIALIZED (SELECT "
+            f"pg_catalog.pg_terminate_backend(pid, {program.DEADLINE_GRACE_SECONDS * 1000}) AS ended FROM sessions) "
+            "SELECT count(*) FILTER (WHERE ended), count(*) FROM terminations;",
+        ))
+        self.assertEqual(cleanup_timeout, 2 * program.DEADLINE_GRACE_SECONDS)
+        self.assertEqual([event for event, _ in host.events], [
+            "document", "containers", "mounts", "containers", "mounts", "program", "cleanup",
+            "document", "containers", "mounts",
+        ])
+
+    def test_postgres_vector_and_cleanup_after_every_program_status(self) -> None:
+        source = b"SELECT 'fictitious output';\n"
+        for code in (0, 3, 124):
+            with self.subTest(code=code):
+                host = ProgramHost(self.checkout)
+                host.program_code = code
+                host.cleanup_reply = completed([], stdout="2|2\n")
+                status, output = self.call(host, "postgres", source=source)
+                self.assertEqual(status, code, output)
+                self.assert_postgres_calls(host, source)
+                first, reply, row, cleanup, last = output.splitlines()
+                self.assertTrue(first.startswith("mount: ok — "))
+                self.assertEqual(cleanup, "program-cleanup: ok — postgres: ended 2 of 2 sessions")
+                self.assertEqual(reply, host.program_output.decode().rstrip("\n"))
+                self.assertIn(f"program: {'ok' if code == 0 else 'refuse'} — postgres: status {code}; "
+                              f"{len(host.program_output)} bytes", row)
+                if code == 124:
+                    self.assertIn(f"{program.TIMEOUT_SECONDS}-second bound", row)
+                self.assertEqual(last, first)
+
+    def test_postgres_cannot_connect_and_still_attempts_cleanup(self) -> None:
+        host = ProgramHost(self.checkout)
+        host.program_started = False
+        host.program_code = 2
+        host.program_output = b"fictitious connection refusal\n"
+        source = b"SELECT 1;\n"
+        status, output = self.call(host, "postgres", source=source)
+        self.assertEqual(status, 1, output)
+        self.assert_postgres_calls(host, source)
+        first, row, cleanup, last = output.splitlines()
+        self.assertTrue(first.startswith("mount: ok — "))
+        self.assertEqual(cleanup, "program-cleanup: ok — postgres: ended 0 of 0 sessions")
+        self.assertIn("program: refuse — postgres: did not start", row)
+        self.assertNotIn("status", row)
+        self.assertNotIn(host.program_output.decode().strip(), output)
+        self.assertEqual(last, first)
+
+    def test_postgres_cleanup_after_output_bound_and_host_deadline(self) -> None:
+        source = b"SELECT 'fictitious output';\n"
+        for failure in ("output", "deadline"):
+            with self.subTest(failure=failure):
+                host = ProgramHost(self.checkout)
+                host.cleanup_reply = completed([], stdout="1|1\n")
+                if failure == "output":
+                    host.program_output *= program.MAX_OUTPUT_BYTES // len(host.program_output) + 1
+                    detail = f"output exceeds the {program.MAX_OUTPUT_BYTES}-byte bound"
+                else:
+                    host.program_error = subprocess.TimeoutExpired(
+                        [], program.TIMEOUT_SECONDS + program.DEADLINE_GRACE_SECONDS,
+                    )
+                    detail = "the host deadline passed"
+                status, output = self.call(host, "postgres", source=source)
+                self.assertEqual(status, 1, output)
+                self.assert_postgres_calls(host, source)
+                first, row, cleanup, last = output.splitlines()
+                self.assertTrue(first.startswith("mount: ok — "))
+                self.assertEqual(cleanup, "program-cleanup: ok — postgres: ended 1 of 1 sessions")
+                self.assertIn(f"program: refuse — postgres: {detail}; 0 bytes printed", row)
+                if failure == "deadline":
+                    self.assertIn(f"{program.TIMEOUT_SECONDS}-second bound", row)
+                self.assertEqual(last, first)
+
+    def test_no_postgres_target_starts_no_program_or_cleanup(self) -> None:
+        host = ProgramHost(self.checkout)
+        del host.containers[host.container("postgres")]
+        status, output = self.call(host, "postgres", source=b"SELECT 1;\n")
+        self.assertEqual(status, 1, output)
+        self.assertIn("program: refuse — postgres: did not start", output)
+        self.assertNotIn("program-cleanup:", output)
+        self.assert_no_program(host)
+        self.assertEqual(host.cleanup_calls, [])
+
+    def test_postgres_cleanup_refusal_fails_a_success_and_keeps_a_failed_status(self) -> None:
+        source = b"SELECT 1;\n"
+        for code, reply, detail in (
+            (0, completed([], returncode=1, stdout="2|2\n"), "ending program sessions exited 1"),
+            (3, completed([], stdout="fictitious count"), "could not read the ended session count"),
+            (124, completed([], stdout="1|2\n"), "ended 1 of 2 sessions"),
+            (0, subprocess.TimeoutExpired([], program.DEADLINE_GRACE_SECONDS), "could not end program sessions"),
+        ):
+            with self.subTest(code=code, detail=detail):
+                host = ProgramHost(self.checkout)
+                host.program_code = code
+                if isinstance(reply, subprocess.SubprocessError):
+                    host.cleanup_error = reply
+                else:
+                    host.cleanup_reply = reply
+                status, output = self.call(host, "postgres", source=source)
+                self.assertEqual(status, code or 1, output)
+                self.assert_postgres_calls(host, source)
+                row = output.splitlines()[-2]
+                self.assertIn(f"program-cleanup: refuse — postgres: {detail}", row)
+                self.assertIn(" Fix: ", row)
+                self.assertIn(f"status {code}; {len(host.program_output)} bytes", output)
+
+    def test_postgres_last_mount_refusal_overrides_program_status_after_cleanup(self) -> None:
+        for code in (0, 3, 124):
+            with self.subTest(code=code):
+                host = ProgramHost(self.checkout)
+                host.program_code = code
+                host.before_program = lambda host=host: host.mount(self.other)
+                status, output = self.call(host, "postgres", source=b"SELECT 1;\n")
+                self.assertEqual(status, 1, output)
+                self.assertEqual(len(host.cleanup_calls), 1)
+                self.assertIn("program-cleanup: ok", output)
+                self.assertIn(f"status {code}; {len(host.program_output)} bytes", output)
+                self.assertIn("mount: refuse — the sibling was converged during the program", output.splitlines()[-1])
+
+    def test_invalid_word_and_input_refuse_before_any_docker_call(self) -> None:
+        for service, source, detail in (
+            ("fictitious-service", self.source, "unknown program service"),
+            (RELAY_SERVICE_NAME, self.source, "unknown program service"),
+            (QDRANT_SERVICE_NAME, self.source, "unknown program service"),
+            (API_SERVICE_NAME, b"", "program is empty"),
+            (API_SERVICE_NAME, b"x" * (datafile.MAX_BYTES + 1), f"{datafile.MAX_BYTES}-byte bound"),
+        ):
+            with self.subTest(service=service, size=len(source)):
+                host = ProgramHost(self.checkout)
+                status, output = self.call(host, service, source=source)
+                self.assertEqual(status, 2, output)
+                self.assertIn(detail, output)
+                self.assertIn(" Fix: ", output)
+                self.assertNotIn("mount:", output)
+                self.assertEqual(host.commands, [])
+                self.assert_no_program(host)
+
+    def test_first_mount_of_another_tree_refuses_before_lookup(self) -> None:
+        host = ProgramHost(self.other)
+        status, output = self.call(host)
+        self.assertEqual(status, 1, output)
+        self.assertIn("mount: refuse — the sibling mounts another tree", output)
+        self.assertIn("gideon-dev-ci-up", output)
+        self.assertNotIn("program:", output)
+        self.assertEqual([event for event, _ in host.events], ["document", "containers", "mounts"])
+        self.assert_no_program(host)
+
+    def test_target_mount_changes_after_first_read(self) -> None:
+        host = ProgramHost(self.checkout)
+        container = host.container(API_SERVICE_NAME)
+        name, mounts = host.containers[container]
+        wrong, restored = "c" * 64, "d" * 64
+
+        def change_mount(read: int) -> None:
+            if read == 1:
+                del host.containers[container]
+                host.containers[wrong] = (name, [{**mounts[0], "Source": str(self.other / "gideon")}])
+            elif read == 2:
+                del host.containers[wrong]
+                host.containers[restored] = (name, mounts)
+
+        host.after_inspection = change_mount
+        status, output = self.call(host)
+        self.assertEqual(status, 1, output)
+        first, row, last = output.splitlines()
+        self.assertTrue(first.startswith("mount: ok — "))
+        self.assertIn("program: refuse", row)
+        self.assertIn("did not start", row)
+        self.assertIn("target does not mount the selected checkout", row)
+        self.assertIn("gideon-dev-ci-up", row)
+        self.assertEqual(last, first)
+        self.assert_no_program(host)
+
+    def test_replaced_or_vanished_target_fails_by_checked_id(self) -> None:
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                host = ProgramHost(self.checkout)
+                service = WORKER_SERVICE_NAME
+                container = host.container(service)
+                replacement = "e" * 64
+
+                def remove_target(
+                    *, host=host, container=container, replacement=replacement, replaced=replaced,
+                ) -> None:
+                    removed = host.containers.pop(container)
+                    if replaced:
+                        host.containers[replacement] = removed
+
+                host.before_program = remove_target
+                status, output = self.call(host, service)
+                self.assertEqual(status, 1, output)
+                [(argv, _, _, _)] = host.bounded_calls
+                self.assertEqual(argv[3], container)
+                self.assertNotIn(replacement, argv)
+                self.assertNotIn(container, host.containers)
+                self.assertEqual(replacement in host.containers, replaced)
+                self.assertIn(f"program: refuse — {service}: did not start", output)
+                self.assertNotIn("status 1", output)
+                self.assertTrue(output.splitlines()[-1].startswith("mount: ok — "))
+
+    def test_last_mount_refusal_overrides_any_program_status(self) -> None:
+        for code in (0, 7, 124):
+            for change in ("document", "container", "both"):
+                with self.subTest(code=code, change=change):
+                    host = ProgramHost(self.checkout)
+                    host.program_code = code
+                    host.before_program = lambda host=host, change=change: host.mount(
+                        self.other, document=change != "container", running=change != "document",
+                    )
+                    status, output = self.call(host, "open-webui")
+                    self.assertEqual(status, 1, output)
+                    self.assertEqual(len(host.bounded_calls), 1)
+                    self.assertTrue(output.splitlines()[0].startswith("mount: ok — "))
+                    self.assertIn(f"status {code}; {len(host.program_output)} bytes", output)
+                    self.assertIn("mount: refuse — the sibling was converged during the program", output.splitlines()[-1])
+                    self.assertIn("gideon-dev-ci-up", output.splitlines()[-1])
+
+    def test_no_container_or_two_containers_refuse(self) -> None:
+        for count in (0, 2):
+            with self.subTest(count=count):
+                host = ProgramHost(self.checkout)
+                service = WORKER_SERVICE_NAME
+                container = host.container(service)
+                if count == 0:
+                    del host.containers[container]
+                else:
+                    host.containers["e" * 64] = host.containers[container]
+                status, output = self.call(host, service)
+                self.assertEqual(status, 1, output)
+                first, row, last = output.splitlines()
+                self.assertTrue(first.startswith("mount: ok — "))
+                self.assertIn(f"program: refuse — {service}: did not start", row)
+                self.assertIn(f"found {count}", row)
+                self.assertIn("gideon-dev-ci-up", row)
+                self.assertEqual(last, first)
+                self.assert_no_program(host)
+
+    def test_program_status_stands_including_a_silent_exit_one(self) -> None:
+        for code in (1, 7, 124):
+            with self.subTest(code=code):
+                host = ProgramHost(self.checkout)
+                host.program_code = code
+                host.program_output = b""
+                status, output = self.call(host)
+                self.assertEqual(status, code, output)
+                first, row, last = output.splitlines()
+                self.assertTrue(first.startswith("mount: ok — "))
+                self.assertIn(f"program: refuse — {API_SERVICE_NAME}: status {code}; 0 bytes", row)
+                self.assertNotIn("did not start", row)
+                self.assertIn(" Fix: ", row)
+                if code == 124:
+                    self.assertIn(f"{program.TIMEOUT_SECONDS}-second bound", row)
+                self.assertEqual(last, first)
+
+    def test_repeated_start_value_is_program_output(self) -> None:
+        host = ProgramHost(self.checkout)
+        start = "f" * 32
+        host.program_output = start.encode("ascii") + b"\nfictitious output\n"
+        with patch.object(program.secrets, "token_hex", return_value=start):
+            status, output = self.call(host, source=f"print({start!r})\nprint('fictitious output')\n".encode())
+        self.assertEqual(status, 0, output)
+        first, repeated, reply, row, last = output.splitlines()
+        self.assertEqual(repeated, start)
+        self.assertEqual(reply, "fictitious output")
+        self.assertEqual(row, f"program: ok — {API_SERVICE_NAME}: status 0; {len(host.program_output)} bytes")
+        self.assertEqual(last, first)
+
+    def test_output_bound_and_host_deadline_refuse_without_printing_output(self) -> None:
+        for failure in ("output", "deadline"):
+            with self.subTest(failure=failure):
+                host = ProgramHost(self.checkout)
+                if failure == "output":
+                    host.program_output *= program.MAX_OUTPUT_BYTES // len(host.program_output) + 1
+                    detail = f"output exceeds the {program.MAX_OUTPUT_BYTES}-byte bound"
+                else:
+                    host.program_error = subprocess.TimeoutExpired(
+                        [], program.TIMEOUT_SECONDS + program.DEADLINE_GRACE_SECONDS,
+                    )
+                    detail = "the host deadline passed"
+                status, output = self.call(host)
+                self.assertEqual(status, 1, output)
+                first, row, last = output.splitlines()
+                self.assertTrue(first.startswith("mount: ok — "))
+                self.assertIn(f"program: refuse — {API_SERVICE_NAME}: {detail}; 0 bytes printed", row)
+                self.assertIn(" Fix: ", row)
+                if failure == "deadline":
+                    self.assertIn(f"{program.TIMEOUT_SECONDS}-second bound", row)
+                self.assertEqual(last, first)
+                self.assertEqual(len(host.bounded_calls), 1)
+
+
+class ProgramSupervisor(unittest.TestCase):
+    def run_supervisor(
+        self, body: str, *, code: int, reply: bytes = b"", descendants: tuple[str, ...] = (), shorten: bool = False,
+    ) -> None:
+        supervisor = program.PYTHON_SUPERVISOR
+        if shorten:
+            bound = f"deadline = time.monotonic() + {program.TIMEOUT_SECONDS}"
+            self.assertIn(bound, supervisor)
+            supervisor = supervisor.replace(bound, "deadline = time.monotonic() + 1.5", 1)
+        start = "fictitious-start"
+        with TemporaryDirectory() as directory:
+            records = Path(directory)
+            source = textwrap.dedent(f"""\
+                import os, sys, time
+                from pathlib import Path
+                def record(name):
+                    (Path({directory!r}) / name).write_text(str(os.getpid()))
+                record("child")
+                """) + textwrap.dedent(body)
+            names = ("child", *descendants)
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", supervisor, start],
+                    input=source.encode(), capture_output=True, timeout=8, check=False,
+                )
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, start.encode() + b"\n" + reply)
+                for name in names:
+                    pid = int((records / name).read_text())
+                    self.assertFalse(Path(f"/proc/{pid}").exists(), f"{name} {pid} was left behind")
+            finally:
+                for name in names:
+                    record = records / name
+                    if record.exists():
+                        pid = int(record.read_text())
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(pid, signal.SIGKILL)
+
+    def test_program_ends_with_its_status_and_both_streams(self) -> None:
+        self.run_supervisor("""
+            print("fictitious stdout", flush=True)
+            print("fictitious stderr", file=sys.stderr, flush=True)
+            raise SystemExit(7)
+            """, code=7, reply=b"fictitious stdout\nfictitious stderr\n")
+
+    def test_hanging_program_is_ended_and_reaped_at_the_bound(self) -> None:
+        self.run_supervisor("time.sleep(30)\n", code=124, shorten=True)
+
+    def test_orphan_is_ended_and_reaped_even_in_its_own_session(self) -> None:
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                self.run_supervisor(f"""
+                    read, write = os.pipe()
+                    if os.fork() == 0:
+                        os.close(read)
+                        if {detached!r}:
+                            os.setsid()
+                        record("orphan")
+                        os.write(write, b"ready")
+                        os.close(write)
+                        time.sleep(30)
+                        os._exit(0)
+                    os.close(write)
+                    assert os.read(read, 5) == b"ready"
+                    os.close(read)
+                    """, code=0, descendants=("orphan",))
+
+    def test_closed_streams_do_not_let_a_hanging_program_escape(self) -> None:
+        self.run_supervisor("""
+            os.close(0)
+            os.close(1)
+            os.close(2)
+            time.sleep(30)
+            """, code=124, shorten=True)
+
+
+class LockedRun(unittest.TestCase):
+    def setUp(self) -> None:
+        self.checkout = siblingtree.TREES_HOME / "example-cycle" / ("a" * 64)
+        self.other = siblingtree.TREES_HOME / "another-cycle" / ("b" * 64)
+        self.sibling = replace(ci_stack(), checkout=self.checkout)
+        self.lock = cistack_run.backuplock.ENGINE_LOCK.path
+
+    def call(
+        self, host: HarnessHost, *, over: str | None = None, selected: cistack_run.CiStack | None = None,
+        code: int = 0, converge_code: int = 0, mismatch: tuple[str, str] | None = None,
+        recorded: bool = False, compete: bool = False,
+    ) -> tuple[int, str, Mock, Mock]:
+        sibling = selected or self.sibling
+
+        def change_mount() -> None:
+            assert mismatch is not None
+            if mismatch[1] == "document":
+                path = f"{CI_ROOT}/compose.yaml"
+                document = yaml.safe_load(host.files[path])
+                document["services"][WORKER_SERVICE_NAME]["volumes"][0]["source"] = str(self.other / "gideon")
+                host.files[path] = yaml.safe_dump(document)
+            elif mismatch[1] == "container":
+                for service, mounts in host.containers.values():
+                    if service == WORKER_SERVICE_NAME:
+                        mounts[0]["Source"] = str(self.other / "gideon")
+            else:
+                host.containers = {
+                    container: value for container, value in host.containers.items() if value[0] != API_SERVICE_NAME
+                }
+
+        def converge(*args: object, **kwargs: object) -> int:
+            self.assertEqual(args, (sibling, host))
+            self.assertIn(self.lock, host.locks)
+            self.assertEqual(kwargs["lock_detail"], "engine lock taken")
+            self.assertFalse(kwargs["inspect_networks"])
+            self.assertEqual(kwargs["site_path"], SITE_PATH)
+            host.events.append(("converge", ""))
+            host.mount(sibling.checkout)
+            if mismatch is not None and mismatch[0] == "first":
+                change_mount()
+            return converge_code
+
+        def body(names: list[str]) -> int:
+            host.events.append(("body", ""))
+            record = cistack_run.backuplock.parse(host.locks[self.lock])
+            self.assertIsNotNone(record)
+            assert record is not None
+            self.assertEqual(record.command, "tools.cistack turns")
+            if compete:
+                before = host.commands[:]
+                with patch.object(cistack_run.backuplock.os, "getpid", return_value=record.pid + 1):
+                    self.assertEqual(cistack_run.up(sibling, host, site_path=SITE_PATH), 1)
+                self.assertEqual(host.commands, before)
+                self.assertIn(self.lock, host.locks)
+            if recorded:
+                names.append("run fictitious-run")
+            if mismatch is not None and mismatch[0] == "last":
+                change_mount()
+            return code
+
+        output = io.StringIO()
+        with (
+            patch.object(cistack_run, "_up_stages", side_effect=converge) as up,
+            contextlib.redirect_stdout(output),
+        ):
+            harness = Mock(side_effect=body)
+            status = cistack_run._locked_run(sibling, host, "turns", harness, site_path=SITE_PATH, over=over)
+        return status, output.getvalue(), up, harness
+
+    def assert_refused(self, host: HarnessHost, *, over: str | None = None,
+                       selected: cistack_run.CiStack | None = None, detail: str) -> None:
+        before = host.files.copy()
+        status, output, converge, body = self.call(host, over=over, selected=selected)
+        self.assertEqual(status, 1, output)
+        self.assertIn("preconditions: refuse", output)
+        self.assertIn(detail, output)
+        self.assertIn(" Fix: ", output)
+        self.assertNotIn("skipped:", output)
+        converge.assert_not_called()
+        body.assert_not_called()
+        self.assertEqual(host.files, before)
+        self.assertEqual(host.writes, [])
+        self.assertNotIn(self.lock, host.locks)
+
+    def test_frame_order_and_second_up_under_the_lock(self) -> None:
+        host = HarnessHost()
+        host.mount(self.checkout)
+        status, output, converge, body = self.call(host, compete=True)
+        self.assertEqual(status, 0, output)
+        converge.assert_called_once()
+        body.assert_called_once()
+        self.assertEqual([event for event, _ in host.events if event != "mkdir"], [
+            "take-lock", "backup-lock", "network", "network", "document", "containers", "mounts", "read-job",
+            "converge", "document", "containers", "mounts", "body", "document", "containers", "mounts", "release-lock",
+        ])
+        self.assertTrue(all(held for _, held in host.engine_lock_reads))
+        self.assertEqual(host.lock_events, [("take", self.lock), ("take", self.lock), ("release", self.lock)])
+        self.assertNotIn(self.lock, host.locks)
+        self.assertIn("the engine lock is held by tools.cistack turns", output)
+        row = f"mount: ok — the sibling mounts {'/'.join(self.checkout.parts[-2:])}"
+        self.assertEqual(output.splitlines()[0], row)
+        self.assertEqual(output.splitlines()[-2], row)
+        self.assertTrue(output.splitlines()[-1].startswith("skew: ok — "))
+        self.assertEqual(host.commands.count((
+            "docker", "ps", "--quiet", "--no-trunc", "--filter", f"label=com.docker.compose.project={cistack_run.CI_PROJECT}",
+        )), 3)
+
+    def test_root_and_held_engine_refuse_before_any_command(self) -> None:
+        host = HarnessHost()
+        host.euid = 1
+        self.assert_refused(host, detail="root is required")
+        self.assertEqual(host.lock_events, [])
+        self.assertEqual(host.commands, [])
+        host.euid = 0
+        holder = cistack_run.backuplock.Record("fictitious holder", os.getpid() + 1, datetime(2030, 1, 2, tzinfo=UTC))
+        host.locks[self.lock] = holder.to_json()
+        status, output, converge, body = self.call(host)
+        self.assertEqual(status, 1)
+        self.assertIn(holder.command, output)
+        self.assertIn(f"ps -p {holder.pid}", output)
+        converge.assert_not_called()
+        body.assert_not_called()
+        self.assertEqual(host.commands, [])
+        self.assertEqual(host.writes, [])
+        self.assertEqual(host.locks[self.lock], holder.to_json())
+
+    def test_backup_network_and_job_refusals(self) -> None:
+        for reason in ("backup", "unreadable-record", "unreadable-table", "invalid-encoding",
+                       "network", "network-read", "job", "job-read"):
+            with self.subTest(reason=reason):
+                host = HarnessHost()
+                holder = cistack_run.backuplock.Record("fictitious restore", 12345, datetime(2030, 1, 2, tzinfo=UTC))
+                if reason in {"backup", "unreadable-record", "unreadable-table", "invalid-encoding"}:
+                    host.hold_backup_lock(holder.to_json() if reason == "backup" else "fictitious unreadable holder")
+                    if reason == "unreadable-table":
+                        host.read_errors[cistack_run.backuplock.LOCK_TABLE] = OSError("fictitious read failure")
+                    elif reason == "invalid-encoding":
+                        host.read_errors[cistack_run.backuplock.BACKUP_LOCK.path] = UnicodeDecodeError(
+                            "utf-8", b"\xff", 0, 1, "fictitious bad encoding",
+                        )
+                    detail = holder.command if reason == "backup" else (
+                        "record unreadable" if reason == "unreadable-record" else "backup lock could not be read"
+                    )
+                elif reason in {"network", "network-read"}:
+                    network = network_name(INTEGRATION_NETWORK_NAME)
+                    host.network_results[network] = (
+                        completed([], returncode=1, stderr=f"network {network} not found")
+                        if reason == "network" else OSError("fictitious Docker failure")
+                    )
+                    detail = INTEGRATION_NETWORK_NAME
+                else:
+                    host.mount(self.checkout)
+                    host.job_id = 98765
+                    host.job_returncode = int(reason == "job-read")
+                    detail = "job 98765" if reason == "job" else "index"
+                self.assert_refused(host, detail=detail)
+                if reason not in {"job", "job-read"}:
+                    self.assertNotIn(("document", ""), host.events)
+                    self.assertEqual(host.job_read_locks, [])
+
+    def test_standing_mounts_and_takeover(self) -> None:
+        raw = Path("/example/repository/.claude/worktrees")
+        own_raw, other_raw = raw / "example-cycle", raw / "another-cycle"
+        older = self.checkout.with_name("c" * 64)
+        tag = siblingtree.TAGS_HOME / "v9876.0.0" / ("d" * 40)
+        push = siblingtree.TREES_HOME / siblingtree.PUSH_TREE_NAME / ("e" * 64)
+        cases = (
+            (self.checkout, None, True), (self.checkout, INSTALL_HOME, True),
+            (self.checkout, tag, True), (self.checkout, push, True),
+            (self.checkout, older, True), (own_raw, own_raw, True),
+            (own_raw, older, True), (self.checkout, own_raw, False), (self.checkout, self.other, False),
+            (self.checkout, other_raw, False), (own_raw, other_raw, False),
+            (tag, self.checkout, False), (tag, own_raw, False),
+        )
+        for selected, standing, admitted in cases:
+            for over in (None, "example-cycle", "another-cycle", "third-cycle"):
+                with self.subTest(selected=selected, standing=standing, over=over):
+                    host = HarnessHost()
+                    if standing is not None:
+                        host.mount(standing)
+                    sibling = replace(self.sibling, checkout=selected)
+                    slug = (standing.parent.name if standing is not None and standing.is_relative_to(siblingtree.TREES_HOME)
+                            else standing.name if standing is not None else None)
+                    if admitted or over == slug:
+                        status, output, converge, body = self.call(host, selected=sibling, over=over)
+                        self.assertEqual(status, 0, output)
+                        converge.assert_called_once()
+                        body.assert_called_once()
+                    else:
+                        self.assert_refused(host, selected=sibling, over=over, detail=f"worktree {slug}")
+                        self.assertEqual(host.job_read_locks, [])
+
+    def test_unknown_disagreeing_and_unreadable_mounts_refuse(self) -> None:
+        for reason in ("unknown", "bad-tree", "bad-slug", "bad-tag", "bad-commit", "document", "invalid-document",
+                       "disagree", "containers-only", "listing", "inspection", "invalid-listing", "invalid-inspection",
+                       "missing-mount"):
+            for over in (None, "another-cycle", "third-cycle"):
+                with self.subTest(reason=reason, over=over):
+                    host = HarnessHost()
+                    host.mount(self.other)
+                    if reason == "unknown":
+                        host.mount(Path("/example/unrecognized"))
+                    elif reason == "bad-tree":
+                        host.mount(siblingtree.TREES_HOME / "another-cycle" / "bad-digest")
+                    elif reason == "bad-slug":
+                        host.mount(siblingtree.TREES_HOME / "invalid slug" / ("f" * 64))
+                    elif reason == "bad-tag":
+                        host.mount(siblingtree.TAGS_HOME / "example" / ("f" * 40))
+                    elif reason == "bad-commit":
+                        host.mount(siblingtree.TAGS_HOME / "v9876.0.0" / "fictitious-commit")
+                    elif reason == "document":
+                        host.read_errors[f"{CI_ROOT}/compose.yaml"] = PermissionError("fictitious private diagnostic")
+                    elif reason == "invalid-document":
+                        host.files[f"{CI_ROOT}/compose.yaml"] = "services: ["
+                    elif reason == "disagree":
+                        host.mount(self.checkout, document=False)
+                    elif reason == "containers-only":
+                        host.files.pop(f"{CI_ROOT}/compose.yaml")
+                        if over == "another-cycle":
+                            status, output, _, _ = self.call(host, over=over)
+                            self.assertEqual(status, 0, output)
+                            continue
+                    elif reason in {"listing", "inspection"}:
+                        key = "containers" if reason == "listing" else "mounts"
+                        host.mount_reply[key] = completed([], returncode=1, stdout="fictitious reply")
+                    elif reason in {"invalid-listing", "invalid-inspection"}:
+                        key = "containers" if reason == "invalid-listing" else "mounts"
+                        host.mount_reply[key] = completed([], stdout="fictitious reply")
+                    else:
+                        host.containers[f"{1:064x}"] = (API_SERVICE_NAME, [])
+                    detail = "worktree another-cycle" if reason == "containers-only" else "the sibling"
+                    self.assert_refused(host, over=over, detail=detail)
+                    self.assertEqual(host.job_read_locks, [])
+
+    def test_standing_document_alone_needs_the_named_takeover(self) -> None:
+        for over in (None, "another-cycle", "third-cycle"):
+            with self.subTest(over=over):
+                host = HarnessHost()
+                host.mount(self.other, running=False)
+                if over == "another-cycle":
+                    status, output, _, _ = self.call(host, over=over)
+                    self.assertEqual(status, 0, output)
+                else:
+                    self.assert_refused(host, over=over, detail="worktree another-cycle")
+                    self.assertNotIn(("mounts", ""), host.events)
+
+    def test_first_and_last_mount_refusals_and_body_code(self) -> None:
+        for when in ("first", "last"):
+            for source in ("document", "container", "missing-api"):
+                for code in (0, 7):
+                    with self.subTest(when=when, source=source, code=code):
+                        host = HarnessHost()
+                        status, output, converge, body = self.call(
+                            host, code=code, mismatch=(when, source), recorded=True,
+                        )
+                        self.assertEqual(status, 1, output)
+                        converge.assert_called_once()
+                        detail = ("the sibling's document or running API source mount is absent"
+                                  if source == "missing-api" else "the sibling mounts another tree")
+                        self.assertIn(f"mount: refuse — {detail}", output)
+                        if when == "first":
+                            body.assert_not_called()
+                            self.assertNotIn("fictitious-run", output)
+                            self.assertNotIn("skew:", output)
+                        else:
+                            body.assert_called_once()
+                            self.assertIn("recorded run fictitious-run", output)
+                            self.assertTrue(output.splitlines()[-1].startswith("skew: ok — "))
+                        self.assertEqual(host.lock_events[-1], ("release", self.lock))
+                        self.assertNotIn(self.lock, host.locks)
+        status, output, _, body = self.call(HarnessHost(), code=7)
+        self.assertEqual(status, 7, output)
+        body.assert_called_once()
+        status, output, _, body = self.call(HarnessHost(), converge_code=1)
+        self.assertEqual(status, 1, output)
+        body.assert_not_called()
+
+    def test_parser_refusals_precede_the_engine_lock_and_converge(self) -> None:
+        for words, detail in (
+            (["turns", "--repeat", "0"], "repeat must be positive"),
+            (["eval-run", "fictitious-slice"], "unrecognized arguments: fictitious-slice"),
+        ):
+            with self.subTest(words=words):
+                host = HarnessHost()
+                host.mount(self.checkout)
+                before = host.files.copy()
+                output, errors = io.StringIO(), io.StringIO()
+                with (
+                    patch.object(cistack_run, "_up_stages") as converge,
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors),
+                    self.assertRaises(SystemExit) as refused,
+                ):
+                    cli.main([*words, "--checkout", str(self.checkout)], host=host, site_path=SITE_PATH)
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn(detail, errors.getvalue())
+                self.assertEqual(output.getvalue(), "")
+                converge.assert_not_called()
+                self.assertEqual((host.lock_events, host.commands, host.writes), ([], [], []))
+                self.assertEqual(host.files, before)
+
+    def test_raised_body_still_reads_mount_and_skew_before_releasing_the_lock(self) -> None:
+        for error in (SystemExit(2), RuntimeError("fictitious body failure")):
+            for mismatch in (False, True):
+                with self.subTest(error=error, mismatch=mismatch):
+                    host = HarnessHost()
+                    host.mount(self.checkout)
+                    output = io.StringIO()
+
+                    def body(recorded: list[str], *, host=host, error=error, mismatch=mismatch) -> int:
+                        self.assertIn(self.lock, host.locks)
+                        recorded.append("run fictitious-run")
+                        if mismatch:
+                            host.mount(self.other, document=False)
+                        raise error
+
+                    with (
+                        patch.object(cistack_run, "_up_stages", return_value=0),
+                        contextlib.redirect_stdout(output),
+                        self.assertRaises(type(error)) as raised,
+                    ):
+                        cistack_run._locked_run(self.sibling, host, "turns", body, site_path=SITE_PATH)
+                    self.assertIs(raised.exception, error)
+                    first, last, skew = output.getvalue().splitlines()
+                    self.assertTrue(first.startswith("mount: ok — "))
+                    if mismatch:
+                        self.assertIn("mount: refuse — the sibling mounts another tree", last)
+                        self.assertIn("recorded run fictitious-run", last)
+                    else:
+                        self.assertEqual(last, first)
+                    self.assertTrue(skew.startswith("skew: ok — "))
+                    self.assertTrue(all(held for _, held in host.engine_lock_reads))
+                    self.assertEqual(host.lock_events, [("take", self.lock), ("release", self.lock)])
+                    self.assertNotIn(self.lock, host.locks)
+
+    def test_turns_body_gets_the_unparsed_words_stack_stdin_and_checkout(self) -> None:
+        from tools.turns import cli as turns_cli
+
+        for trailing in ([], ["-"]):
+            with self.subTest(trailing=trailing):
+                host = HarnessHost()
+                host.mount(self.other)
+                words = ["--service", "--model", "legal", "--case", "fictional", "--case", "another", "--answers"]
+
+                def converge(sibling: cistack_run.CiStack, io: HarnessHost, **_: object) -> int:
+                    io.mount(sibling.checkout)
+                    return 0
+
+                with (
+                    patch.object(cistack_run, "_up_stages", side_effect=converge),
+                    patch.object(turns_cli, "main", return_value=0) as harness,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    code = cli.main(
+                        ["turns", "--checkout", str(self.checkout), "--over", "another-cycle", *words, *trailing],
+                        host=host, site_path=SITE_PATH,
+                    )
+                self.assertEqual(code, 0)
+                harness.assert_called_once_with([*words, "--stack", CI_STACK, "-"], host=host, checkout=self.checkout)
+                self.assertNotIn(self.lock, host.locks)
+
+    def test_eval_run_constructs_the_reader_after_the_first_mount_and_names_runs_on_skewed_mounts(self) -> None:
+        reader_type = treeconfig.SiblingReader
+        ids = (UUID("12345678-1234-4234-8234-123456789abc"), UUID("87654321-4321-4321-8321-abcdef987654"))
+        words = ["--slice", "judgments", "--kind", "manual", "--ranked", "-"]
+        expected_args = build_parser().parse_args(["eval", "run", "--stack", CI_STACK, *words])
+        for mismatch, exit_code in ((None, 0), (None, 7), ("first", 0), ("last", 0), ("last", 7)):
+            with self.subTest(mismatch=mismatch, exit_code=exit_code):
+                host = HarnessHost()
+                host.mount(self.other)
+                output = io.StringIO()
+
+                def converge(sibling: cistack_run.CiStack, io: HarnessHost, *, mismatch=mismatch, **_: object) -> int:
+                    self.assertIn(self.lock, io.locks)
+                    io.mount(sibling.checkout)
+                    if mismatch == "first":
+                        io.mount(self.other, document=False)
+                    return 0
+
+                def reader_factory(io: HarnessHost, project_dir: Path, *, output=output) -> treeconfig.SiblingReader:
+                    self.assertIn(self.lock, io.locks)
+                    self.assertEqual(project_dir, Path(CI_ROOT))
+                    self.assertEqual(len([line for line in output.getvalue().splitlines() if line.startswith("mount: ok")]), 1)
+                    return reader_type(cast(BoundedOutputHost, io), project_dir)
+
+                def evaluate(args: object, *, host: HarnessHost, checkout_root: Path,
+                             run_id_factory: Callable[[], str], reader: treeconfig.SiblingReader,
+                             mismatch=mismatch, exit_code=exit_code) -> int:
+                    self.assertEqual(args, expected_args)
+                    self.assertEqual(checkout_root, self.checkout)
+                    self.assertIs(reader.host, host)
+                    self.assertEqual(reader.rendered_dir, Path(CI_ROOT))
+                    self.assertIn(self.lock, host.locks)
+                    self.assertEqual(tuple(run_id_factory() for _ in ids), tuple(map(str, ids)))
+                    if mismatch == "last":
+                        host.mount(self.other, document=False)
+                    return exit_code
+
+                with (
+                    patch.object(cistack_run, "_up_stages", side_effect=converge),
+                    patch.object(treeconfig, "SiblingReader", side_effect=reader_factory) as reader,
+                    patch.object(cistack_run, "uuid4", side_effect=ids) as mint,
+                    patch.object(cistack_run.evaluation_command, "run_eval", side_effect=evaluate) as evaluator,
+                    contextlib.redirect_stdout(output),
+                ):
+                    code = cli.main(
+                        ["eval-run", "--checkout", str(self.checkout), "--over", "another-cycle", *words],
+                        host=host, site_path=SITE_PATH,
+                    )
+                rows = output.getvalue().splitlines()
+                if mismatch == "first":
+                    self.assertEqual(code, 1)
+                    reader.assert_not_called()
+                    evaluator.assert_not_called()
+                    mint.assert_not_called()
+                    self.assertFalse(any(line.startswith("skew:") for line in rows))
+                else:
+                    self.assertEqual(code, 1 if mismatch == "last" else exit_code)
+                    reader.assert_called_once_with(host, Path(CI_ROOT))
+                    evaluator.assert_called_once()
+                    self.assertEqual(mint.call_count, len(ids))
+                    self.assertTrue(rows[-1].startswith("skew: ok — "))
+                    if mismatch == "last":
+                        self.assertIn("mount: refuse — the sibling mounts another tree", rows[-2])
+                        for run_id in ids:
+                            self.assertIn(str(run_id), rows[-2])
+                    else:
+                        self.assertTrue(rows[-2].startswith("mount: ok — "))
+                self.assertNotIn(self.lock, host.locks)
+
+    def test_sample_build_defers_text_checks_through_build_and_promote(self) -> None:
+        for initial, missing, promoting, mismatch, reports_name, build_code in (
+            ("wiped", False, True, False, True, 0),
+            ("refill", False, False, False, True, 0),
+            ("live", False, True, True, True, 0),
+            ("live", True, True, False, True, 0),
+            ("wiped", True, False, False, True, 0),
+            ("wiped", False, True, False, False, 0),
+            ("wiped", False, True, False, False, 7),
+        ):
+            with self.subTest(initial=initial, missing=missing, promoting=promoting, mismatch=mismatch,
+                              reports_name=reports_name, build_code=build_code):
+                self.assert_sample_build(initial, missing, promoting, mismatch, reports_name, build_code)
+
+    def assert_sample_build(
+        self, initial: str, missing: bool, promoting: bool, mismatch: bool, reports_name: bool, build_code: int,
+    ) -> None:
+        base = row_for()
+        label = base.corpus_lockfile
+        assert label is not None and base.lexical_built_at is not None
+        at = base.lexical_built_at
+        candidate = replace(base, gen_id=sample_name(base.gen_id), state="built", dense_built_at=at, built_at=at)
+        old_label = "corpus-2099-01-01"
+        live = replace(candidate, gen_id=candidate.gen_id.replace(label, old_label), corpus_lockfile=old_label,
+                       lockfiles=(old_label,), state="live", promoted_at=at)
+        gate_id = "12345678-1234-4234-8234-123456789abc"
+        gate_args = build_parser().parse_args([
+            "eval", "run", "--slice", "build-gates", "--stack", CI_STACK, "--generation", candidate.gen_id,
+        ])
+        expected_build = build_parser().parse_args(["index", "build", "caselaw", "--sample", "--lockfile", label])
+        success = StageResult("fixture-stage", True, "ready", "")
+        selected_site = Path("/fictitious/site.yaml")
+
+        host = HarnessHost()
+        selected = replace(candidate, state="live", promoted_at=at) if initial == "refill" else candidate
+        existing = (live,) if initial == "live" else ()
+        before = (selected,) if initial == "refill" else existing
+        host.generation_reply = (0, "\n".join(json.dumps(asdict(row)) for row in before))
+        paths: dict[str, Path] = {}
+        for index, row in enumerate((*existing, selected), 1):
+            digest = hashlib.sha256(f"Fictitious sample text {index}".encode()).hexdigest()
+            paths[row.gen_id] = cas.object_path(digest, CI_CASELAW_CAS_ROOT)
+            host.manifest_replies[row.gen_id] = (0, json.dumps({
+                "source_id": f"fictitious:opinion:{index}", "doc_id": f"{index:064x}",
+                "canonical_text_sha256": digest,
+            }))
+        if initial != "wiped":
+            host.mount(self.checkout)
+        if initial == "live":
+            host.files[str(paths[live.gen_id])] = "fictitious existing text"
+        output = io.StringIO()
+
+        def render_stage(sibling: cistack_run.CiStack, io: HarnessHost, *_: object) -> StageResult:
+            io.mount(sibling.checkout)
+            return success
+
+        def build_sample(args: object, *, checkout: Path, host: HarnessHost, site_path: PathLike,
+                         report_generation: Callable[[str], None]) -> int:
+            self.assertEqual(args, expected_build)
+            self.assertEqual(checkout, self.checkout)
+            self.assertEqual(site_path, selected_site)
+            self.assertIn(self.lock, host.locks)
+            self.assertIn("verify: ok", output.getvalue())
+            self.assertIn("mount: ok", output.getvalue())
+            self.assertNotIn("sample-texts:", output.getvalue())
+            self.assertFalse(any(sql and "FROM public.generation_documents" in sql for _, sql in host.inputs))
+            if reports_name:
+                report_generation(selected.gen_id)
+                host.generation_reply = (0, "\n".join(json.dumps(asdict(row)) for row in (*existing, selected)))
+                if not missing:
+                    host.files[str(paths[selected.gen_id])] = "fictitious built text"
+            return build_code
+
+        def evaluate(args: object, *, host: HarnessHost, checkout_root: Path,
+                     run_id_factory: Callable[[], str], reader: treeconfig.SiblingReader) -> int:
+            self.assertEqual(args, gate_args)
+            self.assertEqual(checkout_root, self.checkout)
+            self.assertIs(reader.host, host)
+            self.assertEqual(reader.rendered_dir, Path(CI_ROOT))
+            self.assertIn(self.lock, host.locks)
+            self.assertEqual(run_id_factory(), gate_id)
+            self.assertEqual(run_id_factory(), gate_id)
+            if mismatch:
+                host.mount(self.other, document=False)
+            return 0
+
+        def promote_sample(args: object, *, host: HarnessHost, checkout: Path, site_path: PathLike,
+                           run_gates: Callable[..., int]) -> int:
+            self.assertEqual(args, build_parser().parse_args(["index", "promote", selected.gen_id]))
+            self.assertEqual((checkout, site_path), (self.checkout, selected_site))
+            self.assertIn(self.lock, host.locks)
+            self.assertIn(f"{selected.gen_id}: 1 texts present", output.getvalue())
+            return run_gates(gate_args, host=host, checkout_root=checkout, run_id_factory=lambda: gate_id)
+
+        with (
+            patch(f"{__name__}.matters_record_result", return_value=None),
+            patch.object(cistack_run, "_preconditions", return_value=success),
+            patch.object(cistack_run, "_secrets_stage", return_value=(success, cast(RenderInputs, object()))),
+            patch.object(cistack_run, "_render_stage", side_effect=render_stage),
+            patch.object(cistack_run, "_stores_stage", return_value=success),
+            patch.object(cistack_run, "_start_stage", return_value=success),
+            patch.object(cistack_run, "_manifest_stage", return_value=success),
+            patch.object(cistack_run, "_verify_stage", return_value=StageResult("verify", True, "ready", "")),
+            patch.object(evaluation_sample, "run_sample_build", side_effect=build_sample) as build,
+            patch.object(promote, "run_index_promote", side_effect=promote_sample) as promote_call,
+            patch.object(cistack_run.evaluation_command, "run_eval", side_effect=evaluate) as gates,
+            contextlib.redirect_stdout(output),
+        ):
+            code = cli.main([
+                "sample-build", "--checkout", str(self.checkout), "--lockfile", label,
+                *(["--promote"] if promoting else []),
+            ], host=host, site_path=selected_site)
+
+        rows = output.getvalue().splitlines()
+        build.assert_called_once()
+        self.assertIs(build.call_args.kwargs["host"], host)
+        self.assertEqual(code, build_code or int(missing or mismatch or (promoting and not reports_name)), rows)
+        manifests = [sql for _, sql in host.inputs if sql and "FROM public.generation_documents" in sql]
+        expected = (*existing, selected) if reports_name else ()
+        self.assertEqual(len(manifests), len(expected))
+        for row, sql in zip(expected, manifests, strict=True):
+            self.assertIn(worker.bind("v_name", row.gen_id), sql)
+        if missing:
+            self.assertTrue(any(
+                row.startswith(f"sample-texts: refuse — {selected.gen_id}: 1 of 1 texts absent Fix: ") for row in rows
+            ), rows)
+        if reports_name and not missing:
+            self.assertIn("sample-texts: ok — " + ", ".join(f"{row.gen_id}: 1 texts present" for row in expected), rows)
+        if promoting and reports_name and not missing:
+            promote_call.assert_called_once()
+            gates.assert_called_once()
+        else:
+            promote_call.assert_not_called()
+            gates.assert_not_called()
+        if promoting and not reports_name and not build_code:
+            self.assertTrue(any("nothing was promoted" in row for row in rows))
+        if build_code:
+            self.assertFalse(any(row.startswith("sample-texts:") for row in rows))
+        if mismatch:
+            self.assertIn(f"recorded generation {selected.gen_id}, run {gate_id}", rows[-2])
+            self.assertTrue(rows[-2].startswith("mount: refuse"))
+        self.assertNotIn(self.lock, host.locks)
+
+    def test_sample_build_rejoins_only_over_the_exact_selected_mount(self) -> None:
+        name = sample_name(row_for().gen_id)
+
+        def rejoin(_args: object, *, checkout: Path, host: HarnessHost, site_path: PathLike,
+                   report_generation: Callable[[str], None]) -> int:
+            self.assertEqual(checkout, self.checkout)
+            self.assertEqual(site_path, SITE_PATH)
+            self.assertIn(self.lock, host.locks)
+            report_generation(name)
+            return 0
+
+        for mounted, over, job_returncode in (
+            (self.checkout, None, 0), (self.checkout, None, 3),
+            (self.checkout.with_name("c" * 64), None, 0), (self.other, "another-cycle", 0),
+            (INSTALL_HOME, None, 0),
+        ):
+            with self.subTest(mounted=mounted, over=over, job_returncode=job_returncode):
+                host = HarnessHost()
+                host.mount(mounted)
+                host.job_id, host.job_returncode = 98765, job_returncode
+                output = io.StringIO()
+                with (
+                    patch.object(cistack_run, "_up_stages") as converge,
+                    patch.object(evaluation_sample, "run_sample_build", side_effect=rejoin) as build,
+                    patch.object(cistack_run, "_sample_texts_stage", return_value=StageResult(
+                        "sample-texts", True, "fictitious sample texts present", "",
+                    )) as texts,
+                    contextlib.redirect_stdout(output),
+                ):
+                    code = cistack_run.sample_build(self.sibling, host, (), site_path=SITE_PATH, over=over)
+                converge.assert_not_called()
+                if mounted == self.checkout and not job_returncode:
+                    self.assertEqual(code, 0, output.getvalue())
+                    build.assert_called_once()
+                    texts.assert_called_once_with(self.sibling, host, candidate=name)
+                    self.assertIn("rejoining index job 98765", output.getvalue())
+                    self.assertEqual(output.getvalue().count("mount: ok"), 2)
+                    self.assertEqual(build.call_args.args[0], build_parser().parse_args(["index", "build", "caselaw", "--sample"]))
+                else:
+                    self.assertEqual(code, 1, output.getvalue())
+                    build.assert_not_called()
+                    texts.assert_not_called()
+                    self.assertIn("refuse", output.getvalue())
+                self.assertEqual(host.writes, [])
+                self.assertNotIn(self.lock, host.locks)
+
+    def test_skew_compares_only_loaded_product_files_and_caps_the_paths(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            harness = root / "harness"
+            checkout = root / "checkout"
+            (harness / "gideon").mkdir(parents=True)
+            (checkout / "gideon").mkdir(parents=True)
+            modules: dict[str, ModuleType] = {}
+            differing = []
+            for index in range(23):
+                relative = Path("gideon") / f"fictitious_{index:02d}.py"
+                source = harness / relative
+                source.write_bytes(b"fictitious harness bytes")
+                if index < 22:
+                    (checkout / relative).write_bytes(b"fictitious checkout bytes")
+                name = f"gideon.fictitious_{index:02d}"
+                modules[name] = ModuleType(name)
+                modules[name].__file__ = str(source)
+                differing.append(relative.as_posix())
+            unchanged = Path("gideon/unchanged.py")
+            (harness / unchanged).write_bytes(b"fictitious identical text")
+            (checkout / unchanged).write_bytes(b"fictitious identical text")
+            modules["gideon.unchanged"] = ModuleType("gideon.unchanged")
+            modules["gideon.unchanged"].__file__ = str(harness / unchanged)
+            (harness / "gideon/unloaded.py").write_text("fictitious unloaded text")
+            modules["gideon.outside"] = ModuleType("gideon.outside")
+            modules["gideon.outside"].__file__ = str(root / "outside.py")
+            (harness / "gideon/alias_loaded.py").write_text("fictitious loaded text")
+            modules["fictional_import_name"] = ModuleType("fictional_import_name")
+            modules["fictional_import_name"].__file__ = str(harness / "gideon/alias_loaded.py")
+            differing.append("gideon/alias_loaded.py")
+            differing.sort()
+            with (
+                patch.object(cistack_run, "__file__", str(harness / "tools/cistack/run.py")),
+                patch.dict(sys.modules, modules),
+            ):
+                row = cistack_run._skew_row(checkout, RealHost())
+                self.assertEqual(row, StageResult(
+                    "skew", True, f"{len(differing)} loaded gideon module files differ — "
+                    + ", ".join(differing[:20]) + f" ({len(differing) - 20} more)", "",
+                ))
+                self.assertIsNone(cistack_run._skew_row(harness, RealHost()))
+                for name in differing:
+                    (checkout / name).write_bytes((harness / name).read_bytes())
+                self.assertEqual(cistack_run._skew_row(checkout, RealHost()),
+                                 StageResult("skew", True, "0 loaded gideon module files differ", ""))
+
+    def test_frame_omits_skew_over_the_harness_own_tree(self) -> None:
+        status, output, _, body = self.call(HarnessHost(), selected=replace(self.sibling, checkout=ROOT))
+        self.assertEqual(status, 0, output)
+        body.assert_called_once()
+        self.assertTrue(output.splitlines()[-1].startswith("mount: ok — "))
+        self.assertNotIn("skew:", output)
 
 
 class Stages(unittest.TestCase):
@@ -1659,6 +3274,15 @@ class SampleTexts(unittest.TestCase):
                 self.assertEqual(result, StageResult("sample-texts", True, "no live sample", ""))
                 self.assertEqual(self.host.commands, [tuple(worker.psql_argv(CI_ROOT))])
 
+    def test_missing_candidate_refuses_even_without_a_live_sample(self) -> None:
+        self.host.generation_reply = (0, "")
+        result = cistack_run._sample_texts_stage(ci_stack(), self.host, candidate=self.live.gen_id)
+        self.assertEqual((result.name, result.ok, result.detail), (
+            "sample-texts", False, f"{self.live.gen_id}: generation is missing",
+        ))
+        self.assertIn(report.command("index build caselaw --sample"), result.fix)
+        self.assertEqual(self.host.commands, [tuple(worker.psql_argv(CI_ROOT))])
+
     def test_whole_sample_stats_each_distinct_text_in_the_sibling_alone(self) -> None:
         for path, text in zip(self.paths, self.texts, strict=True):
             self.host.files[str(path)] = text
@@ -2003,6 +3627,7 @@ class DownAndSecrets(unittest.TestCase):
         host.files[f"{CI_ROOT}/open-webui/manifest.yaml"] = "groups: []\nmodels: []\nfunctions: []\n"
         frontend = object()
         calls: list[object] = []
+        order = Mock()
 
         def factory(**kwargs: object) -> owui.Client:
             calls.append(kwargs)
@@ -2019,16 +3644,66 @@ class DownAndSecrets(unittest.TestCase):
             return owui.BootstrapReport()
 
         with (
-            patch.object(cistack_run.owui, "wait_ready", return_value=owui.ReadyResult(True)),
-            patch.object(cistack_run.owui, "bootstrap", bootstrap),
+            patch.object(cistack_run.owui, "wait_ready", return_value=owui.ReadyResult(True)) as ready,
+            patch.object(cistack_run.stores, "converge_owui_reader", wraps=cistack_run.stores.converge_owui_reader) as reader,
+            patch.object(cistack_run.owui, "load_manifest", wraps=owui.load_manifest) as loaded,
+            patch.object(cistack_run.owui, "bootstrap", side_effect=bootstrap) as pushed,
         ):
+            order.attach_mock(ready, "ready")
+            order.attach_mock(reader, "reader")
+            order.attach_mock(loaded, "load")
+            order.attach_mock(pushed, "push")
             result = cistack_run._manifest_stage(
                 ci_stack(), host, client_factory=factory, sleep=lambda _: None
             )
-        self.assertTrue(result.ok)
+        self.assertEqual(result, StageResult(
+            "apply-manifest", True, "frontend state matches the CI manifest; frontend reader grants are current", "",
+        ))
+        reader.assert_called_once_with(host, Path(CI_ROOT))
+        self.assertEqual([call[0] for call in order.mock_calls], ["ready", "reader", "load", "push"])
         self.assertEqual(calls[0], {})
         self.assertIs(calls[1], factory)
         self.assertEqual(calls[3], Path(CI_ROOT))
+
+    def test_manifest_reader_refusal_stops_before_load_or_bootstrap(self) -> None:
+        sibling = ci_stack()
+        for installed in (False, True):
+            with command_form(installed):
+                for fix, expected in (
+                    (host_stack.logs_fix(sibling.project_dir, "open-webui"), host_stack.logs_fix(sibling.project_dir, "open-webui")),
+                    (f"Run {report.command('apply')}, then retry.", f"Run {cistack_run._UP_COMMAND}, then retry."),
+                ):
+                    with self.subTest(installed=installed, fix=fix):
+                        host = FakeHost()
+                        problem = report.Problem("Fixture catalog differs at public.fixture_table.id", fix)
+                        with (
+                            patch.object(cistack_run.owui, "wait_ready", return_value=owui.ReadyResult(True)),
+                            patch.object(cistack_run.stores, "converge_owui_reader", return_value=problem) as reader,
+                            patch.object(cistack_run.owui, "load_manifest", wraps=owui.load_manifest) as loaded,
+                            patch.object(cistack_run.owui, "bootstrap", wraps=owui.bootstrap) as pushed,
+                        ):
+                            result = cistack_run._manifest_stage(
+                                sibling, host, client_factory=factory_for(Frontend()), sleep=lambda _: None,
+                            )
+                        self.assertEqual(result, StageResult("apply-manifest", False, problem.problem, expected))
+                        reader.assert_called_once_with(host, sibling.project_dir)
+                        loaded.assert_not_called()
+                        pushed.assert_not_called()
+
+    def test_manifest_readiness_refusal_does_not_converge_reader(self) -> None:
+        sibling = ci_stack()
+        problem = owui.ReadyResult(False, "Fixture frontend is not ready", host_stack.logs_fix(sibling.project_dir, "open-webui"))
+        with (
+            patch.object(cistack_run.owui, "wait_ready", return_value=problem),
+            patch.object(cistack_run.stores, "converge_owui_reader", wraps=cistack_run.stores.converge_owui_reader) as reader,
+            patch.object(cistack_run.owui, "load_manifest", wraps=owui.load_manifest) as loaded,
+        ):
+            result = cistack_run._manifest_stage(
+                sibling, FakeHost(), client_factory=factory_for(Frontend()), sleep=lambda _: None,
+            )
+        self.assertEqual(result, StageResult("apply-manifest", False, "Fixture frontend is not ready", problem.fix))
+        reader.assert_not_called()
+        loaded.assert_not_called()
 
     def test_up_wipe_up_mints_both_database_issued_keys_again(self) -> None:
         host = FakeHost()
@@ -2208,6 +3883,32 @@ class Status(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
+    def test_entry_boundary_is_content_free_only_under_a_wrapper(self) -> None:
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                stderr = io.StringIO()
+                error = ValueError("fictitious private diagnostic")
+                with (
+                    patch.dict(os.environ),
+                    patch.object(cli, "main", side_effect=error),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    if wrapped:
+                        os.environ[report.GIDEON_SESSION_WRAPPER] = "1"
+                        with self.assertRaises(SystemExit) as exited:
+                            runpy.run_module("tools.cistack", run_name="__main__")
+                        self.assertEqual(exited.exception.code, 1)
+                        self.assertEqual(stderr.getvalue().splitlines(), [
+                            "tools.cistack: internal error: ValueError. Fix: Report the failure with this run's rows, then retry.",
+                        ])
+                    else:
+                        os.environ.pop(report.GIDEON_SESSION_WRAPPER, None)
+                        with self.assertRaises(ValueError) as raised:
+                            runpy.run_module("tools.cistack", run_name="__main__")
+                        self.assertIs(raised.exception, error)
+                        self.assertEqual(stderr.getvalue(), "")
+
     def test_default_client_is_plain_loopback_http(self) -> None:
         host = FakeHost()
         captured: dict[str, object] = {}

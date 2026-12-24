@@ -30,6 +30,7 @@ from forms_harness import assert_logs_fix, command_form
 from test_drillturn import ELAPSED, END, _body, _event, _head
 from test_index_level import generation
 from test_render import EXAMPLE, artifact_source_files, declared_source_files
+from test_stores import OWUI_LARGE_OBJECT_FENCE
 
 from gideon.evaluation.turns import doorclient
 from gideon.host import (
@@ -492,6 +493,8 @@ class FakeHost:
         if "INSERT INTO schema_migrations" in sql:
             assert GENERATION_MIGRATION.stem in sql
             self.has_index_generations = True
+            return completed(command)
+        if sql == OWUI_LARGE_OBJECT_FENCE:
             return completed(command)
         if sql.startswith(("CREATE TABLE IF NOT EXISTS schema_migrations", "GRANT ", "ALTER ROLE ", "REVOKE ", "DO $$")):
             return completed(command)

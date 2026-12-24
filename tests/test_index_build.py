@@ -120,6 +120,7 @@ class Build(unittest.TestCase):
         dense_limit: int | None = None,
         sources: tuple[SourceDefinition, ...] | None = None,
         header_id: str | None = None,
+        report_generation: Callable[[str], None] | None = None,
     ) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         self.host.current_label = label or self.fixture.labels[-1]
@@ -135,7 +136,7 @@ class Build(unittest.TestCase):
                 work_root=self.fixture.work,
                 sources=sources if sources is not None else (self.fixture.source,), clock=lambda: NOW,
                 monotonic=lambda: self.time, sleep=sleep or tick, dense_limit=dense_limit,
-                sample=sample, header=header_id,
+                sample=sample, header=header_id, report_generation=report_generation,
             )
         return code, out.getvalue(), err.getvalue()
 
@@ -790,6 +791,36 @@ class Build(unittest.TestCase):
                         next(index for index, statement in enumerate(self.host.statements)
                              if treatment.READ_SQL in statement))
 
+    def test_sample_treatment_offered_a_matter_document_reads_no_row(self) -> None:
+        label = self.fixture.labels[0]
+        inputs = self.inputs(label)
+        matter_id = "d" * 64
+        self.host.manifest_rows = (("fictitious-matter:opinion:1", "b" * 64, matter_id),)
+        self.host.treatment_distribution = replace(
+            self.host.treatment_distribution, clusters=0, by_state=dict.fromkeys(treatment.RISK_STATES, 0),
+            by_source={}, by_signal={}, outside=0, by_no_state_reason={},
+        )
+        code, out, err = self.run_build(label, sample=self.sample_inputs())
+        self.assertEqual((code, err), (0, ""), out)
+        [(directory, sql)] = [(directory, sql) for directory, sql in self.host.statement_directories
+                              if treatment.READ_SQL in sql]
+        self.assertEqual(directory, RENDERED)
+        [payload] = self.host.treatment_reads
+        self.assertEqual(payload["doc_ids"], [matter_id])
+        self.assertEqual(payload["source"], self.fixture.source.name)
+        self.assertEqual(payload["snapshot_date"], inputs.snapshot[-10:])
+        self.assertEqual(payload["courts"], list(inputs.courts))
+        for clause in (
+            "JOIN public.opinions AS o ON o.doc_id = d.doc_id",
+            "d.source = p.value->>'source'", "d.source_snapshot = (p.value->>'snapshot_date')::date",
+            "d.status = 'ready'", "o.court IN (SELECT jsonb_array_elements_text(p.value->'courts'))",
+            "d.doc_id IN (", "jsonb_array_elements_text(NULLIF(p.value->'doc_ids', 'null'::jsonb))",
+            "JOIN ready_documents AS d ON d.doc_id = s.doc_id", "JOIN held AS h USING (cluster_id)",
+        ):
+            self.assertIn(clause, sql)
+        self.assertEqual(self.host.treatment_payloads[0]["rows"], [])
+        self.assertEqual(self.host.treatment_results[0].clusters, 0)
+
     def test_sample_manifest_failure_refuses_treatment_and_reports_its_reader_fix(self) -> None:
         label = self.fixture.labels[0]
         self.host.fail_phase = "treatment-manifest"
@@ -923,6 +954,144 @@ class Build(unittest.TestCase):
         rejoin = next(index for index, (_, sql, _) in enumerate(executions)
                       if sql and worker.bind("v_job_id", str(cluster_job)) in sql)
         self.assertLess(write, rejoin)
+
+    def test_sample_live_job_refuses_another_label_then_rejoins_its_own(self) -> None:
+        label, other = self.fixture.labels
+        selection = self.sample_inputs()
+        name = sample.sample_name(self.inputs(label).name)
+        self.assertEqual(self.run_build(label, sample=selection)[0], 0)
+        for task, attribute in ((DUPES_TASK, "cluster_live_id"), (LEXICAL_TASK, "live_id"),
+                                (DENSE_TASK, "dense_live_id")):
+            with self.subTest(task=task):
+                job = max(job for job, held in self.host.task_by_job.items() if held == task)
+                setattr(self.host, attribute, job)
+                before = copy.deepcopy(self.host.generations)
+                start = len(self.host.statements)
+                count = len(self.host.deferred)
+                reported: list[str] = []
+                code, out, err = self.run_build(other, sample=selection, report_generation=reported.append)
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertIn(f"index job {job}", err)
+                self.assertIn(sample.sample_name(self.inputs(other).name), err)
+                self.assertIn("Wait", err)
+                self.assertIn("rejoin it with its original --lockfile", err)
+                self.assert_sample_fix(err, other)
+                self.assertEqual(self.host.generations, before)
+                self.assertNotIn(other, self.host.sibling_lockfiles)
+                self.assertFalse(any("DO $generation$" in sql for sql in self.host.statements[start:]))
+                self.assertEqual(len(self.host.deferred), count)
+                self.assertEqual(reported, [])
+                self.assertIsNone(self.host.engine_holder)
+
+                code, out, err = self.run_build(label, sample=selection, report_generation=reported.append)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertIn(f"rejoined job {job}", out)
+                self.assertEqual(reported, [name])
+                self.assertEqual(len(self.host.deferred), count + 3)
+
+    def test_sample_job_reader_failure_refuses_before_generation_write(self) -> None:
+        label = self.fixture.labels[0]
+        self.host.fail_phase = "index-live-job"
+        code, out, err = self.run_build(label, sample=self.sample_inputs())
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn("index job query failed (exit 3)", err)
+        self.assert_sample_fix(err, label)
+        self.assertEqual((self.host.generations, self.host.sibling_lockfiles, self.host.deferred), ({}, {}, []))
+        self.assertIsNone(self.host.engine_holder)
+
+    def test_sample_live_job_under_another_space_refuses_even_with_its_own_job(self) -> None:
+        label = self.fixture.labels[0]
+        inputs = self.inputs(label)
+        name = sample.sample_name(inputs.name)
+        foreign = sample.sample_name(generations.generation_name(inputs.collection, label, "fictitious-other-space"))
+        self.host.live_jobs = {f"{DENSE_LOCK_PREFIX}{foreign}": (17, "doing"), f"index-{name}": (18, "todo")}
+        code, out, err = self.run_build(label, sample=self.sample_inputs())
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn(f"index job 17 is live outside the locks for {name}", err)
+        self.assert_sample_fix(err, label)
+        self.assertEqual((self.host.generations, self.host.sibling_lockfiles, self.host.deferred), ({}, {}, []))
+        self.assertIsNone(self.host.engine_holder)
+
+    def test_sample_rechecks_the_queue_when_no_generation_lock_holds_the_job(self) -> None:
+        label, other = self.fixture.labels
+        name = sample.sample_name(self.inputs(label).name)
+        foreign_lock = f"{DENSE_LOCK_PREFIX}{sample.sample_name(self.inputs(other).name)}"
+        job = 17
+        queue_read = "WHERE queue_name = :'v_queue'"
+        original = self.host._index_statement
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                self.host.live_jobs = {foreign_lock: (job, "doing")}
+                start = len(self.host.statements)
+
+                def read_statement(command: list[str], input: str, *, finished=finished, start=start) -> subprocess.CompletedProcess[str]:
+                    if finished and queue_read in input and any(queue_read in sql for sql in self.host.statements[start:]):
+                        self.host.live_jobs[foreign_lock] = (job, "succeeded")
+                    return original(command, input)
+
+                with patch.object(self.host, "_index_statement", side_effect=read_statement):
+                    code, out, err = self.run_build(label, sample=self.sample_inputs())
+
+                statements = self.host.statements[start:]
+                first, second = (index for index, sql in enumerate(statements) if queue_read in sql)
+                self.assertEqual([self.host._bound(sql, "v_lock") for sql in statements[first + 1:second]],
+                                 [f"{prefix}{name}" for prefix in lexical.JOB_SUBJECTS])
+                if finished:
+                    self.assertEqual((code, err), (0, ""), out)
+                    self.assertEqual(self.host.generations[name].state, "built")
+                    write = next(index for index, sql in enumerate(statements) if "DO $generation$" in sql)
+                    self.assertLess(second, write)
+                else:
+                    self.assertEqual((code, out), (1, ""), err)
+                    self.assertIn(f"index job {job} is live outside the locks for {name}", err)
+                    self.assertFalse(any("DO $generation$" in sql for sql in statements))
+                    self.assertEqual((self.host.generations, self.host.sibling_lockfiles, self.host.deferred), ({}, {}, []))
+                self.assertIsNone(self.host.engine_holder)
+
+    def test_sample_reports_computed_name_after_report_and_only_on_whole_success(self) -> None:
+        label = self.fixture.labels[0]
+        name = sample.sample_name(self.inputs(label).name)
+        selection = self.sample_inputs()
+        reported: list[str] = []
+
+        def completed(generation: str) -> None:
+            self.assertEqual(generation, name)
+            self.assertEqual(self.host.reports[-1]["gen_id"], generation)
+            self.assertIsNone(self.host.reports[-1]["failed_stage"])
+            self.assertIsNotNone(self.host.generations[generation].dense_built_at)
+            self.assertIsNotNone(self.host.engine_holder)
+            reported.append(generation)
+
+        for _ in range(2):
+            code, out, err = self.run_build(label, sample=selection, report_generation=completed)
+            self.assertEqual((code, err), (0, ""), out)
+            self.assertEqual(reported, [name])
+            reported.clear()
+        self.host.report_write_code = 3
+        self.assertEqual(self.run_build(label, sample=selection, report_generation=completed)[0], 1)
+        self.assertEqual(reported, [])
+        self.host.report_write_code = 0
+        self.host.generations.clear()
+        self.host.dense_finish_stamp = None
+        self.host.dense_counts["dense_limit"] = 2
+        code, out, err = self.run_build(label, sample=selection, dense_limit=2, report_generation=completed)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(reported, [])
+
+    def test_sample_record_answering_another_name_reports_nothing(self) -> None:
+        label, other = self.fixture.labels
+        selection = self.sample_inputs()
+        name = sample.sample_name(self.inputs(label).name)
+        alternate = sample.sample_name(self.inputs(other).name)
+        self.assertEqual(self.run_build(label, sample=selection)[0], 0)
+        row = self.host.generations.pop(name)
+        self.host.generations[alternate] = replace(row, gen_id=alternate)
+        reported: list[str] = []
+        code, out, err = self.run_build(label, sample=selection, report_generation=reported.append)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"generation: ok — {alternate}", out)
+        self.assertEqual(self.host.reports[-1]["gen_id"], alternate)
+        self.assertEqual(reported, [])
 
     def test_sample_gold_reports_present_absent_and_changed_ids_in_sorted_order(self) -> None:
         identifiers = {number: sample.source_id("example", number) for number in (90, 80, 70, 60, 20, 10)}

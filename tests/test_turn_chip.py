@@ -88,6 +88,7 @@ class SourceChips(unittest.TestCase):
         self.assertEqual(expected_parts["citation_format"], citation.CITATION_FORMAT)
         chips = chip.build_chips(self.hits, self.passages, self.citation_hits, self.treatment_panels, research.RESEARCH_CONFIG)
         self.assertEqual({source.risk_state for source in chips}, {"negative", "caution", None})
+        labels_by_source: dict[tuple[object, object], str | None] = {}
         for name, source, hit, passage, citation_hit, treatment_panel in zip(
             self.examples, chips, self.hits, self.passages, self.citation_hits, self.treatment_panels, strict=True,
         ):
@@ -99,6 +100,11 @@ class SourceChips(unittest.TestCase):
                 self.assertEqual(source.bare_citation, parts.bare)
                 self.assertEqual(source.badge_keys, parts.badge_keys)
                 self.assertEqual(source.badge_keys, tuple(expected["badge_keys"]))
+                self.assertEqual(source.writing_label, citation.writing_label(citation_hit))
+                key = (source.payload["case"], source.payload["writing"])
+                self.assertEqual(source.writing_label, labels_by_source.setdefault(key, source.writing_label))
+                if source.writing_label is not None:
+                    self.assertNotIn(source.writing_label, repr(source))
                 example = self.examples[name]
                 if expected["form"] == "full" and "mention" not in example:
                     self.assertEqual(source.bare_citation, expected["bare"])
@@ -142,11 +148,45 @@ class SourceChips(unittest.TestCase):
                 cite = replace(self.citation_hits[0], doc_id=doc_id, section_type=section, section_author=author)
                 source, = chip.build_chips((hit,), (passage,), (cite,), (None,), research.RESEARCH_CONFIG)
                 self.assertEqual((source.payload["case"], source.payload["writing"]), (doc_id, writing))
+                label = citation.SECTION_LABELS[section] if section in citation.LABELLED_SECTIONS else None
+                if section in citation.NAMED_SECTIONS:
+                    label = f"({author}, J., {citation.NAMED_SECTIONS[section]})"
+                self.assertEqual(source.writing_label, label)
                 self.assertNotIn(author, repr(source))
                 if section in citation.NAMED_SECTIONS:
                     unnamed = replace(cite, section_author=author.upper(), case_key="99001")
                     source, = chip.build_chips((hit,), (passage,), (unnamed,), (None,), research.RESEARCH_CONFIG)
                     self.assertEqual((source.payload["case"], source.payload["writing"]), ("99001", f"{section}:document:{doc_id}"))
+                    self.assertEqual(source.writing_label, citation.SECTION_LABELS[section])
+
+    def test_footnote_shares_its_labelled_parent_writing_and_label(self) -> None:
+        hit, passage, base = self.hits[0], self.passages[0], self.citation_hits[0]
+        author = "Quillwhistle"
+        footnote_hit = replace(hit, number=hit.number + 1, chunk_id="fictitious-footnote")
+        footnote_passage = replace(passage, chunk_id=footnote_hit.chunk_id, section_type="footnote")
+        for section in (*citation.SECTION_LABELS, None):
+            for stored in (author, None, author.upper()):
+                with self.subTest(section=section, author=stored):
+                    parent = replace(base, section_type=section or "majority", section_author=stored)
+                    nested = replace(
+                        base, number=footnote_hit.number, chunk_id=footnote_hit.chunk_id, section_type="footnote",
+                        footnote_label="2", parent_section_type=section, parent_section_author=stored,
+                    )
+                    sources = chip.build_chips(
+                        (hit, footnote_hit), (replace(passage, section_type=parent.section_type), footnote_passage),
+                        (parent, nested), (None, None), research.RESEARCH_CONFIG,
+                    )
+                    first, second = sources
+                    self.assertEqual(first.payload["case"], second.payload["case"])
+                    if section in citation.LABELLED_SECTIONS:
+                        self.assertEqual(second.payload["writing"], first.payload["writing"])
+                        self.assertEqual(second.writing_label, first.writing_label)
+                        self.assertIsNotNone(second.writing_label)
+                        assert second.writing_label is not None
+                        self.assertNotIn(second.writing_label, repr(second))
+                    else:
+                        self.assertEqual(second.payload["writing"], "footnote")
+                        self.assertIsNone(second.writing_label)
 
     def test_unsupported_chip_document_raises(self) -> None:
         for value in ("fictitious-neighbour", "", None, False):

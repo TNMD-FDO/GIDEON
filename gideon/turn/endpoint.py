@@ -215,8 +215,9 @@ async def _generator_sampling(engine: EngineClient, served_name: str, set_id: st
 
 def _log_failure(failure: TurnFailure, generation_id: str | None) -> None:
     _LOG.warning(
-        "state=%s word=%s generation=%s", failure.state, failure.word or "-",
+        "state=%s word=%s generation=%s%s", failure.state, failure.word or "-",
         generation_id if generation_id is not None else "-",
+        f" cause={failure.cause}" if failure.cause is not None else "",
     )
 
 
@@ -571,6 +572,7 @@ class TurnEndpoint:
                 # A known failure stays the row's outcome even if the caller leaves during its send.
                 turn_log.failure_state = failure.state
                 turn_log.failure_word = failure.word
+                turn_log.failure_cause = failure.cause
                 turn_log.outcome = "failed"
                 if carry_task is not None:
                     # Keep the first failure, while allowing the parent read to finish under its own deadline.
@@ -812,7 +814,7 @@ class TurnEndpoint:
             )
         except TurnFailure as failure:
             raise servable.for_pin(
-                TurnFailure(failure.state, "amendment_search", bound_words=failure.bound_words), generation,
+                TurnFailure(failure.state, "amendment_search", bound_words=failure.bound_words, cause=failure.cause), generation,
             ) from None
         finally:
             seconds = self._clock() - started
@@ -1265,12 +1267,14 @@ class TurnEndpoint:
                 risk_parenthetical=render_risk(citation_risk) if citation_risk is not None else None,
                 carried=hit.seat == "carried",
             ))
+            parent_type, parent_author = evidence_record.footnote_parent(passage.section_id)
             citation_hits.append(CitationHit(
                 number=hit.number, chunk_id=hit.chunk_id, doc_id=hit.doc_id, case_name=case.case_name,
                 reporter_cites=case.reporter_cites, docket=header.docket,
                 court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
                 section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
                 section_author=evidence_record.section_author(hit.doc_id, passage.section_id, passage.section_type),
+                parent_section_type=parent_type, parent_section_author=parent_author,
                 en_banc=header.en_banc,
                 authority_tier=tier, precedential=case.precedential, risk=citation_risk, case_key=case.case_key,
                 span=canonical.spans[hit.chunk_id], page_facts=None if case.borrowed else canonical.page_facts[hit.chunk_id],
@@ -1446,6 +1450,7 @@ class TurnEndpoint:
                     attribution=prompt.attribution_heading(prompt_hit),
                     risk_state=source.risk_state, risk_parenthetical=source.risk_parenthetical,
                     badges=source.badge_keys, bare_citation=source.bare_citation,
+                    writing_label=source.writing_label,
                     treatment_panel=treatment_panel,
                 ))
                 turn_log.sent_count = hit.number
@@ -1559,6 +1564,7 @@ class TurnEndpoint:
         if failure is not None:
             turn_log.failure_state = failure.state
             turn_log.failure_word = failure.word
+            turn_log.failure_cause = failure.cause
             turn_log.outcome = "failed"
             await send_event(events.failure(failure))
         await send({"type": "http.response.body", "body": b"", "more_body": False})

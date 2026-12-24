@@ -67,7 +67,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 14)
+        self.assertEqual(citation.CITATION_FORMAT, 15)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -186,6 +186,40 @@ class RenderedCitation(unittest.TestCase):
         ):
             with self.subTest(stored=stored):
                 self.assertEqual(citation.shown_section_attribution(replace(hit, footnote_label=stored)), (shown, None))
+
+    def test_writing_labels_follow_own_and_parent_section_attribution(self) -> None:
+        labelled = {"concurrence", "dissent", "concurrence_dissent", "plurality", "syllabus", "headmatter"}
+        self.assertEqual(citation.LABELLED_SECTIONS, labelled)
+        self.assertTrue(all(citation.SECTION_LABELS[section] for section in labelled))
+        footnote = self.hit("numbered footnote")
+        mark = f"[fn {footnote.footnote_label}]"
+        author = "Quillwhistle"
+        for section, fixed in citation.SECTION_LABELS.items():
+            for stored in (author, None, author.upper()):
+                with self.subTest(section=section, author=stored):
+                    expected = fixed if section in labelled else None
+                    if section in citation.NAMED_SECTIONS and stored == author:
+                        expected = f"({author}, J., {citation.NAMED_SECTIONS[section]})"
+                    own = replace(footnote, section_type=section, section_author=stored)
+                    nested = replace(footnote, parent_section_type=section, parent_section_author=stored)
+                    self.assertEqual(citation.writing_label(own), expected)
+                    self.assertEqual(citation.writing_label(nested), expected)
+                    if expected is not None:
+                        self.assertEqual(citation.build_citation_parts(own).section, expected)
+                    self.assertEqual(citation.build_citation_parts(nested).section, f"{expected} {mark}" if expected else mark)
+                    self.assertEqual(citation.shown_section_attribution(nested), (footnote.footnote_label, None))
+        self.assertIsNone(citation.writing_label(footnote))
+
+    def test_footnote_without_a_bounded_label_keeps_its_parent_label(self) -> None:
+        hit = self.hit("full footnote with named concurrence")
+        expected = f"({hit.parent_section_author}, J., concurring)"
+        for stored in (None, "", "[1", "x" * (citation.FOOTNOTE_LABEL_LIMIT + 1)):
+            with self.subTest(stored=stored):
+                unnumbered = replace(hit, footnote_label=stored)
+                self.assertEqual(citation.writing_label(unnumbered), expected)
+                self.assertEqual(citation.shown_section_attribution(unnumbered), (None, None))
+                for short in (False, True):
+                    self.assertEqual(citation.build_citation_parts(unnumbered, short=short).section, f"{expected} [fn]")
 
     def test_named_full_and_short_parts(self) -> None:
         for name, separator in (("en banc with a pincite", ", "), ("short with a pincite", " at ")):
@@ -397,8 +431,13 @@ class RenderedCitation(unittest.TestCase):
         rendered = repr(hit)
         for fact in (hit.case_name, hit.docket, hit.court_form, *hit.reporter_cites):
             self.assertNotIn(fact, rendered)
-        for field in ("decided_date", "footnote_label", "section_author", "en_banc", "page_facts"):
+        for field in ("decided_date", "footnote_label", "section_author", "en_banc", "page_facts",
+                      "parent_section_type", "parent_section_author"):
             self.assertNotIn(f"{field}=", rendered)
+        nested = self.hit("full footnote with named concurrence")
+        assert nested.parent_section_author is not None and nested.parent_section_type is not None
+        self.assertNotIn(nested.parent_section_author, repr(nested))
+        self.assertNotIn(nested.parent_section_type, repr(nested))
         flagged = self.hit("negative pattern in part")
         assert flagged.risk is not None and flagged.risk.name is not None
         self.assertNotIn(flagged.risk.name, repr(flagged))

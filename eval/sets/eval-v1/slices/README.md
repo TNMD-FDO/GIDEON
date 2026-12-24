@@ -180,22 +180,25 @@ sample's six cases, each run at the service door and through the frontend.
 Its two extraction lists mirror `extraction`'s and change with them.
 `harvest.ids` leaves at the export boundary with its cases.
 
-The `lookup.ids`, `unanswerable.ids`, and `section-attribution.ids` lists
-run full Research turns. Each list starts with the first two qualifying cases,
-or the only qualifying case, in its category's `synthetic.ids` order. The
-selection comes from a run of the whole category on the CI sibling's sample
-generation. A qualifying case is counted by that run, sits outside its case
-file's held-out list, passes with no problem code, and fails none of its
-citation precision, fabrication, and pincite precision rows.
-A treatment case must also reach the treatment check. A category with no
-qualifying case can join by appending a list once a case qualifies.
+The `lookup.ids`, `unanswerable.ids`, `section-attribution.ids`, and
+`existence.ids` lists run full Research turns. Each list starts with the first
+two qualifying cases, or the only qualifying case, in its category's
+`synthetic.ids` order. The selection comes from a run of the whole category on
+the CI sibling's sample generation. A qualifying case is counted by that run,
+sits outside its case file's held-out list, passes with no problem code, and
+fails none of its citation precision, fabrication, and pincite precision rows.
+A treatment case must also reach the treatment check. An `existence` case must
+also be routed `existence` and carry the scope sentence, and its turns run with
+the query plan on. A category with no qualifying case can join by appending
+a list once a case qualifies.
 
 Each Research part owns its category in `smoke`. The `gold-drop` part owns
 no categories and runs in every smoke over the sibling's sample generation.
 Its verdict gates smoke. Every list changes only by append. Append a successor
 to a superseded guardrail sample case and name it in the runner's
 `FRONTEND_SAMPLE` constant in `gideon/evaluation/guardrails_slice.py` in the
-same release.
+same release. An append that raises smoke's counted engine calls also raises
+the any-hour allowance in the same change.
 
 The `segmenter-300` slice has one list, `segmenter-300/sample.ids`, with every
 drawn case id, a superseding case's appended after it. A case without a checked

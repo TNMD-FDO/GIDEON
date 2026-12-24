@@ -189,6 +189,32 @@ class TurnHistory(unittest.TestCase):
         self.assertEqual(result.text, f"See {facts['case_name']} ({facts['court_form']} {facts['decided_date'][:4]}) (en banc).")
         self.assertEqual(result.citations_removed, 1)
 
+    def test_name_only_keeps_a_flattened_labelled_header_and_both_footnote_tails(self) -> None:
+        case = json.loads(FIXTURE.with_name("answer-looks.json").read_text(encoding="utf-8"))["labelled-writings"]
+        parent, footnote = case["passages"][1:3]
+        paragraph = case["cards"]["history"].split("\n\n")[1]
+        subject = parent["name"].removesuffix(" [2]")
+        self.assertEqual(
+            counted_name_only(paragraph, ()).text,
+            f"{subject} {parent['writing_label']}. {parent['document']} {footnote['document']}",
+        )
+        fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))
+        facts = fixture["defaults"]
+        reporter, = facts["reporter_cites"]
+        court_year = f"({facts['court_form']} {facts['decided_date'][:4]})"
+        forms: tuple[tuple[CiteForm, str], ...] = (
+            ("full", f"{facts['case_name']} {court_year}"), ("short", facts["case_name"].split(" v. ")[0]),
+        )
+        for form, lead in forms:
+            with self.subTest(form=form):
+                example = fixture["examples"][f"{form} footnote with named concurrence"]
+                hit = example["hit"]
+                text = example["expected"]
+                finding = finding_at(text, reporter, form)
+                result = counted_name_only(text, (finding,))
+                self.assertEqual(result.text, f"{lead} ({hit['parent_section_author']}, J., concurring) [fn {hit['footnote_label']}]")
+                self.assertEqual(result.citations_removed, 1)
+
     def test_rendered_citation_ranges_are_removed_in_both_forms(self) -> None:
         fixture = json.loads(RENDERED_CITATIONS.read_text(encoding="utf-8"))
         reporter, = fixture["defaults"]["reporter_cites"]

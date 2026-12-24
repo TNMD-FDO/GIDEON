@@ -1,18 +1,20 @@
-"""Write a committed reference file from one recorded evaluation run."""
+"""Write or print committed reference files from one recorded evaluation run."""
 
 import argparse
+import hashlib
+import json
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from stat import S_ISDIR
-from typing import Final, cast
+from typing import Final, TypedDict, cast
 
 from gideon.evaluation import generation, record, reference
 from gideon.evaluation.command import git_argv, load_set_with_courts
 from gideon.evaluation.evalset import SET_ROOT, LoadedSet, print_findings
 from gideon.evaluation.results import LEFT_OUT_FIX, LEFT_OUT_KEY, LEFT_OUT_REASONS
 from gideon.evaluation.slices import SLICE_RUNNERS, SliceSpec, is_plain_run
-from gideon.host import courts
+from gideon.host import courts, releasetag
 from gideon.host.render.ci import PRODUCTION_STACK
 from gideon.host.report import Problem, StageResult, command, print_stage
 from gideon.host.sysio import Host, PathLike, RealHost
@@ -40,7 +42,19 @@ _NO_REFERENCE_FIX: Final[str] = (
     "Use a run of a slice that eval run compares against a reference, then retry."
 )
 
-type CheckResult = tuple[str, Mapping[str, reference.Verdict], reference.Comparison] | Problem
+type CheckResult = tuple[
+    str, Mapping[str, reference.Verdict], reference.Comparison, reference.SliceReference | None
+] | Problem
+
+
+class ReferenceFrame(TypedDict):
+    path: str
+    sha256: str
+    text: str
+    compared: str | None
+
+
+PRINT_DETAIL: Final = "{count} reference files"
 
 
 def _stage_refusal(stage: str, problem: Problem) -> int:
@@ -111,21 +125,25 @@ def _check(
                 _LIVE_GENERATION_FIX,
             )
 
-    tag = f"v{run.product_version}^{{commit}}"
+    tag = f"v{run.product_version}"
     try:
-        result = host.run(git_argv(checkout, "rev-parse", "--verify", tag))
+        marker = None if host.exists(checkout / ".git") else releasetag.read_marker(checkout)
+        if isinstance(marker, Problem):
+            return marker
+        if marker is None:
+            result = host.run(git_argv(checkout, "rev-parse", "--verify", f"{tag}^{{commit}}"))
+            tag_fix = _tag_fix(checkout, run.product_version)
+            if result.returncode != 0:
+                return Problem(f"product tag {tag} could not be resolved", tag_fix)
+            commit = result.stdout.strip()
+        else:
+            if marker.tag != tag:
+                return Problem(f"release copy does not hold product tag {tag}", _CLEAN_FIX)
+            commit, tag_fix = marker.commit, _CLEAN_FIX
     except (OSError, subprocess.SubprocessError):
         return Problem("product tag could not be resolved", _tag_fix(checkout, run.product_version))
-    if result.returncode != 0:
-        return Problem(
-            f"product tag v{run.product_version} could not be resolved",
-            _tag_fix(checkout, run.product_version),
-        )
-    if result.stdout.strip() != run.git_sha:
-        return Problem(
-            f"product tag v{run.product_version} does not name the recorded git sha",
-            _tag_fix(checkout, run.product_version),
-        )
+    if commit != run.git_sha:
+        return Problem(f"product tag {tag} does not name the recorded git sha", tag_fix)
 
     reference_result = reference.read_reference(
         checkout,
@@ -160,7 +178,7 @@ def _check(
     ):
         previous_generation = reference.reference_generation(previous)
         if previous_generation is not None and previous_generation != run.generation_id:
-            return run.slice, current, reference.UNCOMPARED
+            return run.slice, current, reference.UNCOMPARED, previous
 
     comparison = reference.compare_reference(
         previous,
@@ -178,13 +196,36 @@ def _check(
             f"recorded run regresses {count} reference {noun}: {' '.join(comparison.regressed)}",
             reference.REGRESSION_FIX,
         )
-    return run.slice, current, comparison
+    return run.slice, current, comparison, previous
 
 
-def _write(
+def _reference_texts(
     loaded: LoadedSet,
     run: record.RecordedRun,
     current: Mapping[str, reference.Verdict],
+    slice_name: str,
+) -> Iterator[tuple[Path, str]]:
+    for list_name, ids in sorted(loaded.slice_lists[slice_name].items()):
+        file = reference.ReferenceFile(
+            format=reference.FORMAT_VERSION,
+            product_version=run.product_version,
+            corpus_lockfile=run.corpus_lockfile,
+            eval_set_version=run.eval_set_version,
+            hardware_profile=run.hardware_profile,
+            tag=f"v{run.product_version}",
+            slice=slice_name,
+            list=list_name,
+            repeats=run.repeats,
+            set_digest=run.set_digest,
+            cases={case_id: current[case_id] for case_id in ids if case_id in current},
+            generation_id=run.generation_id,
+            verdict=cast(reference.Verdict, run.verdict),
+        )
+        yield Path(slice_name) / f"{list_name}.json", reference.serialize_reference(file)
+
+
+def _write(
+    texts: Iterable[tuple[Path, str]],
     comparison: reference.Comparison,
     *,
     slice_name: str,
@@ -204,30 +245,8 @@ def _write(
         host.chown(directory, owner.st_uid, owner.st_gid)
 
         changed = False
-        for list_name in sorted(loaded.slice_lists[slice_name]):
-            ids = loaded.slice_lists[slice_name][list_name]
-            cases = {
-                case_id: current[case_id]
-                for case_id in ids
-                if case_id in current
-            }
-            file = reference.ReferenceFile(
-                format=reference.FORMAT_VERSION,
-                product_version=run.product_version,
-                corpus_lockfile=run.corpus_lockfile,
-                eval_set_version=run.eval_set_version,
-                hardware_profile=run.hardware_profile,
-                tag=f"v{run.product_version}",
-                slice=slice_name,
-                list=list_name,
-                repeats=run.repeats,
-                set_digest=run.set_digest,
-                cases=cases,
-                generation_id=run.generation_id,
-                verdict=cast(reference.Verdict, run.verdict),
-            )
-            text = reference.serialize_reference(file)
-            path = directory / f"{list_name}.json"
+        for relative, text in texts:
+            path = checkout / reference.REFERENCE_ROOT / relative
             unchanged = False
             if host.exists(path):
                 try:
@@ -247,6 +266,26 @@ def _write(
     )
 
 
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _print(texts: Iterable[tuple[Path, str]], previous: reference.SliceReference | None) -> str:
+    # The reader accepts a file only when its text is its own serialization, so this
+    # digest is of the file the check judged, whatever the checkout holds now. A file
+    # with other line endings has another digest, which the importer refuses to replace.
+    compared = {} if previous is None else {
+        Path(file.slice) / f"{file.list}.json": _digest(reference.serialize_reference(file)) for file in previous.files
+    }
+    count = 0
+    for path, text in texts:
+        print(json.dumps(ReferenceFrame(
+            path=path.as_posix(), sha256=_digest(text), text=text, compared=compared.get(path),
+        )))
+        count += 1
+    return PRINT_DETAIL.format(count=count)
+
+
 def run_reference(
     args: argparse.Namespace,
     *,
@@ -255,7 +294,7 @@ def run_reference(
     rendered_dir: PathLike = "/etc/gideon/rendered",
     court_path: PathLike | None = None,
 ) -> int:
-    """Read one recorded run and write its canonical reference files."""
+    """Read one recorded run and write or print its canonical reference files."""
 
     checkout = Path(__file__).parents[2] if checkout_root is None else Path(checkout_root)
     io = RealHost() if host is None else host
@@ -322,7 +361,7 @@ def run_reference(
     checked = _check(loaded, run, slice_spec, live_generation=live_generation, checkout=checkout, host=io)
     if isinstance(checked, Problem):
         return _stage_refusal("check", checked)
-    slice_name, current, comparison = checked
+    slice_name, current, comparison, previous = checked
     detail = (
         "reference uncompared; replacing the predecessor generation's reference"
         if comparison.outcome == "uncompared"
@@ -337,10 +376,12 @@ def run_reference(
         )
     )
 
+    texts = _reference_texts(loaded, run, current, slice_name)
+    if getattr(args, "print", False):
+        print_stage(StageResult("print", True, _print(texts, previous), ""))
+        return 0
     written = _write(
-        loaded,
-        run,
-        current,
+        texts,
         comparison,
         slice_name=slice_name,
         checkout=checkout,

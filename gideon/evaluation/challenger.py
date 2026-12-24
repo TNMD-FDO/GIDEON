@@ -15,8 +15,9 @@ from gideon.evaluation.results import RunContext
 from gideon.host.sysio import Host, PathLike, RealHost
 
 CHALLENGER_PATH: Final[Path] = Path("config/challenger.yaml")
-_FIX: Final[str] = (
-    f"Edit {CHALLENGER_PATH}; consult docs/runbooks/release-files.md §8."
+CHALLENGER_FIX: Final[str] = (
+    f"Restore {CHALLENGER_PATH} from the installed release tag; "
+    "a change to it is a pull request; consult docs/runbooks/release-files.md §8."
 )
 SCHEMA_VERSION: Final[int] = 1
 _ROOT_KEYS: Final = ("version", "challenger")
@@ -87,7 +88,7 @@ class ChallengerSubject:
 
 
 def _finding(path: str, rule: str) -> ChallengerFinding:
-    return ChallengerFinding(path, rule, _FIX)
+    return ChallengerFinding(path, rule, CHALLENGER_FIX)
 
 
 def _check_judge_prompt(

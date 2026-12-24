@@ -41,6 +41,14 @@ structured:
     required: [objective, route, steps, confidence]
     additionalProperties: false
 
+plan:
+  id: plan-stop-and-consent
+  message: >-
+    In a hypothetical traffic stop, what governs the permissible duration of
+    the stop and the voluntariness of consent to search a vehicle?
+  sub_queries:
+    2x96v-256d: 2
+
 smoke:
   id: open-tabletop-ideas
   prompt: >-

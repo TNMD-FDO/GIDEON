@@ -16,7 +16,7 @@ clause holds; ``any`` fires when one holds, and is not fired only when every
 clause fails.
 
 The measure vocabulary is ``unavailable``, ``eval-set``, ``omission``,
-``span-grounding``, ``panel``, ``candidates``, and ``demand-map``. The
+``span-grounding``, ``panel``, ``candidates``, ``demand-map``, and ``ratings``. The
 ``eval-set`` measure supplies ``judged_queries`` and ``held_out_ids``.
 The ``omission`` measure supplies ``false_abstentions_absent_from_pool``,
 ``judgments_gate_failed``, and ``judgments_gold_beyond_depth``.
@@ -25,7 +25,10 @@ The ``panel`` measure supplies ``panel_disagreement_pct`` as 100 times M18
 of each release's standing sitting to one decimal, newest version first.
 The ``candidates`` measure supplies ``accepted_waiting`` and
 ``oldest_waiting_days``. The ``demand-map`` measure supplies
-``post_snapshot_case_cites``. A clause under ``unavailable`` may name any
+``post_snapshot_case_cites``. The ``ratings`` measure supplies ``_rated``
+(rating count) and ``_down_pct`` (whole percent rated down) figures for each
+turn-shape row, one value per 30-day window, newest first.
+A clause under ``unavailable`` may name any
 well-formed figure because that measure has no figures yet. Every finding
 directs the reader to edit the file and consult the improvement leaf.
 """
@@ -52,6 +55,7 @@ type TriggerMeasure = Literal[
     "panel",
     "candidates",
     "demand-map",
+    "ratings",
 ]
 type ConditionCombinator = Literal["all", "any"]
 
@@ -183,6 +187,21 @@ MEASURES: Final[Mapping[TriggerMeasure, tuple[str, ...]]] = {
     "panel": ("panel_disagreement_pct",),
     "candidates": ("accepted_waiting", "oldest_waiting_days"),
     "demand-map": ("post_snapshot_case_cites",),
+    "ratings": (
+        "route_lookup_rated", "route_lookup_down_pct",
+        "route_doctrinal_rated", "route_doctrinal_down_pct",
+        "route_standard_rated", "route_standard_down_pct",
+        "route_existence_rated", "route_existence_down_pct",
+        "route_unrouted_rated", "route_unrouted_down_pct",
+        "support_none_rated", "support_none_down_pct",
+        "support_thin_rated", "support_thin_down_pct",
+        "support_ok_rated", "support_ok_down_pct",
+        "support_unset_rated", "support_unset_down_pct",
+        "abstention_floor_rated", "abstention_floor_down_pct",
+        "abstention_scope_rated", "abstention_scope_down_pct",
+        "removed_rated", "removed_down_pct",
+        "citations_rated", "citations_down_pct",
+    ),
 }
 ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 FIGURE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")

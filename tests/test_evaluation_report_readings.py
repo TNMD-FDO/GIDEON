@@ -135,6 +135,16 @@ class TextReader(TestCase):
                 facts = readings.read_text(f"Fictitious {form} [4]; Id. [4]; Different [7]. {form} alone.")
                 self.assertEqual(facts.risk_forms, {4: expected, 7: readings.RiskForms()})
 
+    def test_footnote_tail_counts_only_as_a_footnote(self) -> None:
+        labels = (
+            *(citation.SECTION_LABELS[section] for section in citation.LABELLED_SECTIONS),
+            *(f"(Fiction, J., {ending})" for ending in citation.NAMED_SECTIONS.values()),
+        )
+        for label, mark in product(labels, ("[fn]", "[fn 17]")):
+            with self.subTest(label=label, mark=mark):
+                facts = readings.read_text(f"Fictitious {label} {mark} [persuasive] [17].")
+                self.assertEqual(facts.label_counts, {"footnote": 1})
+
     def test_nested_parentheticals_and_near_matches_are_unread(self) -> None:
         facts = readings.read_text(
             "(overruled by Fictitious (2097)) [1]; ((appendix)) [2]; "
@@ -179,6 +189,20 @@ class TextReader(TestCase):
 
 class Rules(TestCase):
     """Only displayed hits and content-free findings decide the case."""
+
+    def test_labelled_footnote_cannot_supply_a_missing_dissent_label(self) -> None:
+        chunks = {
+            HIT.chunk_id: readings.DisplayedChunk(SOURCE, "dissent", CLUSTER),
+            LATER.chunk_id: readings.DisplayedChunk(SOURCE, "footnote", CLUSTER),
+        }
+        report = readings.ReportFacts({"dissent": 1, "footnote": 1}, (HIT, LATER))
+        parent_label = "(Fiction, J., dissenting)"
+        for dissent_label, codes in (("", ("label-missing",)), (f" {parent_label}", ())):
+            with self.subTest(dissent_label=dissent_label):
+                facts = readings.read_text(f"Fictitious dissent{dissent_label} [1]. Fictitious footnote {parent_label} [fn 2] [2].")
+                result = readings.section_attribution(facts, report, chunks, {SOURCE}, {CLUSTER}, set(), "dissent")
+                self.assertEqual((result.passed, result.codes), (not codes, codes))
+                self.assertIs(result.metrics["section_tagged"], True)
 
     def test_section_codes_and_surplus_labels(self) -> None:
         unclustered = readings.DisplayedHit(3, "fictitious-unclustered-chunk")

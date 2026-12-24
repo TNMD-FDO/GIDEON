@@ -25,6 +25,7 @@ from gideon.worker import (
     pipeline,
     sections,
     settings,
+    upload,
 )
 
 DOC_ID = "a" * 64
@@ -148,7 +149,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         password = Path(temporary.name) / "password"
         password.write_text("fictitious-secret")
-        configuration = settings.Settings(
+        self.configuration = settings.Settings(
             "db.example.test", 5432, "example-db", "example-writer", password, 2,
             "http://store.example.test:9200", "example-user", password,
             "http://vectors.example.test:6333", password,
@@ -157,7 +158,7 @@ class PsycopgDocumentRecord(unittest.TestCase):
         )
         self.connection = _CapturedConnection()
         self.record = documents.PsycopgDocumentRecord(
-            connect=lambda **_kwargs: self.connection, worker_settings=configuration,
+            connect=lambda **_kwargs: self.connection, worker_settings=self.configuration,
         )
         self.addCleanup(self.record.close)
         self.document = documents.NewDocument(DOC_ID, "matter", "fictional-dump", NOW.date(), None, NOW)
@@ -233,6 +234,45 @@ class PsycopgDocumentRecord(unittest.TestCase):
         ])
         self.assertEqual((self.connection.commits, self.connection.rollbacks), (0, 1))
         _assert_safe_failure(self, raised.exception, "database", "OperationalError")
+
+    def test_upload_settlement_is_last_and_its_refusal_rolls_back_the_finish(self) -> None:
+        job_id = 17
+        update = (upload.FINISH_READY_SQL, (DOC_ID, job_id, self.original_hash, self.canonical_hash, NOW))
+        closing = ((upload.SETTLE_SQL, (DOC_ID, job_id)),)
+        expected = documents.ready_statements(
+            DOC_ID, VERSION, self.sections, self.anchors, (), self.chunks,
+            update=update,
+        )
+        for refuse in (False, True):
+            with self.subTest(refuse=refuse):
+                self.connection.statements.clear()
+                self.connection.commits = self.connection.rollbacks = 0
+                self.connection.fail_execute = len(expected) + 1 if refuse else None
+                arguments = (DOC_ID, VERSION, self.original_hash, self.canonical_hash, NOW,
+                             self.sections, self.anchors, self.chunks)
+                if refuse:
+                    with self.assertRaises(documents.DocumentFailure) as raised:
+                        self.record.finish_document_ready(*arguments, update=update, closing_statements=closing)
+                    _assert_safe_failure(self, raised.exception, "database", "OperationalError")
+                else:
+                    self.record.finish_document_ready(*arguments, update=update, closing_statements=closing)
+                self.assertEqual(self.connection.statements, [*expected, *closing])
+                self.assertEqual(self.connection.statements[-2][0], documents.CHUNK_SQL)
+                self.assertEqual((self.connection.commits, self.connection.rollbacks), (0, 1) if refuse else (1, 0))
+
+    def test_caselaw_finish_ends_with_chunks(self) -> None:
+        record = caselaw.PsycopgRecord(
+            connect=lambda **_kwargs: self.connection, worker_settings=self.configuration,
+        )
+        self.addCleanup(record.close)
+        record.finish_ready(
+            DOC_ID, VERSION, self.original_hash, self.canonical_hash, NOW,
+            self.sections, self.anchors, (), (), self.chunks,
+        )
+        self.assertEqual(self.connection.statements[0][0], caselaw.FINISH_READY_SQL)
+        self.assertEqual(self.connection.statements[-len(self.chunks):], list(documents.chunk_statements(DOC_ID, self.chunks)))
+        self.assertNotIn(upload.SETTLE_SQL, [statement for statement, _ in self.connection.statements])
+        self.assertEqual((self.connection.commits, self.connection.rollbacks), (1, 0))
 
     def test_ready_statements_order_with_and_without_profile_rows(self) -> None:
         parent = self.sections[1]

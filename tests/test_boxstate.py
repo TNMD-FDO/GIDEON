@@ -54,9 +54,13 @@ def journal_cases() -> Iterator[tuple[str, str, list[dict[str, str | bool]]]]:
             command = f"{shell} /example/{script}".strip()
             yield command, sudo_start(command), [{"name": name, "minute": MINUTE, "closed": False}]
 
-    wrapper, = (spec for spec in devwrappers.WRAPPERS if spec.grammar == "ci-smoke")
-    command = str(devwrappers.WRAPPER_HOME / wrapper.name)
-    yield "fixed wrapper", sudo_start(command), [{"name": "cistack smoke", "minute": MINUTE, "closed": False}]
+    for verb, expected_shape in (("ci-smoke", "cistack smoke"), ("ci-turns", "cistack turns"), ("ci-eval-run", "cistack eval-run"),
+                        ("ci-sample-build", "cistack sample-build"), ("ci-program", None),
+                        ("engine-verify", "engine verify"), ("eval-run", "eval run"),
+                        ("eval-pair", None), ("eval-reference", None), ("turns", "turns")):
+        spec, = (item for item in devwrappers.WRAPPERS if item.grammar == verb)
+        command = str(devwrappers.WRAPPER_HOME / spec.name)
+        yield command, sudo_start(command), [] if expected_shape is None else [{"name": expected_shape, "minute": MINUTE, "closed": False}]
     name = "engine verify"
     vector = " ".join(("python3", *boxstate.RUN_SHAPES[name]))
     yield "closed, duplicate open, reused tag", "\n".join((
@@ -77,7 +81,8 @@ def journal_cases() -> Iterator[tuple[str, str, list[dict[str, str | bool]]]]:
     for command in (
         f"/usr/bin/printf %s {vector}", f"'{vector}'", f"/bin/sh -c '{vector}'",
         f"/bin/sh -c 'true; {vector}'", f"python3 -c '{vector}'", f"python3 -x {' '.join(boxstate.RUN_SHAPES[name])}",
-        str(Path("/example") / wrapper.name),
+        *(str(Path("/example") / spec.name) for spec in devwrappers.WRAPPERS
+          if spec.grammar in {"ci-smoke", "ci-turns", "ci-eval-run", "ci-sample-build", "ci-program"}),
         str(devwrappers.WRAPPER_HOME / next(spec.name for spec in devwrappers.WRAPPERS if spec.grammar == "journal-starts")),
     ):
         yield command, sudo_start(command), []

@@ -226,3 +226,70 @@ class RealGitHeadTagTests(unittest.TestCase):
         for tag in (TAG, OTHER_TAG):
             git(self.checkout, "tag", "-a", "-m", "example release", tag)
         self.assertEqual(self.read_tag(), f"ambiguous release tags at {self.commit}: {OTHER_TAG}, {TAG}")
+
+
+class BundleTests(unittest.TestCase):
+    def test_bundle_is_opened_privately_and_only_the_tag_is_sent(self) -> None:
+        target = Path("/example/staging/fictional-bundle")
+        for owner in (OWNER, ROOT_OWNER):
+            prefix = ("sudo", "-u", owner.name) if owner.uid else ()
+            argv = (
+                "/bin/sh", "-c", 'umask 077; bundle=$1; shift; exec "$@" > "$bundle"',
+                "git-bundle", str(target), *prefix,
+                "/usr/bin/prlimit", f"--fsize={releasetag.MAX_BUNDLE_BYTES}:{releasetag.MAX_BUNDLE_BYTES}",
+                "--", "git", "bundle", "create", "-", f"refs/tags/{TAG}",
+            )
+            host = FakeHost(commands={argv: completed(argv)})
+            result = releasetag.bundle_tag(host, CHECKOUT, owner, TAG, target)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(host.runs, [(argv, CHECKOUT, releasetag.ROOT_GIT_ENV)])
+
+
+class MarkerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tree = Path(temporary.name)
+        self.marker = self.tree / releasetag.MARKER
+        self.uid = os.getuid()
+
+    def test_absent_and_valid(self) -> None:
+        self.assertIsNone(releasetag.read_marker(self.tree, root=self.uid))
+        for commit in (COMMIT, "b" * 64):
+            with self.subTest(commit=commit):
+                self.marker.write_text(f"{TAG}\n{commit}\n")
+                self.marker.chmod(0o644)
+                self.assertEqual(releasetag.read_marker(self.tree, root=self.uid), releasetag.ReleaseMarker(TAG, commit))
+
+    def test_malformed_markers(self) -> None:
+        from gideon.host.report import Problem
+
+        for data in (b"", b"fictitious secret", f"{TAG}\n{COMMIT}\nextra\n".encode(),
+                     f"{TAG[1:]}\n{COMMIT}\n".encode(), f"{TAG}\nfictional\n".encode(),
+                     f"{TAG}\n{COMMIT.upper()}\n".encode(), b"\xff\n"):
+            with self.subTest(data=data):
+                self.marker.write_bytes(data)
+                result = releasetag.read_marker(self.tree, root=self.uid)
+                self.assertIsInstance(result, Problem)
+                assert isinstance(result, Problem)
+                self.assertIn("host provision --only dev-wrappers", result.fix)
+
+    def test_unsafe_marker_or_tree(self) -> None:
+        from gideon.host.report import Problem
+
+        target = self.tree / "fictional"
+        target.write_text(f"{TAG}\n{COMMIT}\n")
+        self.marker.symlink_to(target)
+        self.assertIsInstance(releasetag.read_marker(self.tree, root=self.uid), Problem)
+        self.marker.unlink()
+        self.marker.mkdir()
+        self.assertIsInstance(releasetag.read_marker(self.tree, root=self.uid), Problem)
+        self.marker.rmdir()
+        self.marker.write_text(target.read_text())
+        self.marker.chmod(0o666)
+        self.assertIsInstance(releasetag.read_marker(self.tree, root=self.uid), Problem)
+        self.marker.chmod(0o644)
+        self.tree.chmod(0o777)
+        self.assertIsInstance(releasetag.read_marker(self.tree, root=self.uid), Problem)
+        self.tree.chmod(0o755)
+        self.assertIsInstance(releasetag.read_marker(self.tree, root=self.uid + 1), Problem)

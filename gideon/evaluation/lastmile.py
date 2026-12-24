@@ -6,6 +6,7 @@ A door turn with no generator attempt uses whole mode. The stored answer
 must be one exact note alert over the door's released paragraphs and reach
 line, with no stored sources. A generated door turn uses parts mode even
 when either answer ends with a fixed note because nothing was verified.
+The stored reading undoes the Pipe's link escape before keeping or comparing its text.
 
 Parts mode first requires known cards-look blocks. A statutes block is a
 one-paragraph WARNING alert whose text matches the service's statute notice
@@ -102,6 +103,15 @@ _PLURAL = r"(?:[2-9]|[1-9][0-9]+)"
 _POSITIVE = r"[1-9][0-9]*"
 _REMOVAL_MARK = re.compile(rf"\[(?:(1) sentence|({_PLURAL}) sentences) removed\]")
 _TREATMENT_SIGNAL = re.compile(r".+: treatment signal .+\.")
+# The round-trip tests hold the link site and its inverse to the Pipe's.
+_LINK_SITE = re.compile(
+    r"(?P<prefix><[a-z][a-z0-9+.-]{1,31})\\*:"
+    r"|(?:(?<=http)|(?<=https)|(?<=ftp))\\*:(?=//)"
+    r"|(?<=www)\\*\."
+    r"|(?<=[a-z0-9.!#$%&'*+/=?^_`{|}~-])\\*@(?=[a-z0-9])"
+    r"|(?<=\])\\*[:(]",
+    re.IGNORECASE | re.ASCII,
+)
 
 _CITATION_LABEL = "**Citation**"
 _PASSAGE_LABEL = "**Passage**"
@@ -258,7 +268,7 @@ class DoorReading:
 
 @dataclass(frozen=True, slots=True)
 class StoredReading:
-    """The actual stored content, its blocks, and its ordered sources."""
+    """The stored content with link escapes undone, its blocks, and its ordered sources."""
 
     content: object = field(repr=False)
     blocks: tuple[_Block, ...]
@@ -480,9 +490,25 @@ def _blocks(content: object) -> Iterator[_Block]:
             yield _paragraph_block(lines[first:index])
 
 
+def _undo_link_escapes(text: str) -> str:
+    def undo(match: re.Match[str], *, dots: bool) -> str:
+        prefix = match["prefix"] or ""
+        site = match[0][-1]
+        run = match[0][len(prefix):-1]
+        if (site == ".") != dots or len(run) % 2 == 0:
+            return match[0]
+        return prefix + run[:len(run) // 2] + site
+
+    # Restore www periods within angle schemes before locating their colons.
+    text = _LINK_SITE.sub(lambda match: undo(match, dots=True), text)
+    return _LINK_SITE.sub(lambda match: undo(match, dots=False), text)
+
+
 def read_stored(content: object, sources: object) -> StoredReading:
     """Read the stored cards look and Open WebUI's source records."""
 
+    if isinstance(content, str):
+        content = _undo_link_escapes(content)
     chips: tuple[_Source | None, ...] = ()
     if isinstance(sources, list):
         chips = tuple(map(_source, sources))

@@ -77,6 +77,7 @@ TURN_LOG_COLUMNS: Final[tuple[str, ...]] = (
     "support_level",
     "gate_report",
     "misses",
+    "failure_cause",
 )
 _JSON_COLUMNS: Final = frozenset({
     "corpus_lockfiles", "overrides", "timings_ms", "provenance", "out_of_corpus_objects",
@@ -92,6 +93,7 @@ _CHECK_REASONS: Final = {check.id: check.reasons for check in CHECKS}
 _QUOTE_CHECK: Final = next(check for check in CHECKS if check.id == "quote_verbatim")
 _NESTED_CHECK: Final = next(check for check in CHECKS if check.id == "nested_citation")
 _DETAIL_CHECK: Final = next(check for check in CHECKS if check.id == "details")
+_LINK_CHECK: Final = next(check for check in CHECKS if check.id == "web_link")
 _HELD_ENDS: Final = get_args(HeldEnd.__value__)
 _REPAIR_WORDS: Final = get_args(RepairWord.__value__)
 
@@ -193,6 +195,7 @@ class TurnLog:
     outcome: Outcome | None = None
     failure_state: StrEnum | None = None
     failure_word: str | None = None
+    failure_cause: str | None = None
     trip_family: str | None = None
     support_level: SupportLevel | None = None
     gate_report: HoldReport | None = None
@@ -399,6 +402,7 @@ def _gate_report(
         "quotes": _vocabulary_counts(tallies.get(_QUOTE_CHECK.id), _QUOTE_CHECK.tally_words),
         "nested": _vocabulary_counts(tallies.get(_NESTED_CHECK.id), _NESTED_CHECK.tally_words),
         "details": _vocabulary_counts(tallies.get(_DETAIL_CHECK.id), _DETAIL_CHECK.tally_words),
+        "links": _vocabulary_counts(tallies.get(_LINK_CHECK.id), _LINK_CHECK.tally_words),
         "tag_resolution": _tag_resolution(citations),
         "bare_markers": {
             "count": _nonnegative_int(citations.bare_markers),
@@ -450,6 +454,7 @@ def _gate_report(
         "sentence_rule": _positive_int(report.sentence_rule),
         "kind_rule": _positive_int(report.kind_rule),
         "freeform_rule": _positive_int(report.freeform_rule),
+        "link_rule": _positive_int(report.link_rule),
         "detail_rule": _positive_int(report.detail_rule),
         "equivalence_list": _positive_int(report.equivalence_list),
         "hold": {
@@ -569,6 +574,7 @@ def kept_values(turn: TurnLog, *, elapsed_ms: Callable[[], float]) -> dict[str, 
         "support_level": turn.support_level if turn.support_level in SUPPORT_LEVELS else None,
         "gate_report": _gate_report(report, hold_entries, turn.repair, final_set_size=len(evidence or ())),
         "misses": _misses(turn.miss, hold_entries, evidence),
+        "failure_cause": turn.failure_cause if outcome == "failed" else None,
     }
 
 

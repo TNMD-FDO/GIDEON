@@ -18,6 +18,7 @@ from test_render import (
 )
 
 from gideon.egress import settings
+from gideon.host.egress import ALLOWLIST_FIX
 from gideon.host.images import parse_registry, reference
 from gideon.host.models import GIGABYTE
 from gideon.host.render import RenderInputs, render_all
@@ -196,6 +197,17 @@ class ServiceBlock(unittest.TestCase):
             service_blocks(inputs(egress=None))
         self.assertIn("loader", str(refusal.exception))
         self.assertIn("config/egress.yaml", str(refusal.exception))
+
+    def test_absent_corpus_group_refuses_with_the_loader_fix(self) -> None:
+        rendered_inputs = inputs()
+        allowlist = rendered_inputs.egress
+        assert allowlist is not None
+        groups = tuple(group for group in allowlist.groups if group.name != EGRESS_GROUP)
+        incomplete = replace(allowlist, groups=groups)
+        with self.assertRaises(ValueError) as refusal:
+            service_blocks(replace(rendered_inputs, egress=incomplete))
+        self.assertIn("no corpus group", str(refusal.exception))
+        self.assertTrue(str(refusal.exception).endswith(ALLOWLIST_FIX))
 
 
 class RecreateBoundary(unittest.TestCase):

@@ -1,0 +1,206 @@
+{
+  "http": {
+    "text": "See http://cedar.invalid/page.",
+    "escaped": "See http\\://cedar.invalid/page."
+  },
+  "https": {
+    "text": "See https://cedar.invalid/page.",
+    "escaped": "See https\\://cedar.invalid/page."
+  },
+  "ftp": {
+    "text": "See ftp://cedar.invalid/page.",
+    "escaped": "See ftp\\://cedar.invalid/page."
+  },
+  "upper-case": {
+    "text": "See HTTP://cedar.invalid, HTTPS://maple.invalid and FTP://birch.invalid.",
+    "escaped": "See HTTP\\://cedar.invalid, HTTPS\\://maple.invalid and FTP\\://birch.invalid."
+  },
+  "mixed-case": {
+    "text": "See hTtPs://cedar.invalid/page.",
+    "escaped": "See hTtPs\\://cedar.invalid/page."
+  },
+  "inside-word": {
+    "text": "Fictitioushttps://cedar.invalid/page.",
+    "escaped": "Fictitioushttps\\://cedar.invalid/page."
+  },
+  "scheme-without-host": {
+    "text": "The fictitious prefix is https://",
+    "escaped": "The fictitious prefix is https\\://"
+  },
+  "one-backslash": {
+    "text": "See https\\://cedar.invalid/page.",
+    "escaped": "See https\\\\\\://cedar.invalid/page."
+  },
+  "two-backslashes": {
+    "text": "See https\\\\://cedar.invalid/page.",
+    "escaped": "See https\\\\\\\\\\://cedar.invalid/page."
+  },
+  "three-backslashes": {
+    "text": "See https\\\\\\://cedar.invalid/page.",
+    "escaped": "See https\\\\\\\\\\\\\\://cedar.invalid/page."
+  },
+  "other-backslashes": {
+    "text": "See \\http://cedar.invalid/\\receipt.",
+    "escaped": "See \\http\\://cedar.invalid/\\receipt."
+  },
+  "several-addresses": {
+    "text": "See http://cedar.invalid, ftp\\://maple.invalid and HTTPS\\\\://birch.invalid.",
+    "escaped": "See http\\://cedar.invalid, ftp\\\\\\://maple.invalid and HTTPS\\\\\\\\\\://birch.invalid."
+  },
+  "ordinary-marks": {
+    "text": "Fictitious [1] [example] 18 U.S.C. § 9901(a), $73 and @.",
+    "escaped": "Fictitious [1] [example] 18 U.S.C. § 9901(a), $73 and @."
+  },
+  "incomplete-schemes": {
+    "text": "Fictitious: http:, https:/, ftp\\:/ and HTTPS:\\//.",
+    "escaped": "Fictitious: http:, https:/, ftp\\:/ and HTTPS:\\//."
+  },
+  "other-scheme": {
+    "text": "Fictitious gopher://cedar.invalid/page.",
+    "escaped": "Fictitious gopher://cedar.invalid/page."
+  },
+  "www": {
+    "text": "See www.cedar.invalid/page.",
+    "escaped": "See www\\.cedar.invalid/page."
+  },
+  "www-inside-word": {
+    "text": "See FictitiousWwW.cedar.invalid/page.",
+    "escaped": "See FictitiousWwW\\.cedar.invalid/page."
+  },
+  "www-one-backslash": {
+    "text": "See www\\.cedar.invalid/page.",
+    "escaped": "See www\\\\\\.cedar.invalid/page."
+  },
+  "www-two-backslashes": {
+    "text": "See www\\\\.cedar.invalid/page.",
+    "escaped": "See www\\\\\\\\\\.cedar.invalid/page."
+  },
+  "www-three-backslashes": {
+    "text": "See www\\\\\\.cedar.invalid/page.",
+    "escaped": "See www\\\\\\\\\\\\\\.cedar.invalid/page."
+  },
+  "email": {
+    "text": "Mail clerk@cedar.invalid or clerk+@maple.invalid.",
+    "escaped": "Mail clerk\\@cedar.invalid or clerk+\\@maple.invalid."
+  },
+  "email-one-backslash": {
+    "text": "Mail clerk\\@cedar.invalid.",
+    "escaped": "Mail clerk\\\\\\@cedar.invalid."
+  },
+  "email-two-backslashes": {
+    "text": "Mail clerk\\\\@cedar.invalid.",
+    "escaped": "Mail clerk\\\\\\\\\\@cedar.invalid."
+  },
+  "email-three-backslashes": {
+    "text": "Mail clerk\\\\\\@cedar.invalid.",
+    "escaped": "Mail clerk\\\\\\\\\\\\\\@cedar.invalid."
+  },
+  "angle": {
+    "text": "See <custom+form://cedar.invalid/page> and <mailto:clerk@maple.invalid>.",
+    "escaped": "See <custom+form\\://cedar.invalid/page> and <mailto\\:clerk\\@maple.invalid>."
+  },
+  "angle-bare-scheme": {
+    "text": "See <HTTPS://cedar.invalid/page>.",
+    "escaped": "See <HTTPS\\://cedar.invalid/page>."
+  },
+  "angle-email": {
+    "text": "Mail <clerk@cedar.invalid>.",
+    "escaped": "Mail <clerk\\@cedar.invalid>."
+  },
+  "angle-one-backslash": {
+    "text": "See <custom+form\\://cedar.invalid/page>.",
+    "escaped": "See <custom+form\\\\\\://cedar.invalid/page>."
+  },
+  "angle-two-backslashes": {
+    "text": "See <custom+form\\\\://cedar.invalid/page>.",
+    "escaped": "See <custom+form\\\\\\\\\\://cedar.invalid/page>."
+  },
+  "angle-three-backslashes": {
+    "text": "See <custom+form\\\\\\://cedar.invalid/page>.",
+    "escaped": "See <custom+form\\\\\\\\\\\\\\://cedar.invalid/page>."
+  },
+  "angle-scheme-lengths": {
+    "text": "See <ab:receipt> and <abcdefghijklmnopqrstuvwxyz123456:receipt>.",
+    "escaped": "See <ab\\:receipt> and <abcdefghijklmnopqrstuvwxyz123456\\:receipt>."
+  },
+  "angle-www": {
+    "text": "See <www.form:receipt> and <www.https://cedar.invalid/page>.",
+    "escaped": "See <www\\.form\\:receipt> and <www\\.https\\://cedar.invalid/page>."
+  },
+  "angle-www-typed-backslashes": {
+    "text": "See <www\\.form\\:receipt> and <www.https\\://cedar.invalid/page>.",
+    "escaped": "See <www\\\\\\.form\\:receipt> and <www\\.https\\\\\\://cedar.invalid/page>."
+  },
+  "www-email": {
+    "text": "Mail www.@cedar.invalid.",
+    "escaped": "Mail www\\.\\@cedar.invalid."
+  },
+  "link": {
+    "text": "See [entry](https://cedar.invalid/page).",
+    "escaped": "See [entry]\\(https\\://cedar.invalid/page)."
+  },
+  "image": {
+    "text": "See ![figure](/receipt.png).",
+    "escaped": "See ![figure]\\(/receipt.png)."
+  },
+  "link-one-backslash": {
+    "text": "See [entry]\\(/receipt).",
+    "escaped": "See [entry]\\\\\\(/receipt)."
+  },
+  "link-two-backslashes": {
+    "text": "See [entry]\\\\(/receipt).",
+    "escaped": "See [entry]\\\\\\\\\\(/receipt)."
+  },
+  "link-three-backslashes": {
+    "text": "See [entry]\\\\\\(/receipt).",
+    "escaped": "See [entry]\\\\\\\\\\\\\\(/receipt)."
+  },
+  "definition": {
+    "text": "See [label]: /receipt.",
+    "escaped": "See [label]\\: /receipt."
+  },
+  "definition-one-backslash": {
+    "text": "See [label]\\: /receipt.",
+    "escaped": "See [label]\\\\\\: /receipt."
+  },
+  "definition-two-backslashes": {
+    "text": "See [label]\\\\: /receipt.",
+    "escaped": "See [label]\\\\\\\\\\: /receipt."
+  },
+  "definition-three-backslashes": {
+    "text": "See [label]\\\\\\: /receipt.",
+    "escaped": "See [label]\\\\\\\\\\\\\\: /receipt."
+  },
+  "pill-before-space": {
+    "text": "Fictitious claim.[1] Another sentence.",
+    "escaped": "Fictitious claim.[1] Another sentence."
+  },
+  "bracketed-word-before-space": {
+    "text": "Fictitious [example] and another word.",
+    "escaped": "Fictitious [example] and another word."
+  },
+  "section-and-parenthesis": {
+    "text": "Fictitious 18 U.S.C. § 9901(a).",
+    "escaped": "Fictitious 18 U.S.C. § 9901(a)."
+  },
+  "dollar-figure": {
+    "text": "Fictitious $73.",
+    "escaped": "Fictitious $73."
+  },
+  "at-without-local-part": {
+    "text": "@cedar.invalid and \\@maple.invalid.",
+    "escaped": "@cedar.invalid and \\@maple.invalid."
+  },
+  "at-before-punctuation": {
+    "text": "Fictitious clerk@. or clerk@! or clerk@\\a.",
+    "escaped": "Fictitious clerk@. or clerk@! or clerk@\\a."
+  },
+  "invalid-angle-schemes": {
+    "text": "See <a:receipt>, <1ab:receipt>, <a\\b:receipt> and <abcdefghijklmnopqrstuvwxyz1234567:receipt>.",
+    "escaped": "See <a:receipt>, <1ab:receipt>, <a\\b:receipt> and <abcdefghijklmnopqrstuvwxyz1234567:receipt>."
+  },
+  "all-forms": {
+    "text": "See https://cedar.invalid, www.maple.invalid, clerk@birch.invalid, <custom+form://cedar.invalid>, [entry](https://maple.invalid/page), ![figure](/receipt.png) and [ref]: /receipt.",
+    "escaped": "See https\\://cedar.invalid, www\\.maple.invalid, clerk\\@birch.invalid, <custom+form\\://cedar.invalid>, [entry]\\(https\\://maple.invalid/page), ![figure]\\(/receipt.png) and [ref]\\: /receipt."
+  }
+}

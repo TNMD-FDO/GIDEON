@@ -37,6 +37,8 @@ EXCLUDED_PREFIXES = (
     "docs/6-memo",  # TRIP engineering memos
     ".claude",  # the agents, hooks, settings, and skills
     "CLAUDE.md",  # the agents' project instructions
+    "AGENTS.md",  # another harness's pointer to the agents' instructions
+    "opencode.json",  # OpenCode's instruction list, naming omitted paths
     "CONTEXT.md",  # the development vocabulary
     "docs/agents",  # the agents' workflow documents
     ".out-of-scope",  # rejected enhancements
@@ -46,6 +48,9 @@ EXCLUDED_PREFIXES = (
     "tools/tracker.py",  # the tracker board
     "tools/cycles.py",  # the cycles record
     "tools/proofs.py",  # the proofs queue
+    "tools/testchanges.py",  # the land check reads omitted plans
+    "tools/references.py",  # import a checked reference into the development checkout
+    "tools/replay",  # the implement-phase replay engine
     "tools/briefing.py",  # the morning brief's composer
     "tools/briefwaits.py",  # the morning brief's window waits
     "tools/awaits.py",  # the notes lines' awaited-run reader
@@ -58,6 +63,9 @@ EXCLUDED_PREFIXES = (
     "tests/test_tracker.py",  # the tracker board's tests
     "tests/test_cycles.py",  # the cycles record's tests
     "tests/test_proofs.py",  # the proofs queue's tests
+    "tests/test_testchanges.py",  # the land check's tests
+    "tests/test_references_tool.py",  # the reference importer's tests
+    "tests/test_replay.py",  # the replay engine's tests
     "tests/test_awaits.py",  # the awaited-run reader's tests
     "tests/test_tracedreds.py",  # the traced-reds register and reader's tests
     "tests/test_personsteps.py",  # the person's-step register and reader's tests
@@ -66,7 +74,9 @@ EXCLUDED_PREFIXES = (
     "tests/test_upstream.py",  # the upstream registry tool's tests
     "tests/fixtures/upstream",  # the upstream registry tool's test fixtures
     "tests/fixtures/brief",  # the morning brief's test fixtures
+    "tests/fixtures/replay",  # the replay engine's synthetic transcripts
     "tests/test_skills_tree.py",  # the skills tree and its upstream license notice
+    "tests/test_harness_map.py",  # the harness map's test
     "tests/test_evidence_hygiene.py",  # the tracker assets' secret check
     "tests/test_release_git.py",  # bin/release-git's tests
     "tests/test_release_lock.py",  # bin/release-lock's tests
