@@ -108,7 +108,7 @@
       "type": "timeseries"
     },
     {
-      "description": "This compares each recorded nightly evaluation's duration with the nine-hour night. Runs below the red line at nine hours fit the window; longer runs risk ending early or becoming overdue. Follow docs/runbooks/observability.md §4.",
+      "description": "This compares each recorded nightly evaluation's duration with the eight-hour night. Runs below the red line at eight hours fit the window; longer runs risk ending early or becoming overdue. Follow docs/runbooks/observability.md §4.",
       "datasource": {
         "type": "postgres",
         "uid": "gideon-rows"
@@ -134,7 +134,7 @@
               },
               {
                 "color": "red",
-                "value": 9
+                "value": 8
               }
             ]
           }

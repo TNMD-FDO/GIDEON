@@ -16,7 +16,7 @@ from gideon.api import app, sse
 from gideon.evaluation import research_door
 from gideon.evaluation.turns import door, doorclient
 from gideon.guardrail import EVAL_SOURCE
-from gideon.host import drill, drillturn, engineresearch, report, stack
+from gideon.host import drillturn, engineresearch, report, stack, turndoor
 from gideon.host.engine import RUN_TIMEOUT_MARGIN_SECONDS
 from gideon.host.enginesample import ResearchCase, load_sample, render_errors
 from gideon.host.render.api import API_SECRET_NAME, API_SERVICE_NAME
@@ -85,6 +85,7 @@ def _answer(
         {
             "offset": len(text), "passage": number, "before": " ", "text": form,
             "form": "full", "bare_text": form, "unpinciteable_line": None,
+            "pages": None, "pincite": "none", "full_bare_text": form,
         }
         for number, form in enumerate(forms, start=1)
     ]
@@ -401,7 +402,7 @@ class Attempt(unittest.TestCase):
                 self.assertEqual(self.clock.sleeps, [])
 
     def test_absent_row_polls_at_the_drill_spacing_until_the_wait_bound(self) -> None:
-        wait, spacing = drillturn.ROW_WAIT_SECONDS, drill._ROW_POLL_SECONDS
+        wait, spacing = drillturn.ROW_WAIT_SECONDS, turndoor.ROW_POLL_SECONDS
         timeouts = list(range(wait, 0, -spacing))
         result = self._run(_reply(HEAD, _answer(self.case), END, ELAPSED), *(_reply() for _ in timeouts))
         self._assert_broken(result, f"no turn_log row arrived within {wait} s", self._row_fix())
@@ -412,7 +413,7 @@ class Attempt(unittest.TestCase):
 
     def test_row_returned_at_the_bound_is_read_without_another_poll(self) -> None:
         row = _row()
-        wait, spacing = drillturn.ROW_WAIT_SECONDS, drill._ROW_POLL_SECONDS
+        wait, spacing = drillturn.ROW_WAIT_SECONDS, turndoor.ROW_POLL_SECONDS
         started = self.clock.read()
 
         def replies() -> Iterable[CompletedProcess[str]]:
@@ -476,7 +477,7 @@ class WireWords(unittest.TestCase):
     def test_host_copies_match_the_service_and_door_client(self) -> None:
         self.assertEqual(engineresearch.TURN_PATH, app._TURN_PATH)
         self.assertEqual(engineresearch.TURN_PATH, research_door.TURN_PATH)
-        self.assertEqual(engineresearch._DOOR_CLIENT_MODULE, doorclient.__name__)
+        self.assertEqual(turndoor._DOOR_CLIENT_MODULE, doorclient.__name__)
         self.assertEqual(engineresearch._KEY_FILE_EXIT_CODE, doorclient.KEY_FILE_EXIT_CODE)
         self.assertEqual(engineresearch._EVENT_STREAM_MEDIA_TYPE, doorclient._EVENT_STREAM_MEDIA_TYPE)
         self.assertEqual(
@@ -490,6 +491,5 @@ class WireWords(unittest.TestCase):
         self.assertEqual(engineresearch._TAG_LENGTH_LIMIT, citation.TAG_LENGTH_LIMIT)
         self.assertEqual(engineresearch.TURN_DEADLINE_SECONDS, research_door.FULL_TURN_TIMEOUT_SECONDS)
         self.assertEqual(engineresearch.TURN_DEADLINE_SECONDS, drillturn.TURN_DEADLINE_SECONDS)
-        self.assertEqual(engineresearch._RUN_TIMEOUT_MARGIN_SECONDS, RUN_TIMEOUT_MARGIN_SECONDS)
+        self.assertEqual(turndoor.RUN_TIMEOUT_MARGIN_SECONDS, RUN_TIMEOUT_MARGIN_SECONDS)
         self.assertEqual(engineresearch.ROW_WAIT_SECONDS, drillturn.ROW_WAIT_SECONDS)
-        self.assertEqual(engineresearch.ROW_POLL_SECONDS, drill._ROW_POLL_SECONDS)

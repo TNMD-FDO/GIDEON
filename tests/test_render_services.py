@@ -209,6 +209,7 @@ class Registry(unittest.TestCase):
                     "gideon/host/report.py", "gideon/casecite", "gideon/extraction",
                     "gideon/host/index/sample.py", "gideon/host/index/header.py",
                     "gideon/host/index/matterslayout.py",
+                    "gideon/host/owuitables.py", "gideon/host/owuifeedbackshapes.py",
                 ),
                 **dict.fromkeys(parse_service_names(), ("gideon/parse",)),
                 EGRESS_SERVICE_NAME: ("gideon/egress",),

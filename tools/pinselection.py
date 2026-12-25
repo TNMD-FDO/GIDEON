@@ -10,6 +10,7 @@ from tools.exportboundary import absent_from_export
 
 SELECTED = (
     "test_acceptance",
+    "test_acceptancewrap",
     "test_alerts",
     "test_apply",
     "test_archive_push",
@@ -32,6 +33,7 @@ SELECTED = (
     "test_host_provision",
     "test_host_steps",
     "test_imagebuild",
+    "test_imagebuild_resolve",
     "test_images_lock",
     "test_imagestore",
     "test_index_gc",
@@ -58,6 +60,7 @@ SELECTED = (
     "test_render_loki",
     "test_render_model_servers",
     "test_render_owui",
+    "test_render_parse",
     "test_render_searxng",
     "test_research_notes",
     "test_restore",

@@ -102,7 +102,7 @@ from gideon.evaluation.results import (
 )
 from gideon.evaluation.slices import SLICE_RUNNERS, CallSurface, SliceSpec, is_plain_run
 from gideon.evaluation.smoke_slice import Composite
-from gideon.host import backuplock, models, report, secrets, stack, weights
+from gideon.host import backuplock, images, models, report, secrets, stack, weights
 from gideon.host.corpus.lockfile import (
     read_lockfile_directory,
     render_errors,
@@ -288,6 +288,7 @@ class SliceSurfaces(unittest.TestCase):
 
     def test_query_plan_adds_the_engine_only_to_judgments_using_research(self) -> None:
         judgments = SLICE_RUNNERS["judgments"]
+        self.assertEqual({name for name, spec in SLICE_RUNNERS.items() if spec.plan_decides_engine}, {"judgments"})
         for has_ranked, plan_on, expected in (
             (False, False, frozenset({CallSurface.RESEARCH, CallSurface.STORES})),
             (False, True, _ENGINE_RESEARCH_SURFACES),
@@ -324,6 +325,7 @@ class SliceSurfaces(unittest.TestCase):
 
 class PlainRuns(unittest.TestCase):
     def test_left_out_cases_make_every_slice_non_plain(self) -> None:
+        plans: tuple[object, ...] = ("on", "off", "fictitious-plan", None, True, 1, [], {})
         for name, spec in SLICE_RUNNERS.items():
             with self.subTest(slice=name):
                 facts: dict[str, object] = {}
@@ -346,6 +348,26 @@ class PlainRuns(unittest.TestCase):
                     facts[spec.door_facts_key] = door
                 self.assertTrue(is_plain_run(spec, facts))
                 self.assertFalse(is_plain_run(spec, {**facts, LEFT_OUT_KEY: {"search-01": WEB_SEARCH_OFF}}))
+                if spec.door_facts_key is not None:
+                    for plan in plans:
+                        with self.subTest(plan=plan):
+                            pinned = {**facts, spec.door_facts_key: {**door, slices.QUERY_PLAN_KEY: plan}}
+                            self.assertEqual(
+                                is_plain_run(spec, pinned),
+                                name == "judgments" and plan in ("on", "off"),
+                            )
+                            self.assertFalse(is_plain_run(spec, {**pinned, LEFT_OUT_KEY: {"search-01": WEB_SEARCH_OFF}}))
+                else:
+                    self.assertFalse(is_plain_run(spec, {"fictitious-door": {slices.QUERY_PLAN_KEY: "off"}}))
+
+    def test_judgments_pin_does_not_admit_a_named_arm(self) -> None:
+        spec = SLICE_RUNNERS["judgments"]
+        key = spec.door_facts_key
+        assert key is not None
+        for plan in ("on", "off"):
+            for arm in ({"baseline": "fictitious-baseline"}, {slices.TURN_OVERRIDES_KEY: {"query_plan": plan}}):
+                with self.subTest(arm=arm, plan=plan):
+                    self.assertFalse(is_plain_run(spec, {key: {**arm, slices.QUERY_PLAN_KEY: plan}}))
 
     def test_slice_without_research_accepts_empty_overrides_and_refuses_a_challenger(self) -> None:
         spec = SLICE_RUNNERS["extraction"]
@@ -788,8 +810,15 @@ class PreparationRoutes(unittest.TestCase):
                     self.assertEqual(len(contexts), 1)
                     context = contexts[0]
                     turn_overrides = None if baseline is None else baselines.BASELINES[baseline]
-                    self.assertEqual(context.turn_overrides, turn_overrides)
                     has_research = CallSurface.RESEARCH in surfaces and not use_ranked
+                    plan = (
+                        turn_config.RETRIEVAL_CONFIG["query_plan"]
+                        if has_research and CallSurface.ENGINE not in surfaces else None
+                    )
+                    self.assertEqual(
+                        context.turn_overrides,
+                        turn_overrides if plan is None else {**(turn_overrides or {}), "query_plan": plan},
+                    )
                     if has_research:
                         research_probe.assert_called_once_with(host, context.turns_dir, sibling=False)
                         expected_hash = baselines.expected_config_hash(turn_overrides, reranker=reranker)
@@ -852,6 +881,8 @@ class PreparationRoutes(unittest.TestCase):
                         }
                         if turn_overrides is not None:
                             facts.update(baseline=baseline, turn_overrides=dict(turn_overrides))
+                        if plan is not None:
+                            facts[slices.QUERY_PLAN_KEY] = plan
                         expected: dict[str | None, object] = {planted.door_facts_key: facts}
                         if CallSurface.ENGINE in surfaces:
                             expected[slices.WIDTH_KEY] = context.width
@@ -859,6 +890,7 @@ class PreparationRoutes(unittest.TestCase):
                         preconditions, = (line for line in stdout.splitlines() if line.startswith("preconditions:"))
                         self.assertTrue(preconditions.endswith(
                             f", door {command.research_door.TURN_PATH} probed, baseline {baseline or 'shipped'}"
+                            + ("" if plan is None else f", plan {plan}")
                         ), preconditions)
 
     def test_image_only_skips_engine_guards_while_smoke_keeps_them(self) -> None:
@@ -902,6 +934,22 @@ class PreparationRoutes(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("no-GPU marker refuses", stdout)
                 self.assertEqual(contexts, [])
+
+    def test_invalid_image_lock_refuses_with_the_loader_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout, _ = _fixture(directory, {1: 3})
+            ranked_path, _ = _ranked_file(directory, {1: (1,)})
+            host = EvalHost()
+            host.image_lock_text = "[]"
+            (code, stdout, stderr), contexts, _ = _invoke_planted(
+                host, checkout, ranked_path, frozenset({CallSurface.IMAGE})
+            )
+            self.assertEqual((code, stderr), (1, ""), stdout)
+            self.assertEqual(contexts, [])
+            self.assertEqual(
+                _summary_line(stdout, "preconditions: refuse"),
+                f"preconditions: refuse — images.lock is unavailable or invalid Fix: {images.IMAGE_LOCK_FIX}",
+            )
 
     def test_image_refuses_unbuilt_pin_and_absent_daemon_image_with_fixes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1535,21 +1583,27 @@ class ResearchPreparation(unittest.TestCase):
                     code, stdout, stderr = self.run_judgments(host, *flags, "--force", started=started)
                     self.assertEqual((code, stderr), (0, ""), stdout)
                     preconditions = _summary_line(stdout, "preconditions: ok")
+                    overrides = {"query_plan": "on"} if flags else None
+                    effective = turn_config.effective_config(overrides, reranker=self.production_reranker)
+                    assert not isinstance(effective, turn_config.OverrideRefusal)
+                    context = cast(RunContext, runner.call_args.args[2])
+                    self.assertEqual(context.turn_overrides, {**(overrides or {}), "query_plan": effective["query_plan"]})
+                    self.assertEqual((context.baseline, context.override_keys), (
+                        baseline, ("query_plan",) if flags and baseline is None else (),
+                    ))
                     self.assertIn("office hours", preconditions)
                     self.assertIn(", forced, engine lock taken,", preconditions)
                     self.assertTrue(preconditions.endswith(
                         f"generation {generation['gen_id']} ({generation['corpus_lockfile']}, live), "
-                        f"door {command.research_door.TURN_PATH} probed, {label}"
+                        f"door {command.research_door.TURN_PATH} probed, {label}, plan {effective['query_plan']}"
                     ), preconditions)
                     self.assertEqual([path for path, _ in host.lock_records], [lock_path])
                     self.assertEqual(host.locks, {})
                     sql = _write_sql(host)
                     self.assertEqual(_binding(sql, "forced"), "true")
-                    overrides = {"query_plan": "on"} if flags else None
-                    effective = turn_config.effective_config(overrides, reranker=self.production_reranker)
-                    assert not isinstance(effective, turn_config.OverrideRefusal)
                     facts: dict[str, object] = {
                         "definition": rankmetrics2.DEFINITION_ID, "door": "turn", "config_hash": turn_hash(effective),
+                        slices.QUERY_PLAN_KEY: effective["query_plan"],
                     }
                     if baseline is not None:
                         facts["baseline"] = baseline
@@ -1622,16 +1676,21 @@ class ResearchPreparation(unittest.TestCase):
             f"preconditions: ok — root, site, profile {self.hardware_profile}, "
             f"{command.record.EVAL_ROLE} connects (the insert is not proven), "
             f"generation {generation['gen_id']} ({generation['corpus_lockfile']}, {generation['state']}), "
-            f"door {command.research_door.TURN_PATH} probed, baseline shipped"
+            f"door {command.research_door.TURN_PATH} probed, baseline shipped, plan off"
         ))
         self.assertEqual(host.lock_records, [])
+        runner.assert_called_once()
+        context = cast(RunContext, runner.call_args.args[2])
+        self.assertEqual(context.turn_overrides, {"query_plan": "off"})
+        self.assertEqual((context.baseline, context.override_keys), (None, ()))
         write_sql = _write_sql(host)
         self.assertEqual(_binding(write_sql, "forced"), "false")
         overrides = json.loads(_binding(write_sql, "overrides"))
         self.assertEqual(set(overrides), {spec.door_facts_key})
         self.assertEqual(set(overrides[spec.door_facts_key]), {
-            slices.DEFINITION_KEY, slices.DOOR_KEY, slices.CONFIG_HASH_KEY,
+            slices.DEFINITION_KEY, slices.DOOR_KEY, slices.CONFIG_HASH_KEY, slices.QUERY_PLAN_KEY,
         })
+        self.assertEqual(overrides[spec.door_facts_key][slices.QUERY_PLAN_KEY], "off")
         self.assertTrue(is_plain_run(spec, overrides))
         self.assertEqual((forced_code, forced_stdout), (1, ""))
         self.assertIn("--force is not valid for slice 'judgments', which does not reach the engine", forced_stderr)
@@ -2196,6 +2255,17 @@ class ResearchPreparation(unittest.TestCase):
                 self.assertEqual(len(host.calls), 2 if stack_name == CI_STACK else 1)
                 _argv, sql = host.calls[-1]
                 self.assertIn("FROM public.index_generations", sql or "")
+
+    def test_missing_models_lock_refuses_with_the_loader_fix(self) -> None:
+        host = EvalHost()
+        host.generation_output = json.dumps(_generation_row()) + "\n"
+        self.models_path = self.checkout / "missing-models.lock"
+        code, stdout, stderr = self.run_judgments(host)
+        self.assertEqual((code, stderr), (1, ""), stdout)
+        row = report.read_row(_summary_line(stdout, "preconditions: refuse"))
+        assert row is not None
+        self.assertIn("models lock is missing", row.detail)
+        self.assertEqual(row.fix, models.MODELS_LOCK_FIX)
 
     def test_expected_hash_refusal_precedes_the_research_probe(self) -> None:
         host = EvalHost()

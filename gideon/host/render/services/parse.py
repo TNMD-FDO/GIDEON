@@ -7,6 +7,7 @@ from gideon.host.images import RegistryTarget, reference
 from gideon.host.render import RenderInputs
 from gideon.host.render.api import API_MOUNT_TARGET, API_WORKING_DIRECTORY
 from gideon.host.render.parse import (
+    MODEL_SNAPSHOTS_ENV,
     PARSE_GID,
     PARSE_HEALTHCHECK,
     PARSE_IMAGE_NAME,
@@ -26,6 +27,7 @@ from gideon.host.render.parse import (
     WRITABLE_LOCATIONS_ENV,
     parse_service_names,
     parse_spool_paths,
+    render_model_snapshots,
 )
 from gideon.host.render.services import ServiceDefinition, image_pin, source_digest
 
@@ -76,6 +78,7 @@ class ParseService(ServiceDefinition):
                 SOCKET_ENV: str(PARSE_SOCKET_PATH),
                 SCRATCH_ROOT_ENV: str(PARSE_SCRATCH_ROOT),
                 WRITABLE_LOCATIONS_ENV: ",".join(PARSE_WRITABLE_LOCATIONS),
+                MODEL_SNAPSHOTS_ENV: render_model_snapshots(inputs.unserved),
                 "TZ": inputs.site.office.timezone,
             },
             "labels": {

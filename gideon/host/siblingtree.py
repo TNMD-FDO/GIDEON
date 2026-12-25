@@ -37,6 +37,7 @@ Links, other non-regular tracked entries, the reserved marker and a missing
 tools.cistack entrypoint refuse. The completed export has a tag and commit
 marker written last and is published by tag and commit. An existing export
 is checked before reuse. The tag's own tools.cistack runs against its export.
+The acceptance program shares the tag intake and builds a repository in its own home.
 Down runs the installed release's code.
 
 The state home is root-owned and 0755. The trees, tags and staging homes are
@@ -675,7 +676,7 @@ def _verify_tag(
 
 def _tag_files(
     commit: str, *, fd: int, index: Path, root: Caller, git: Path,
-    run: Callable[..., subprocess.CompletedProcess[str]],
+    run: Callable[..., subprocess.CompletedProcess[str]], entrypoint: Path = _CISTACK_ENTRY,
 ) -> set[Path]:
     failure = Refusal("cannot read the release tag's index.", _TAG_TREE_FIX)
     _git(("read-tree", commit), fd=fd, owner=root, root=root, git=git, run=run, index=index, failure=failure)
@@ -694,8 +695,9 @@ def _tag_files(
                 or path.parts[0] == MARKER):
             raise Refusal("release tag tracks an unsafe entry or the reserved marker.", _TAG_TREE_FIX)
         files.add(path)
-    if _CISTACK_ENTRY not in files:
-        raise Refusal("release tag lacks the tools.cistack entrypoint.", _TAG_TREE_FIX)
+    if entrypoint not in files:
+        module = ".".join(entrypoint.parent.parts)
+        raise Refusal(f"release tag lacks the {module} entrypoint.", _TAG_TREE_FIX)
     return files
 
 
@@ -730,10 +732,11 @@ def _tag_tree(tree: Path, files: set[Path], *, root: Caller, normalize: bool) ->
         raise Refusal("tag tree is missing a tracked entry.", fix)
 
 
-def _copy_tag(
+@contextmanager
+def _intake_tag(
     tag: str, primary_fd: int, *, state_home: Path, release_copy: Path, caller: Caller, root: Caller,
     git: Path, run: Callable[..., subprocess.CompletedProcess[str]], max_bundle_bytes: int,
-) -> Source:
+) -> Iterator[tuple[Path, int, str, list[Path]]]:
     signers = release_copy / RELEASE_SIGNERS
     if not signers.is_file():
         raise Refusal("the installed release signers file is missing.", _RELEASE_FIX)
@@ -766,7 +769,17 @@ def _copy_tag(
              fd=repo_fd, owner=root, root=root, git=git, run=run, file_limit=max_bundle_bytes,
              failure=Refusal("cannot fetch the release tag from its bundle.", _TAG_FIX))
         commit = _verify_tag(tag, ref, fd=repo_fd, signers=signers, root=root, git=git, run=run)
+        yield temporary, repo_fd, commit, created
 
+
+def _copy_tag(
+    tag: str, primary_fd: int, *, state_home: Path, release_copy: Path, caller: Caller, root: Caller,
+    git: Path, run: Callable[..., subprocess.CompletedProcess[str]], max_bundle_bytes: int,
+) -> Source:
+    with _intake_tag(tag, primary_fd, state_home=state_home, release_copy=release_copy, caller=caller,
+                     root=root, git=git, run=run, max_bundle_bytes=max_bundle_bytes) as (
+        temporary, repo_fd, commit, created,
+    ):
         index = temporary / "index"
         files = _tag_files(commit, fd=repo_fd, index=index, root=root, git=git, run=run)
         destination = _destination(TAGS_HOME, tag, commit, state_home=state_home, root=root, created=created)

@@ -1267,14 +1267,16 @@ class TurnEndpoint:
                 risk_parenthetical=render_risk(citation_risk) if citation_risk is not None else None,
                 carried=hit.seat == "carried",
             ))
-            parent_type, parent_author = evidence_record.footnote_parent(passage.section_id)
+            parent_type, parent_author, parent_form = evidence_record.footnote_parent(passage.section_id)
             citation_hits.append(CitationHit(
                 number=hit.number, chunk_id=hit.chunk_id, doc_id=hit.doc_id, case_name=case.case_name,
                 reporter_cites=case.reporter_cites, docket=header.docket,
                 court_form=self._court_file.find_citation_form(header.court_id), decided_date=header.decided_date,
                 section_type=passage.section_type, footnote_label=evidence_record.footnote_labels.get(passage.section_id),
                 section_author=evidence_record.section_author(hit.doc_id, passage.section_id, passage.section_type),
+                section_form=evidence_record.section_form(passage.section_id, passage.section_type),
                 parent_section_type=parent_type, parent_section_author=parent_author,
+                parent_section_form=parent_form,
                 en_banc=header.en_banc,
                 authority_tier=tier, precedential=case.precedential, risk=citation_risk, case_key=case.case_key,
                 span=canonical.spans[hit.chunk_id], page_facts=None if case.borrowed else canonical.page_facts[hit.chunk_id],

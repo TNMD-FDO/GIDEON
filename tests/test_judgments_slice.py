@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from http import HTTPStatus
@@ -67,12 +67,13 @@ from gideon.evaluation.rankmetrics import (
 from gideon.evaluation.rankmetrics2 import DEFINITION_ID
 from gideon.evaluation.record import POSTGRES_SERVICE
 from gideon.evaluation.results import CaseResult, JSONValue, RunContext, SliceResult
-from gideon.evaluation.slices import SLICE_RUNNERS
-from gideon.host import models, report, secrets, site, stack
+from gideon.evaluation.slices import SLICE_RUNNERS, WIDTH_KEY
+from gideon.host import backuplock, models, report, secrets, site, stack
 from gideon.host.index.sample import sample_name
 from gideon.host.render.api import API_SERVICE_NAME
 from gideon.host.render.ci import CI_ROOT, CI_STACK, PRODUCTION_STACK
 from gideon.host.render.engine import RERANK
+from gideon.turn import config as turn_config
 from gideon.turn.config import OverrideRefusal, effective_config
 from gideon.turn.research import turn_hash
 from gideon.turn.states import State, TurnFailure
@@ -337,7 +338,27 @@ class Command(unittest.TestCase):
                 }
             }, sort_keys=True),
         )
+        self.assertFalse(any(argv[-2].endswith(research_door.TURN_PATH) for argv, _ in host.calls))
+        self.assertEqual(host.lock_records, [])
         self.assertNotIn(SENTINEL, stdout + stderr + sql)
+
+    def test_ranked_file_does_not_reach_the_engine_or_turn_when_planning_is_shipped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout, _ = _fixture(directory, {1: RELEVANT_GRADE})
+            ranked_path, ranked_bytes = _ranked_file(directory, {1: (1,)})
+            host = _judgments_host((1,))
+            with patch.object(turn_config, "RETRIEVAL_CONFIG", {**turn_config.RETRIEVAL_CONFIG, "query_plan": "on"}):
+                code, stdout, stderr = _invoke(
+                    ["eval", "run", "--slice", "judgments", "--ranked", str(ranked_path)],
+                    **_run_kwargs(host, checkout=checkout, court_path=checkout / "courts.yaml"),
+                )
+        self.assertEqual((code, stderr), (0, ""), stdout)
+        self.assertFalse(any(argv[-2].endswith(research_door.TURN_PATH) for argv, _ in host.calls))
+        self.assertEqual(host.lock_records, [])
+        self.assertTrue(_summary_line(stdout, "judged queries ").endswith("door ranked-file"))
+        self.assertEqual(json.loads(_binding(_write_sql(host), "overrides")), {"judgments": {
+            "definition": DEFINITION_ID, "ranked_sha256": hashlib.sha256(ranked_bytes).hexdigest(),
+        }})
 
     def test_hand_written_assessments_add_only_judge_facts_and_two_report_lines(self) -> None:
         relevant = RELEVANT_GRADE
@@ -858,6 +879,7 @@ class ResearchRunner(unittest.TestCase):
         self.progress: list[str] = []
         self.minted_ids: list[str] = []
         self.sent_ids: list[tuple[str, str]] = []
+        self.sent_locks: list[dict[str, str]] = []
         self.context = replace(
             _context(self.host), generation=self.generation, progress=self.progress.append,
             checkpoint=lambda: self.events.append("checkpoint"),
@@ -874,11 +896,13 @@ class ResearchRunner(unittest.TestCase):
     @contextmanager
     def _serve(
         self, loaded: LoadedSet, context: RunContext,
-        replies: Mapping[str, subprocess.CompletedProcess[str] | subprocess.SubprocessError],
+        replies: Mapping[str, subprocess.CompletedProcess[str] | subprocess.SubprocessError]
+        | Callable[[Mapping[str, object]], subprocess.CompletedProcess[str]],
         *, chunk_exit: int = 0, court_exit: int = 0, probe_reply: subprocess.CompletedProcess[str] | None = None,
     ) -> Iterator[None]:
         host_run = self.host.run
         self.sent_ids.clear()
+        self.sent_locks.clear()
 
         def respond(
             argv: list[str], *, input: str | None = None, **kwargs: Any,
@@ -905,8 +929,9 @@ class ResearchRunner(unittest.TestCase):
                 self.assertIsInstance(message_id, str)
                 self.assertTrue(message_id)
                 self.sent_ids.append((case_id, message_id))
+                self.sent_locks.append(dict(self.host.locks))
                 self.events.append(case_id)
-                response = replies[case_id]
+                response = replies(body) if callable(replies) else replies[case_id]
                 if isinstance(response, subprocess.SubprocessError):
                     raise response
                 return response
@@ -999,8 +1024,9 @@ class ResearchRunner(unittest.TestCase):
 
     def _command(
         self, probe_reply: subprocess.CompletedProcess[str],
-        replies: Mapping[str, subprocess.CompletedProcess[str]], *, stack_name: str = PRODUCTION_STACK,
-        baseline: str | None = None,
+        replies: Mapping[str, subprocess.CompletedProcess[str]]
+        | Callable[[Mapping[str, object]], subprocess.CompletedProcess[str]], *, stack_name: str = PRODUCTION_STACK,
+        baseline: str | None = None, explicit: Mapping[str, str] | None = None, pin_expected: bool = True,
     ) -> tuple[int, str, str]:
         kwargs = _run_kwargs(self.host, checkout=self.checkout, court_path=self.checkout / "courts.yaml")
         kwargs["models_path"] = ROOT / "models.lock"
@@ -1009,15 +1035,20 @@ class ResearchRunner(unittest.TestCase):
         self.host.generation_output = json.dumps({
             "gen_id": name, "corpus_lockfile": self.generation.corpus_lockfile, "state": self.generation.state,
         }) + "\n"
+        overrides = {**({} if baseline is None else baselines.BASELINES[baseline]), **(explicit or {})} or None
+        effective = effective_config(overrides, reranker=True)
+        assert not isinstance(effective, OverrideRefusal)
         context = replace(
             self.context, production_dir=kwargs["rendered_dir"],
             turns_dir=CI_ROOT if sibling else kwargs["rendered_dir"],
-            turn_overrides=None if baseline is None else baselines.BASELINES[baseline],
+            turn_overrides={**(overrides or {}), "query_plan": effective["query_plan"]} if pin_expected else overrides,
             turn_generation=name,
         )
         argv = ["eval", "run", "--slice", "judgments", "--stack", stack_name, "--generation", name]
         if baseline is not None:
             argv.extend(("--baseline", baseline))
+        for key, value in (explicit or {}).items():
+            argv.extend(("--override", f"{key}={value}"))
         with self._serve(self.loaded, context, replies, probe_reply=probe_reply), patch.object(secrets, "select_directory"):
             return _invoke(argv, **kwargs)
 
@@ -1033,6 +1064,119 @@ class ResearchRunner(unittest.TestCase):
             self.assertEqual(_binding(sql, f"result_{index}_case_id"), case_id)
             self.assertEqual(_binding(sql, variable), message_id)
             self.assertNotIn(message_id, stdout)
+
+    def test_pinned_requests_use_the_checkouts_plan_against_the_other_shipped_plan(self) -> None:
+        path_for(self.checkout / SET_ROOT).write_text(
+            "".join(serialize(judgment) for judgment in self.loaded.judgments), encoding="utf-8",
+        )
+        refused = TurnFailure(State.OVERRIDE_NOT_ALLOWED, "overrides")
+        probe_reply = envelope(refused.to_body(), refused.status)
+        lock = models.load_models_lock(ROOT / "models.lock").lock
+        site_config = site.load_site(ROOT / "config/site.example.yaml").config
+        assert lock is not None and site_config is not None
+        profile = lock.profile(site_config.hardware_profile)
+        assert profile is not None
+        reranker = profile.model(RERANK.role) is not None
+        target = command.engine.EngineTarget(profile.name, "fictitious-model", 1)
+        lock_path = backuplock.ENGINE_LOCK.path
+        for stack_name, shipped in product((PRODUCTION_STACK, CI_STACK), ("on", "off")):
+            other = "off" if shipped == "on" else "on"
+            name = sample_name(self.generation.name) if stack_name == CI_STACK else self.generation.name
+            checkout_config = {**turn_config.RETRIEVAL_CONFIG, "query_plan": shipped}
+            service_config = {**checkout_config, "query_plan": other}
+            served_hashes: list[str] = []
+
+            def serve(
+                body: Mapping[str, object], *, service_config: Mapping[str, object] = service_config,
+                served_hashes: list[str] = served_hashes, name: str = name,
+            ) -> subprocess.CompletedProcess[str]:
+                supplied = body.get("overrides")
+                assert supplied is None or isinstance(supplied, Mapping)
+                with patch.object(turn_config, "RETRIEVAL_CONFIG", service_config):
+                    effective = effective_config(supplied, reranker=reranker)
+                    assert not isinstance(effective, OverrideRefusal)
+                    reply = turn_pool_reply(supplied, reranker=reranker)
+                digest = turn_hash(effective)
+                served_hashes.append(digest)
+                reply["retrieval_config_hash"] = digest
+                reply["generation"]["gen_id"] = name
+                return envelope(reply, HTTPStatus.OK)
+
+            cases: tuple[tuple[str | None, dict[str, str]], ...] = (
+                (None, {}), ("floor-0", {}), (None, {"collapse": "off"}),
+                ("plan-off", {"collapse": "off"}), (None, {"query_plan": other, "collapse": "off"}),
+            )
+            for baseline, explicit in cases:
+                with (
+                    self.subTest(stack=stack_name, shipped=shipped, baseline=baseline, explicit=explicit),
+                    patch.object(turn_config, "RETRIEVAL_CONFIG", checkout_config),
+                ):
+                    self.host.calls.clear()
+                    self.host.lock_records.clear()
+                    self.events.clear()
+                    served_hashes.clear()
+                    named = {**({} if baseline is None else baselines.BASELINES[baseline]), **explicit} or None
+                    effective = effective_config(named, reranker=reranker)
+                    assert not isinstance(effective, OverrideRefusal)
+                    plan = effective["query_plan"]
+                    expected_hash = turn_hash(effective)
+                    pinned = {**(named or {}), "query_plan": plan}
+                    pinned_effective = effective_config(pinned, reranker=reranker)
+                    assert not isinstance(pinned_effective, OverrideRefusal)
+                    self.assertEqual(turn_hash(pinned_effective), expected_hash)
+                    with patch.object(command.engine, "resolve_engine_target", return_value=target) as resolve:
+                        code, stdout, stderr = self._command(
+                            probe_reply, serve, stack_name=stack_name, baseline=baseline, explicit=explicit,
+                        )
+                    self.assertEqual((code, stderr), (0, ""), stdout)
+                    self.assertEqual(resolve.call_count, int(plan == "on"))
+                    self.assertEqual(served_hashes, [expected_hash] * len(self.ids))
+                    expected_locks = [lock_path] if plan == "on" else []
+                    self.assertEqual([path for path, _ in self.host.lock_records], expected_locks)
+                    self.assertEqual([list(locks) for locks in self.sent_locks], [expected_locks] * len(self.ids))
+                    self.assertEqual(self.host.locks, {})
+                    sql = _write_sql(self.host)
+                    self._assert_recorded_message_ids(sql, stdout)
+                    facts: dict[str, object] = {
+                        "definition": DEFINITION_ID, "door": "turn", "config_hash": expected_hash, "query_plan": plan,
+                    }
+                    if baseline is not None:
+                        facts["baseline"] = baseline
+                    if named is not None:
+                        facts["turn_overrides"] = named
+                    self.assertEqual(json.loads(_binding(sql, "overrides")), {
+                        "judgments": facts, **({WIDTH_KEY: 1} if plan == "on" else {}),
+                    })
+                    label = f"baseline {baseline or 'shipped'}" if not explicit else (
+                        (f"baseline {baseline}, " if baseline else "") + f"overrides {', '.join(sorted(explicit))}"
+                    )
+                    clause = f"{label}, plan {plan}"
+                    self.assertTrue(_summary_line(stdout, "preconditions: ok").endswith(f"probed, {clause}"), stdout)
+                    self.assertTrue(_summary_line(stdout, "judged queries ").endswith(f"config hash {expected_hash}, {clause}"))
+                    for index in range(len(self.ids)):
+                        self.assertEqual(_binding(sql, f"result_{index}_verdict"), "pass")
+
+                    if shipped == "off" and named is None:
+                        self.assertNotIn("plan-off", stdout)
+                        # Simulate the missing pin while keeping the same service and expected hash.
+                        self.host.calls.clear()
+                        self.events.clear()
+                        served_hashes.clear()
+                        with patch.object(command._Request, "pinned_plan", return_value=None):
+                            code, stdout, stderr = self._command(probe_reply, serve, stack_name=stack_name, pin_expected=False)
+                        self.assertEqual((code, stderr), (1, ""), stdout)
+                        with patch.object(turn_config, "RETRIEVAL_CONFIG", service_config):
+                            unpinned = effective_config(reranker=reranker)
+                        assert not isinstance(unpinned, OverrideRefusal)
+                        other_hash = turn_hash(unpinned)
+                        self.assertNotEqual(other_hash, expected_hash)
+                        self.assertEqual(served_hashes, [other_hash] * len(self.ids))
+                        sql = _write_sql(self.host)
+                        self._assert_recorded_message_ids(sql, stdout)
+                        self.assertEqual(json.loads(_binding(sql, "overrides"))["judgments"]["config_hash"], expected_hash)
+                        for index in range(len(self.ids)):
+                            self.assertEqual(_binding(sql, f"result_{index}_verdict"), "fail")
+                            self.assertEqual(_result_metrics(sql, index)["problem"], "config-differs")
 
     def test_command_records_research_rows_and_overrides_without_a_ranked_stage(self) -> None:
         path_for(self.checkout / SET_ROOT).write_text(
@@ -1084,11 +1228,11 @@ class ResearchRunner(unittest.TestCase):
                 )
                 self.assertNotIn("ranked:", stdout)
                 self.assertIn(
-                    f"door {research_door.TURN_PATH} probed, baseline {baseline or 'shipped'}",
+                    f"door {research_door.TURN_PATH} probed, baseline {baseline or 'shipped'}, plan {effective['query_plan']}",
                     _summary_line(stdout, "preconditions: ok"),
                 )
                 self.assertIn(
-                    f"config hash {expected_hash}, baseline {baseline or 'shipped'}",
+                    f"config hash {expected_hash}, baseline {baseline or 'shipped'}, plan {effective['query_plan']}",
                     _summary_line(stdout, "judged queries "),
                 )
                 # The turn door takes no engine lock.
@@ -1102,6 +1246,7 @@ class ResearchRunner(unittest.TestCase):
                 self.assertEqual(_binding(sql, "corpus_lockfile"), self.generation.corpus_lockfile)
                 self.assertEqual(json.loads(_binding(sql, "overrides")), {"judgments": {
                     "definition": DEFINITION_ID, "door": "turn", "config_hash": expected_hash,
+                    "query_plan": effective["query_plan"],
                     **additional,
                 }})
                 top_ten = [
@@ -1175,7 +1320,9 @@ class ResearchRunner(unittest.TestCase):
                 result = self._run(loaded, context, {case_id: envelope(reply, HTTPStatus.OK)})
                 self.assertTrue(result.verdict, result.report)
                 head = result.report.splitlines()[0]
-                self.assertEqual(head.partition(f", config hash {expected_hash}, ")[2], label)
+                plan = (turn_overrides or {}).get("query_plan")
+                clause = "" if plan is None else f", plan {plan}"
+                self.assertEqual(head.partition(f", config hash {expected_hash}, ")[2], label + clause)
 
     def test_turn_and_file_share_figures_and_assessments_in_rank_order(self) -> None:
         first, second, unsigned = self.ids[:3]
@@ -1224,9 +1371,11 @@ class ResearchRunner(unittest.TestCase):
                     [(row.case_id, row.provenance_ref) for row in run.results], self.sent_ids,
                 )
                 header, *lines = run.report.splitlines()
+                plan = (overrides or {}).get("query_plan")
+                clause = "" if plan is None else f", plan {plan}"
                 self.assertEqual(header, file_run.report.splitlines()[0].replace(
                     "door ranked-file",
-                    f"door {research_door.TURN_PATH}, config hash {expected_hash}, baseline {baseline or 'shipped'}",
+                    f"door {research_door.TURN_PATH}, config hash {expected_hash}, baseline {baseline or 'shipped'}{clause}",
                 ))
                 self.assertIn("failed turns: none", lines)
                 self.assertIn("unresolved pools: none", lines)

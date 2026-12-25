@@ -1,7 +1,5 @@
 """Send one frozen-evidence Research turn and judge its answer and kept row."""
 
-import json
-import math
 import re
 import subprocess
 import time
@@ -10,20 +8,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Final, Literal
-from urllib.parse import quote
-from uuid import UUID, uuid4
 
-from gideon.host import audit, report, stack
+from gideon.host import report, stack, turndoor
 from gideon.host.enginesample import ResearchCase, build_evidence
 from gideon.host.render.api import (
     API_SECRET_NAME,
     API_SERVICE_NAME,
-    API_USER_EMAIL_HEADER,
-    API_USER_NAME_HEADER,
-    API_USER_ROLE_HEADER,
 )
-from gideon.host.render.engine import ENGINE_PORT
-from gideon.host.render.owui import EVAL_IDENTITY
 from gideon.host.render.worker import (
     METRICS_ROLE,
     WORKER_DATABASE_HOST,
@@ -31,21 +22,11 @@ from gideon.host.render.worker import (
 )
 from gideon.host.report import Problem
 from gideon.host.sysio import Host, PathLike
-
-# exempt: acceptance bounds. Match the Research door and the drill's request.
-TURN_DEADLINE_SECONDS: Final = 900
-# exempt: acceptance bounds. Match the engine's margin for the container command.
-_RUN_TIMEOUT_MARGIN_SECONDS: Final = 15
-# exempt: acceptance bounds. Match the drill's wait for the background writer.
-ROW_WAIT_SECONDS: Final = 30
-# exempt: acceptance bounds. Match the drill's spacing between row reads.
-ROW_POLL_SECONDS: Final = 1
-# The row is written after its turn ends, so only partitions this recent are read.
-_ROW_RECENT_SECONDS: Final = TURN_DEADLINE_SECONDS + ROW_WAIT_SECONDS
+from gideon.host.turndoor import ROW_WAIT_SECONDS as ROW_WAIT_SECONDS
+from gideon.host.turndoor import TURN_DEADLINE_SECONDS as TURN_DEADLINE_SECONDS
+from gideon.host.turndoor import TURN_PATH as TURN_PATH
 
 # Copies of the service and client contracts across the bare-host import boundary.
-TURN_PATH: Final = "/turn"
-_DOOR_CLIENT_MODULE: Final = "gideon.evaluation.turns.doorclient"
 _KEY_FILE_EXIT_CODE: Final = 99
 _EVENT_STREAM_MEDIA_TYPE: Final = "text/event-stream"
 _PROGRESS_EVENTS: Final = ("passage", "phase", "text")
@@ -84,6 +65,7 @@ _GATE_PATHS: Final = {
 _GATE_PROJECTION: Final = ",\n    ".join(
     f"gate_report #> '{{{path}}}' AS {name}" for name, path in _GATE_PATHS.items()
 )
+_ROW_COLUMNS: Final = f"outcome, source,\n    {_GATE_PROJECTION}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,39 +103,6 @@ def attempt_figures() -> dict[str, object]:
     return {"end": None, "elapsed_seconds": None, "answer_seconds": None, "passages_sent": 0, "turn_log": None}
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate JSON field")
-    return fields
-
-
-def _non_json_constant(_value: str) -> None:
-    raise ValueError("non-JSON numeric constant")
-
-
-def _object(line: str) -> dict[str, object] | None:
-    try:
-        value = json.loads(line, object_pairs_hook=_unique_fields, parse_constant=_non_json_constant)
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def _word(value: object) -> str | None:
-    return value if isinstance(value, str) and value.isascii() and value.isidentifier() else None
-
-
-def _seconds(value: object) -> float | None:
-    if type(value) is not int and type(value) is not float:
-        return None
-    try:
-        seconds = float(value)
-    except OverflowError:
-        return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
-
-
 def _read_answer(payload: dict[str, object]) -> _Answer | None:
     end, text, spans, timings = (
         payload.get("end"), payload.get("text"), payload.get("sentences"), payload.get("timings_ms"),
@@ -165,7 +114,7 @@ def _read_answer(payload: dict[str, object]) -> _Answer | None:
     ):
         return None
     total = timings["total"]
-    milliseconds = _seconds(total)
+    milliseconds = turndoor.read_seconds(total)
     if total is not None and milliseconds is None:
         return None
 
@@ -210,19 +159,19 @@ def _read_reply(
     reply: subprocess.CompletedProcess[str], rendered_dir: PathLike,
 ) -> tuple[_Answer | Problem, float | None]:
     lines = reply.stdout.splitlines()
-    last = _object(lines[-1]) if lines else None
-    elapsed = _seconds(last.get("seconds")) if last is not None and last.get("kind") == "elapsed" else None
+    last = turndoor.read_object(lines[-1]) if lines else None
+    elapsed = turndoor.read_seconds(last.get("seconds")) if last is not None and last.get("kind") == "elapsed" else None
     fix = api_fix(rendered_dir)
     failure = last is not None and last.get("kind") == _FAILURE
     if reply.returncode == _KEY_FILE_EXIT_CODE:
         return Problem(f"exit {reply.returncode}", _key_fix()), None
     if reply.returncode != 0 or failure:
-        exception = _word(last.get("exception")) if failure and last is not None else None
+        exception = turndoor.read_word(last.get("exception")) if failure and last is not None else None
         detail = exception or (f"exit {reply.returncode}" if reply.returncode != 0 else _FAILURE)
         return Problem(detail, fix), elapsed
 
     malformed = Problem("malformed_reply", fix)
-    head = _object(lines[0]) if lines else None
+    head = turndoor.read_object(lines[0]) if lines else None
     if head is None or head.get("kind") != "head":
         return malformed, elapsed
     status, media_type = head.get("status"), head.get("media_type")
@@ -234,16 +183,16 @@ def _read_reply(
         return malformed, elapsed
     if elapsed is None or len(lines) < 4:
         return Problem("cut_stream", fix), elapsed
-    end = _object(lines[-2])
+    end = turndoor.read_object(lines[-2])
     if end is None or end.get("kind") != "end" or type(end.get("done")) is not bool:
         return Problem("cut_stream", fix), elapsed
 
     answer = None
     for index in range(1, len(lines) - 2):
-        event = _object(lines[index])
+        event = turndoor.read_object(lines[index])
         if (
-            event is None or event.get("kind") != "event" or _seconds(event.get("offset")) is None
-            or not isinstance(raw := event.get("payload"), str) or (payload := _object(raw)) is None
+            event is None or event.get("kind") != "event" or turndoor.read_seconds(event.get("offset")) is None
+            or not isinstance(raw := event.get("payload"), str) or (payload := turndoor.read_object(raw)) is None
         ):
             return malformed, elapsed
         name = event.get("name")
@@ -253,7 +202,7 @@ def _read_reply(
             return malformed, elapsed
         if name == _FAILURE:
             error = payload.get("error")
-            code = _word(error.get("code")) if isinstance(error, dict) else None
+            code = turndoor.read_word(error.get("code")) if isinstance(error, dict) else None
             return (Problem(code, fix) if code is not None else malformed), elapsed
         if name != _ANSWER_EVENT or (answer := _read_answer(payload)) is None:
             return malformed, elapsed
@@ -261,40 +210,21 @@ def _read_reply(
 
 
 def _send(
-    io: Host, rendered_dir: PathLike, case: ResearchCase, lockfile_label: str, message_id: str,
-) -> tuple[_Answer | Problem, float | None]:
-    request = {
-        "headers": {
-            API_USER_NAME_HEADER: quote(EVAL_IDENTITY.username, safe=""),
-            API_USER_EMAIL_HEADER: EVAL_IDENTITY.email,
-            API_USER_ROLE_HEADER: EVAL_IDENTITY.role,
-        },
-        "body": {
-            "message": case.question,
-            "message_id": message_id,
-            "evidence": build_evidence(case, lockfile_label),
-        },
-    }
-    argv = stack.exec_argv(
-        rendered_dir, API_SERVICE_NAME, "python3", "-m", _DOOR_CLIENT_MODULE,
-        f"/run/secrets/{API_SECRET_NAME}", f"http://127.0.0.1:{ENGINE_PORT}{TURN_PATH}",
-        str(TURN_DEADLINE_SECONDS),
+    io: Host, rendered_dir: PathLike, case: ResearchCase, lockfile_label: str,
+) -> tuple[str, _Answer | Problem, float | None]:
+    message_id, result = turndoor.send(
+        io, rendered_dir, case.question, build_evidence(case, lockfile_label),
     )
-    try:
-        result = io.run(
-            argv, input=json.dumps(request, allow_nan=False),
-            timeout=TURN_DEADLINE_SECONDS + _RUN_TIMEOUT_MARGIN_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError, TypeError, ValueError, RecursionError) as exc:
-        return Problem(type(exc).__name__, api_fix(rendered_dir)), None
-    return _read_reply(result, rendered_dir)
+    if isinstance(result, turndoor.SendFailure):
+        return message_id, Problem(result.exception, api_fix(rendered_dir)), None
+    answer, elapsed = _read_reply(result, rendered_dir)
+    return message_id, answer, elapsed
 
 
-def _read_row(line: str) -> _TurnRow | None:
-    row = _object(line)
-    if row is None or row.keys() != {"outcome", "source", *_GATE_PATHS}:
+def _read_row(row: dict[str, object]) -> _TurnRow | None:
+    if row.keys() != {"outcome", "source", *_GATE_PATHS}:
         return None
-    outcome, source = _word(row["outcome"]), _word(row["source"])
+    outcome, source = turndoor.read_word(row["outcome"]), turndoor.read_word(row["source"])
     if outcome is None or source is None:
         return None
     gate: dict[str, int | None] = {}
@@ -311,44 +241,29 @@ def _wait_for_row(
     sleep: Callable[[float], None], clock: Callable[[], float],
 ) -> _TurnRow | Problem:
     fix = f"Run {stack.logs_fix(rendered_dir, WORKER_DATABASE_HOST)}, then retry."
-    try:
-        identifier = str(UUID(message_id))
-    except ValueError:
-        return Problem("the turn_log message id is invalid", fix)
-    binding = audit.set_variable("v_message_id", identifier)
-    sql = f"""{binding}
-SELECT row_to_json(kept) FROM (
-    SELECT outcome, source,
-    {_GATE_PROJECTION}
-    FROM public.turn_log
-    WHERE message_id = :'v_message_id'
-    AND at >= now() - interval '{_ROW_RECENT_SECONDS} seconds'
-    LIMIT 2
-) AS kept;
-"""
     argv = stack.exec_argv(
         rendered_dir, WORKER_DATABASE_HOST, "psql", "-U", METRICS_ROLE,
         "-d", WORKER_DATABASE_NAME, "-X", "-v", "ON_ERROR_STOP=1",
         "-v", "VERBOSITY=sqlstate", "-tA", "-f", "-",
     )
-    deadline = clock() + ROW_WAIT_SECONDS
-    while (remaining := deadline - clock()) > 0:
-        try:
-            reply = io.run(argv, input=sql, timeout=remaining)
-        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-            return Problem(f"turn_log query failed ({type(exc).__name__})", fix)
-        if reply.returncode != 0:
-            return Problem(f"turn_log query failed (exit {reply.returncode})", fix)
-        lines = reply.stdout.strip().splitlines()
-        if len(lines) > 1:
-            return Problem("turn_log returned more than one row", fix)
-        if lines:
-            row = _read_row(lines[0])
-            return row if row is not None else Problem("turn_log returned an unreadable row", fix)
-        if (remaining := deadline - clock()) <= 0:
-            break
-        sleep(min(ROW_POLL_SECONDS, remaining))
-    return Problem(f"no turn_log row arrived within {ROW_WAIT_SECONDS} s", fix)
+
+    def read(remaining: float) -> _TurnRow | Problem | None:
+        row = turndoor.read_row(io, argv, message_id, _ROW_COLUMNS, timeout=remaining)
+        if isinstance(row, turndoor.RowFailure):
+            details = {
+                "invalid_id": "the turn_log message id is invalid",
+                "could_not_run": f"turn_log query failed ({row.detail})",
+                "nonzero_exit": f"turn_log query failed (exit {row.detail})",
+                "multiple_rows": "turn_log returned more than one row",
+                "unreadable_row": "turn_log returned an unreadable row",
+            }
+            return Problem(details[row.kind], fix)
+        if row is None:
+            return None
+        return _read_row(row) or Problem("turn_log returned an unreadable row", fix)
+
+    result = turndoor.poll(read, sleep, clock)
+    return result if result is not None else Problem(f"no turn_log row arrived within {ROW_WAIT_SECONDS} s", fix)
 
 
 def _guarantee_fix(rendered_dir: PathLike) -> str:
@@ -364,8 +279,7 @@ def attempt(
 ) -> AttemptResult:
     """Send a fresh turn and judge its guarantees in order."""
 
-    message_id = str(uuid4())
-    answer, elapsed = _send(io, rendered_dir, case, lockfile_label, message_id)
+    message_id, answer, elapsed = _send(io, rendered_dir, case, lockfile_label)
     figures = attempt_figures()
     figures.update(elapsed_seconds=elapsed, passages_sent=len(case.passages))
     if isinstance(answer, Problem):

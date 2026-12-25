@@ -150,7 +150,9 @@ keeps its id. When a record has no counterpart, the refusal names every record i
 without one. A run that did not finish leaves exactly those lines last in the
 file, so remove them together, or restore their counterparts. Queries named
 anywhere else in `judgments/queries.jsonl` can only have their cases restored,
-since removing one would move a later query's id. Do not restore the
+since removing one would move a later query's id. A record whose question a
+block marked taken for the target version asks is never named for removal: the
+refusal names that block and offers only the restore. Do not restore the
 file's last committed state instead, which would also drop an earlier run's lines
 whose blocks are already marked taken. Once the preview is clean, remove
 `--dry-run` to append the case to `research-qa/candidates.jsonl` and its query
@@ -184,7 +186,9 @@ marked with the run's other blocks. Run the retry with the first run's
 naming its id and the differing keys, and nothing is written. Otherwise remove
 the stored case and every line after it from `research-qa/candidates.jsonl`, and
 its query and every line after it from `judgments/queries.jsonl`, so the blocks
-of the run that stopped are taken again whole.
+of the run that stopped are taken again whole. When those lines reach a question
+a block marked taken for the target version asks, the refusal names that block
+and offers only the repeat under the first run's options.
 
 The preview and the success summary print an export notice for each file the
 export would include. The notices cover

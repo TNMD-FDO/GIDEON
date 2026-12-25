@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from zoneinfo import ZoneInfo
 
 from forms_harness import command_form
@@ -39,6 +39,7 @@ from gideon.host import (
     releasetag,
     report,
     secrets,
+    sessionhook,
     style,
     sysio,
     upgrade,
@@ -53,9 +54,11 @@ from gideon.host.steps import (
     ProvisionContext,
     Step,
     devwrappers,
+    session,
 )
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
 from gideon.host.sysio import Command, PathLike
+from tools.exportboundary import absent_from_export
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config/site.example.yaml"
@@ -2427,7 +2430,7 @@ def systemd_calls(host: FakeHost) -> list[tuple[str, ...]]:
 
 
 class RollbackWrappersTests(CommandRunner):
-    """The build box's wrappers are withdrawn before the rollback restores."""
+    """The build box's wrappers and session adapters follow the rollback target."""
 
     def setUp(self) -> None:
         self.current = os.fspath(devwrappers.SNAPSHOT_HOME / "current")
@@ -2437,6 +2440,14 @@ class RollbackWrappersTests(CommandRunner):
         self.install_wrappers = tuple(os.fspath(devwrappers.WRAPPER_HOME / spec.name) for spec in devwrappers.WRAPPERS)
         self.kept_wrappers = (os.fspath(devwrappers.WRAPPER_HOME / "gideon-mask"),)
         self.withdrawals = (self.current, *self.install_wrappers)
+        self.adapter_files = {
+            sessionhook.CODEX_REQUIREMENTS: session.codex_requirements(),
+            sessionhook.OPENCODE_CONFIG: f"// {session.MANAGED_MARKER}\n{{}}\n",
+            sessionhook.PLUGIN_FILE: "// fictitious plugin\n",
+            sessionhook.ADAPTER_PROGRAM: "# fictitious adapter\n",
+        }
+        self.adapter_paths = tuple(self.adapter_files)
+        self.target_adapter_files = {path: text + "\n" for path, text in self.adapter_files.items()}
         self.provision = (("host", "provision", "--only", "session-hook"),
                           ("host", "provision", "--only", "dev-wrappers"))
 
@@ -2449,12 +2460,17 @@ class RollbackWrappersTests(CommandRunner):
         host.links[self.current] = self.newer_copy
         for path in (*self.install_wrappers, *self.kept_wrappers):
             host.files[path] = "example wrapper\n"
+        host.files.update(self.adapter_files)
         return host
 
     def assert_withdrawn(self, host: FakeHost) -> None:
         self.assertNotIn(self.current, host.links)
         self.assertFalse(set(self.install_wrappers) & host.files.keys())
         self.assertTrue(set(self.kept_wrappers) <= host.files.keys())
+
+    def assert_adapter_files(self, host: FakeHost, expected: Mapping[str, str]) -> None:
+        self.assertEqual({path: host.files[path] for path in self.adapter_paths if path in host.files}, expected)
+        self.assertFalse(set(self.adapter_paths) & host.links.keys())
 
     def assert_children(self, host: FakeHost, steps: Sequence[tuple[str, ...]], *, restores: bool = True) -> None:
         expected = [((PYTHON, "-m", "gideon", *arguments), CHECKOUT, True) for arguments in steps]
@@ -2468,15 +2484,23 @@ class RollbackWrappersTests(CommandRunner):
         ])
         self.assertEqual([call for call in host.calls if call[0][:3] == (PYTHON, "-m", "gideon")], expected)
 
-    def run_with_children(self, host: FakeHost) -> tuple[int, str, str, FakeRunners, FakeAudit]:
+    def run_with_children(
+        self, host: FakeHost, *, target_adapters: bool = True, kept_adapters: Mapping[str, str] | None = None,
+    ) -> tuple[int, str, str, FakeRunners, FakeAudit]:
         run = host.run
+        kept = dict(kept_adapters or {})
+        target = self.target_adapter_files if target_adapters else kept
 
         def child(argv: Command, **kwargs: Any) -> sysio.CompletedText:
             arguments = tuple(argv[3:]) if tuple(argv[:3]) == (PYTHON, "-m", "gideon") else ()
             if arguments in self.provision:
-                # Both children must see the withdrawal, including on a resumed rollback.
+                # Both children must see the wrapper withdrawal, including on a resumed rollback.
                 self.assert_withdrawn(host)
+                self.assert_adapter_files(host, kept if arguments == self.provision[0] else target)
             result = run(argv, **kwargs)
+            if arguments == self.provision[0] and target_adapters:
+                # The session step writes its files before proving the adapter.
+                host.files.update(target)
             if arguments == self.provision[1]:
                 # Export can publish the link before writing every wrapper.
                 host.links[self.current] = self.older_copy
@@ -2493,10 +2517,28 @@ class RollbackWrappersTests(CommandRunner):
         commands = [report.command(" ".join(args)) for args in self.provision]
         self.assertLess(row.index(commands[0]), row.index(commands[1]))
 
+    def test_interrupted_rollback_recovery_names_the_adapters_and_stops_sessions(self) -> None:
+        relative = "docs/agents/wrappers.md"
+        if absent_from_export(relative, ROOT):
+            self.skipTest("the agents' wrapper recovery document is absent from the exported tree")
+        paragraphs = (ROOT / relative).read_text(encoding="utf-8").split("\n\n")
+        index, = (i for i, paragraph in enumerate(paragraphs) if paragraph.startswith("After an interrupted rollback,"))
+        self.assertIn("starts no Codex or OpenCode session", paragraphs[index])
+        self.assertIn("stops any running", paragraphs[index])
+        step, = (line for line in paragraphs[index + 1].splitlines() if line.startswith("3. "))
+        for withdrawal, marker in session.ADAPTER_WITHDRAWALS:
+            self.assertIn(f"`{withdrawal}`", step)
+            if marker is not None:
+                self.assertIn(f"`{marker}`", step)
+        self.assertIn("only when its first line", step)
+        self.assertIn("another party's and is kept", step)
+        self.assertIn("Read back that each removed path is gone", step)
+
     def test_office_skips_without_reading_or_touching_the_wrappers(self) -> None:
         host = self.host(build_box=False)
         with (
             patch.object(host, "exists", wraps=host.exists) as exists,
+            patch.object(host, "read_text", wraps=host.read_text) as read,
             patch.object(host, "lstat", wraps=host.lstat) as lstat,
             patch.object(host, "unlink", wraps=host.unlink) as unlink,
             patch.object(host, "run", wraps=host.run) as run,
@@ -2505,6 +2547,7 @@ class RollbackWrappersTests(CommandRunner):
                                                    checkout=Path(CHECKOUT), tag=LOWER_PRE)
             self.assertEqual(row, report.StageResult("wrappers", True, "skipped (not the build box)", ""))
             exists.assert_called_once_with(nogpu.BUILD_BOX_PATH)
+            read.assert_not_called()
             lstat.assert_not_called()
             unlink.assert_not_called()
             run.assert_not_called()
@@ -2513,6 +2556,7 @@ class RollbackWrappersTests(CommandRunner):
         self.assertIn(report.stage_line(row), out)
         self.assertEqual(host.links[self.current], self.newer_copy)
         self.assertTrue(set(self.install_wrappers) <= host.files.keys())
+        self.assert_adapter_files(host, self.adapter_files)
         self.assert_children(host, ())
         self.assertEqual(backend.rows[-1].detail["wrappers"], "skipped")
 
@@ -2530,6 +2574,8 @@ class RollbackWrappersTests(CommandRunner):
                 self.assertEqual(host.links[self.current], self.older_copy)
                 self.assertFalse(set(self.install_wrappers) & host.files.keys())
                 self.assertEqual([name for name in host.unlinked if name in self.withdrawals], list(self.withdrawals))
+                self.assertEqual([name for name in host.unlinked if name in self.adapter_paths], list(self.adapter_paths))
+                self.assert_adapter_files(host, self.target_adapter_files)
                 self.assert_children(host, self.provision, restores=path == "restoring")
                 self.assertEqual(backend.rows[-1].detail["wrappers"], "re-converged")
                 durations = backend.rows[-1].detail["durations"]
@@ -2546,8 +2592,83 @@ class RollbackWrappersTests(CommandRunner):
         self.assertEqual((code, err), (0, ""), out)
         self.assertIn("wrappers: ok — withdrawn (the release predates the session wrappers)", out)
         self.assert_withdrawn(host)
+        self.assert_adapter_files(host, {})
         self.assert_children(host, ())
         self.assertEqual(backend.rows[-1].detail["wrappers"], "withdrawn")
+
+    def test_adapter_withdrawal_reads_markers_unlinks_in_order_and_reads_back(self) -> None:
+        host = self.host()
+        operations = Mock()
+        with (
+            patch.object(host, "read_text", wraps=host.read_text) as read,
+            patch.object(host, "unlink", wraps=host.unlink) as unlink,
+            patch.object(host, "lstat", wraps=host.lstat) as lstat,
+        ):
+            operations.attach_mock(read, "read_text")
+            operations.attach_mock(unlink, "unlink")
+            operations.attach_mock(lstat, "lstat")
+            self.assertEqual(upgrade._withdraw_adapters(cast(sysio.LstatHost, host)), ([], []))
+            self.assertEqual(operations.mock_calls, [
+                call.read_text(sessionhook.CODEX_REQUIREMENTS),
+                call.unlink(sessionhook.CODEX_REQUIREMENTS, missing_ok=True),
+                call.read_text(sessionhook.OPENCODE_CONFIG),
+                call.unlink(sessionhook.OPENCODE_CONFIG, missing_ok=True),
+                call.unlink(sessionhook.PLUGIN_FILE, missing_ok=True),
+                call.unlink(sessionhook.ADAPTER_PROGRAM, missing_ok=True),
+                *(call.lstat(path) for path in self.adapter_paths),
+            ])
+            self.assert_adapter_files(host, {})
+            operations.reset_mock()
+            self.assertEqual(upgrade._withdraw_adapters(cast(sysio.LstatHost, host)), ([], []))
+            self.assertEqual(operations.mock_calls, [
+                call.read_text(sessionhook.CODEX_REQUIREMENTS),
+                call.read_text(sessionhook.OPENCODE_CONFIG),
+                call.unlink(sessionhook.PLUGIN_FILE, missing_ok=True),
+                call.unlink(sessionhook.ADAPTER_PROGRAM, missing_ok=True),
+                call.lstat(sessionhook.PLUGIN_FILE), call.lstat(sessionhook.ADAPTER_PROGRAM),
+            ])
+
+    def test_tree_with_session_step_predating_adapters_leaves_none_installed(self) -> None:
+        host = self.host()
+        code, out, err, _, backend = self.run_with_children(host, target_adapters=False)
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertIn(f"wrappers: ok — re-converged {LOWER_PRE}", out)
+        self.assert_adapter_files(host, {})
+        self.assertEqual(host.links[self.current], self.older_copy)
+        self.assert_children(host, self.provision)
+        self.assertEqual(backend.rows[-1].detail["wrappers"], "re-converged")
+
+    def test_foreign_documents_are_kept_and_named_without_incomplete_withdrawal(self) -> None:
+        for path in (sessionhook.CODEX_REQUIREMENTS, sessionhook.OPENCODE_CONFIG):
+            for text in ("fictitious foreign document\n", "\n" + self.adapter_files[path]):
+                with self.subTest(path=path, text=text):
+                    host = self.host()
+                    host.files[path] = text
+                    code, out, err, _, backend = self.run_with_children(
+                        host, target_adapters=False, kept_adapters={path: text},
+                    )
+                    self.assertEqual((code, err), (0, ""), out)
+                    self.assertIn(f"wrappers: ok — re-converged {LOWER_PRE}; kept {path} (another party owns it)", out)
+                    self.assert_adapter_files(host, {path: text})
+                    self.assertNotIn(path, host.unlinked)
+                    self.assert_children(host, self.provision)
+                    self.assertEqual(backend.rows[-1].detail["wrappers"], "re-converged")
+
+    def test_unreadable_document_is_not_confirmed_and_restore_continues(self) -> None:
+        for path in (sessionhook.CODEX_REQUIREMENTS, sessionhook.OPENCODE_CONFIG):
+            with self.subTest(path=path):
+                host = self.host()
+                host.read_errors[path] = PermissionError("fictitious unreadable document")
+                code, out, err, _, backend = self.run_with_children(host)
+                self.assertEqual((code, err), (0, ""), out)
+                self.assertIn(f"incomplete withdrawal; cannot confirm withdrawal of {path}", out)
+                self.assertIn("fictitious unreadable document", out)
+                self.assert_repair(out)
+                self.assert_adapter_files(host, {path: self.adapter_files[path]})
+                self.assertNotIn(path, host.unlinked)
+                self.assert_withdrawn(host)
+                self.assert_children(host, ())
+                self.assertEqual(backend.rows[-1].detail["wrappers"], "incomplete")
 
     def test_either_refused_child_withdraws_again_and_restores(self) -> None:
         for index, args in enumerate(self.provision):
@@ -2560,11 +2681,14 @@ class RollbackWrappersTests(CommandRunner):
                     self.assert_repair(out)
                     self.assert_withdrawn(host)
                     self.assertEqual([name for name in host.unlinked if name in self.withdrawals], list(self.withdrawals) * 2)
+                    self.assertEqual([name for name in host.unlinked if name in self.adapter_paths],
+                                     list(self.adapter_paths) * (2 if index == 0 else 1))
+                    self.assert_adapter_files(host, {} if index == 0 else self.target_adapter_files)
                     self.assert_children(host, self.provision[:index + 1])
                     self.assertEqual(backend.rows[-1].detail["wrappers"], "withdrawn")
 
     def test_initial_withdrawal_reads_surviving_links_and_files_and_restores(self) -> None:
-        for remaining in (self.current, self.install_wrappers[0]):
+        for remaining in (self.current, self.install_wrappers[0], *self.adapter_paths):
             for raises in (False, True):
                 with self.subTest(remaining=remaining, raises=raises):
                     host = self.host()
@@ -2581,7 +2705,8 @@ class RollbackWrappersTests(CommandRunner):
                     self.assertEqual((code, err), (0, ""), out)
                     self.assertIn(f"still in place: {remaining}", out)
                     self.assert_repair(out)
-                    self.assertEqual(set(self.withdrawals) & (host.links.keys() | host.files.keys()), {remaining})
+                    self.assertEqual({*self.withdrawals, *self.adapter_paths} &
+                                     (host.links.keys() | host.files.keys()), {remaining})
                     self.assert_children(host, ())
                     self.assertEqual(backend.rows[-1].detail["wrappers"], "incomplete")
 
@@ -2601,6 +2726,28 @@ class RollbackWrappersTests(CommandRunner):
         self.assertNotIn("host provision", row)
         self.assert_children(host, ())
 
+    def test_incomplete_withdrawal_reports_both_sets_and_kept_documents(self) -> None:
+        host = self.host()
+        foreign = sessionhook.OPENCODE_CONFIG
+        host.files[foreign] = "fictitious foreign document\n"
+        remaining = {self.current, sessionhook.PLUGIN_FILE}
+        unlink = host.unlink
+
+        def held(path: PathLike, *, missing_ok: bool = False) -> None:
+            if os.fspath(path) not in remaining:
+                unlink(path, missing_ok=missing_ok)
+
+        with patch.object(host, "unlink", side_effect=held):
+            code, out, err, _, backend = self.run_with_children(host)
+        self.assertEqual((code, err), (0, ""), out)
+        row, = [line for line in out.splitlines() if line.startswith("wrappers:")]
+        for path in remaining:
+            self.assertIn(f"still in place: {path}", row)
+        self.assertIn(f"kept {foreign} (another party owns it)", row)
+        self.assert_repair(out)
+        self.assert_children(host, ())
+        self.assertEqual(backend.rows[-1].detail["wrappers"], "incomplete")
+
     def test_last_withdrawal_reads_back_a_link_republished_by_a_refused_child(self) -> None:
         host = self.host(failing_child=" ".join(self.provision[1]))
         unlink = host.unlink
@@ -2618,6 +2765,7 @@ class RollbackWrappersTests(CommandRunner):
         self.assert_repair(out)
         self.assertEqual(host.links[self.current], self.older_copy)
         self.assertFalse(set(self.install_wrappers) & host.files.keys())
+        self.assert_adapter_files(host, self.target_adapter_files)
         self.assert_children(host, self.provision)
         self.assertEqual(backend.rows[-1].detail["wrappers"], "incomplete")
 
@@ -2627,13 +2775,14 @@ class RollbackWrappersTests(CommandRunner):
 
         def removed(path: PathLike, *, missing_ok: bool = False) -> None:
             unlink(path, missing_ok=missing_ok)
-            if os.fspath(path) in self.withdrawals:
+            if os.fspath(path) in (*self.withdrawals, *self.adapter_paths):
                 raise OSError("example error after removal")
 
         with patch.object(host, "unlink", side_effect=removed):
             code, out, err, _, backend = self.run_with_children(host)
         self.assertEqual((code, err), (0, ""), out)
         self.assert_withdrawn(host)
+        self.assert_adapter_files(host, {})
         self.assertIn("wrappers: ok — withdrawn (the release predates the session wrappers)", out)
         self.assert_children(host, ())
         self.assertEqual(backend.rows[-1].detail["wrappers"], "withdrawn")

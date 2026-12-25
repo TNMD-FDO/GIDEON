@@ -366,6 +366,53 @@ class TurnRepair(unittest.IsolatedAsyncioTestCase):
         assert final is not None
         self.assertEqual(final.text.count(notice.REMOVAL_NOTICE), 9)
 
+    async def test_repair_keeps_deferred_headings_out_of_slots_and_screens_the_candidate_at_every_split(self) -> None:
+        opening = "The fictitious ferry left [SRC:1].\n\n"
+        failed_heading = "## 729 days\n\n"
+        heading = "## Lantern\n\n"
+        draft = opening + failed_heading + heading + HELD
+        rewrite = "The fictitious harbor board kept the ledger [SRC:1]."
+        clean_opening = opening.replace(" [SRC:1]", "")
+        clean_rewrite = rewrite.replace(" [SRC:1]", "")
+        candidate = clean_opening + failed_heading + heading + clean_rewrite
+        for keep in (True, False):
+            for unit in ("paragraph", "sentence"):
+                config = {**PARAGRAPH_CONFIG, RELEASE_UNIT: unit, ANALYSIS_REPAIR: "on"}
+                for split in range(len(draft) + 1):
+                    with self.subTest(keep=keep, unit=unit, split=split):
+                        self.requests.clear()
+                        gate = self.finished_hold(draft[:split], draft[split:], config=config)
+                        (held,) = gate.held_sentences
+                        self.assertEqual(held.sentence.text, HELD)
+                        self.assertEqual(gate.repairable_sentences, (held,))
+                        response = (
+                            httpx.Response(200, content=self.completion(rewrite)) if keep
+                            else httpx.ConnectError("Fictitious unavailable engine")
+                        )
+                        with patch.object(guardrail, "judge_rendered", wraps=guardrail.judge_rendered) as judge:
+                            result = await self.call(gate, response, config=config)
+                        (request,) = self.requests
+                        messages = json.loads(request.content)["messages"]
+                        self.assertEqual(messages[-2]["content"], draft)
+                        instruction = messages[-1]["content"]
+                        self.assertEqual(
+                            [line for line in instruction.splitlines() if line.partition(". ")[0].isdigit()], [f"1. {HELD}"],
+                        )
+                        self.assertNotIn(failed_heading.strip(), instruction)
+                        self.assertNotIn(heading.strip(), instruction)
+                        self.assertEqual((result.sent, result.outcome, result.trip), (1, "complete" if keep else "unavailable", None))
+                        if keep:
+                            judge.assert_called_once()
+                            self.assertEqual(judge.call_args.args[:2], ((candidate,), candidate))
+                            expected = clean_opening + notice.REMOVAL_NOTICE + "\n\n" + heading + clean_rewrite
+                        else:
+                            judge.assert_not_called()
+                            self.assertEqual(result.ends, {held.sentence.position: None})
+                            expected = clean_opening + notice.REMOVAL_NOTICE
+                        final = gate.resolve(result.ends)
+                        assert final is not None
+                        self.assertEqual((final.end, final.text), ("complete", expected))
+
     async def test_repair_request_keeps_markers_and_the_candidate_strips_shown_sentences(self) -> None:
         self.set_first_passage("The fictitious lantern stayed lit.")
         opening = 'The register says “The fictitious [7] lantern stayed lit” [SRC:1].'

@@ -507,7 +507,7 @@ def _models_stage(
             "models",
             False,
             models.render_errors(models_result.errors),
-            "Correct models.lock, then re-run apply.",
+            f"{models.MODELS_LOCK_FIX} Then re-run apply.",
         )
 
     allowlist_result = egress.load_egress_allowlist(egress_path, host=io)

@@ -159,6 +159,39 @@ class SourceChips(unittest.TestCase):
                     self.assertEqual((source.payload["case"], source.payload["writing"]), ("99001", f"{section}:document:{doc_id}"))
                     self.assertEqual(source.writing_label, citation.SECTION_LABELS[section])
 
+    def test_fallback_and_formed_passages_of_one_writing_have_distinct_keys_and_labels(self) -> None:
+        hit, passage, base = self.hits[0], self.passages[0], self.citation_hits[0]
+        author = "Quillwhistle"
+        form = "concurring in the judgment"
+        first_passage = replace(passage, section_type="concurrence")
+        second_hit = replace(hit, number=hit.number + 1, chunk_id="fictitious-formed-chunk")
+        second_passage = replace(first_passage, chunk_id=second_hit.chunk_id)
+        for stored in (author, None, author.upper()):
+            with self.subTest(author=stored):
+                fallback = replace(base, section_type="concurrence", section_author=stored, section_form=None)
+                formed = replace(fallback, number=second_hit.number, chunk_id=second_hit.chunk_id, section_form=form)
+                first, second = chip.build_chips(
+                    (hit, second_hit), (first_passage, second_passage), (fallback, formed), (None, None),
+                    research.RESEARCH_CONFIG,
+                )
+                key = f"concurrence:author:{author}" if stored == author else f"concurrence:document:{base.doc_id}"
+                self.assertEqual(first.payload["case"], second.payload["case"])
+                self.assertEqual((first.payload["writing"], second.payload["writing"]), (key, f"{key}:form:{form}"))
+                fallback_label = f"({author}, J., concurring)" if stored == author else "(concurring opinion)"
+                formed_label = f"({author}, J., {form})" if stored == author else f"(opinion {form})"
+                self.assertEqual((first.writing_label, second.writing_label), (fallback_label, formed_label))
+                self.assertTrue(first.bare_citation.endswith(fallback_label))
+                self.assertTrue(second.bare_citation.endswith(formed_label))
+                self.assertNotEqual(chip._writing(formed), chip._writing(replace(formed, section_form="concurring in the result")))
+
+                nested = replace(formed, section_type="footnote", section_form=None, footnote_label="2",
+                                 parent_section_type="concurrence", parent_section_author=stored, parent_section_form=form)
+                nested_chip, = chip.build_chips(
+                    (second_hit,), (replace(second_passage, section_type="footnote"),), (nested,), (None,), research.RESEARCH_CONFIG,
+                )
+                self.assertEqual(nested_chip.payload["writing"], second.payload["writing"])
+                self.assertEqual(nested_chip.writing_label, second.writing_label)
+
     def test_footnote_shares_its_labelled_parent_writing_and_label(self) -> None:
         hit, passage, base = self.hits[0], self.passages[0], self.citation_hits[0]
         author = "Quillwhistle"

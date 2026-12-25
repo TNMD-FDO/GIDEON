@@ -8,7 +8,7 @@ from gideon.host.courts import CourtMap
 from gideon.host.egress import EgressAllowlist
 from gideon.host.images import ImageLock
 from gideon.host.lock import HostLock
-from gideon.host.models import HardwareProfile
+from gideon.host.models import HardwareProfile, UnservedPin
 from gideon.host.render.facts import HostFacts
 from gideon.host.site import SiteConfig
 
@@ -34,6 +34,7 @@ class RenderInputs:
     no_gpu: bool = False
     build_box: bool = False
     shipped_slices: frozenset[str] | None = None
+    unserved: tuple[UnservedPin, ...] = ()
 
 
 class Artifact:

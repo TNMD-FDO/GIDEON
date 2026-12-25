@@ -3,7 +3,7 @@
 import json
 import re
 import unittest
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -41,6 +41,7 @@ from gideon.turn.answer import (
     _sentence_payloads,
     stream_state,
 )
+from gideon.turn.heading import HEADING_RULE
 from gideon.turn.history import USER_ROLE, HistoryEntry
 from gideon.turn.objects import CitationReading
 from gideon.turn.prompt import repair_messages
@@ -92,8 +93,17 @@ def expected_placement(
     pincite: citation.MentionPincite | None = None,
 ) -> citation.PlacedCitation:
     parts = citation.build_citation_parts(hit, short=form == "short", pincite=pincite)
+    word: citation.PinciteWord = "none"
+    pages = None
+    if pincite is not None and citation.shown_cite(hit) is not None:
+        if pincite.state == "unpinciteable":
+            word = "unavailable"
+        elif pincite.pages:
+            pages = pincite.pages
+            word = "found"
     return citation.PlacedCitation(
         offset, before, parts.whole, hit.number, form=form, bare_text=parts.bare, unpinciteable_line=parts.line,
+        pages=pages, pincite=word, full_bare_text=citation.build_citation_parts(hit, pincite=pincite).bare,
     )
 
 
@@ -298,6 +308,13 @@ class LinkRuleRegression(unittest.TestCase):
 
 
 class SentenceRule(unittest.TestCase):
+    def test_open_headings_have_no_settled_cut(self) -> None:
+        for case in turn_fixture("heading-rule.json")["cases"]:
+            if case["can_close"]:
+                with self.subTest(case=case["name"]):
+                    atoms: list[hold._Atom] = list(case["open_text"])
+                    self.assertEqual(hold._settled_cut(atoms, len(atoms), closed=False), ())
+
     def test_recorded_sentences_whole_and_at_every_split(self) -> None:
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         self.assertEqual(hold.SENTENCE_RULE, fixture["version"])
@@ -400,6 +417,522 @@ class SentenceRule(unittest.TestCase):
         )
         self.assertEqual(finished, tuple(physical))
         self.assertEqual(lines.atoms, [])
+
+
+class HeadingHold(unittest.TestCase):
+    def finish_at_split(
+        self, draft: str, split: int, config: Mapping[str, object],
+        *, hits: tuple[citation.CitationHit, ...] | None = None, finder: freeform.Finder = empty_citation_finder,
+        messages: Sequence[str] = (),
+    ) -> tuple[hold.ParagraphHold[object], tuple[hold.Release, ...]]:
+        hits = hits if hits is not None else (fictitious_hit(),)
+        reader = citation.TagReader(hits)
+        gate = hold.ParagraphHold[object](
+            hits, config, open_screen=hold.OpenScreen(0, 0, lambda *_: ()),
+            **citation_inputs(finder=finder, messages=messages, hits=tuple((hit, ()) for hit in hits)),
+        )
+        releases = gate.feed(reader.feed(draft[:split])) + gate.feed(reader.feed(draft[split:]))
+        return gate, releases + gate.finish(reader.finish())
+
+    def test_plain_heading_states_at_every_stream_split(self) -> None:
+        first = "The fictitious harbor opened."
+        first_tagged = first[:-1] + " [SRC:1]."
+        body = "The fictitious lantern glows."
+        body_tagged = body[:-1] + " [SRC:1]."
+        prefix = first_tagged + "\n\n"
+        shown_prefix = first + "\n\n"
+        unsupported = "The fictitious keeper waited 729 years."
+        bold_sentence = "**The fictitious ferry waits.**"
+        headings_only = "## Lantern\n\n**Harbor**\n"
+        cases = (
+            ("**Lantern**\n" + body_tagged + "\n", "**Lantern**\n" + body + "\n", "**Lantern**"),
+            ("\n \t**2. Consent**\n\n" + body_tagged + "\n",
+             "\n \t**2. Consent**\n\n" + body + "\n", "**2. Consent**"),
+            (prefix + "**Lantern**\n" + body_tagged + " The ferry waits.",
+             shown_prefix + "**Lantern**\n" + body + " The ferry waits.", "**Lantern**"),
+            (prefix + "## 2. Consent\n**Lantern**\n" + body_tagged + "\n",
+             shown_prefix + "## 2. Consent\n**Lantern**\n" + body + "\n", "## 2. Consent"),
+            (prefix + "**Unused**\n\n" + unsupported + "\n\n## Lantern\n" + body_tagged + "\n",
+             shown_prefix + notice.REMOVAL_NOTICE + "\n\n## Lantern\n" + body + "\n", "## Lantern"),
+            (prefix + "## Unused\n\n", shown_prefix, None),
+            (prefix + bold_sentence + "\n", shown_prefix + bold_sentence + "\n", None),
+            (headings_only, headings_only, None),
+        )
+        hit = fictitious_hit()
+        for draft, expected, heading in cases:
+            for unit in ("paragraph", "sentence"):
+                for split in (*range(len(draft) + 1), "every character"):
+                    with self.subTest(draft=draft, unit=unit, split=split):
+                        reader = citation.TagReader((hit,))
+                        gate = hold.ParagraphHold[object](
+                            (hit,), {**RESEARCH_CONFIG, RELEASE_UNIT: unit},
+                            open_screen=hold.OpenScreen(0, 0, lambda *_: ()),
+                            **citation_inputs(hits=((hit, ()),)),
+                        )
+                        parts = (draft[:split], draft[split:]) if isinstance(split, int) else tuple(draft)
+                        released = ""
+                        for part in parts:
+                            released += "".join(release.text for release in gate.feed(reader.feed(part)))
+                            self.assertTrue(expected.startswith(released))
+                            if heading is not None and heading in released:
+                                self.assertIn(body, released)
+                        released += "".join(release.text for release in gate.finish(reader.finish()))
+                        self.assertEqual(gate.held_sentences, ())
+                        self.assertEqual(gate.model_text(), draft)
+                        final = gate.resolve()
+                        assert final is not None
+                        self.assertEqual(final.text, expected)
+                        self.assertEqual(released + "".join(release.text for release in final.releases), expected)
+                        self.assertEqual(final.report.paragraphs_released, len(expected.strip().split("\n\n")))
+                        if bold_sentence in draft:
+                            self.assertIn(bold_sentence, final.text)
+
+    def test_heading_and_first_shown_sentence_share_each_release_at_every_split_and_lag(self) -> None:
+        heading = "## Lantern"
+        body = "Amber glows."
+        draft = f"Fictitious ferry left [SRC:1].\n{heading}\n\nAmber glows [SRC:1]. More text.\n"
+        expected = draft.replace(" [SRC:1]", "")
+        hit = fictitious_hit()
+        for unit in ("paragraph", "sentence"):
+            for lag in range(len(draft) + 1) if unit == "sentence" else (0,):
+                for split in range(len(draft) + 1):
+                    with self.subTest(unit=unit, lag=lag, split=split):
+                        reader = citation.TagReader((hit,))
+                        gate = hold.ParagraphHold[object](
+                            (hit,), {**RESEARCH_CONFIG, RELEASE_UNIT: unit},
+                            open_screen=hold.OpenScreen(lag, 0, lambda *_: ()),
+                            **citation_inputs(hits=((hit, ()),)),
+                        )
+                        releases: list[hold.Release] = []
+                        received = 0
+                        for typed in (draft[:split], draft):
+                            end = max(0, len(typed) - lag)
+                            releases.extend(gate.feed(reader.feed(typed[received:end]), ahead=reader.look_ahead(typed[end:])))
+                            received = end
+                        releases.extend(gate.finish(reader.feed(draft[received:]) + reader.finish()))
+                        final = gate.resolve()
+                        assert final is not None
+                        self.assertEqual(final.text, expected)
+                        self.assertEqual("".join(release.text for release in releases), expected)
+                        for release in releases:
+                            self.assertEqual(heading in release.text, body in release.text)
+
+    def test_deferred_heading_resolution_and_trip_at_every_split(self) -> None:
+        opening = "Fictitious ferry left [SRC:1].\n\n"
+        dropped_heading = "## Unused\n\n"
+        removed_sentence = "The fictitious keeper waited 729 years.\n\n"
+        later = "## Harbor\nFictitious harbor opened [SRC:1].\n\n"
+        pending = "Fictitious record [SRC:9].\n\n"
+        rewrite = "Fictitious record confirmed [SRC:1]."
+        clean_rewrite = rewrite.replace(" [SRC:1]", "")
+        hit = fictitious_hit()
+        for prefix, heading, tail, fails in (
+            (opening + dropped_heading + removed_sentence, "## Lantern\n\n", later, False),
+            ("", "## Lantern\n\n", "", False),
+            (opening, "## 729 days\n\n", later, True),
+        ):
+            draft = prefix + heading + pending + tail
+            clean_prefix, clean_tail = (text.replace(" [SRC:1]", "") for text in (prefix, tail))
+            candidate_prefix = clean_prefix.replace(dropped_heading, "")
+            clean_prefix = candidate_prefix.replace(removed_sentence, notice.REMOVAL_NOTICE + "\n\n")
+            for keep in (True, False):
+                baseline: dict[int, hold.HoldResult] = {}
+                for unit in ("paragraph", "sentence"):
+                    for split in range(len(draft) + 1):
+                        with self.subTest(heading=heading, latched=bool(prefix), keep=keep, unit=unit, split=split):
+                            screened: list[str] = []
+
+                            def screen(text: str, _: int, *, forms: list[str] = screened) -> None:
+                                forms.append(text)
+
+                            def judge(text: str, judged: int) -> tuple[tuple[int, int], ...]:
+                                screen(text, judged)
+                                return ()
+
+                            reader = citation.TagReader((hit,))
+                            gate = hold.ParagraphHold[object](
+                                (hit,), {**RESEARCH_CONFIG, RELEASE_UNIT: unit},
+                                screen=screen, open_screen=hold.OpenScreen(0, 0, judge),
+                                **citation_inputs(hits=((hit, ()),)),
+                            )
+                            released = ""
+                            for part in (draft[:split], draft[split:], None):
+                                before = len(screened)
+                                arrived = gate.finish(reader.finish()) if part is None else gate.feed(reader.feed(part))
+                                released += "".join(release.text for release in arrived)
+                                self.assertNotIn(heading.strip(), released)
+                                self.assertNotIn(dropped_heading.strip(), released)
+                                if arrived:
+                                    forms = screened[before:]
+                                    removed = released.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE)
+                                    self.assertEqual((gate._displayed, gate._displayed_removed), (released, removed))
+                                    for form in (released, removed):
+                                        self.assertTrue(any(text.startswith(form) for text in forms))
+                            expected_release = (
+                                clean_prefix + notice.VERIFYING_PLACEHOLDER + "\n\n" + clean_tail if prefix else ""
+                            )
+                            self.assertEqual(released, expected_release)
+                            self.assertEqual(gate.report.headings, hold.HeadingCounts(
+                                shown=int(bool(prefix)), dropped=int(bool(prefix) and not fails),
+                            ))
+                            (held,) = gate.held_sentences
+                            self.assertEqual(gate.model_text(), draft)
+                            self.assertEqual(gate.model_text({}, screened=True), candidate_prefix + pending + clean_tail)
+                            position = held.sentence.position
+                            candidate_heading = heading if keep else ""
+                            candidate_text = clean_rewrite if keep else ""
+                            self.assertEqual(
+                                gate.model_text({position: rewrite if keep else ""}, screened=True),
+                                candidate_prefix + candidate_heading + candidate_text + "\n\n" + clean_tail,
+                            )
+                            pieces, accepted = gate.check_rewrite(rewrite, held=held)
+                            self.assertTrue(accepted)
+                            final = gate.resolve({position: pieces if keep else None})
+                            assert final is not None
+                            if keep:
+                                final_heading = notice.REMOVAL_NOTICE + "\n\n" if fails else heading
+                                expected = clean_prefix + final_heading + clean_rewrite + "\n\n" + clean_tail
+                            else:
+                                expected = clean_prefix + notice.REMOVAL_NOTICE + "\n\n" + clean_tail if prefix else notice.NOTHING_SURVIVES_NOTICE
+                            self.assertEqual(final.text, expected)
+                            self.assertEqual(final.report.heading_rule, HEADING_RULE)
+                            self.assertEqual(final.report.headings, hold.HeadingCounts(
+                                shown=int(bool(prefix)) + int(keep and not fails),
+                                dropped=int(bool(prefix) and not fails) + int(not keep),
+                                removed=int(keep and fails),
+                            ))
+                            self.assertEqual(screened[-1], final.text)
+                            normalized = replace(final, report=replace(final.report, release_unit="paragraph"), releases=())
+                            if unit == "paragraph":
+                                baseline[split] = normalized
+                            else:
+                                self.assertEqual(normalized, baseline[split])
+                            if not prefix and keep:
+                                (release,) = final.releases
+                                self.assertEqual(release.text, final.text)
+                                self.assertIn(heading + clean_rewrite, release.text)
+                            else:
+                                self.assertEqual(final.releases, ())
+                            tripped = gate.trip("Fictitious refusal.", separator="\n")
+                            self.assertEqual(tripped.text, released.replace(notice.VERIFYING_PLACEHOLDER, notice.REMOVAL_NOTICE))
+                            self.assertNotIn(heading.strip(), tripped.text)
+                            self.assertEqual(tripped.report.headings, hold.HeadingCounts(
+                                shown=int(bool(prefix)), dropped=int(bool(prefix) and not fails) + int(bool(prefix)),
+                            ))
+
+    def test_heading_runs_and_headings_only_finish_equally_at_every_split(self) -> None:
+        opening = "Fictitious ferry left [SRC:1].\n\n"
+        dropped = "## Unused parent\n**Unused child**\n\n"
+        unsupported = "The fictitious keeper listed 729 lanterns.\n\n"
+        first, second = "## Lantern\n\n", "**Harbor**\n\n"
+        body = "The fictitious harbor opened [SRC:1].\n\n"
+        trailing = "## Unused last\n"
+        heading_only = "## Lantern\n**In other words, Harbor**\n"
+        heading_only_failed = "## 729 days\n**In other words, Harbor**\n"
+        removed = notice.REMOVAL_NOTICE
+        expected = opening.replace(" [SRC:1]", "") + removed + "\n\n" + first + second + body.replace(" [SRC:1]", "")
+        cases = (
+            (opening + dropped + unsupported + first + second + body + trailing, expected, 0, 0),
+            (heading_only, heading_only, 1, 0),
+            (heading_only_failed, f"{removed}\n{removed}\n", 1, 1),
+        )
+        for draft, expected, lean_read, lean_removed in cases:
+            for split in range(len(draft) + 1):
+                results = []
+                for unit in ("paragraph", "sentence"):
+                    with self.subTest(draft=draft, unit=unit, split=split):
+                        gate, releases = self.finish_at_split(draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit})
+                        final = gate.resolve()
+                        assert final is not None
+                        self.assertEqual(final.text, expected)
+                        self.assertEqual(gate.held_sentences, ())
+                        counts = hold.HeadingCounts(shown=2, dropped=3) if draft.endswith(trailing) else hold.HeadingCounts()
+                        self.assertEqual(final.report.headings, counts)
+                        self.assertEqual(final.report.heading_rule, HEADING_RULE)
+                        delivered = ""
+                        for release in releases + final.releases:
+                            delivered += release.text
+                            self.assertTrue(final.text.startswith(delivered))
+                            if first in release.text or second in release.text:
+                                self.assertIn(first + second + body.replace(" [SRC:1]", "").rstrip(), release.text)
+                        self.assertEqual(delivered, final.text)
+                        self.assertEqual(sum(final.report.lean.read.values()), lean_read)
+                        self.assertEqual(sum(final.report.lean.removed.values()), lean_removed)
+                        results.append(replace(final, report=replace(final.report, release_unit="paragraph"), releases=()))
+                self.assertEqual(results[0], results[1])
+
+    def test_lean_reader_keeps_its_list_state_and_passes_headings_at_every_split(self) -> None:
+        opening = "Fictitious ferry left [SRC:1].\n\n"
+        unsupported = "The fictitious keeper listed 729 lanterns.\n"
+        heading = "**In other words, Lantern**\n"
+        restatement = "Stated differently, the fictitious ferry waits.\n"
+        following = "In other words, the record remains open.\n"
+        list_heading = "## Lantern\n"
+        items = "- The fictitious ferry waits.\n- The fictitious harbor remains open.\n"
+        ordinals = "Second, the fictitious ferry waits.\nThird, the fictitious harbor remains open.\n"
+        prior_item = "- The fictitious ferry was docked.\n\n"
+        new_list = "The fictitious record remains open.\n- The harbor remains open.\n"
+        clean = opening.replace(" [SRC:1]", "")
+        cases = (
+            (opening + unsupported + heading + restatement + following,
+             clean + notice.REMOVAL_NOTICE + "\n" + heading + restatement + following, "restatement", 1),
+            (opening + "## 729 days\n" + restatement + following,
+             clean + notice.REMOVAL_NOTICE + "\n" + restatement + following, "restatement", 1),
+            (opening + list_heading + items, clean + list_heading + items, "list_item", 1),
+            (opening + list_heading + ordinals, clean + list_heading + ordinals, "ordinal", 1),
+            (opening + prior_item + list_heading + new_list, clean + prior_item + list_heading + new_list, "list_item", 2),
+        )
+        for draft, expected, shape, count in cases:
+            for unit in ("paragraph", "sentence"):
+                for split in range(len(draft) + 1):
+                    with self.subTest(draft=draft, unit=unit, split=split):
+                        gate, releases = self.finish_at_split(draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit})
+                        final = gate.resolve()
+                        assert final is not None
+                        self.assertEqual(final.text, expected)
+                        self.assertEqual("".join(release.text for release in releases + final.releases), expected)
+                        self.assertEqual(final.report.lean.read, dict.fromkeys(lean.LEAN_SHAPES, 0) | {shape: count})
+                        self.assertEqual(final.report.lean.removed, dict.fromkeys(lean.LEAN_SHAPES, 0))
+
+    def test_heading_takes_no_repair_slot_and_only_original_number_is_exempt(self) -> None:
+        heading = "## 729 days\n"
+        pending = "The fictitious keeper listed 81 lanterns."
+        numbered = "**2. Consent**"
+        draft = f"{heading}{pending}\n{numbered}\nFictitious harbor opened [SRC:1]."
+        for unit in ("paragraph", "sentence"):
+            for split in range(len(draft) + 1):
+                with self.subTest(unit=unit, split=split):
+                    gate, _ = self.finish_at_split(
+                        draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit, ANALYSIS_REPAIR: "on"},
+                    )
+                    (held,) = gate.held_sentences
+                    self.assertEqual(held.sentence.text.strip(), pending)
+                    self.assertEqual(gate.repairable_sentences, (held,))
+                    pieces, accepted = gate.check_rewrite(numbered, held=held)
+                    self.assertFalse(accepted)
+                    (checked,) = hold._classify_rewrite(pieces, gate._evidence, held.quote_start, analysis_repair=True)
+                    self.assertEqual(checked.failures, {"analysis_rule": (hold.CheckFailure("figure", ()),)})
+                    control, accepted = gate.check_rewrite("**Consent**", held=held)
+                    self.assertTrue(accepted)
+                    final = gate.resolve({held.sentence.position: control})
+                    assert final is not None
+                    self.assertEqual(final.text, f"{notice.REMOVAL_NOTICE}\n**Consent**\n{numbered}\nFictitious harbor opened.")
+
+    def test_heading_over_analysis_does_not_survive_a_failed_only_source_claim(self) -> None:
+        heading = "## Lantern\n"
+        draft = heading + "The fictitious ferry waits.\n\nThe fictitious harbor opened [SRC:9]."
+        for unit in ("paragraph", "sentence"):
+            for split in range(len(draft) + 1):
+                with self.subTest(unit=unit, split=split):
+                    gate, releases = self.finish_at_split(draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit})
+                    self.assertEqual(releases, ())
+                    self.assertEqual(gate._release_states[hold.Position(1, 1)], "shown")
+                    (held,) = gate.held_sentences
+                    final = gate.resolve({held.sentence.position: None})
+                    assert final is not None
+                    self.assertEqual((final.end, final.text, final.releases, final.sentences), (
+                        "unverified", notice.NOTHING_SURVIVES_NOTICE, (), (),
+                    ))
+                    self.assertEqual(final.report.headings, hold.HeadingCounts())
+                    self.assertEqual(final.report.sentences_checked, 3)
+
+    def test_names_in_headings_are_held_by_the_cited_passages_at_every_split(self) -> None:
+        base = fictitious_hit()
+        case = "Fictitious Quay v. Watch"
+        section = "18 U.S.C. § 9999(a)"
+        reporter = "999 F.3d 246"
+        journal = "999 Yale L.J. 246"
+        identity = "Id. at 246"
+        supra = "Lantern, supra, at 246"
+        unrelated = "The fictitious register lists a wooden gate."
+
+        def finder(text: str) -> tuple[FoundCitation, ...]:
+            if reporter in text:
+                return (finding_at(text, reporter, "full"),)
+            if journal in text:
+                return (finding_at(text, journal, "full", kind="journal"),)
+            if identity in text:
+                return (finding_at(text, identity, "id"),)
+            if supra in text:
+                return (finding_at(text, supra, "supra"),)
+            return ()
+
+        cases: tuple[tuple[str, str, str | None, notice.RemovalReason | None, int], ...] = (
+            (f"**{case}**", unrelated, case, None, 1),
+            (f"**{case}**", f"The register cites {case}.", base.case_name, None, 1),
+            (f"**{case}**", unrelated, base.case_name, "case_without_passage", 1),
+            (f"**{case}**", f"The register cites {case}tower.", base.case_name, "case_without_passage", 1),
+            (f"## {section}", f"The register cites {section}.", base.case_name, None, 1),
+            (f"## {section}", unrelated, base.case_name, "cited_without_passage", 1),
+            (f"## {section}", f"The register cites {section}.", base.case_name, "cited_without_passage", 2),
+            (f"## {journal}", f"The register cites {journal}.", base.case_name, None, 1),
+            (f"## {journal}", f"The register cites {journal}.", base.case_name, "citation_written_out", 2),
+            ("## 729 days", "The fictitious register records 729 days.", base.case_name, None, 1),
+            ("## 729 days", "The fictitious register records 729 months.", base.case_name, "figure_without_passage", 1),
+            ("## March 3, 2020", unrelated, base.case_name, None, 1),
+            ("## “Amber Glows”", "The fictitious register says amber glows.", base.case_name, None, 1),
+            ("## “Amber Glows”", unrelated, base.case_name, "quote_without_passage", 1),
+            ("## “Lawful”", "The fictitious search was unlawful.", base.case_name, "quote_without_passage", 1),
+            ("## “Lawful”", "The fictitious search was lawful.", base.case_name, None, 1),
+            (f"__{case}__", unrelated, base.case_name, "case_without_passage", 1),
+            (f"__{case}__", f"The register cites {case}.", base.case_name, None, 1),
+            ("__729 days__", "The fictitious register records 729 months.", base.case_name, "figure_without_passage", 1),
+            ("## __729 days__", "The fictitious register records 729 days.", base.case_name, None, 1),
+            ("## “Officer ___ searched the car”", "Officer ___ searched the car.", base.case_name, None, 1),
+            ("## “Officer ___ searched the car”", "Officer searched the car.", base.case_name, "quote_without_passage", 1),
+            ("## “Officer ___, who testified”", "Officer ___, who testified.", base.case_name, None, 1),
+            ("## “I spoke to Officer ___”", "I spoke to Officer Jones.", base.case_name, "quote_without_passage", 1),
+            (f"__Suppression under _{case}_ at trial__", unrelated, base.case_name, "case_without_passage", 1),
+            (f"__Suppression under _{case}_ at trial__", f"The register cites {case}.", base.case_name, None, 1),
+            (f"## __Application of _{case}___", "The car was blue.", base.case_name, "case_without_passage", 1),
+            (f"## __Application of _{case}___", f"The register cites {case}.", base.case_name, None, 1),
+            (f"## {reporter}", f"The fictitious register cites {reporter}.", base.case_name, "citation_written_out", 1),
+            (f"## {identity}", f"The register cites {identity}.", base.case_name, "citation_written_out", 1),
+            (f"## {supra}", f"The register cites {supra}.", base.case_name, "citation_written_out", 1),
+            ("## [246]", "The register reads [246].", base.case_name, "citation_written_out", 1),
+            (f"## {case} — 729 days", unrelated, case, "figure_without_passage", 1),
+            ("## [Ledger](https://lantern.invalid/record) — 729 days", "729 days at https://lantern.invalid/record.",
+             base.case_name, "web_address_written", 1),
+            ("**2. Consent**", unrelated, base.case_name, None, 1),
+            ("## 2. Consent", unrelated, base.case_name, None, 1),
+        )
+        body = "The fictitious lantern glows."
+        tagged = body.replace(".", " [SRC:1].")
+        for heading, passage, name, reason, lines in cases:
+            hit = replace(base, case_name=name, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
+            gap = "\n" * lines
+            draft = heading + gap + tagged
+            expected_heading = heading if reason is None else notice.REMOVAL_NOTICE
+            for unit in ("paragraph", "sentence"):
+                for split in range(len(draft) + 1):
+                    with self.subTest(heading=heading, passage=passage, reason=reason, unit=unit, split=split):
+                        gate, releases = self.finish_at_split(
+                            draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, hits=(hit,), finder=finder,
+                        )
+                        self.assertEqual(gate.held_sentences, ())
+                        final = gate.resolve()
+                        assert final is not None
+                        self.assertEqual(final.text, expected_heading + gap + body)
+                        self.assertEqual(final.report.headings, hold.HeadingCounts(shown=int(reason is None), removed=int(reason is not None)))
+                        self.assertEqual(final.report.sentences_checked, 2)
+                        self.assertEqual("".join(release.text for release in releases + final.releases), final.text)
+                        span = final.sentences[0]
+                        self.assertEqual((span.shown, span.reason), ("sentence" if reason is None else "removed", reason))
+                        if reason is None:
+                            self.assertEqual(final.report.entries, ())
+                            for release in releases:
+                                if heading in release.text:
+                                    self.assertIn(body, release.text)
+                        else:
+                            entry = final.report.entries[0]
+                            self.assertEqual(notice.removal_reason(entry.check, entry.reason), reason)
+
+    def test_a_heading_quoting_the_users_redacted_words_stands_at_every_split(self) -> None:
+        heading = "## “Officer ___ searched the car”"
+        body = "The fictitious register lists a wooden gate."
+        draft = heading + "\n" + body.replace(".", " [SRC:1].")
+        for message, shown in (
+            ("Was it true that Officer ___ searched the car?", True),
+            ("Was it true that Officer searched the car?", False),
+        ):
+            for unit in ("paragraph", "sentence"):
+                for split in range(len(draft) + 1):
+                    with self.subTest(shown=shown, unit=unit, split=split):
+                        gate, releases = self.finish_at_split(
+                            draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, messages=(message,),
+                        )
+                        final = gate.resolve()
+                        assert final is not None
+                        expected = (heading if shown else notice.REMOVAL_NOTICE) + "\n" + body
+                        self.assertEqual(final.text, expected)
+                        self.assertEqual(final.report.headings.shown, int(shown))
+                        self.assertEqual(final.report.headings.removed, int(not shown))
+
+    def test_heading_waits_for_the_later_passage_and_removed_heading_stays_removed_at_resolution(self) -> None:
+        first = fictitious_hit()
+        passage = "The fictitious keeper waited 729 days."
+        second = replace(
+            first, number=2, chunk_id="fictitious-second", span=citation.CanonicalSpan("fictitious-second", first.doc_id, 0, len(passage), passage),
+        )
+        hits = (first, second)
+        heading = "## 729 days\n"
+        opening = "The fictitious harbor opened [SRC:1].\n\n"
+        support = "The fictitious record confirms the wait [SRC:2].\n"
+        held_text = "The fictitious record failed [SRC:9].\n\n"
+        later = "## Lantern\nThe fictitious ferry left [SRC:1].\n"
+        for accepts in (True, False):
+            draft = heading + opening + (support if accepts else held_text + later)
+            for unit in ("paragraph", "sentence"):
+                for split in range(len(draft) + 1):
+                    with self.subTest(accepts=accepts, unit=unit, split=split):
+                        gate, releases = self.finish_at_split(draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, hits=hits)
+                        streamed = "".join(release.text for release in releases)
+                        if accepts:
+                            self.assertEqual(gate.held_sentences, ())
+                            final = gate.resolve()
+                            assert final is not None
+                            self.assertEqual(final.text, draft.replace(" [SRC:1]", "").replace(" [SRC:2]", ""))
+                            for release in releases:
+                                if heading in release.text:
+                                    self.assertIn(support.replace(" [SRC:2]", "").strip(), release.text)
+                            self.assertFalse(final.report.entries)
+                        else:
+                            self.assertTrue(streamed.startswith(notice.REMOVAL_NOTICE))
+                            self.assertNotIn(heading, streamed)
+                            (held,) = gate.held_sentences
+                            pieces, accepted = gate.check_rewrite(support.strip(), held=held)
+                            self.assertTrue(accepted)
+                            final = gate.resolve({held.sentence.position: pieces})
+                            assert final is not None
+                            self.assertEqual(final.text, notice.REMOVAL_NOTICE + "\n" + opening.replace(" [SRC:1]", "")
+                                             + support.replace(" [SRC:2]", "") + "\n" + later.replace(" [SRC:1]", ""))
+                            self.assertEqual(final.sentences[0].reason, "figure_without_passage")
+
+    def test_deferred_heading_names_use_the_accepted_rewrite_and_its_paragraph_reach(self) -> None:
+        base = fictitious_hit()
+        passage = "The fictitious register cites 18 U.S.C. § 9999(a)."
+        hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
+        heading = "## 18 U.S.C. § 9999(a)\n"
+        draft = heading + "The fictitious record failed [SRC:9]."
+        rewrite_body = "The fictitious record confirms the rule."
+        for rewrite, reason in (
+            (rewrite_body.replace(".", " [SRC:1]."), None),
+            ("The fictitious register is open.\n\n" + rewrite_body.replace(".", " [SRC:1]."), "cited_without_passage"),
+        ):
+            for unit in ("paragraph", "sentence"):
+                for split in range(len(draft) + 1):
+                    with self.subTest(rewrite=rewrite, unit=unit, split=split):
+                        gate, releases = self.finish_at_split(draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, hits=(hit,))
+                        self.assertEqual(releases, ())
+                        (held,) = gate.held_sentences
+                        pieces, accepted = gate.check_rewrite(rewrite, held=held)
+                        self.assertTrue(accepted)
+                        final = gate.resolve({held.sentence.position: pieces})
+                        assert final is not None
+                        expected = heading if reason is None else notice.REMOVAL_NOTICE + "\n"
+                        self.assertEqual(final.text, expected + rewrite.replace(" [SRC:1]", ""))
+                        self.assertEqual(final.sentences[0].reason, reason)
+
+    def test_heading_paragraph_support_does_not_cross_a_held_sentence_that_can_split_it(self) -> None:
+        base = fictitious_hit()
+        passage = "The fictitious register cites 18 U.S.C. § 9999(a)."
+        hit = replace(base, span=citation.CanonicalSpan(base.chunk_id, base.doc_id, 0, len(passage), passage))
+        heading = "## 18 U.S.C. § 9999(a)\n"
+        draft = heading + "The fictitious record failed [SRC:9]. The fictitious register is open [SRC:1]."
+        rewrite = "The fictitious ferry waits.\n\nThe fictitious record is open [SRC:1]."
+        for unit in ("paragraph", "sentence"):
+            for split in range(len(draft) + 1):
+                with self.subTest(unit=unit, split=split):
+                    gate, releases = self.finish_at_split(draft, split, {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, hits=(hit,))
+                    self.assertNotIn(heading, "".join(release.text for release in releases))
+                    (held,) = gate.held_sentences
+                    pieces, accepted = gate.check_rewrite(rewrite, held=held)
+                    self.assertTrue(accepted)
+                    final = gate.resolve({held.sentence.position: pieces})
+                    assert final is not None
+                    self.assertEqual(final.text, notice.REMOVAL_NOTICE + "\n" + rewrite.replace(" [SRC:1]", "")
+                                     + " The fictitious register is open.")
+                    self.assertEqual(final.sentences[0].reason, "cited_without_passage")
 
 
 class DetailHold(unittest.TestCase):
@@ -622,7 +1155,7 @@ class FreeCitationHold(unittest.TestCase):
         self.assertEqual([release.text for release in releases], [first_claim + ".\n\n", second_claim + "."])
         for release, expected in (
             (releases[0], expected_placement(len(first_claim), " ", hit, form="full", pincite=NO_ANCHOR)),
-            (releases[1], expected_placement(len(second_claim), " ", hit, form="short")),
+            (releases[1], expected_placement(len(second_claim), " ", hit, form="short", pincite=NO_ANCHOR)),
         ):
             (sentence,) = release.sentences
             self.assertEqual(sentence.citations, (expected,))
@@ -1047,7 +1580,7 @@ class ParagraphHold(unittest.TestCase):
         short = citation.render_citation(hit, short=True)
         for release, claim, expected in (
             (shown, first_claim, expected_placement(len(first_claim), " ", hit, form="full", pincite=NO_ANCHOR)),
-            (repeated, second_claim, expected_placement(len(second_claim), " ", hit, form="short")),
+            (repeated, second_claim, expected_placement(len(second_claim), " ", hit, form="short", pincite=NO_ANCHOR)),
         ):
             self.assertEqual(release.text, claim + ".\n\n")
             (sentence,) = release.sentences
@@ -1158,7 +1691,7 @@ class ParagraphHold(unittest.TestCase):
         start, end = len(leading), len(leading + body)
         expected = hold.SentenceSpan(start, end, "source_claim", "sentence", citations=(
             expected_placement(start, "", self.hit, form="full", pincite=NO_ANCHOR),
-            expected_placement(end, before_tail, self.hit, form="short"),
+            expected_placement(end, before_tail, self.hit, form="short", pincite=NO_ANCHOR),
         ))
         self.assertEqual(final.text, leading + body + trailing)
         self.assertEqual(final.sentences, (expected,))
@@ -2127,7 +2660,7 @@ class ParagraphHold(unittest.TestCase):
         self.assertEqual(final.text, f"{first.text}{fact} {rewritten_source}\n\n  {fact} {removed}\n\n")
 
         source_cite = expected_placement(0, " ", self.hit, form="full", pincite=NO_ANCHOR)
-        rewritten_cite = expected_placement(0, " ", self.hit, form="short")
+        rewritten_cite = expected_placement(0, " ", self.hit, form="short", pincite=NO_ANCHOR)
         source_span = (source, "source_claim", "sentence", (), source_cite)
         rewritten_span = (rewritten_source, "source_claim", "sentence", (), rewritten_cite)
         fact_span = (fact, "user_fact", "sentence", (figure,), None)
@@ -3067,7 +3600,7 @@ class QuotationHold(unittest.TestCase):
         rewrite_start = len(first_clean)
         rewrite_span = hold.SentenceSpan(
             rewrite_start, rewrite_start + len(rewrite_clean), "source_claim", "sentence",
-            citations=(expected_placement(rewrite_start + rewrite_clean.index("”") + 1, " ", hit, form="short"),),
+            citations=(expected_placement(rewrite_start + rewrite_clean.index("”") + 1, " ", hit, form="short", pincite=NO_ANCHOR),),
             quotations=(hold.QuotationSpan(
                 rewrite_start + rewrite_clean.index("“"), rewrite_start + rewrite_clean.index("”") + 1, False,
             ),),

@@ -99,6 +99,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
         images=images,
         facts=HostFacts(("GPU-a", "GPU-b"), service_gid=4242),
         profile=profile,
+        unserved=models.unserved,
         templates=render_templates(),
         release="fixture",
         secrets=dict(SECRETS),

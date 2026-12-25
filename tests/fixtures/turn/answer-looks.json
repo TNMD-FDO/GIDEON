@@ -40,7 +40,10 @@
                 "text": "Fictitious Cedar Ledger, folio 7 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Cedar Ledger, folio 7",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Cedar Ledger, folio 7"
               }
             ],
             "quotations": [
@@ -157,7 +160,10 @@
               "text": "Fictitious Cedar Ledger, folio 7 [1]",
               "form": "full",
               "bare_text": "Fictitious Cedar Ledger, folio 7",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Cedar Ledger, folio 7"
             }
           ],
           "quotations": [
@@ -441,7 +447,10 @@
                 "text": "Fictitious Lantern, folio 3 (page unavailable) [1]",
                 "form": "full",
                 "bare_text": "Fictitious Lantern, folio 3",
-                "unpinciteable_line": "(page unavailable)"
+                "unpinciteable_line": "(page unavailable)",
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [],
@@ -461,7 +470,10 @@
                 "text": "Fictitious Lantern [2]",
                 "form": "short",
                 "bare_text": "Fictitious Lantern",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               },
               {
                 "offset": 77,
@@ -470,7 +482,10 @@
                 "text": "Fictitious Lantern [1]",
                 "form": "short",
                 "bare_text": "Fictitious Lantern",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [
@@ -501,7 +516,10 @@
                 "text": "Fictitious Quay | Dock, page 5 [3]",
                 "form": "full",
                 "bare_text": "Fictitious Quay | Dock, page 5",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": "5",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Quay | Dock, page 5"
               },
               {
                 "offset": 40,
@@ -510,7 +528,10 @@
                 "text": "Fictitious Lantern [1]",
                 "form": "short",
                 "bare_text": "Fictitious Lantern",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [],
@@ -530,7 +551,10 @@
                 "text": "Fictitious Quay Dock [3]",
                 "form": "short",
                 "bare_text": "Fictitious Quay Dock",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Quay Dock"
               }
             ],
             "quotations": [],
@@ -580,7 +604,10 @@
                 "text": "Fictitious Echo [4]",
                 "form": "short",
                 "bare_text": "Fictitious Echo",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": ""
               }
             ],
             "quotations": [],
@@ -605,7 +632,10 @@
                 "text": "Fictitious Lantern [1]",
                 "form": "short",
                 "bare_text": "Fictitious Lantern, folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [
@@ -631,7 +661,10 @@
                 "text": "Fictitious Lantern [1]",
                 "form": "short",
                 "bare_text": "Fictitious Lantern, folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [
@@ -657,7 +690,10 @@
                 "text": "Fictitious Lantern [1]",
                 "form": "short",
                 "bare_text": "Fictitious Lantern, folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [
@@ -688,7 +724,10 @@
                 "text": "Fictitious Lantern [1]",
                 "form": "short",
                 "bare_text": "Fictitious Lantern, folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [
@@ -754,7 +793,10 @@
                 "text": "Fictitious Ledger, fictitious folio 3 (negative cite: Fictitious Orchard — check) [5]",
                 "form": "full",
                 "bare_text": "Fictitious Ledger, fictitious folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Ledger, fictitious folio 3"
               },
               {
                 "offset": 75,
@@ -763,7 +805,10 @@
                 "text": "Fictitious Bell, fictitious folio 3 (overruled in part — see Fictitious Grove) [6]",
                 "form": "full",
                 "bare_text": "Fictitious Bell, fictitious folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Bell, fictitious folio 3"
               },
               {
                 "offset": 75,
@@ -772,7 +817,10 @@
                 "text": "Fictitious Ferry, fictitious folio 3 (overruled — see Fictitious Bluff) [7]",
                 "form": "full",
                 "bare_text": "Fictitious Ferry, fictitious folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Ferry, fictitious folio 3"
               }
             ],
             "quotations": [],
@@ -800,7 +848,10 @@
               "text": "Fictitious Lantern, folio 3 (page unavailable) [1]",
               "form": "full",
               "bare_text": "Fictitious Lantern, folio 3",
-              "unpinciteable_line": "(page unavailable)"
+              "unpinciteable_line": "(page unavailable)",
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [],
@@ -820,7 +871,10 @@
               "text": "Fictitious Lantern [2]",
               "form": "short",
               "bare_text": "Fictitious Lantern",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             },
             {
               "offset": 77,
@@ -829,7 +883,10 @@
               "text": "Fictitious Lantern [1]",
               "form": "short",
               "bare_text": "Fictitious Lantern",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [
@@ -855,7 +912,10 @@
               "text": "Fictitious Quay | Dock, page 5 [3]",
               "form": "full",
               "bare_text": "Fictitious Quay | Dock, page 5",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": "5",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Quay | Dock, page 5"
             },
             {
               "offset": 120,
@@ -864,7 +924,10 @@
               "text": "Fictitious Lantern [1]",
               "form": "short",
               "bare_text": "Fictitious Lantern",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [],
@@ -884,7 +947,10 @@
               "text": "Fictitious Quay Dock [3]",
               "form": "short",
               "bare_text": "Fictitious Quay Dock",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Quay Dock"
             }
           ],
           "quotations": [],
@@ -929,7 +995,10 @@
               "text": "Fictitious Echo [4]",
               "form": "short",
               "bare_text": "Fictitious Echo",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": ""
             }
           ],
           "quotations": [],
@@ -949,7 +1018,10 @@
               "text": "Fictitious Lantern [1]",
               "form": "short",
               "bare_text": "Fictitious Lantern, folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [
@@ -975,7 +1047,10 @@
               "text": "Fictitious Lantern [1]",
               "form": "short",
               "bare_text": "Fictitious Lantern, folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [
@@ -1001,7 +1076,10 @@
               "text": "Fictitious Lantern [1]",
               "form": "short",
               "bare_text": "Fictitious Lantern, folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [
@@ -1032,7 +1110,10 @@
               "text": "Fictitious Lantern [1]",
               "form": "short",
               "bare_text": "Fictitious Lantern, folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [
@@ -1088,7 +1169,10 @@
               "text": "Fictitious Ledger, fictitious folio 3 (negative cite: Fictitious Orchard — check) [5]",
               "form": "full",
               "bare_text": "Fictitious Ledger, fictitious folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Ledger, fictitious folio 3"
             },
             {
               "offset": 788,
@@ -1097,7 +1181,10 @@
               "text": "Fictitious Bell, fictitious folio 3 (overruled in part — see Fictitious Grove) [6]",
               "form": "full",
               "bare_text": "Fictitious Bell, fictitious folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Bell, fictitious folio 3"
             },
             {
               "offset": 788,
@@ -1106,7 +1193,10 @@
               "text": "Fictitious Ferry, fictitious folio 3 (overruled — see Fictitious Bluff) [7]",
               "form": "full",
               "bare_text": "Fictitious Ferry, fictitious folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Ferry, fictitious folio 3"
             }
           ],
           "quotations": [],
@@ -1257,7 +1347,10 @@
                 "text": "Fictitious western folio (overruled in part — see Fictitious Grove) [1]",
                 "form": "full",
                 "bare_text": "Fictitious western folio",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious western folio"
               }
             ],
             "quotations": [],
@@ -1277,7 +1370,10 @@
                 "text": "Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2]",
                 "form": "full",
                 "bare_text": "Fictitious eastern folio",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious eastern folio"
               }
             ],
             "quotations": [],
@@ -1302,7 +1398,10 @@
                 "text": "Fictitious Twin [1]",
                 "form": "short",
                 "bare_text": "Fictitious western folio",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious western folio"
               },
               {
                 "offset": 36,
@@ -1311,7 +1410,10 @@
                 "text": "Fictitious Twin [2]",
                 "form": "short",
                 "bare_text": "Fictitious eastern folio",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious eastern folio"
               }
             ],
             "quotations": [],
@@ -1331,7 +1433,10 @@
                 "text": "Fictitious ruling folio [3]",
                 "form": "full",
                 "bare_text": "Fictitious ruling folio",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious ruling folio"
               }
             ],
             "quotations": [],
@@ -1351,7 +1456,10 @@
                 "text": "Fictitious dissent folio [4]",
                 "form": "full",
                 "bare_text": "Fictitious dissent folio",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious dissent folio"
               }
             ],
             "quotations": [],
@@ -1379,7 +1487,10 @@
               "text": "Fictitious western folio (overruled in part — see Fictitious Grove) [1]",
               "form": "full",
               "bare_text": "Fictitious western folio",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious western folio"
             }
           ],
           "quotations": [],
@@ -1399,7 +1510,10 @@
               "text": "Fictitious eastern folio (negative cite: Fictitious Orchard — check) [2]",
               "form": "full",
               "bare_text": "Fictitious eastern folio",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious eastern folio"
             }
           ],
           "quotations": [],
@@ -1419,7 +1533,10 @@
               "text": "Fictitious Twin [1]",
               "form": "short",
               "bare_text": "Fictitious western folio",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious western folio"
             },
             {
               "offset": 125,
@@ -1428,7 +1545,10 @@
               "text": "Fictitious Twin [2]",
               "form": "short",
               "bare_text": "Fictitious eastern folio",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious eastern folio"
             }
           ],
           "quotations": [],
@@ -1448,7 +1568,10 @@
               "text": "Fictitious ruling folio [3]",
               "form": "full",
               "bare_text": "Fictitious ruling folio",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious ruling folio"
             }
           ],
           "quotations": [],
@@ -1468,7 +1591,10 @@
               "text": "Fictitious dissent folio [4]",
               "form": "full",
               "bare_text": "Fictitious dissent folio",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious dissent folio"
             }
           ],
           "quotations": [],
@@ -1611,7 +1737,10 @@
                 "text": "Fictitious Harbor [1]",
                 "form": "short",
                 "bare_text": "",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": ""
               }
             ],
             "quotations": [],
@@ -1636,7 +1765,10 @@
                 "text": "Fictitious western beacon folio [3]",
                 "form": "full",
                 "bare_text": "Fictitious western beacon folio",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious western beacon folio"
               }
             ],
             "quotations": [],
@@ -1656,7 +1788,10 @@
                 "text": "Fictitious Beacon [5]",
                 "form": "short",
                 "bare_text": "Fictitious eastern beacon folio",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious eastern beacon folio"
               }
             ],
             "quotations": [],
@@ -1684,7 +1819,10 @@
               "text": "Fictitious Harbor [1]",
               "form": "short",
               "bare_text": "",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": ""
             }
           ],
           "quotations": [],
@@ -1704,7 +1842,10 @@
               "text": "Fictitious western beacon folio [3]",
               "form": "full",
               "bare_text": "Fictitious western beacon folio",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious western beacon folio"
             }
           ],
           "quotations": [],
@@ -1724,7 +1865,10 @@
               "text": "Fictitious Beacon [5]",
               "form": "short",
               "bare_text": "Fictitious eastern beacon folio",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious eastern beacon folio"
             }
           ],
           "quotations": [],
@@ -1791,7 +1935,10 @@
                 "text": "Fictitious Lantern, folio 3 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Lantern, folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [],
@@ -1819,7 +1966,10 @@
               "text": "Fictitious Lantern, folio 3 [1]",
               "form": "full",
               "bare_text": "Fictitious Lantern, folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [],
@@ -1897,7 +2047,10 @@
                 "text": "Fictitious Lantern, folio 3 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Lantern, folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [],
@@ -1929,7 +2082,10 @@
               "text": "Fictitious Lantern, folio 3 [1]",
               "form": "full",
               "bare_text": "Fictitious Lantern, folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [],
@@ -2005,7 +2161,10 @@
                 "text": "Fictitious Lantern, folio 3 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Lantern, folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Lantern, folio 3"
               }
             ],
             "quotations": [],
@@ -2033,7 +2192,10 @@
               "text": "Fictitious Lantern, folio 3 [1]",
               "form": "full",
               "bare_text": "Fictitious Lantern, folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Lantern, folio 3"
             }
           ],
           "quotations": [],
@@ -2111,7 +2273,10 @@
                 "text": "Fictitious Beacon, folio 3 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Beacon, folio 3",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Beacon, folio 3"
               }
             ],
             "quotations": [],
@@ -2139,7 +2304,10 @@
               "text": "Fictitious Beacon, folio 3 [1]",
               "form": "full",
               "bare_text": "Fictitious Beacon, folio 3",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Beacon, folio 3"
             }
           ],
           "quotations": [],
@@ -2445,7 +2613,10 @@
                 "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]",
                 "form": "full",
                 "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)"
               }
             ],
             "quotations": [],
@@ -2465,7 +2636,10 @@
                 "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]",
                 "form": "full",
                 "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)"
               }
             ],
             "quotations": [],
@@ -2485,7 +2659,10 @@
                 "text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]",
                 "form": "short",
                 "bare_text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2]",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring) [fn 2]"
               }
             ],
             "quotations": [],
@@ -2505,7 +2682,10 @@
                 "text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]",
                 "form": "full",
                 "bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)"
               }
             ],
             "quotations": [],
@@ -2525,7 +2705,10 @@
                 "text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]",
                 "form": "full",
                 "bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)"
               }
             ],
             "quotations": [],
@@ -2553,7 +2736,10 @@
               "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]",
               "form": "full",
               "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)"
             }
           ],
           "quotations": [],
@@ -2573,7 +2759,10 @@
               "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]",
               "form": "full",
               "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)"
             }
           ],
           "quotations": [],
@@ -2593,7 +2782,10 @@
               "text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]",
               "form": "short",
               "bare_text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2]",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring) [fn 2]"
             }
           ],
           "quotations": [],
@@ -2613,7 +2805,10 @@
               "text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]",
               "form": "full",
               "bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)"
             }
           ],
           "quotations": [],
@@ -2633,7 +2828,10 @@
               "text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]",
               "form": "full",
               "bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)"
             }
           ],
           "quotations": [],
@@ -2699,7 +2897,10 @@
                 "text": "Fictitious Harbor v. Beacon [1]",
                 "form": "full",
                 "bare_text": "Fictitious Harbor v. Beacon",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Harbor v. Beacon"
               }
             ],
             "quotations": [
@@ -2733,7 +2934,10 @@
               "text": "Fictitious Harbor v. Beacon [1]",
               "form": "full",
               "bare_text": "Fictitious Harbor v. Beacon",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Harbor v. Beacon"
             }
           ],
           "quotations": [
@@ -2761,6 +2965,1221 @@
       ],
       "stored": ":::source{subject=\"Fictitious Harbor\"}\nThe rule says[1]\n\n> (a) retain the fictitious ledger;\n>\n> (b) inspect the amber lantern;\n>\n> (c) return the paper flag.\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Harbor v. Beacon | Published |",
       "history": "Fictitious Harbor. The rule says[1] “(a) retain the fictitious ledger; (b) inspect the amber lantern; (c) return the paper flag.”\n"
+    }
+  },
+  "pincite-full-then-short": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-compass-page-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]",
+        "document": "Fictitious passage 1 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-compass-page-2",
+        "pool_rank": 2,
+        "name": "Fictitious Compass [2]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [2]",
+        "document": "Fictitious passage 2 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass pointed west. The fictitious lantern stayed lit. The fictitious keeper recorded the bearing.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]",
+                "form": "full",
+                "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+                "unpinciteable_line": "(page unavailable)",
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 37,
+            "end": 71,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 70,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d at 53 [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d at 53",
+                "unpinciteable_line": null,
+                "pages": "53",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 72,
+            "end": 115,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 114,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d at 49 [2]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d at 49",
+                "unpinciteable_line": null,
+                "pages": "49",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass pointed west. The fictitious lantern stayed lit. The fictitious keeper recorded the bearing.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 36,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 35,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]",
+              "form": "full",
+              "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+              "unpinciteable_line": "(page unavailable)",
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 37,
+          "end": 71,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 70,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d at 53 [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d at 53",
+              "unpinciteable_line": null,
+              "pages": "53",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 72,
+          "end": 115,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 114,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d at 49 [2]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d at 49",
+              "unpinciteable_line": null,
+              "pages": "49",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 49 [2]."
+      ],
+      "stored": "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 49 [2]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [2] | Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) | Published |\n| [1] | Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020) | Published |"
+    }
+  },
+  "pincite-short-then-full": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-compass-page-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]",
+        "document": "Fictitious passage 1 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-compass-page-2",
+        "pool_rank": 2,
+        "name": "Fictitious Compass [2]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [2]",
+        "document": "Fictitious passage 2 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass pointed west. The fictitious lantern stayed lit. The fictitious keeper recorded the bearing. The fictitious log described the light.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d at 49 [2]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d at 49",
+                "unpinciteable_line": null,
+                "pages": "49",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 37,
+            "end": 71,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 70,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 72,
+            "end": 115,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 114,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]",
+                "form": "full",
+                "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+                "unpinciteable_line": "(page unavailable)",
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 116,
+            "end": 155,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 154,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d 42 [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d 42",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass pointed west. The fictitious lantern stayed lit. The fictitious keeper recorded the bearing. The fictitious log described the light.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 36,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 35,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d at 49 [2]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d at 49",
+              "unpinciteable_line": null,
+              "pages": "49",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 37,
+          "end": 71,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 70,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 72,
+          "end": 115,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 114,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]",
+              "form": "full",
+              "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+              "unpinciteable_line": "(page unavailable)",
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 116,
+          "end": 155,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 154,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d 42 [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d 42",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass pointed west Fictitious Compass, 999 F.3d at 49 [2]. The fictitious lantern stayed lit Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]. The fictitious keeper recorded the bearing Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious log described the light Fictitious Compass, 999 F.3d 42 [1]."
+      ],
+      "stored": "The fictitious compass pointed west Fictitious Compass, 999 F.3d at 49 [2]. The fictitious lantern stayed lit Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]. The fictitious keeper recorded the bearing Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious log described the light Fictitious Compass, 999 F.3d 42 [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2] The fictitious log described the light.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2] The fictitious log described the light.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [2] | Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) | Published |\n| [1] | Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) | Published, no pincite |"
+    }
+  },
+  "pincite-short-alone-with-page": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 2,
+        "chunk_id": "fictitious-compass-page-2",
+        "pool_rank": 2,
+        "name": "Fictitious Compass [2]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [2]",
+        "document": "Fictitious passage 2 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass pointed west.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d at 49 [2]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d at 49",
+                "unpinciteable_line": null,
+                "pages": "49",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass pointed west.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 36,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 35,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d at 49 [2]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d at 49",
+              "unpinciteable_line": null,
+              "pages": "49",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass pointed west Fictitious Compass, 999 F.3d at 49 [2]."
+      ],
+      "stored": "The fictitious compass pointed west Fictitious Compass, 999 F.3d at 49 [2]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [2] | Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) | Published |"
+    }
+  },
+  "pincite-short-alone-with-none": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-compass-page-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]",
+        "document": "Fictitious passage 1 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-compass-page-2",
+        "pool_rank": 2,
+        "name": "Fictitious Compass [2]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [2]",
+        "document": "Fictitious passage 2 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass pointed west. The fictitious lantern stayed lit.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d 42 [2]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d 42",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 37,
+            "end": 71,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 70,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d 42 [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d 42",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass pointed west. The fictitious lantern stayed lit.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 36,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 35,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d 42 [2]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d 42",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 37,
+          "end": 71,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 70,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d 42 [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d 42",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass pointed west Fictitious Compass, 999 F.3d 42 [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d 42 [1]."
+      ],
+      "stored": "The fictitious compass pointed west Fictitious Compass, 999 F.3d 42 [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d 42 [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [2] | Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) | Published, no pincite |\n| [1] | Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) | Published |"
+    }
+  },
+  "pincite-both-forms-different-pages": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-compass-page-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]",
+        "document": "Fictitious passage 1 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-compass-page-2",
+        "pool_rank": 2,
+        "name": "Fictitious Compass [2]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [2]",
+        "document": "Fictitious passage 2 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass pointed west. The fictitious lantern stayed lit. The fictitious keeper recorded the bearing. The fictitious log described the light.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) [2]",
+                "form": "full",
+                "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)",
+                "unpinciteable_line": null,
+                "pages": "49",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 37,
+            "end": 71,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 70,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d at 53 [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d at 53",
+                "unpinciteable_line": null,
+                "pages": "53",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 72,
+            "end": 115,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 114,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d at 55 [2]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d at 55",
+                "unpinciteable_line": null,
+                "pages": "55",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 55 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 116,
+            "end": 155,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 154,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020) [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020)",
+                "unpinciteable_line": null,
+                "pages": "56",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass pointed west. The fictitious lantern stayed lit. The fictitious keeper recorded the bearing. The fictitious log described the light.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 36,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 35,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) [2]",
+              "form": "full",
+              "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)",
+              "unpinciteable_line": null,
+              "pages": "49",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 37,
+          "end": 71,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 70,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d at 53 [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d at 53",
+              "unpinciteable_line": null,
+              "pages": "53",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 72,
+          "end": 115,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 114,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d at 55 [2]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d at 55",
+              "unpinciteable_line": null,
+              "pages": "55",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 55 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 116,
+          "end": 155,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 154,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020) [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020)",
+              "unpinciteable_line": null,
+              "pages": "56",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 55 [2]. The fictitious log described the light Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020) [1]."
+      ],
+      "stored": "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 55 [2]. The fictitious log described the light Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020) [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2] The fictitious log described the light.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2] The fictitious log described the light.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [2] | Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) | Published |\n| [1] | Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020) | Published |"
+    }
+  },
+  "pincite-docket": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-compass-page-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020) [1]",
+        "document": "Fictitious passage 1 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass pointed west. The fictitious lantern stayed lit.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020) [1]",
+                "form": "full",
+                "bare_text": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020)",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          },
+          {
+            "start": 37,
+            "end": 71,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 70,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, No. 98-41 [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, No. 98-41",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass pointed west. The fictitious lantern stayed lit.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 36,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 35,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020) [1]",
+              "form": "full",
+              "bare_text": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020)",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 37,
+          "end": 71,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 70,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, No. 98-41 [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, No. 98-41",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass pointed west Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020) [1]. The fictitious lantern stayed lit Fictitious Compass, No. 98-41 [1]."
+      ],
+      "stored": "The fictitious compass pointed west Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020) [1]. The fictitious lantern stayed lit Fictitious Compass, No. 98-41 [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[1] The fictitious lantern stayed lit.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[1] The fictitious lantern stayed lit.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020) | Published |"
+    }
+  },
+  "hyphenated-caption": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-hyphenated-caption-chunk",
+        "pool_rank": 1,
+        "name": "Sangineto-Miranda (6th Cir. 2020) [1]",
+        "citation": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) [1]",
+        "document": "The fictitious record describes the lantern.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-hyphenated-caption",
+          "section_type": "majority",
+          "case": "fictitious-hyphenated-caption",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious record describes the lantern.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 44,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 43,
+                "passage": 1,
+                "before": " ",
+                "text": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) [1]",
+                "form": "full",
+                "bare_text": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020)",
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious record describes the lantern.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 44,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 43,
+              "passage": 1,
+              "before": " ",
+              "text": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) [1]",
+              "form": "full",
+              "bare_text": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020)",
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious record describes the lantern United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) [1]."
+      ],
+      "stored": "The fictitious record describes the lantern United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) [1]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Sangineto-Miranda (6th Cir. 2020)\"}\nThe fictitious record describes the lantern.[1]\n:::"
+      ],
+      "stored": ":::source{subject=\"Sangineto-Miranda (6th Cir. 2020)\"}\nThe fictitious record describes the lantern.[1]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) | Published |"
     }
   }
 }

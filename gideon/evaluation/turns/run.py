@@ -18,7 +18,15 @@ from typing import Any, Final, Never, Protocol, cast, get_args
 
 from gideon.api.priority import EVAL_PRIORITY
 from gideon.evaluation import research_door
-from gideon.evaluation.turns import browser, chromium, classify, door, legal, session
+from gideon.evaluation.turns import (
+    browser,
+    chromium,
+    classify,
+    door,
+    legal,
+    seat,
+    session,
+)
 from gideon.evaluation.turns.cases import CASE_KINDS, Case
 from gideon.host import engine, owui, owuiturn
 from gideon.host.owui import Client
@@ -988,6 +996,23 @@ class LegalDoorDriver:
 
 
 @dataclass(frozen=True, slots=True)
+class SeatAccess:
+    """The sibling's API identity and the page's session cookie flags."""
+
+    email: str
+    cookie: Callable[[], tuple[bool, bool]] = field(repr=False)
+
+
+def _production_footprint() -> Mapping[str, Path]:
+    return {
+        "harness_home": chromium.HARNESS_HOME,
+        "browsers_dir": chromium.BROWSERS_DIR,
+        "browser_home": chromium.BROWSER_HOME,
+        "trust_store": chromium.TRUST_STORE_PATH,
+    }
+
+
+@dataclass(frozen=True, slots=True)
 class BrowserSetup:
     """What the browser mode launched and reads: the page, its teardown, and the seams."""
 
@@ -999,6 +1024,9 @@ class BrowserSetup:
     request_log: chromium.RequestLog
     page_timeout: float
     poll: float = LIVE_POLL_SECONDS
+    seat: SeatAccess | None = None
+    footprint: Mapping[str, Path] = field(default_factory=_production_footprint)
+    settle: Callable[[], None] | None = None
 
 
 class BrowserTurnDriver:
@@ -1128,6 +1156,37 @@ class BrowserTurnDriver:
             elapsed=browser_turn.elapsed,
             problem=stored_problem,
             extras=browser_turn,
+        )
+
+
+class SeatTurnDriver(BrowserTurnDriver):
+    """Drive the sibling's email form and sign the API client in separately."""
+
+    def signin(self) -> str:
+        """Require a Secure browser cookie before opening the seat's API session."""
+
+        access = self._setup.seat
+        assert access is not None
+        issue = browser.form_signin(
+            self._setup.page, access.email, self._password,
+            timeout=self._setup.page_timeout, fix=seat.SIBLING_LOGS_FIX,
+        )
+        if issue:
+            raise owui.OwuiError(issue.problem, issue.fix)
+        try:
+            held, secure = access.cookie()
+        except Exception as exc:
+            raise owui.OwuiError("The session cookie could not be read", seat.SIBLING_LOGS_FIX) from exc
+        if not held or not secure:
+            raise owui.OwuiError(
+                seat.COOKIE_PROBLEM, seat.COOKIE_FIX,
+            )
+        token = owuiturn.signin(self._client_factory, access.email, self._password)
+        self._client = self._client_factory(token=token)
+        leftover = len(owuiturn.chat_ids(self.client))
+        return (
+            f"signed in as {seat.NAME} through the email form; "
+            f"session cookie secure; leftover chats: {leftover}"
         )
 
 
@@ -1505,8 +1564,19 @@ def _emit_stage(
 def _browser_run_data(
     setup: BrowserSetup,
     observation: browser.Observation | None,
+    *,
+    incomplete: bool = False,
 ) -> dict[str, object]:
     counts = setup.request_log.counts()
+    requests: dict[str, object] = {
+        "on_host": counts.on_host,
+        "off_host": counts.off_host,
+        "off_hostnames": list(counts.off_hostnames),
+    }
+    if setup.settle is not None or counts.answered or counts.unresolved:
+        requests.update(answered=counts.answered, unresolved=counts.unresolved)
+    if incomplete:
+        requests["incomplete"] = True
     observation_data: dict[str, object] | None = None
     if observation is not None:
         observation_data = {
@@ -1519,17 +1589,8 @@ def _browser_run_data(
     data: dict[str, object] = {
         "detail": setup.detail,
         "hostname": setup.hostname,
-        "footprint": {
-            "harness_home": str(chromium.HARNESS_HOME),
-            "browsers_dir": str(chromium.BROWSERS_DIR),
-            "browser_home": str(chromium.BROWSER_HOME),
-            "trust_store": str(chromium.TRUST_STORE_PATH),
-        },
-        "requests": {
-            "on_host": counts.on_host,
-            "off_host": counts.off_host,
-            "off_hostnames": list(counts.off_hostnames),
-        },
+        "footprint": {key: str(path) for key, path in setup.footprint.items()},
+        "requests": requests,
         "observation": observation_data,
     }
     return data
@@ -2951,35 +3012,39 @@ def _run_cases(
                 )
             )
     requests_ok = True
+    settle_failure = ""
     if spec.browser and browser_setup is not None:
+        if browser_setup.settle is not None:
+            try:
+                browser_setup.settle()
+            except Exception as exc:  # noqa: BLE001 - a failed close must still leave a record.
+                settle_failure = f"requests.log incomplete: {type(exc).__name__}"
         request_counts = browser_setup.request_log.counts()
-        if request_counts.off_host:
+        if browser_setup.settle is not None or request_counts.answered or request_counts.unresolved:
+            aborted = request_counts.off_host - request_counts.answered - request_counts.unresolved
+            off_host_detail = (
+                f"{request_counts.off_host} off-host: {aborted} aborted, "
+                f"{request_counts.answered} answered, {request_counts.unresolved} unresolved"
+            )
+        elif request_counts.off_host:
             off_host_detail = (
                 f"{request_counts.off_host} off-host aborted "
                 f"({', '.join(request_counts.off_hostnames)})"
             )
         else:
             off_host_detail = "0 off-host"
-        # Both request routes enforce the allowlist, so an off-host abort is
-        # evidence of the restriction, not a failure; the row fails only when
-        # the log that makes it checkable could not be written.
         requests_detail = (
             f"{request_counts.on_host} requests to {browser_setup.hostname}; "
             f"{off_host_detail}"
         )
         log_problem = _write_requests_log(host, browser_setup, spec.out)
-        if log_problem is None:
-            emit(StageResult("requests", True, requests_detail, ""))
-        else:
-            requests_ok = False
-            emit(
-                StageResult(
-                    "requests",
-                    False,
-                    f"{requests_detail}; {log_problem.problem}",
-                    log_problem.fix,
-                )
-            )
+        if settle_failure:
+            requests_detail += f"; {settle_failure}"
+        if log_problem:
+            requests_detail += f"; {log_problem.problem}"
+        requests_ok = not (settle_failure or request_counts.answered or request_counts.unresolved or log_problem)
+        fix = log_problem.fix if log_problem else _turn_fix(spec)
+        emit(StageResult("requests", requests_ok, requests_detail, "" if requests_ok else fix))
     record_problem: Problem | None = None
     if spec.out is not None:
         run_data: dict[str, object] = {
@@ -2990,7 +3055,7 @@ def _run_cases(
         }
         if spec.browser and browser_setup is not None:
             run_data["browser"] = _browser_run_data(
-                browser_setup, first_driver.observation
+                browser_setup, first_driver.observation, incomplete=bool(settle_failure)
             )
         record_problem = _write_json(
             host,
@@ -3083,9 +3148,15 @@ def run(
                     )
                 )
                 return 1
-            opened = browser.open_auth(
-                browser_setup.page, browser_setup.hostname, rendered_dir=rendered_dir,
-            )
+            browser_driver: type[BrowserTurnDriver]
+            if browser_setup.seat is not None:
+                opened = browser.open_loopback_auth(browser_setup.page, fix=seat.SIBLING_LOGS_FIX)
+                browser_driver = SeatTurnDriver
+            else:
+                opened = browser.open_auth(
+                    browser_setup.page, browser_setup.hostname, rendered_dir=rendered_dir,
+                )
+                browser_driver = BrowserTurnDriver
             if opened is not None:
                 _emit_stage(
                     StageResult("browser", False, opened.problem, opened.fix),
@@ -3101,7 +3172,7 @@ def run(
                 browser_setup=browser_setup,
             )
             drivers = (
-                BrowserTurnDriver(
+                browser_driver(
                     browser_setup,
                     client_factory,
                     password,

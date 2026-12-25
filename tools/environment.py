@@ -1,10 +1,11 @@
-"""Compare an interpreter's installed development environment with exact pins.
+"""Compare an interpreter's installed development environment with exact pins and check node.
 
 The comparison reads ``requirements-dev.txt`` from the current working tree,
 walks the installed distributions' declared requirements, and asks the same
-interpreter to run ``pip check``.  The dependency walk deliberately follows
-markers without evaluating them, except for requirements conditioned on an
-extra, which are not part of the base environment.  This over-approximates a
+interpreter to run ``pip check``.  It also holds ``node`` on PATH to a major
+floor, since the session plugin's tests run under it.  The dependency walk
+deliberately follows markers without evaluating them, except for requirements
+conditioned on an extra, which are not part of the base environment.  This over-approximates a
 platform-specific closure so a distribution needed on another platform is
 tolerated.  The module uses only the standard library and can run by path
 under ``-P`` or as ``python -m tools.environment``.
@@ -23,6 +24,8 @@ from pathlib import Path
 from typing import Final, Protocol, cast
 
 PIN_FILE: Final[str] = "requirements-dev.txt"
+# exempt: a tool floor, deciding no product behaviour
+NODE_MAJOR_FLOOR: Final = 20
 INSTALLER_PACKAGES: Final[frozenset[str]] = frozenset(
     {"pip", "setuptools", "wheel"}
 )
@@ -44,6 +47,9 @@ OWN_FIX: Final[str] = (
 PIN_FIX: Final[str] = (
     "Repair requirements-dev.txt so every non-comment line is one exact "
     "name==version pin with no duplicate names, then re-run."
+)
+NODE_FIX: Final = (
+    f"Install or upgrade the distribution's nodejs package to major {NODE_MAJOR_FLOOR} or newer, then re-run."
 )
 
 
@@ -110,6 +116,31 @@ def run_pip_check() -> tuple[int, str]:
             output += "\n"
         output += result.stderr
     return result.returncode, output
+
+
+def read_node_version() -> str:
+    """Read the version of node on the command search path."""
+
+    result = subprocess.run(("node", "--version"), capture_output=True, check=False, text=True)
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+    return result.stdout
+
+
+def _node_finding(node_version: Callable[[], str]) -> str | None:
+    try:
+        version = node_version().strip()
+    except FileNotFoundError:
+        return "node is not on PATH"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "cannot read node --version"
+    match = re.fullmatch(r"v?([0-9]+)\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?", version)
+    if match is None:
+        return "cannot parse node --version output"
+    major = int(match.group(1))
+    if major < NODE_MAJOR_FLOOR:
+        return f"node is at major {major}, expected at least {NODE_MAJOR_FLOOR}"
+    return None
 
 
 def _read_pins(path: Path) -> tuple[tuple[Pin, ...], tuple[str, ...]]:
@@ -269,13 +300,14 @@ def main(
     root: Path | None = None,
     distributions: Callable[[], Iterable[object]] | None = None,
     pip_check: Callable[[], tuple[int, str]] | None = None,
+    node_version: Callable[[], str] | None = None,
 ) -> int:
     """Compare the current environment and return 0, 1, or 2."""
 
     parser = argparse.ArgumentParser(
         prog="python3 -m tools.environment",
         description=(
-            "read exact pins, compare the installed environment, then run pip check"
+            "read exact pins, compare the installed environment, run pip check and check node"
         ),
     )
     parser.add_argument(
@@ -297,22 +329,25 @@ def main(
 
     distribution_reader = read_distributions if distributions is None else distributions
     pip_checker = run_pip_check if pip_check is None else pip_check
+    node_reader = read_node_version if node_version is None else node_version
     try:
         installed = tuple(_as_installed(item) for item in distribution_reader())
     except (OSError, ValueError, AttributeError) as error:
-        print(f"environment: cannot read installed distributions: {error}", file=sys.stderr)
-        print(f"environment: Fix: {_fix_text()}", file=sys.stderr)
-        return 1
-    findings, pip_ran = _findings(pins, installed, pip_checker)
+        findings, pip_ran = [f"cannot read installed distributions: {error}"], False
+    else:
+        findings, pip_ran = _findings(pins, installed, pip_checker)
+    node = _node_finding(node_reader)
     if findings:
         for finding in findings:
             print(f"environment: {finding}", file=sys.stderr)
         print(f"environment: Fix: {_fix_text()}", file=sys.stderr)
+    if node is not None:
+        print(f"environment: {node}", file=sys.stderr)
+        print(f"environment: Fix: {NODE_FIX}", file=sys.stderr)
+    if findings or node is not None:
         return 1
-    if pip_ran:
-        print(f"environment: equal to {PIN_FILE}; pip check passed")
-    else:
-        print(f"environment: equal to {PIN_FILE}; pip check did not run")
+    pip_status = "pip check passed" if pip_ran else "pip check did not run"
+    print(f"environment: equal to {PIN_FILE}; {pip_status}; node major >= {NODE_MAJOR_FLOOR}")
     return 0
 
 

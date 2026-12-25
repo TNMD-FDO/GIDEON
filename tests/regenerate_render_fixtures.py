@@ -105,6 +105,7 @@ def main() -> None:
             images=images,
             facts=no_gpu_facts if no_gpu else gpu_facts,
             profile=profile,
+            unserved=models.unserved,
             templates=templates,
             release="fixture",
             secrets={

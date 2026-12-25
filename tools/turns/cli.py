@@ -105,7 +105,6 @@ _CI_RENDERED_FIX: Final[str] = (
     "Run sudo python3 -m tools.cistack up, then retry."
 )
 _BROWSER_ONLY_FIX: Final[str] = "Pass --browser with this flag, then retry."
-_CI_BROWSER_FIX: Final[str] = "Use --stack production with --browser, then retry."
 _CI_UNFILTERED_FIX: Final[str] = "Use --stack production without --unfiltered, then retry."
 _LAUNCH_FIX: Final[str] = (
     "Run .venv/bin/playwright install-deps chromium for the shared libraries and "
@@ -336,15 +335,12 @@ def main(
         print_stage(refusal)
         return 1
     if options.stack == CI_STACK and options.browser:
-        print_stage(
-            StageResult(
-                "preconditions",
-                False,
-                "--browser is not available with --stack ci",
-                _CI_BROWSER_FIX,
-            )
+        from tools.turns import seatform
+
+        return seatform.main(
+            options, host=host, page_factory=page_factory, client_factory=client_factory,
+            checkout=checkout, monotonic=monotonic, sleep=sleep, now=now, raise_signal=raise_signal,
         )
-        return 1
     if options.stack == CI_STACK and options.unfiltered:
         print_stage(
             StageResult(

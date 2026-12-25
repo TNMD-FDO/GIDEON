@@ -37,6 +37,7 @@ from gideon.host import (
     site,
     stack,
     stores,
+    turndoor,
     unitstate,
 )
 from gideon.host.images import load_image_lock
@@ -100,8 +101,6 @@ _COUNTS_FIX: Final = "Repair the restored database, then retry."
 _DRILL_TIMEOUT: Final = 18000.0
 # exempt: poll the engine lock twice a minute while the running evaluation finishes.
 _ENGINE_POLL_SECONDS: Final = 30
-# exempt: re-read the turn's row each second while its background writer lands it.
-_ROW_POLL_SECONDS: Final = 1
 _AGE_MAGIC: Final = b"age-encryption.org/v1"
 _CLEANUP_NAMES: Final = (
     "postgres", "openwebui", "compose.yaml", "walk",
@@ -1110,13 +1109,17 @@ class _ServedTurnOutcome:
 def _wait_for_turn_row(
     io: Host, message_id: str, sleep: Callable[[float], None],
 ) -> drillturn.TurnRow | None | Problem:
-    remaining = drillturn.ROW_WAIT_SECONDS
-    while True:
-        row = drillturn.read_turn_row(io, message_id)
-        if row is not None or remaining <= 0:
-            return row
-        sleep(_ROW_POLL_SECONDS)
-        remaining -= _ROW_POLL_SECONDS
+    slept = 0.0
+
+    def counted_sleep(seconds: float) -> None:
+        nonlocal slept
+        sleep(seconds)
+        slept += seconds
+
+    return turndoor.poll(
+        lambda remaining: drillturn.read_turn_row(io, message_id, timeout=remaining),
+        counted_sleep, lambda: slept,
+    )
 
 
 def _served_turn_stage(

@@ -25,6 +25,7 @@ REPORT_MODULE = "gideon/host/report.py"
 ENTRIES = {
     "gideon/egress/__main__.py": "an egress service source: its refusals print inside its container, where no run was invoked",
     "gideon/egress/settings.py": "an egress service source: its refusals print inside its container, where no run was invoked",
+    "gideon/host/acceptancewrap.py": "the standalone acceptance wrapper's KVM fix names the provision command whole",
     "gideon/host/gpus.py": "the GPU record's own text names the command that wrote it",
     "gideon/host/grafana.py": "the test alert's summary names the command that sent it",
     "gideon/host/nogpu.py": "the mode marker's own text names the declaring command",

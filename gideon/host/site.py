@@ -29,7 +29,7 @@ Kind = Literal[
     "non-empty string list",
     "CIDR",
     "IPv4 address or empty",
-    "CIDR list",
+    "IPv4 CIDR list",
     "IPv4 CIDR list or empty",
     "timezone",
 ]
@@ -101,6 +101,26 @@ _PROMPT_LOGGING_VALUES: Final = ("metadata_only",)
 _WEB_SEARCH_VALUES: Final = ("on", "off")
 # E77 starting value: the most addresses the list may cover, two /24s of VPN pool.
 SSH_ONLY_MAX_ADDRESSES: Final = 512
+# E84 starting value: the most addresses the list may cover, two /24s of VPN pool.
+HTTPS_ONLY_MAX_ADDRESSES: Final = 512
+# E85 starting value: the most addresses the list may cover, one /16 of office network.
+LAN_MAX_ADDRESSES: Final = 65_536
+
+_ADDRESS_LIMITS: Final = {
+    "lan_cidrs": (
+        LAN_MAX_ADDRESSES,
+        "Name the office's own networks alone in lan_cidrs in /etc/gideon/site.yaml.",
+    ),
+    "https_only_cidrs": (
+        HTTPS_ONLY_MAX_ADDRESSES,
+        "Name the office's VPN pools alone in https_only_cidrs in /etc/gideon/site.yaml.",
+    ),
+    "ssh_only_cidrs": (
+        SSH_ONLY_MAX_ADDRESSES,
+        "Name the office's VPN pools alone in ssh_only_cidrs in /etc/gideon/site.yaml.",
+    ),
+}
+
 # The default engines are bing, wikipedia, and mojeek.
 # Each allowed name is the ``name:`` of a default engine in the pinned SearXNG
 # image. ``brave`` is the keyless engine, distinct from ``braveapi``.
@@ -179,7 +199,7 @@ FIELD_REGISTRY: Final[tuple[FieldSpec, ...]] = (
     ),
     _field(
         "lan_cidrs",
-        kind="CIDR list",
+        kind="IPv4 CIDR list",
         required=True,
         description="CIDRs allowed to reach HTTPS and SSH.",
         office_value=True,
@@ -967,6 +987,39 @@ def _ipv4_address_problem(value: object) -> str | None:
     return None
 
 
+def _cidr_entry_error(spec: FieldSpec, entries: list[object]) -> SiteError | None:
+    seen: dict[str, int] = {}
+    for index, item in enumerate(entries):
+        path = f"{spec.path}[{index}]"
+        try:
+            network = ipaddress.IPv4Network(item) if isinstance(item, str) else None
+        except ValueError:
+            network = None
+        if network is not None and network.prefixlen == 0:
+            return SiteError(
+                key_path=spec.path,
+                problem=f"{path} has a prefix length of 0.",
+                fix=f"Name the networks allowed access in {spec.path} in /etc/gideon/site.yaml.",
+            )
+        if network is None or item != str(network):
+            return SiteError(
+                key_path=spec.path,
+                problem=(
+                    f"Invalid value for '{path}': expected a canonical IPv4 network "
+                    "in address/prefix-length form."
+                ),
+                fix=_GENERAL_FIX,
+            )
+        if item in seen:
+            return SiteError(
+                key_path=spec.path,
+                problem=f"{path} repeats {spec.path}[{seen[item]}].",
+                fix=_GENERAL_FIX,
+            )
+        seen[item] = index
+    return None
+
+
 def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
     kind = spec.kind
 
@@ -1139,59 +1192,20 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
             )
         return None
 
-    if kind == "CIDR list":
-        if isinstance(value, list) and value:
-            for item in value:
-                if not isinstance(item, str):
-                    return _invalid_value_error(
-                        spec, value, "expected a list of CIDR strings"
-                    )
-                try:
-                    ipaddress.ip_network(item)
-                except ValueError:
-                    return _invalid_value_error(
-                        spec, value, f"'{item}' is not a valid CIDR"
-                    )
-            return None
-        return _invalid_value_error(spec, value, "expected a non-empty list of CIDRs")
-
-    if kind == "IPv4 CIDR list or empty":
+    if kind == "IPv4 CIDR list" or kind == "IPv4 CIDR list or empty":
         if not isinstance(value, list):
             return SiteError(
                 key_path=spec.path,
                 problem=f"Invalid value for '{spec.path}': expected a list of IPv4 CIDRs.",
                 fix=_GENERAL_FIX,
             )
-        seen: dict[str, int] = {}
-        for index, item in enumerate(value):
-            path = f"{spec.path}[{index}]"
-            try:
-                ipv4_network = ipaddress.IPv4Network(item) if isinstance(item, str) else None
-            except ValueError:
-                ipv4_network = None
-            if ipv4_network is not None and ipv4_network.prefixlen == 0:
-                return SiteError(
-                    key_path=spec.path,
-                    problem=f"{path} has a prefix length of 0.",
-                    fix=f"Name the networks allowed access in {spec.path} in /etc/gideon/site.yaml.",
-                )
-            if ipv4_network is None or item != str(ipv4_network):
-                return SiteError(
-                    key_path=spec.path,
-                    problem=(
-                        f"Invalid value for '{path}': expected a canonical IPv4 network "
-                        "in address/prefix-length form."
-                    ),
-                    fix=_GENERAL_FIX,
-                )
-            if item in seen:
-                return SiteError(
-                    key_path=spec.path,
-                    problem=f"{path} repeats {spec.path}[{seen[item]}].",
-                    fix=_GENERAL_FIX,
-                )
-            seen[item] = index
-        return None
+        if kind == "IPv4 CIDR list" and not value:
+            return SiteError(
+                key_path=spec.path,
+                problem=f"Invalid value for '{spec.path}': expected a non-empty list of IPv4 CIDRs.",
+                fix=_GENERAL_FIX,
+            )
+        return _cidr_entry_error(spec, value)
 
     if kind == "timezone":
         if isinstance(value, str) and value in zoneinfo.available_timezones():
@@ -1199,6 +1213,25 @@ def _validate_leaf(spec: FieldSpec, value: object) -> SiteError | None:
         return _invalid_value_error(spec, value, "expected a valid IANA timezone")
 
     assert_never(kind)
+
+
+def _address_limit_error(
+    key: str,
+    ranges: Iterable[ipaddress.IPv4Network],
+    limit: int,
+    fix: str,
+) -> SiteError | None:
+    """Report the first entry that takes distinct IPv4 coverage past the limit."""
+    covered: list[ipaddress.IPv4Network] = []
+    for index, network in enumerate(ranges):
+        covered = list(ipaddress.collapse_addresses([*covered, network]))
+        if sum(block.num_addresses for block in covered) > limit:
+            return SiteError(
+                key_path=key,
+                problem=f"{key}[{index}] brings the total above {limit} distinct addresses.",
+                fix=fix,
+            )
+    return None
 
 
 def validate_site(document: Mapping[str, object]) -> list[SiteError]:
@@ -1272,11 +1305,11 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
             )
         )
 
-    networks: dict[str, list[ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
-    for key in ("lan_cidrs", "https_only_cidrs", "ssh_only_cidrs"):
+    networks: dict[str, list[ipaddress.IPv4Network]] = {}
+    for key in _ADDRESS_LIMITS:
         present, value = _lookup(document, key)
         if present and _validate_leaf(_spec(key), value) is None:
-            networks[key] = [ipaddress.ip_network(cidr) for cidr in cast(list[str], value)]
+            networks[key] = [ipaddress.IPv4Network(cidr) for cidr in _strings(value)]
 
     pool_present, pool = _lookup(document, "docker_address_pool")
     if (
@@ -1285,10 +1318,10 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
         and pool
         and _validate_leaf(_spec("docker_address_pool"), pool) is None
     ):
-        pool_network = ipaddress.ip_network(pool)
+        pool_network = ipaddress.IPv4Network(pool)
         for key, ranges in networks.items():
             for index, network in enumerate(ranges):
-                if isinstance(network, ipaddress.IPv4Network) and pool_network.overlaps(network):
+                if pool_network.overlaps(network):
                     errors.append(
                         SiteError(
                             key_path="docker_address_pool",
@@ -1316,10 +1349,9 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
                             ),
                         )
                     )
-    ssh_ranges = cast(list[ipaddress.IPv4Network], networks.get("ssh_only_cidrs", []))
-    for index, ssh_network in enumerate(ssh_ranges):
+    for index, ssh_network in enumerate(networks.get("ssh_only_cidrs", [])):
         for lan_index, lan_network in enumerate(networks.get("lan_cidrs", [])):
-            if isinstance(lan_network, ipaddress.IPv4Network) and ssh_network.overlaps(lan_network):
+            if ssh_network.overlaps(lan_network):
                 errors.append(
                     SiteError(
                         key_path="ssh_only_cidrs",
@@ -1331,21 +1363,11 @@ def validate_site(document: Mapping[str, object]) -> list[SiteError]:
                     )
                 )
 
-    covered: list[ipaddress.IPv4Network] = []
-    for index, ssh_network in enumerate(ssh_ranges):
-        covered = list(ipaddress.collapse_addresses([*covered, ssh_network]))
-        if sum(network.num_addresses for network in covered) > SSH_ONLY_MAX_ADDRESSES:
-            errors.append(
-                SiteError(
-                    key_path="ssh_only_cidrs",
-                    problem=(
-                        f"ssh_only_cidrs[{index}] brings the total above "
-                        f"{SSH_ONLY_MAX_ADDRESSES} distinct addresses."
-                    ),
-                    fix="Name the office's VPN pools alone in ssh_only_cidrs in /etc/gideon/site.yaml.",
-                )
-            )
-            break
+    for key, (limit, fix) in _ADDRESS_LIMITS.items():
+        if key in networks:
+            error = _address_limit_error(key, networks[key], limit, fix)
+            if error is not None:
+                errors.append(error)
     return errors
 
 

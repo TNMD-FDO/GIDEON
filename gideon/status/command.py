@@ -13,8 +13,14 @@ from typing import Final
 from gideon.host import backupset, grafana, nogpu, owui, report, site, style, tree
 from gideon.host.render.ci import CI_ROOT
 from gideon.host.report import Problem, one_line, refusal
-from gideon.host.sysio import Host, PathLike, RealHost
-from gideon.improvement import proposals, ratings, triggers
+from gideon.host.sysio import PathLike, RealHost
+from gideon.improvement import (
+    candidatesfile,
+    candidateswait,
+    proposals,
+    ratings,
+    triggers,
+)
 from gideon.improvement import sections as improvement_sections
 from gideon.improvement.sections.review import REVIEW_SECTION
 from gideon.status import attention, developer, fired, glance, panels
@@ -66,12 +72,13 @@ def _reading_line(reading: glance.Fact | fired.Line | Problem) -> str:
 
 
 def _status_context(
-    host: Host,
+    host: candidatesfile.CandidatesHost,
     *,
     checkout_root: Path,
     rendered_dir: Path,
     triggers_path: PathLike | None,
     site_path: PathLike,
+    candidates_path: PathLike,
     owui_client_factory: Callable[..., owui.Client] | None,
     now: Callable[[], float],
     build_box: bool,
@@ -98,6 +105,9 @@ def _status_context(
         feedback=improvement_sections.once(
             ratings.source(host, site_path, query, now, owui_client_factory).read
         ),
+        candidates=improvement_sections.once(
+            candidateswait.source(host, candidates_path, site_path, now).read
+        ),
         now=now,
     )
 
@@ -105,8 +115,9 @@ def _status_context(
 def run_status(
     args: argparse.Namespace,
     *,
-    host: Host | None = None,
+    host: candidatesfile.CandidatesHost | None = None,
     site_path: PathLike = attention.SITE_PATH,
+    candidates_path: PathLike = candidatesfile.CANDIDATES_PATH,
     rendered_dir: PathLike = _RENDERED_DIR,
     ci_root: PathLike = CI_ROOT,
     staging: PathLike = _STAGING,
@@ -176,6 +187,7 @@ def run_status(
             rendered_dir=rendered,
             triggers_path=triggers_path,
             site_path=site_path,
+            candidates_path=candidates_path,
             owui_client_factory=owui_client_factory,
             now=lambda: current.timestamp(),
             build_box=build_box,

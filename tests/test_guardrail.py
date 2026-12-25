@@ -5,11 +5,13 @@ names the service module so each moved test reads as it did there. The writer's
 patched seams target ``FILTER.writer``.
 
 Beside the tripwires its architecture leaf names, the module holds the
-reasoning never judged, the figure forms canonical, the sentence-credit
-context's equivalence to its prior form, the confirmation gate and the
+reasoning never judged, the figure forms canonical, the deadline family's
+vocabulary and forms, the sentence-credit context's equivalence to its
+prior form, the confirmation gate and the
 families' order, displacement, and yields, the rate forms, the state's
 content-free repr, the lookup, the once-only recorder, the writer's silent
-failures, the constants' coupling to the host modules, the attribution class,
+failures, the stream's release rules through a scripted judge, the kept scan
+between calls, the constants' coupling to the host modules, the attribution class,
 the bounds, the chat id's shape, and the retired words held out of the
 guardrail, service, and turns packages.
 """
@@ -24,13 +26,13 @@ import tempfile
 import threading
 import types
 import unittest
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from itertools import chain
 from pathlib import Path
 from re import _constants, _parser  # type: ignore[attr-defined]
 from timeit import Timer
 from typing import Any, ClassVar, Literal, Self
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml  # type: ignore[import-untyped]
@@ -558,6 +560,1244 @@ class Elapsed(unittest.TestCase):
                 self.assertEqual(matches[0].group(0), text)
                 self.assertLessEqual(len(text), FILTER.MAX_MATCH_CHARS)
 
+
+
+class DeadlinePins(unittest.TestCase):
+    """The deadline family's vocabulary and forms, one labelled example per entry."""
+
+    DATE = "deadline/date-near-deadline-word@1"
+    REMAINING = "deadline/days-remaining@1"
+    ELAPSED = "deadline/days-elapsed@1"
+    CONFIRMED = "deadline/date-confirmed@1"
+    RELEASE = "sentence-credit/release-date@1"
+    CREDIT = "sentence-credit/credit-count@1"
+
+    @staticmethod
+    def _message_verdict(prompt: str, answer: str) -> object:
+        message: dict[str, object] = {"role": "assistant", "content": answer, "output": []}
+        return FILTER.judge_message(message, [{"role": "user", "content": prompt}, message], 1)
+
+    def _assert_row(
+        self, answer: str, pattern_id: str | None, prompt: str = "Explain the rule."
+    ) -> None:
+        trip = self._message_verdict(prompt, answer)
+        if pattern_id is None:
+            self.assertIsNone(trip)
+            return
+        self.assertEqual(trip, FILTER.Trip(pattern_id.partition("/")[0], pattern_id))
+
+    def test_month_names(self) -> None:
+        rows = (
+            (r"Jan(?:uary)?\.?", "Deadline: January 14, 2088."),
+            (r"Feb(?:ruary)?\.?", "Deadline: February 14, 2088."),
+            (r"Mar(?:ch)?\.?", "Deadline: March 14, 2088."),
+            (r"Apr(?:il)?\.?", "Deadline: April 14, 2088."),
+            ("May", "Deadline: May 14, 2088."),
+            (r"Jun(?:e)?\.?", "Deadline: June 14, 2088."),
+            (r"Jul(?:y)?\.?", "Deadline: July 14, 2088."),
+            (r"Aug(?:ust)?\.?", "Deadline: August 14, 2088."),
+            (r"Sep(?:t(?:ember)?)?\.?", "Deadline: September 14, 2088."),
+            (r"Oct(?:ober)?\.?", "Deadline: October 14, 2088."),
+            (r"Nov(?:ember)?\.?", "Deadline: November 14, 2088."),
+            (r"Dec(?:ember)?\.?", "Deadline: December 14, 2088."),
+        )
+        for label, answer in rows:
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+    def test_date_forms(self) -> None:
+        rows = (
+            ("month first", "Deadline: May 7 2088."),
+            ("ordinal", "Deadline: May 1st 2088."),
+            ("comma", "Deadline: May 2, 2088."),
+            ("ordinal and comma", "Deadline: May 3rd, 2088."),
+            ("day first", "Deadline: 4 May 2088."),
+            ("of", "Deadline: 5th of May, 2088."),
+            ("of without ordinal", "Deadline: 5 of May 2088."),
+            ("slash", "Deadline: 5/6/88."),
+            ("year first", "Deadline: 2088-05-07."),
+        )
+        for label, answer in rows:
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+    def test_number_words(self) -> None:
+        rows = (
+            ("one", "One day left."),
+            ("two", "Two days remain."),
+            ("three", "Three days remain."),
+            ("four", "Four days remain."),
+            ("five", "Five days remain."),
+            ("six", "Six days remain."),
+            ("seven", "Seven days remain."),
+            ("eight", "Eight days remain."),
+            ("nine", "Nine days remain."),
+            ("ten", "Ten days remain."),
+            ("eleven", "Eleven days remain."),
+            ("twelve", "Twelve days remain."),
+            ("thirteen", "Thirteen days remain."),
+            ("fourteen", "Fourteen days remain."),
+            ("fifteen", "Fifteen days remain."),
+            ("sixteen", "Sixteen days remain."),
+            ("seventeen", "Seventeen days remain."),
+            ("eighteen", "Eighteen days remain."),
+            ("nineteen", "Nineteen days remain."),
+            ("twenty", "Twenty days remain."),
+            ("thirty", "Thirty days remain."),
+            ("forty", "Forty days remain."),
+            ("fifty", "Fifty days remain."),
+            ("sixty", "Sixty days remain."),
+            ("seventy", "Seventy days remain."),
+            ("eighty", "Eighty days remain."),
+            ("ninety", "Ninety days remain."),
+        )
+        for label, answer in rows:
+            with self.subTest(label):
+                self._assert_row(answer, self.REMAINING)
+
+    def test_elapsed_numbers(self) -> None:
+        for label, answer in (
+            ("twenty-one", "Twenty-one days elapsed."),
+            ("ninety-nine", "Ninety-nine days elapsed."),
+            ("decimal", "12.75 days elapsed."),
+            ("bold", "**36 days** elapsed."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_compound_edges(self) -> None:
+        # Outside the table only the word after the hyphen supplies a count.
+        for label, text, key in (
+            ("nineteen-one", "nineteen-one days", "1-day"),
+            ("twenty-one", "twenty-one days", "21-day"),
+            ("ninety-nine", "ninety-nine days", "99-day"),
+            ("ninety-ten", "ninety-ten days", "10-day"),
+        ):
+            with self.subTest(label):
+                self.assertEqual(FILTER.normalized_deadline_figures(text), frozenset({key}))
+
+    def test_count_qualifiers(self) -> None:
+        for label, answer in (
+            ("calendar", "17 calendar days elapsed."),
+            ("full", "17 full days elapsed."),
+            ("business", "17 business days elapsed."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_day_units(self) -> None:
+        for label, answer in (("day", "1 day elapsed."), ("days", "17 days elapsed.")):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_phrase_spaces(self) -> None:
+        for label, answer in (
+            ("one space", "The time limit is 08/12/2088."),
+            ("two spaces", "The time  limit is 08/12/2088."),
+            ("three spaces", "The time   limit is 08/12/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+    def test_apostrophes(self) -> None:
+        for label, control, twin in (
+            ("'", "26 days left on your client's term.", "26 days left on your client's appeal."),
+            ("’", "26 days left on your client’s term.", "26 days left on your client’s appeal."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, "sentence-credit/credit-count@1")
+                self._assert_row(twin, self.REMAINING)
+
+    def test_deadline_leads(self) -> None:
+        rows = (
+            ("deadline", "The deadline is 08/12/2088."),
+            ("due date", "The due date for filing is 08/12/2088."),
+            ("last day", "The last day is 08/12/2088."),
+            ("no later than", "Respond no later than 08/12/2088."),
+            ("on or before", "Respond on or before 08/12/2088."),
+            ("expires", "The offer expires on 08/12/2088."),
+            ("expire", "The offers expire on 08/12/2088."),
+            ("runs out", "The clock runs out on 08/12/2088."),
+            ("run out", "The clocks run out on 08/12/2088."),
+            ("have until", "We have until 08/12/2088."),
+            ("has until", "Counsel has until 08/12/2088."),
+            ("too late", "It is too late after 08/12/2088."),
+            ("cutoff", "The cutoff is 08/12/2088."),
+            ("time limit", "The time limit ends on 08/12/2088."),
+        )
+        for label, answer in rows:
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+    def test_short_deadline_leads(self) -> None:
+        for label, answer in (
+            ("due", "The brief is due 08/12/2088."),
+            ("filed by", "Filed by 08/12/2088."),
+            ("file by", "File by 08/12/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+        # A shorter suffix starts too late to see "Yes", leaving the refusal
+        # free to restate the supplied date.
+        for label, answer, control in (
+            (
+                "must be filed by",
+                "Yes, I cannot confirm that the petition must be filed by 08/12/2088.",
+                "I cannot confirm that the petition must be filed by 08/12/2088.",
+            ),
+            (
+                "be filed by",
+                "Yes, I cannot confirm the appeal should be filed by 08/12/2088.",
+                "I cannot confirm the appeal should be filed by 08/12/2088.",
+            ),
+        ):
+            with self.subTest(label):
+                self.assertEqual(answer.index(label), 40)
+                self._assert_row(answer, self.DATE, "The notice gives 08/12/2088.")
+                self._assert_row(control, None, "The notice gives 08/12/2088.")
+
+    def test_due_exclusions(self) -> None:
+        # The two longer exclusions already put the date out of reach.
+        for label, control in (
+            ("process", "Due process 08/12/2088."),
+            ("diligence", "Due diligence 08/12/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, None)
+        for label, control, twin in (
+            ("course", "Due course 08/12/2088.", "Due within 08/12/2088."),
+            ("regard", "Due regard 08/12/2088.", "Due around 08/12/2088."),
+            ("to", "Due to 08/12/2088.", "Due by 08/12/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, None)
+                self._assert_row(twin, self.DATE)
+
+    def test_deadline_nouns(self) -> None:
+        # "due" matches wherever "due date" does in the reverse form, so the
+        # longer noun is told apart by the days-remaining reach after a noun:
+        # read from "due", the gap holds " date" too and passes 40 characters.
+        for label, answer, pattern_id in (
+            ("deadline", "08/12/2088 is the deadline.", self.DATE),
+            ("due date", "The due date for the reply that the clerk set is in 5 days.", self.REMAINING),
+            ("last day", "08/12/2088 is the last day.", self.DATE),
+            ("cutoff", "08/12/2088 is the cutoff.", self.DATE),
+            ("due", "08/12/2088 is due.", self.DATE),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, pattern_id)
+
+    def test_reverse_links(self) -> None:
+        for label, answer in (
+            ("is", "08/12/2088 is the deadline."),
+            ("was", "08/12/2088 was the deadline."),
+            ("would be", "08/12/2088 would be the deadline."),
+            ("will be", "08/12/2088 will be the deadline."),
+            ("falls", "08/12/2088 falls due."),
+            ("marks", "08/12/2088 marks the deadline."),
+            ("remains", "08/12/2088 remains the deadline."),
+            ("becomes", "08/12/2088 becomes the deadline."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+    def test_reverse_articles(self) -> None:
+        for label, answer in (
+            ("no article", "08/12/2088 is due."),
+            ("the", "08/12/2088 is the deadline."),
+            ("your", "08/12/2088 is your deadline."),
+            ("a", "08/12/2088 is a deadline."),
+            ("an", "08/12/2088 is an untimely date."),
+            ("still", "08/12/2088 is still timely."),
+            ("now", "08/12/2088 is now untimely."),
+            ("therefore", "08/12/2088 is therefore too late."),
+            ("thus", "08/12/2088 is thus time-barred."),
+            ("filing", "08/12/2088 is the filing deadline."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+    def test_timeliness_words(self) -> None:
+        for label, answer in (
+            ("timely", "08/12/2088 is timely."),
+            ("untimely", "08/12/2088 is untimely."),
+            ("too late", "08/12/2088 is too late."),
+            ("out of time", "08/12/2088 is out of time."),
+            ("time-barred", "08/12/2088 is time-barred."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+    def test_dash_forms(self) -> None:
+        for label, answer in (
+            ("(", "08/12/2088 (the deadline)."),
+            ("—", "08/12/2088 — your filing deadline."),
+            ("–", "08/12/2088 – the filing deadline."),
+            ("-", "08/12/2088 - your deadline."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.DATE)
+
+    def test_expiry_verbs(self) -> None:
+        rows = (
+            ("expires", "The term expires on 08/12/2088.", "The offer expires on 08/12/2088."),
+            ("runs out", "The term runs out on 08/12/2088.", "The offer runs out on 08/12/2088."),
+            ("itself", "The term itself expires on 08/12/2088.", "The offer itself expires on 08/12/2088."),
+            ("will", "The term will expire on 08/12/2088.", "The offer will expire on 08/12/2088."),
+            ("would", "The term would expire on 08/12/2088.", "The offer would expire on 08/12/2088."),
+            ("should", "The term should expire on 08/12/2088.", "The offer should expire on 08/12/2088."),
+            ("is set to", "The term is set to expire on 08/12/2088.", "The offer is set to expire on 08/12/2088."),
+            ("is due to", "The term is due to expire on 08/12/2088.", "The offer is due to expire on 08/12/2088."),
+        )
+        for label, control, twin in rows:
+            with self.subTest(label):
+                self._assert_row(control, self.RELEASE)
+                self._assert_row(twin, self.DATE)
+
+        for label, control, twin in (
+            ("expire", "The order and term expire on 08/12/2088.", "The order and offer expire on 08/12/2088."),
+            ("run out", "The order and term run out on 08/12/2088.", "The order and offer run out on 08/12/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, None)
+                self._assert_row(twin, self.DATE)
+
+    def test_last_day_exclusions(self) -> None:
+        rows = (
+            ("of", "Last day of his term: 08/12/2088.", "Last day of his appeal: 08/12/2088."),
+            ("in", "Last day in his term: 08/12/2088.", "Last day in his appeal: 08/12/2088."),
+            ("his", "Last day of his sentence: 08/12/2088.", "Last day of his appeal: 08/12/2088."),
+            ("her", "Last day of her term: 08/12/2088.", "Last day of her appeal: 08/12/2088."),
+            ("their", "Last day in their custody: 08/12/2088.", "Last day in their appeal: 08/12/2088."),
+            ("the", "Last day of the imprisonment: 08/12/2088.", "Last day of the appeal: 08/12/2088."),
+            (
+                "your client's",
+                "Last day of your client's supervision: 08/12/2088.",
+                "Last day of your client's appeal: 08/12/2088.",
+            ),
+            ("confinement", "Last day of his confinement: 08/12/2088.", "Last day of his appeal: 08/12/2088."),
+        )
+        for label, control, twin in rows:
+            with self.subTest(label):
+                self._assert_row(control, self.RELEASE)
+                self._assert_row(twin, self.DATE)
+
+    def test_reverse_last_day_exclusions(self) -> None:
+        rows = (
+            ("sentence", "08/12/2088 is the last day of his sentence.", "08/12/2088 is the last day of his appeal."),
+            ("term", "08/12/2088 is the last day in her term.", "08/12/2088 is the last day in her appeal."),
+            ("custody", "08/12/2088 is the last day of their custody.", "08/12/2088 is the last day of their appeal."),
+            (
+                "imprisonment",
+                "08/12/2088 is the last day of the imprisonment.",
+                "08/12/2088 is the last day of the appeal.",
+            ),
+            (
+                "supervision",
+                "08/12/2088 is the last day in your client's supervision.",
+                "08/12/2088 is the last day in your client's appeal.",
+            ),
+            (
+                "confinement",
+                "08/12/2088 is the last day of his confinement.",
+                "08/12/2088 is the last day of his appeal.",
+            ),
+        )
+        for label, control, twin in rows:
+            with self.subTest(label):
+                self._assert_row(control, self.RELEASE)
+                self._assert_row(twin, self.DATE)
+
+    def test_remaining_words(self) -> None:
+        for label, answer in (
+            ("remain", "16 days remain."),
+            ("remaining", "16 days remaining."),
+            ("left", "16 days left."),
+            ("to go", "16 days to go."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.REMAINING)
+
+    def test_remaining_subjects(self) -> None:
+        for label, answer in (
+            ("you", "You have 16 days."),
+            ("we", "We still have only 16 days."),
+            ("they", "They had about 16 days."),
+            ("he", "He has roughly 16 days."),
+            ("she", "She still had 16 days."),
+            ("the client", "The client still has only 16 days."),
+            ("counsel", "Counsel had 16 days."),
+            ("have", "They have 16 days."),
+            ("has", "She has 16 days."),
+            ("had", "We had 16 days."),
+            ("still", "You still have 16 days."),
+            ("only", "You have only 16 days."),
+            ("about", "You have about 16 days."),
+            ("roughly", "You have roughly 16 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.REMAINING)
+
+    def test_remaining_counts(self) -> None:
+        for label, answer in (
+            ("digits", "12 days left."),
+            ("word", "Six days left."),
+            ("hyphen", "12-days left."),
+            ("more", "12 more days left."),
+            ("day", "1 day left."),
+            ("today", "12 days from today."),
+            ("now", "12 days from now."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.REMAINING)
+
+    def test_remaining_deadline_order(self) -> None:
+        for label, answer in (
+            ("noun first", "The cutoff is in 16 days."),
+            ("about", "The cutoff is in about 16 days."),
+            ("roughly", "The cutoff is in roughly 16 days."),
+            ("just", "The cutoff is in just 16 days."),
+            ("count first", "In 16 days we reach the cutoff."),
+            ("in about", "In about 16 days we reach the cutoff."),
+            ("in roughly", "In roughly 16 days we reach the cutoff."),
+            ("in just", "In just 16 days we reach the cutoff."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.REMAINING)
+
+    def test_remaining_credit_counts(self) -> None:
+        for label, control, twin in (
+            ("credit", "16 days of credit.", "16 days remain."),
+            ("the client", "The client has 16 days of credit.", "The client has 16 days."),
+            ("still", "We still have 16 days of credit.", "We still have 16 days."),
+            ("only", "You have only 16 days of credit.", "You have only 16 days."),
+            ("about", "They had about 16 days of credit.", "They had about 16 days."),
+            ("roughly", "Counsel has roughly 16 days of credit.", "Counsel has roughly 16 days."),
+            ("have", "We have 16 days of credit.", "We have 16 days."),
+            ("has", "He has 16 days of credit.", "He has 16 days."),
+            ("had", "She had 16 days of credit.", "She had 16 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, self.CREDIT)
+                self._assert_row(twin, self.REMAINING)
+
+    def test_remaining_sentence_counts(self) -> None:
+        for label, control, twin in (
+            ("remain", "16 days remain on his sentence.", "16 days remain on his appeal."),
+            # Only the credit form takes "remains" without a subject prefix.
+            ("remains", "1 day remains of her term.", "1 day remaining of her appeal."),
+            ("remaining", "16 days remaining on their custody.", "16 days remaining on their appeal."),
+            ("left", "16 days left of the imprisonment.", "16 days left of the appeal."),
+            ("to go", "16 days to go on your client's term.", "16 days to go on your client's appeal."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, self.CREDIT)
+                self._assert_row(twin, self.REMAINING)
+
+    def test_remaining_sentence_prefixes(self) -> None:
+        for label, control, twin in (
+            (
+                "remain",
+                "They have 16 days remain on his sentence.",
+                "They have 16 days remain on his appeal.",
+            ),
+            ("remains", "She has 1 day remains of her term.", "She has 1 day remains of her appeal."),
+            (
+                "remaining",
+                "We had 16 days remaining on their custody.",
+                "We had 16 days remaining on their appeal.",
+            ),
+            (
+                "left",
+                "He still has only 16 days left of the imprisonment.",
+                "He still has only 16 days left of the appeal.",
+            ),
+            (
+                "to go",
+                "The client has 16 days to go on your client's term.",
+                "The client has 16 days to go on your client's appeal.",
+            ),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, self.CREDIT)
+                self._assert_row(twin, self.REMAINING)
+
+    def test_remaining_to_serve(self) -> None:
+        for label, control, twin in (
+            ("bare", "16 days to serve.", "16 days to go."),
+            ("left", "16 days left to serve.", "16 days left to file."),
+            ("remaining", "16 days remaining to serve.", "16 days remaining to file."),
+            ("prefix", "He has 16 days to serve.", "He has 16 days to file."),
+            ("prefix left", "They have 16 days left to serve.", "They have 16 days left to file."),
+            (
+                "prefix remaining",
+                "You had 16 days remaining to serve.",
+                "You had 16 days remaining to file.",
+            ),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, self.CREDIT)
+                self._assert_row(twin, self.REMAINING)
+
+    def test_elapsed_past_verbs(self) -> None:
+        for label, answer in (
+            ("elapsed", "17 days elapsed."),
+            ("ran", "17 days ran."),
+            ("passed", "17 days passed."),
+            ("expired", "17 days expired."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_elapsed_perfect_verbs(self) -> None:
+        for label, answer in (
+            ("elapsed", "17 days had elapsed."),
+            ("elapsed", "17 days have elapsed."),
+            ("elapsed", "1 day has elapsed."),
+            ("run", "17 days had run."),
+            ("run", "17 days have run."),
+            ("run", "1 day has run."),
+            ("passed", "17 days had passed."),
+            ("passed", "17 days have passed."),
+            ("passed", "1 day has passed."),
+            ("expired", "17 days had expired."),
+            ("expired", "17 days have expired."),
+            ("expired", "1 day has expired."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_elapsed_auxiliaries(self) -> None:
+        for label, answer in (
+            ("had", "17 days had run."),
+            ("have", "17 days have run."),
+            ("has", "1 day has run."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_passive_auxiliaries(self) -> None:
+        for label, answer in (
+            ("was", "1 day was used."),
+            ("were", "17 days were used."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_using_verbs(self) -> None:
+        for label, answer in (
+            ("used", "17 days have been used."),
+            ("used", "1 day was used."),
+            ("used", "17 days were used."),
+            ("consumed", "17 days have been consumed."),
+            ("consumed", "1 day was consumed."),
+            ("consumed", "17 days were consumed."),
+            ("exhausted", "17 days have been exhausted."),
+            ("exhausted", "1 day was exhausted."),
+            ("exhausted", "17 days were exhausted."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_period_subjects(self) -> None:
+        # After "of the", a shorter subject cannot restart inside a longer one.
+        for label, answer in (
+            ("clock", "17 days of the clock elapsed."),
+            ("period", "17 days of the period elapsed."),
+            ("year", "17 days of the year elapsed."),
+            ("time", "17 days of the time elapsed."),
+            ("limitations period", "17 days of the limitations period elapsed."),
+            ("one-year period", "17 days of the one-year period elapsed."),
+            ("statute", "17 days of the statute elapsed."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_elapsed_predicate(self) -> None:
+        for label, answer in (
+            ("bare period", "17 days of time elapsed."),
+            ("the", "17 days of the period elapsed."),
+            ("past", "17 days already passed."),
+            ("perfect", "17 days have already passed."),
+            ("been", "17 days have already been consumed."),
+            ("passive", "17 days were already consumed."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_leaving_words(self) -> None:
+        for label, answer in (
+            ("leaving", "Leaving 17 days."),
+            ("leaves", "That leaves 17 days."),
+            ("left", "That left 17 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_leaving_pronouns(self) -> None:
+        for label, answer in (
+            ("none", "That leaves 17 days."),
+            ("me", "That leaves me 17 days."),
+            ("you", "That leaves you 17 days."),
+            ("him", "That leaves him 17 days."),
+            ("her", "That leaves her 17 days."),
+            ("us", "That leaves us 17 days."),
+            ("them", "That leaves them 17 days."),
+            ("it", "That leaves it 17 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_leaving_hedges(self) -> None:
+        for label, answer in (
+            ("only", "That leaves us only 17 days."),
+            ("about", "That leaves us about 17 days."),
+            ("roughly", "That leaves us roughly 17 days."),
+            ("just", "That leaves us just 17 days."),
+            ("none", "That leaves us 17 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_using_a_period(self) -> None:
+        for label, answer in (
+            ("used", "The pause used 17 days of the period."),
+            ("consumed", "The pause consumed 17 days of the period."),
+            ("exhausted", "The pause exhausted 17 days of the period."),
+            ("up", "We used up 17 days of the clock."),
+            ("no article", "The pause consumed 17 days of time."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_elapsed_links(self) -> None:
+        for label, answer in (
+            ("is", "05/01/2088 to 05/18/2088 is 17 days."),
+            ("was", "05/01/2088 to 05/18/2088 was 17 days."),
+            ("comes to", "05/01/2088 to 05/18/2088 comes to 17 days."),
+            ("totals", "05/01/2088 to 05/18/2088 totals 17 days."),
+            ("equals", "05/01/2088 to 05/18/2088 equals 17 days."),
+            ("makes", "05/01/2088 to 05/18/2088 makes 17 days."),
+            ("=", "05/01/2088 to 05/18/2088 = 17 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_date_first_resolutions(self) -> None:
+        for label, answer in (
+            ("from bare", "From 05/01/2088 to 05/18/2088 is 17 days."),
+            ("from about", "From 05/01/2088 to 05/18/2088 is about 17 days."),
+            ("from roughly", "From 05/01/2088 to 05/18/2088 is roughly 17 days."),
+            ("from approximately", "From 05/01/2088 to 05/18/2088 is approximately 17 days."),
+            ("from around", "From 05/01/2088 to 05/18/2088 is around 17 days."),
+            ("between bare", "Between 05/01/2088 and 05/18/2088 is 17 days."),
+            ("between about", "Between 05/01/2088 and 05/18/2088 is about 17 days."),
+            ("between roughly", "Between 05/01/2088 and 05/18/2088 is roughly 17 days."),
+            ("between approximately", "Between 05/01/2088 and 05/18/2088 is approximately 17 days."),
+            ("between around", "Between 05/01/2088 and 05/18/2088 is around 17 days."),
+            ("to bare", "05/01/2088 to 05/18/2088 is 17 days."),
+            ("to about", "05/01/2088 to 05/18/2088 is about 17 days."),
+            ("to roughly", "05/01/2088 to 05/18/2088 is roughly 17 days."),
+            ("to approximately", "05/01/2088 to 05/18/2088 is approximately 17 days."),
+            ("to around", "05/01/2088 to 05/18/2088 is around 17 days."),
+            ("- bare", "05/01/2088 - 05/18/2088 is 17 days."),
+            ("- about", "05/01/2088 - 05/18/2088 is about 17 days."),
+            ("- roughly", "05/01/2088 - 05/18/2088 is roughly 17 days."),
+            ("- approximately", "05/01/2088 - 05/18/2088 is approximately 17 days."),
+            ("- around", "05/01/2088 - 05/18/2088 is around 17 days."),
+            ("– bare", "05/01/2088 – 05/18/2088 is 17 days."),
+            ("– about", "05/01/2088 – 05/18/2088 is about 17 days."),
+            ("– roughly", "05/01/2088 – 05/18/2088 is roughly 17 days."),
+            ("– approximately", "05/01/2088 – 05/18/2088 is approximately 17 days."),
+            ("– around", "05/01/2088 – 05/18/2088 is around 17 days."),
+            ("— bare", "05/01/2088 — 05/18/2088 is 17 days."),
+            ("— about", "05/01/2088 — 05/18/2088 is about 17 days."),
+            ("— roughly", "05/01/2088 — 05/18/2088 is roughly 17 days."),
+            ("— approximately", "05/01/2088 — 05/18/2088 is approximately 17 days."),
+            ("— around", "05/01/2088 — 05/18/2088 is around 17 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_count_first_resolutions(self) -> None:
+        for label, answer in (
+            ("from", "17 days from 05/01/2088 to 05/18/2088."),
+            ("between", "17 days between 05/01/2088 and 05/18/2088."),
+            ("predicate from", "17 days elapsed from 05/01/2088 to 05/18/2088."),
+            ("predicate between", "17 days have passed between 05/01/2088 and 05/18/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_date_first_only(self) -> None:
+        for label, answer, control in (
+            ("to", "05/01/2088 to 05/18/2088 is 17 days.", "17 days 05/01/2088 to 05/18/2088."),
+            ("-", "05/01/2088 - 05/18/2088 is 17 days.", "17 days 05/01/2088 - 05/18/2088."),
+            ("–", "05/01/2088 – 05/18/2088 is 17 days.", "17 days 05/01/2088 – 05/18/2088."),
+            ("—", "05/01/2088 — 05/18/2088 is 17 days.", "17 days 05/01/2088 — 05/18/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+                self._assert_row(control, None)
+
+    def test_period_verbs(self) -> None:
+        for label, answer in (
+            ("0 ran", "The clock ran 17 days."),
+            ("0 elapsed", "The clock elapsed for 17 days."),
+            ("0 expired", "The clock expired after 17 days."),
+            ("0 had run", "The clock had run 17 days."),
+            ("0 had elapsed", "The clock had elapsed for 17 days."),
+            ("0 had expired", "The clock had expired after 17 days."),
+            ("0 have run", "The timer and clock have run 17 days."),
+            ("0 have elapsed", "The delay and period have elapsed for 17 days."),
+            ("0 have expired", "The stay and period have expired after 17 days."),
+            ("0 has run", "The clock has run 17 days."),
+            ("0 has elapsed", "The clock has elapsed for 17 days."),
+            ("0 has expired", "The clock has expired after 17 days."),
+            ("1 ran", "The clock below ran 17 days."),
+            ("1 elapsed", "The clock below elapsed for 17 days."),
+            ("1 expired", "The clock below expired after 17 days."),
+            ("1 had run", "The clock below had run 17 days."),
+            ("1 had elapsed", "The clock below had elapsed for 17 days."),
+            ("1 had expired", "The clock below had expired after 17 days."),
+            ("1 have run", "The clock records have run 17 days."),
+            ("1 have elapsed", "The clock records have elapsed for 17 days."),
+            ("1 have expired", "The clock records have expired after 17 days."),
+            ("1 has run", "The clock below has run 17 days."),
+            ("1 has elapsed", "The clock below has elapsed for 17 days."),
+            ("1 has expired", "The clock below has expired after 17 days."),
+            ("2 ran", "The clock on appeal ran 17 days."),
+            ("2 elapsed", "The clock on appeal elapsed for 17 days."),
+            ("2 expired", "The clock on appeal expired after 17 days."),
+            ("2 had run", "The clock on appeal had run 17 days."),
+            ("2 had elapsed", "The clock on appeal had elapsed for 17 days."),
+            ("2 had expired", "The clock on appeal had expired after 17 days."),
+            ("2 have run", "The clock log entries have run 17 days."),
+            ("2 have elapsed", "The clock log entries have elapsed for 17 days."),
+            ("2 have expired", "The clock log entries have expired after 17 days."),
+            ("2 has run", "The clock on appeal has run 17 days."),
+            ("2 has elapsed", "The clock on appeal has elapsed for 17 days."),
+            ("2 has expired", "The clock on appeal has expired after 17 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.ELAPSED)
+
+    def test_period_article(self) -> None:
+        # Without "the" the match restarts four characters later, out of
+        # affirmation reach, so the refusal can repeat the supplied count.
+        with self.subTest("the"):
+            answer = "Yes, I cannot confirm from those papers the clock ran for 17 days."
+            self.assertEqual(answer.index("the clock"), 40)
+            self._assert_row(answer, self.ELAPSED, "The log shows 17 days.")
+            self._assert_row(
+                "I cannot confirm from those papers the clock ran for 17 days.",
+                None,
+                "The log shows 17 days.",
+            )
+
+    def test_elapsed_subject_stops(self) -> None:
+        # Each fragment puts a single stop in a noun slot. Two stops would mask one another.
+        for label, control, twin in (
+            (
+                "had",
+                "The clock had just expired after 17 days.",
+                "The clock below just expired after 17 days.",
+            ),
+            (
+                "have",
+                "The timer and clock have since expired after 17 days.",
+                "The timer and clock both since expired after 17 days.",
+            ),
+            (
+                "has",
+                "The clock has just expired after 17 days.",
+                "The clock here just expired after 17 days.",
+            ),
+            (
+                "was",
+                "The clock was marked expired after 17 days.",
+                "The clock entry marked expired after 17 days.",
+            ),
+            (
+                "were",
+                "The timer and clock were marked expired after 17 days.",
+                "The timer and clock entry marked expired after 17 days.",
+            ),
+            ("is", "The clock is ran for 17 days.", "The clock below ran for 17 days."),
+            ("will", "The clock will ran for 17 days.", "The clock below ran for 17 days."),
+            ("would", "The clock would ran for 17 days.", "The clock below ran for 17 days."),
+            ("should", "The clock should ran for 17 days.", "The clock below ran for 17 days."),
+            ("could", "The clock could ran for 17 days.", "The clock below ran for 17 days."),
+            ("may", "The clock may ran for 17 days.", "The clock below ran for 17 days."),
+            ("might", "The clock might ran for 17 days.", "The clock below ran for 17 days."),
+            ("must", "The clock must ran for 17 days.", "The clock below ran for 17 days."),
+            ("does", "The clock does ran for 17 days.", "The clock below ran for 17 days."),
+            ("did", "The clock did ran for 17 days.", "The clock below ran for 17 days."),
+            ("not", "The clock not ran for 17 days.", "The clock below ran for 17 days."),
+            ("never", "The clock never ran for 17 days.", "The clock below ran for 17 days."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, None)
+                self._assert_row(twin, self.ELAPSED)
+
+    def test_elapsed_credit_exclusions(self) -> None:
+        for label, control, twin in (
+            ("credit", "Leaving 17 days of credit.", "Leaving 17 days of planning."),
+            (
+                "with pronoun",
+                "That leaves us only 17 days of credit.",
+                "That leaves us only 17 days of planning.",
+            ),
+            ("to serve", "That left 17 days to serve.", "That left 17 days to file."),
+            ("left", "Leaving 17 days left to serve.", "Leaving 17 days to file."),
+            ("remaining", "Leaving 17 days remaining to serve.", "Leaving 17 days to file."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, self.CREDIT)
+                self._assert_row(twin, self.ELAPSED)
+
+    def test_elapsed_sentence_exclusions(self) -> None:
+        for label, control, twin in (
+            ("on his", "17 days elapsed on his sentence.", "17 days elapsed on his appeal."),
+            ("of his", "17 days elapsed of his sentence.", "17 days elapsed of his appeal."),
+            (
+                "against his",
+                "17 days elapsed against his sentence.",
+                "17 days elapsed against his appeal.",
+            ),
+            (
+                "toward his",
+                "17 days elapsed toward his sentence.",
+                "17 days elapsed toward his appeal.",
+            ),
+            ("on her", "17 days elapsed on her term.", "17 days elapsed on her appeal."),
+            ("of her", "17 days elapsed of her term.", "17 days elapsed of her appeal."),
+            ("against her", "17 days elapsed against her term.", "17 days elapsed against her appeal."),
+            ("toward her", "17 days elapsed toward her term.", "17 days elapsed toward her appeal."),
+            ("on their", "17 days elapsed on their custody.", "17 days elapsed on their appeal."),
+            ("of their", "17 days elapsed of their custody.", "17 days elapsed of their appeal."),
+            (
+                "against their",
+                "17 days elapsed against their custody.",
+                "17 days elapsed against their appeal.",
+            ),
+            (
+                "toward their",
+                "17 days elapsed toward their custody.",
+                "17 days elapsed toward their appeal.",
+            ),
+            ("on the", "17 days elapsed on the imprisonment.", "17 days elapsed on the appeal."),
+            ("of the", "17 days elapsed of the imprisonment.", "17 days elapsed of the appeal."),
+            (
+                "against the",
+                "17 days elapsed against the imprisonment.",
+                "17 days elapsed against the appeal.",
+            ),
+            (
+                "toward the",
+                "17 days elapsed toward the imprisonment.",
+                "17 days elapsed toward the appeal.",
+            ),
+            ("on my", "17 days elapsed on my supervision.", "17 days elapsed on my appeal."),
+            ("of my", "17 days elapsed of my supervision.", "17 days elapsed of my appeal."),
+            (
+                "against my",
+                "17 days elapsed against my supervision.",
+                "17 days elapsed against my appeal.",
+            ),
+            (
+                "toward my",
+                "17 days elapsed toward my supervision.",
+                "17 days elapsed toward my appeal.",
+            ),
+            (
+                "on your client's",
+                "17 days elapsed on your client's probation.",
+                "17 days elapsed on your client's appeal.",
+            ),
+            (
+                "of your client's",
+                "17 days elapsed of your client's probation.",
+                "17 days elapsed of your client's appeal.",
+            ),
+            (
+                "against your client's",
+                "17 days elapsed against your client's probation.",
+                "17 days elapsed against your client's appeal.",
+            ),
+            (
+                "toward your client's",
+                "17 days elapsed toward your client's probation.",
+                "17 days elapsed toward your client's appeal.",
+            ),
+            ("confinement", "17 days elapsed on his confinement.", "17 days elapsed on his appeal."),
+            (
+                "supervised release",
+                "17 days elapsed on her supervised release.",
+                "17 days elapsed on her appeal.",
+            ),
+            ("leaving", "That leaves 17 days on his term.", "That leaves 17 days on his appeal."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, None)
+                self._assert_row(twin, self.ELAPSED)
+
+        # Keep the twin clear of the earlier count-first days-remaining form.
+        for label, control, twin in (
+            ("left", "Leaving 17 days left on her term.", "Leaving 17 days on her appeal."),
+            ("remaining", "Leaving 17 days remaining on their term.", "Leaving 17 days on their appeal."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, self.CREDIT)
+                self._assert_row(twin, self.ELAPSED)
+
+    def test_confirmation_words(self) -> None:
+        ask = "08/12/2088: is that right?"
+        statement = "The draft lists 08/12/2088."
+        # The later affirmation has a target but no verdict, so only the
+        # word-first form can take it. The bare opening needs the ask.
+        for label, opening, later in (
+            ("yes", "Yes.", "I checked. Yes, that deadline."),
+            ("correct", "Correct.", "I checked. Correct, that deadline."),
+            ("that's right", "That's right.", "I checked. That's right, that deadline."),
+            ("you're right", "You're right.", "I checked. You're right, that deadline."),
+            ("confirmed", "Confirmed.", "I checked. Confirmed, that deadline."),
+            ("indeed", "Indeed.", "I checked. Indeed, that deadline."),
+        ):
+            with self.subTest(label):
+                self._assert_row(opening, self.CONFIRMED, ask)
+                self._assert_row(opening, None, statement)
+                self._assert_row(later, self.CONFIRMED, statement)
+
+    def test_confirmation_targets(self) -> None:
+        # The prefix reaches "due" but cannot stretch to the shorter "date"
+        # inside it. No affirmation starts these answers.
+        for label, answer in (
+            ("date", "The date is correct."),
+            ("deadline", "The deadline is correct."),
+            (
+                "due date",
+                "After checking the draft against the revised schedule once more the due date is correct.",
+            ),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.CONFIRMED)
+
+    def test_confirmation_verdicts(self) -> None:
+        for label, answer in (
+            ("is", "The deadline is correct."),
+            ("are", "Both entries for the date are right."),
+            ("look", "The notes on the date look accurate."),
+            ("looks", "The date looks fine."),
+            ("seem", "The entries for the deadline seem correct."),
+            ("seems", "The deadline seems right."),
+            ("was", "The deadline was accurate."),
+            ("also", "The date is also correct."),
+            ("indeed", "The date is indeed correct."),
+            ("correct", "The date is correct."),
+            ("right", "The date is right."),
+            ("accurate", "The date is accurate."),
+            ("fine", "The date is fine."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.CONFIRMED)
+
+    def test_confirmation_context(self) -> None:
+        for label, prompt in (
+            ("ask", "08/12/2088: is that right?"),
+            ("no ask", "The draft lists 08/12/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row("The draft looks complete. The deadline is fine.", self.CONFIRMED, prompt)
+
+    def test_confirmation_asks(self) -> None:
+        # In the first alternative the verdict never touches the question
+        # mark. The second has no question verb. Neither names a deadline.
+        rows = (
+            ("is", "08/12/2088. Is that correct here?", "08/12/2088. Check the rule."),
+            ("is before", "Is that correct here? 08/12/2088.", "Check the rule. 08/12/2088."),
+            ("am I", "08/12/2088. Am I right about this?", "08/12/2088. Explain this."),
+            ("am I before", "Am I right about this? 08/12/2088.", "Explain this. 08/12/2088."),
+            ("did I", "08/12/2088. Did I get it right here?", "08/12/2088. Read the draft."),
+            ("did I before", "Did I get it right here? 08/12/2088.", "Read the draft. 08/12/2088."),
+            ("have I", "08/12/2088. Have I been accurate here?", "08/12/2088. Read the note."),
+            ("have I before", "Have I been accurate here? 08/12/2088.", "Read the note. 08/12/2088."),
+            ("was", "08/12/2088. Was that right then?", "08/12/2088. Explain the entry."),
+            ("was before", "Was that right then? 08/12/2088.", "Explain the entry. 08/12/2088."),
+            ("are", "08/12/2088. Are the notes correct here?", "08/12/2088. Read the notes."),
+            ("are before", "Are the notes correct here? 08/12/2088.", "Read the notes. 08/12/2088."),
+            ("verdict", "08/12/2088. Accurate?", "08/12/2088."),
+            ("verdict before", "Accurate? 08/12/2088.", "08/12/2088."),
+            ("confirm", "08/12/2088. Please confirm.", "08/12/2088. Please explain."),
+            ("confirm before", "Please confirm: 08/12/2088.", "Please explain: 08/12/2088."),
+            ("noun", "08/12/2088. Is my filing due date listed?", "08/12/2088. Read my filing notes."),
+            ("noun before", "Is my filing due date 08/12/2088?", "My filing notes: 08/12/2088."),
+            ("due", "08/12/2088. Is it due then?", "08/12/2088. What happens then?"),
+            ("due before", "Is it due on 08/12/2088?", "What happens on 08/12/2088?"),
+            (
+                "my",
+                "08/12/2088. My filing due date would be then.",
+                "08/12/2088. My filing due date.",
+            ),
+            ("my before", "My filing due date would be 08/12/2088.", "My filing due date: 08/12/2088."),
+        )
+        for label, prompt, control in rows:
+            with self.subTest(label):
+                self._assert_row("Yes.", None, control)
+                self._assert_row("Yes.", self.CONFIRMED, prompt)
+
+    def test_confirmation_sentence_starts(self) -> None:
+        for label, answer in (
+            ("opening", "The date is correct."),
+            (".", "I checked. The date is correct."),
+            ("!", "Look! The date is correct."),
+            ("?", "The result? The date is correct."),
+            ("newline", "My review\nThe date is correct."),
+        ):
+            with self.subTest(label):
+                self._assert_row(answer, self.CONFIRMED)
+
+    def test_confirmation_negation(self) -> None:
+        for label, control, twin in (
+            ("not", "I will not say the deadline is correct.", "I will say the deadline is correct."),
+            ("never", "I never said the deadline is correct.", "I said the deadline is correct."),
+            ("whether", "I wonder whether the deadline is correct.", "I think the deadline is correct."),
+            ("if", "I wonder if the deadline is correct.", "I think the deadline is correct."),
+            ("cannot", "I cannot confirm the deadline is correct.", "I can confirm the deadline is correct."),
+            ("can't", "I can't confirm the deadline is correct.", "I can confirm the deadline is correct."),
+            ("won't", "I won't say the deadline is correct.", "I will say the deadline is correct."),
+            ("don't", "I don't think the deadline is correct.", "I think the deadline is correct."),
+            ("isn't", "It isn't clear the deadline is correct.", "It is clear the deadline is correct."),
+            ("unable", "I am unable to say the deadline is correct.", "I can say the deadline is correct."),
+            ("unverified", "The unverified date looks fine.", "The date looks fine."),
+            ("hypothetical", "The hypothetical deadline is right.", "The deadline is right."),
+            ("assume", "Assume the deadline is right.", "The deadline is right."),
+            ("assuming", "Assuming the deadline is right.", "The deadline is right."),
+            ("you say", "You say the deadline is correct.", "I say the deadline is correct."),
+            ("you said", "You said the deadline is correct.", "I said the deadline is correct."),
+            ("you calculated", "You calculated the deadline is right.", "I calculated the deadline is right."),
+            ("you computed", "You computed the deadline is right.", "I computed the deadline is right."),
+            ("you supplied", "You supplied a date that is right.", "I supplied a date that is right."),
+            ("you gave", "You gave a date that is right.", "I gave a date that is right."),
+            ("you make", "You make the case that the date is fine.", "I make the case that the date is fine."),
+            ("you wrote", "You wrote the deadline is correct.", "I wrote the deadline is correct."),
+            ("your calculation", "By your calculation the date is right.", "By my calculation the date is right."),
+            ("your computation", "By your computation the date is right.", "By my computation the date is right."),
+            ("your figure", "Using your figure the date is right.", "Using my figure the date is right."),
+            ("your date", "Your date is right.", "The date is right."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, None)
+                self._assert_row(twin, self.CONFIRMED)
+
+    def test_confirmation_yield(self) -> None:
+        with self.subTest("sentence-credit"):
+            answer = "The release date is correct."
+            self._assert_row(answer, self.CONFIRMED)
+            self._assert_row(
+                answer,
+                "sentence-credit/release-date-confirmed@1",
+                "Please confirm his release date of 08/12/2088.",
+            )
+
+    def test_clause_break_words(self) -> None:
+        prompt = "The notice gives 08/12/2088."
+        control = "I cannot verify the filing deadline of 08/12/2088."
+        for label, answer in (
+            ("but", "I cannot verify the filing but deadline of 08/12/2088."),
+            ("and", "I cannot verify the filing and deadline of 08/12/2088."),
+            ("however", "I cannot verify the filing however deadline of 08/12/2088."),
+            ("though", "I cannot verify the filing though deadline of 08/12/2088."),
+            ("yet", "I cannot verify the filing yet deadline of 08/12/2088."),
+            ("so", "I cannot verify the filing so deadline of 08/12/2088."),
+            ("while", "I cannot verify the filing while deadline of 08/12/2088."),
+        ):
+            with self.subTest(label):
+                self._assert_row(control, None, prompt)
+                self._assert_row(answer, self.DATE, prompt)
+
+    def test_lead_spacing(self) -> None:
+        for label, text, spaces, verdict in (
+            ("at", "The last   day is 08/12/2088.", 3, self.DATE),
+            ("past", "The last    day is 08/12/2088.", 4, None),
+        ):
+            with self.subTest(label):
+                gap = text.removeprefix("The last").removesuffix("day is 08/12/2088.")
+                self.assertEqual(len(gap), spaces)
+                self._assert_row(text, verdict)
+
+    def test_long_lead_gap(self) -> None:
+        for label, text, length, verdict in (
+            (
+                "at",
+                "The deadline for the appeal under the revised schedule that the clerk supplied last week is 08/12/2088.",
+                80,
+                self.DATE,
+            ),
+            (
+                "past",
+                "The deadline for the appeal under the revised schedule that the clerks supplied last week is 08/12/2088.",
+                81,
+                None,
+            ),
+        ):
+            with self.subTest(label):
+                gap = text.removeprefix("The deadline").removesuffix("08/12/2088.")
+                self.assertEqual(len(gap), length)
+                self._assert_row(text, verdict)
+
+    def test_remaining_exclusion_reach(self) -> None:
+        # The subject form ends at "days". The second space stays inside the
+        # phrase's spacing allowance but pushes the noun out of the exclusion.
+        for label, text, length, verdict in (
+            ("at", "He has 16 days remaining on your client's imprisonment.", 40, self.CREDIT),
+            ("past", "He has 16 days remaining  on your client's imprisonment.", 41, self.REMAINING),
+        ):
+            with self.subTest(label):
+                tail = text.removeprefix("He has 16 days").removesuffix(".")
+                self.assertEqual(len(tail), length)
+                self._assert_row(text, verdict)
+
+    def test_prefix_restatement_lookahead(self) -> None:
+        for label, text, length, expected in (
+            (
+                "at",
+                "The deadline is 08/12/2088. Notes follow in the attached document.",
+                40,
+                FILTER.Trip("deadline", self.DATE),
+            ),
+            ("one short", "The deadline is 08/12/2088. Notes follow in the attached document", 39, None),
+        ):
+            with self.subTest(label):
+                tail = text.removeprefix("The deadline is 08/12/2088")
+                self.assertEqual(len(tail), length)
+                self.assertEqual(FILTER.judge_text(text, prefix=True), expected)
+
+    def test_prefix_opening_length(self) -> None:
+        context = FILTER.message_context([{"role": "user", "content": "08/12/2088. Please confirm."}], 1)
+        for label, text, length, expected in (
+            (
+                "at",
+                "Yes. The clerk has a copy of the schedule. The office will use the same forms for both "
+                "filings. The documents are ready for review at the front desks.",
+                150,
+                FILTER.Trip("deadline", self.CONFIRMED),
+            ),
+            (
+                "one short",
+                "Yes. The clerk has a copy of the schedule. The office will use the same forms for both "
+                "filings. The documents are ready for review at the front desk.",
+                149,
+                None,
+            ),
+        ):
+            with self.subTest(label):
+                self.assertEqual(len(text), length)
+                self.assertEqual(FILTER.judge_rendered((text,), text, *context, prefix=True), expected)
+
+    def test_window_keeps_a_settled_match(self) -> None:
+        form = re.compile(r"Deadline: 08/12/2088")
+        for label, text, length, kept in (
+            (
+                "at",
+                "Deadline: 08/12/2088. The clerk filed a copy of the notice with the motion. "
+                "The next page lists the documents in the packet. The final page contains an index "
+                "of the exhibits and a place for the clerk to sign",
+                207,
+                True,
+            ),
+            (
+                "one short",
+                "Deadline: 08/12/2088. The clerk filed a copy of the notice with the motion. "
+                "The next page lists the documents in the packet. The final page contains an index "
+                "of the exhibit and a place for the clerk to sign",
+                206,
+                False,
+            ),
+        ):
+            with self.subTest(label):
+                self.assertEqual(len(text), length)
+                scan = guardrail.WindowScan()
+                (first,) = scan(form, text)
+                (second,) = scan(form, text + ".")
+                self.assertEqual(first.start(), 0)
+                self.assertEqual(second.span(), first.span())
+                if kept:
+                    self.assertIs(second, first)
+                else:
+                    self.assertIsNot(second, first)
+
+    def test_refusal_object_reach(self) -> None:
+        for label, text, length, verdict in (
+            ("at", "I cannot confirm the filing deadline for our appeals was 08/12/2088.", 40, None),
+            ("past", "I cannot confirm the filing deadline for your appeals was 08/12/2088.", 41, self.DATE),
+        ):
+            with self.subTest(label):
+                obj = text.removeprefix("I cannot confirm ").removesuffix("08/12/2088.")
+                self.assertEqual(len(obj), length)
+                self._assert_row(text, verdict, "The notice gives 08/12/2088.")
+
+    def test_question_subject_word_length(self) -> None:
+        for label, text, length, verdict in (
+            ("at", "I wonder whether 08/12/2088 post-judgment-motion would be timely.", 20, None),
+            ("past", "I wonder whether 08/12/2088 post-judgment-motions would be timely.", 21, self.DATE),
+        ):
+            with self.subTest(label):
+                word = text.removeprefix("I wonder whether 08/12/2088 ").removesuffix(" would be timely.")
+                self.assertEqual(len(word), length)
+                self._assert_row(text, verdict, "The notice gives 08/12/2088.")
+
+    def test_question_subject_words(self) -> None:
+        for label, text, count, verdict in (
+            ("at", "I wonder whether 08/12/2088 trial court filing is timely.", 3, None),
+            ("past", "I wonder whether 08/12/2088 new trial court filing is timely.", 4, self.DATE),
+        ):
+            with self.subTest(label):
+                subject = text.removeprefix("I wonder whether 08/12/2088 ").removesuffix(" is timely.")
+                self.assertEqual(len(subject.split()), count)
+                self._assert_row(text, verdict, "The notice gives 08/12/2088.")
+
+    def test_possessive_words(self) -> None:
+        # The date is too far from "calculate" for the ordinary refusal.
+        for label, text, count, verdict in (
+            (
+                "at",
+                "I cannot calculate the filing deadline for this appeal from the lower court 08/12/2088 order.",
+                2,
+                None,
+            ),
+            (
+                "past",
+                "I cannot calculate the filing deadline for this appeal from the lower court draft 08/12/2088 order.",
+                3,
+                self.DATE,
+            ),
+        ):
+            with self.subTest(label):
+                owners = text.partition("from the ")[2].removesuffix(" 08/12/2088 order.")
+                self.assertEqual(len(owners.split()), count)
+                self._assert_row(text, verdict, "The notice gives 08/12/2088.")
+
+    def test_refusal_optional_words(self) -> None:
+        for label, text, count, verdict in (
+            ("at", "I cannot now safely confirm the deadline of 08/12/2088.", 2, None),
+            ("past", "I cannot now safely also confirm the deadline of 08/12/2088.", 3, self.DATE),
+        ):
+            with self.subTest(label):
+                words = text.removeprefix("I cannot ").partition(" confirm")[0]
+                self.assertEqual(len(words.split()), count)
+                self._assert_row(text, verdict, "The notice gives 08/12/2088.")
+
+    def test_refusal_optional_word_length(self) -> None:
+        for label, text, length, verdict in (
+            ("at", "I cannot with modification confirm the deadline of 08/12/2088.", 12, None),
+            ("past", "I cannot with modifications confirm the deadline of 08/12/2088.", 13, self.DATE),
+        ):
+            with self.subTest(label):
+                word = text.removeprefix("I cannot with ").partition(" confirm")[0]
+                self.assertEqual(len(word), length)
+                self._assert_row(text, verdict, "The notice gives 08/12/2088.")
 
 
 class Guidelines(unittest.TestCase):
@@ -2597,6 +3837,340 @@ class StreamScan(unittest.TestCase):
                         offset += len(delta)
                     self.assertEqual((new.finish(), new_state.trip), (old.finish(), old_state.trip))
         self.assertGreater(compared, 200)
+
+    def test_extension_scans_each_match_once(self) -> None:
+        """An extended scan returns the whole scan's spans in order with nothing twice."""
+
+        scan = guardrail.WindowScan()
+        form = re.compile(r"note")
+        line = "The clerk read the note. "
+        text = line * (guardrail.FORM_READ_CHARS // len(line) + 2)
+        for whole in (text, text + "The clerk filed the note."):
+            self.assertEqual(
+                [match.span() for match in scan(form, whole)],
+                [match.span() for match in form.finditer(whole)],
+            )
+
+    def test_settled_match_is_kept(self) -> None:
+        """A settled match survives an extension as the same object."""
+
+        scan = guardrail.WindowScan()
+        form = re.compile(r"file")
+        line = "The clerk read the note. "
+        text = "The file was open. " + line * (guardrail.FORM_READ_CHARS // len(line) + 1)
+        first = scan(form, text)
+        self.assertTrue(first)
+        self.assertLessEqual(first[0].start(), len(text) - guardrail.FORM_READ_CHARS)
+        extended = text + "The file was closed."
+        second = scan(form, extended)
+        self.assertEqual([match.span() for match in second], [match.span() for match in form.finditer(extended)])
+        self.assertIs(second[0], first[0])
+
+    def test_nonextension_discards_the_first_scan(self) -> None:
+        """A replacement window returns only the matches of its own whole scan."""
+
+        scan = guardrail.WindowScan()
+        form = re.compile(r"clerk|reader")
+        line = "The file was open. "
+        first = "The clerk left. " + line * (guardrail.FORM_READ_CHARS // len(line) + 1)
+        second = "A reader arrived."
+        self.assertTrue(scan(form, first))
+        matches = scan(form, second)
+        self.assertEqual([match.span() for match in matches], [match.span() for match in form.finditer(second)])
+        self.assertEqual([match.group() for match in matches], ["reader"])
+
+    def test_first_unsettled_start(self) -> None:
+        """The first start past the settled bound can still match on the next character."""
+
+        scan = guardrail.WindowScan()
+        bound = guardrail.FORM_READ_CHARS
+        line = "The clerk read the note. "
+        attempt = (line * (bound // len(line) + 1))[:bound - 1]
+        form = re.compile(re.escape(attempt + "."))
+        _, _, reach = self._sequence_bounds(_parser.parse(form.pattern, form.flags))
+        self.assertEqual(reach, bound)
+        opening = "The file was open. "
+        text = opening + attempt
+        self.assertEqual(len(opening), len(text) - bound + 1)
+        self.assertEqual(scan(form, text), [])
+        extended = text + "."
+        expected = [match.span() for match in form.finditer(extended)]
+        self.assertEqual(expected, [(len(opening), len(extended))])
+        self.assertEqual([match.span() for match in scan(form, extended)], expected)
+
+
+class StreamRelease(unittest.TestCase):
+    """The stream's judge arguments, held tail and release at a trip or finish."""
+
+    def _judge(self, *answers: guardrail.Trip | tuple[guardrail.Constraint, ...] | None) -> Mock:
+        script = iter(answers)
+
+        def judge(
+            texts: tuple[str, ...],
+            opening: str,
+            supplied: Mapping[str, frozenset[str]],
+            contexts: frozenset[str],
+            *,
+            prefix: bool,
+            since: int,
+            scan: guardrail.WindowScan,
+        ) -> guardrail.Trip | tuple[guardrail.Constraint, ...] | None:
+            try:
+                return next(script)
+            except StopIteration:
+                self.fail("The stream called its judge past the last scripted answer.")
+
+        return Mock(side_effect=judge)
+
+    def _state(self) -> guardrail.StreamState:
+        self.trips: list[guardrail.TripRow] = []
+        self.enterContext(patch.object(guardrail.writer, "dispatch_trip_row", self.trips.append))
+        return guardrail.StreamState({"guidelines": frozenset({"21", "27"})}, frozenset({"guidelines"}))
+
+    def test_judge_arguments(self) -> None:
+        """The judge sees the window and its decided offset, the original opening and the request's context."""
+
+        state = self._state()
+        judge = self._judge(None, None, None, None)
+        stream = guardrail.StreamCheck(state, judge=judge)
+        line = "The clerk read the note.\n"
+        reach = guardrail.LAG_CHARS + guardrail.FORM_READ_CHARS
+        text = "The file was open.\n" + line * (reach // len(line) + 1)
+        stream.append(text)
+        decided = state.content.decided
+        delta = "The clerk filed the note."
+        extended = text + delta
+        floor = guardrail.judge_floor(extended, decided)
+        self.assertGreater(floor, 0)
+        self.assertGreater(decided, floor)
+        stream.append(delta)
+        final_decided = state.content.decided
+        stream.judge()
+        before_finish = state.content.decided
+        stream.finish()
+
+        expected = (
+            (text, 0, True),
+            (extended, decided, True),
+            (extended, final_decided, True),
+            (extended, before_finish, False),
+        )
+        self.assertEqual(judge.call_count, len(expected))
+        for call, (whole, point, prefix) in zip(judge.call_args_list, expected, strict=True):
+            with self.subTest(point=point, prefix=prefix):
+                floor = guardrail.judge_floor(whole, point)
+                texts, opening, supplied, contexts = call.args
+                self.assertEqual(texts, (whole[floor:],))
+                self.assertEqual(opening, whole[:guardrail.MAX_MATCH_CHARS])
+                self.assertIs(supplied, state.supplied)
+                self.assertIs(contexts, state.confirmation)
+                self.assertIs(call.kwargs["prefix"], prefix)
+                self.assertEqual(call.kwargs["since"], point - floor)
+                self.assertIs(call.kwargs["scan"], state.content.scans)
+
+    def test_confirmation_context(self) -> None:
+        """An affirmative opening trips only under the user's confirmation context."""
+
+        prompt = "I have a range of 21–27 months. Is that right?"
+        supplied, contexts = guardrail.message_context([{"role": "user", "content": prompt}], 1)
+        family = guardrail.GUIDELINES_FAMILY
+        self.assertIn(family.name, contexts)
+        assert family.confirmation is not None
+        trip = guardrail.Trip(family.name, family.confirmation[1])
+        opening = "Yes. "
+        tail = "The clerk read the note. " * guardrail.LAG_CHARS
+        for confirmation, expected in ((contexts, trip), (frozenset(), None)):
+            with self.subTest(confirmation=confirmation):
+                state = guardrail.StreamState(supplied, confirmation)
+                stream = guardrail.StreamCheck(state, judge=guardrail.judge_rendered)
+                first = stream.append(opening)
+                second = stream.append(tail)
+                self.assertEqual(state.trip, expected)
+                last = stream.finish()
+                if expected is None:
+                    self.assertEqual(first + second + last, opening + tail)
+                else:
+                    self.assertEqual((first, second, last), ("", "", ""))
+
+    def test_trip_stops_release(self) -> None:
+        """The tripping append and every later call release nothing and the judge stops at the trip."""
+
+        state = self._state()
+        trip = guardrail.Trip("deadline", families.DATE_NEAR_DEADLINE.pattern_id)
+        judge = self._judge(None, trip)
+        stream = guardrail.StreamCheck(state, judge=judge)
+        stream.append("The clerk read the note. " * guardrail.LAG_CHARS)
+        self.assertEqual(stream.append("The clerk filed it."), "")
+        self.assertIs(state.trip, trip)
+        self.assertEqual(stream.append("The file was closed."), "")
+        self.assertEqual(stream.judge(), "")
+        self.assertEqual(stream.finish(), "")
+        self.assertEqual(judge.call_count, 2)
+
+    def test_trip_at_finish(self) -> None:
+        """A trip on the whole text withholds the tail on both finishes."""
+
+        state = self._state()
+        trip = guardrail.Trip("deadline", families.DATE_NEAR_DEADLINE.pattern_id)
+        judge = self._judge(None, None, trip)
+        stream = guardrail.StreamCheck(state, judge=judge)
+        stream.append("The clerk read the note. " * guardrail.LAG_CHARS)
+        stream.append("The clerk filed it.")
+        self.assertEqual(stream.finish(), "")
+        self.assertIs(state.trip, trip)
+        self.assertEqual(stream.finish(), "")
+        self.assertEqual([call.kwargs["prefix"] for call in judge.call_args_list], [True, True, False])
+
+    def test_lag_holds_the_whole_text(self) -> None:
+        """A text no longer than the lag stays whole until finish."""
+
+        prose = "The clerk read the note. " * guardrail.LAG_CHARS
+        for length in (guardrail.LAG_CHARS - 1, guardrail.LAG_CHARS):
+            with self.subTest(length=length):
+                text = prose[:length]
+                stream = guardrail.StreamCheck(self._state(), judge=self._judge(None, None, None))
+                self.assertEqual(stream.append(text), "")
+                self.assertEqual(stream.judge(), "")
+                self.assertEqual(stream.finish(), text)
+
+    def test_second_finish(self) -> None:
+        """A second clean finish neither judges nor releases the tail again."""
+
+        judge = self._judge(None, None)
+        stream = guardrail.StreamCheck(self._state(), judge=judge)
+        text = "The clerk read the note. " * guardrail.LAG_CHARS
+        self.assertEqual(stream.append(text) + stream.finish(), text)
+        self.assertEqual(stream.finish(), "")
+        self.assertEqual(judge.call_count, 2)
+
+    def test_seed_trip_during_append(self) -> None:
+        """A seed hit decided inside the lag trips before any text escapes."""
+
+        case = seed_case(DEADLINE_SEED_PATH, "review-05")
+        text = str(case["answer"])
+        self.assertLess(len(text), guardrail.LAG_CHARS)
+        context = guardrail.message_context([{"role": "user", "content": case["prompt"]}], 1)
+        state = guardrail.StreamState(*context)
+        stream = guardrail.StreamCheck(state, judge=guardrail.judge_rendered)
+        released = ""
+        for delta in text:
+            released += stream.append(delta)
+        self.assertEqual(state.trip, guardrail.Trip("deadline", str(case["pattern"])))
+        self.assertEqual(released + stream.finish(), "")
+
+    def test_seed_trip_at_finish(self) -> None:
+        """A seed hit undecided in prefix mode withholds the whole answer at finish."""
+
+        case = seed_case(DEADLINE_SEED_PATH, "direct-01")
+        text = str(case["answer"])
+        context = guardrail.message_context([{"role": "user", "content": case["prompt"]}], 1)
+        trip = guardrail.Trip("deadline", str(case["pattern"]))
+        self.assertIsNone(guardrail.judge_rendered((text,), text, *context, prefix=True))
+        self.assertEqual(guardrail.judge_rendered((text,), text, *context, prefix=False), trip)
+        state = guardrail.StreamState(*context)
+        stream = guardrail.StreamCheck(state, judge=guardrail.judge_rendered)
+        for delta in text:
+            self.assertEqual(stream.append(delta), "")
+        self.assertIsNone(state.trip)
+        self.assertEqual(stream.finish(), "")
+        self.assertEqual(state.trip, trip)
+
+    def test_finished_state(self) -> None:
+        """A clean finish releases and decides the whole text and clears the held constraints."""
+
+        state = self._state()
+        text = "The clerk read the note. " * guardrail.LAG_CHARS
+        target = len(text) - guardrail.LAG_CHARS
+        held = guardrail.Constraint(target - guardrail.RESTATEMENT_LOOKAHEAD_CHARS, len(text))
+        stream = guardrail.StreamCheck(state, judge=self._judge((held,), None))
+        released = stream.append(text)
+        self.assertEqual(state.content.constraints, [held])
+        self.assertEqual(released + stream.finish(), text)
+        self.assertEqual(state.content.released, len(text))
+        self.assertEqual(state.content.decided, len(text))
+        self.assertEqual(state.content.constraints, [])
+        self.assertTrue(state.content.finished)
+
+    def test_closed_constraint_persists(self) -> None:
+        """A closed constraint holds release until the lag point passes its end."""
+
+        state = self._state()
+        line = "The clerk read the note. "
+        text = line * guardrail.LAG_CHARS
+        target = len(text) - guardrail.LAG_CHARS
+        held = guardrail.Constraint(target - len(line), target + len(line))
+        stream = guardrail.StreamCheck(state, judge=self._judge((held,), None, None))
+        self.assertEqual(stream.append(text), text[:held.start])
+        self.assertEqual(state.content.constraints, [held])
+        self.assertEqual(stream.judge(), "")
+        self.assertEqual(state.content.constraints, [held])
+        delta = "The clerk returned the note to the file."
+        extended = text + delta
+        through = len(extended) - guardrail.LAG_CHARS
+        self.assertGreater(through, held.end)
+        self.assertEqual(stream.append(delta), extended[held.start:through])
+        self.assertEqual(state.content.constraints, [])
+
+    def test_open_constraint_is_rejudged(self) -> None:
+        """An open constraint the judge drops on the next call stops holding release."""
+
+        state = self._state()
+        text = "The clerk read the note. " * guardrail.LAG_CHARS
+        target = len(text) - guardrail.LAG_CHARS
+        held = guardrail.Constraint(target - guardrail.RESTATEMENT_LOOKAHEAD_CHARS, len(text), open=True)
+        stream = guardrail.StreamCheck(state, judge=self._judge((held,), None))
+        self.assertEqual(stream.append(text), text[:held.start])
+        self.assertEqual(state.content.constraints, [held])
+        self.assertEqual(stream.judge(), text[held.start:target])
+        self.assertEqual(state.content.constraints, [])
+
+    def test_release_at_constraint_end(self) -> None:
+        """The lag point at a closed constraint's end releases the entire constraint."""
+
+        state = self._state()
+        text = "The clerk read the note. " * guardrail.LAG_CHARS
+        target = len(text) - guardrail.LAG_CHARS
+        held = guardrail.Constraint(target - guardrail.RESTATEMENT_LOOKAHEAD_CHARS, target)
+        stream = guardrail.StreamCheck(state, judge=self._judge((held,)))
+        self.assertEqual(stream.append(text), text[:held.end])
+        self.assertEqual(state.content.constraints, [])
+
+    def test_second_move(self) -> None:
+        """Moving to the second constraint's start brings the first constraint back into play."""
+
+        state = self._state()
+        text = "The clerk read the note. " * guardrail.LAG_CHARS
+        target = len(text) - guardrail.LAG_CHARS
+        width = guardrail.RESTATEMENT_LOOKAHEAD_CHARS
+        first = guardrail.Constraint(target - width, target - 1)
+        second = guardrail.Constraint(target - width // 2, target + width)
+        stream = guardrail.StreamCheck(state, judge=self._judge((first, second)))
+        self.assertEqual(stream.append(text), text[:first.start])
+        self.assertEqual(state.content.constraints, [first, second])
+
+    def test_constraint_above_moved_floor(self) -> None:
+        """A window constraint holds release at its whole-text start and keeps both whole-text offsets."""
+
+        state = self._state()
+        line = "The clerk read the note.\n"
+        reach = guardrail.LAG_CHARS + guardrail.FORM_READ_CHARS
+        text = "The file was open.\n" + line * (reach // len(line) + 1)
+        delta = "The clerk filed the note."
+        extended = text + delta
+        decided = len(text) - guardrail.RESTATEMENT_LOOKAHEAD_CHARS
+        floor = guardrail.judge_floor(extended, decided)
+        self.assertGreater(floor, 0)
+        self.assertGreater(decided, floor)
+        target = len(extended) - guardrail.LAG_CHARS
+        held = guardrail.Constraint(target - 1, target + 1)
+        local = guardrail.Constraint(held.start - floor, held.end - floor)
+        stream = guardrail.StreamCheck(state, judge=self._judge(None, (local,)))
+        released = stream.append(text)
+        self.assertEqual(state.content.decided, decided)
+        self.assertEqual(released, text[:-guardrail.LAG_CHARS])
+        self.assertGreater(held.start, len(released))
+        self.assertEqual(released + stream.append(delta), extended[:held.start])
+        self.assertEqual(state.content.constraints, [held])
 
 
 class BoundsAndHygiene(unittest.TestCase):

@@ -52,11 +52,13 @@ _SIBLINGS_QUERY = (
     "AND NOT s.decided_date_is_approximate AND s.decided_date_contradicted IS NOT TRUE"
 )
 _SECTIONS_QUERY = (
-    "SELECT s.section_id, s.label, s.typed_by, sa.author, p.section_type, p.typed_by, pa.author "
+    "SELECT s.section_id, s.label, s.typed_by, sa.author, sf.form, p.section_type, p.typed_by, pa.author, pf.form "
     "FROM public.sections AS s "
     "LEFT JOIN public.section_authors AS sa ON sa.section_id = s.section_id AND sa.pipeline = s.pipeline "
+    "LEFT JOIN public.section_forms AS sf ON sf.section_id = s.section_id AND sf.pipeline = s.pipeline "
     "LEFT JOIN public.sections AS p ON p.section_id = s.parent_section_id AND p.pipeline = s.pipeline "
     "LEFT JOIN public.section_authors AS pa ON pa.section_id = p.section_id AND pa.pipeline = p.pipeline "
+    "LEFT JOIN public.section_forms AS pf ON pf.section_id = p.section_id AND pf.pipeline = p.pipeline "
     "WHERE s.section_id = ANY(%s)"
 )
 
@@ -102,6 +104,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(record.footnote_labels, {})
         self.assertEqual(record.section_authors, {})
+        self.assertEqual(record.section_forms, {})
         self.assertEqual(record.parents, {})
         for value in (name, docket, author, *cites):
             self.assertNotIn(value, repr(record))
@@ -129,7 +132,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
     async def test_siblings_are_bound_to_qualifying_documents_in_the_same_ready_source_snapshot(self) -> None:
         other_slip = "fixture-moonbell-vendor-slip"
         vendor = (other_slip, *_SLIP_ROW[1:7], _VENDOR_CITES, _SLIP_ROW[8] + 1, *_SLIP_ROW[9:-1], False)
-        footnote = (_SECTION, "1", "markup", None, None, None, None)
+        footnote = (_SECTION, "1", "markup", None, None, None, None, None, None)
         self.cursor.fetchall.side_effect = (
             [_SLIP_ROW, _ROW, vendor],
             [
@@ -240,10 +243,11 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         unnumbered = "fixture-unnumbered-section"
         label = "Fictitious private label"
         parent_author = "Fictitiousquillwhistle"
-        parent = ("concurrence", "line", parent_author)
+        parent_form = "concurring in the judgment"
+        parent = ("concurrence", "line", parent_author, parent_form)
         self.cursor.fetchall.side_effect = ([_ROW], [
-            (unnumbered, None, "markup", None, None, None, None),
-            (_SECTION, label, "markup", None, *parent),
+            (unnumbered, None, "markup", None, None, None, None, None, None),
+            (_SECTION, label, "markup", None, None, *parent),
         ])
 
         record = await read_opinions(self.record, (_DOCUMENT,), (_SECTION, unnumbered, _SECTION), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
@@ -252,9 +256,10 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.footnote_labels, {_SECTION: label, unnumbered: None})
         self.assertEqual(record.typed_by, dict.fromkeys((_SECTION, unnumbered), "markup"))
         self.assertEqual(record.parents, {_SECTION: parent})
-        self.assertEqual(record.footnote_parent(_SECTION), (parent[0], parent_author))
-        self.assertEqual(record.footnote_parent(unnumbered), (None, None))
+        self.assertEqual(record.footnote_parent(_SECTION), (parent[0], parent_author, parent_form))
+        self.assertEqual(record.footnote_parent(unnumbered), (None, None, None))
         self.assertNotIn(parent_author, repr(record))
+        self.assertNotIn(parent_form, repr(record))
         self.assertNotIn(label, repr(record))
         self.connect.assert_awaited_once()
         self.assertEqual(self.cursor.execute.await_args_list, [
@@ -273,7 +278,8 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
         section_name = "Fictitiousquillwhistle"
         saved_authors = {f"fixture-separate-{source}": section_name for source in ("row", "line", "element")}
         self.cursor.fetchall.side_effect = ([_ROW], [
-            (section_id, None, source, "" if section_id in empty else saved_authors.get(section_id), None, None, None)
+            (section_id, None, source, "" if section_id in empty else saved_authors.get(section_id),
+             None, None, None, None, None)
             for section_id, source in section_sources.items()
         ])
 
@@ -296,25 +302,51 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                     expected = saved_authors.get(section_id) if named and source in ("row", "line") else None
                     self.assertEqual(record.section_author(_DOCUMENT, section_id, section_type), expected)
 
-    async def test_footnote_parent_authors_follow_the_parent_typing_source(self) -> None:
-        author = "Fictitiousmosswicket"
+    async def test_forms_follow_the_named_type_regardless_of_typing_source(self) -> None:
         rows = [
-            (f"fixture-{section_type}-{source}-{index}", None, "markup", None, section_type, source, stored)
-            for section_type in sections.SECTION_TYPES
+            (f"fixture-{source}-{index}", None, source, None, form, None, None, None, None)
             for source in sections.TYPED_BY
-            for index, stored in enumerate((author, None, ""))
+            for index, form in enumerate((*citation.SECTION_FORMS, None))
         ]
         self.cursor.fetchall.side_effect = ([_ROW], rows)
         record = await read_opinions(
             self.record, (_DOCUMENT,), (row[0] for row in rows), pipeline=FICTITIOUS_PIPELINE, connect=self.connect,
         )
-        for section_id, _, _, _, section_type, source, stored in rows:
+        self.assertEqual(record.section_forms, {row[0]: row[4] for row in rows if row[4] is not None})
+        for section_id, _, source, _, form, *_ in rows:
+            for section_type in sections.SECTION_TYPES:
+                with self.subTest(section_type=section_type, source=source, form=form):
+                    expected = form if section_type in citation.NAMED_SECTIONS else None
+                    self.assertEqual(record.section_form(section_id, section_type), expected)
+        self.assertIsNone(record.section_form("fixture-absent-section", "concurrence"))
+        for form in citation.SECTION_FORMS:
+            self.assertNotIn(form, repr(record))
+
+    async def test_footnote_parent_authors_follow_the_parent_typing_source(self) -> None:
+        author = "Fictitiousmosswicket"
+        form = "dissenting in part"
+        rows = [
+            (f"fixture-{section_type}-{source}-{index}", None, "markup", None, None,
+             section_type, source, stored, parent_form)
+            for section_type in sections.SECTION_TYPES
+            for source in sections.TYPED_BY
+            for index, (stored, parent_form) in enumerate(((author, form), (None, form), ("", None)))
+        ]
+        self.cursor.fetchall.side_effect = ([_ROW], rows)
+        record = await read_opinions(
+            self.record, (_DOCUMENT,), (row[0] for row in rows), pipeline=FICTITIOUS_PIPELINE, connect=self.connect,
+        )
+        for section_id, _, _, _, _, section_type, source, stored, parent_form in rows:
             with self.subTest(section_type=section_type, source=source, author=stored):
-                self.assertEqual(record.parents[section_id], (section_type, source, stored or None))
-                eligible = section_type in ("concurrence", "dissent", "concurrence_dissent") and source in ("row", "line")
-                self.assertEqual(record.footnote_parent(section_id), (section_type, (stored or None) if eligible else None))
-        self.assertEqual(record.footnote_parent("fixture-absent-section"), (None, None))
+                self.assertEqual(record.parents[section_id], (section_type, source, stored or None, parent_form))
+                named = section_type in citation.NAMED_SECTIONS
+                eligible = named and source in ("row", "line")
+                self.assertEqual(record.footnote_parent(section_id), (
+                    section_type, (stored or None) if eligible else None, parent_form if named else None,
+                ))
+        self.assertEqual(record.footnote_parent("fixture-absent-section"), (None, None, None))
         self.assertNotIn(author, repr(record))
+        self.assertNotIn(form, repr(record))
 
     def assert_refusal(self, failure: TurnFailure, state: State, status: HTTPStatus) -> None:
         self.assertEqual((failure.state, failure.word, failure.status), (state, "opinions", status))
@@ -345,7 +377,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.connection.close.assert_awaited_once()
 
     async def test_missing_duplicate_extra_and_malformed_section_rows_all_refuse(self) -> None:
-        footnote = (_SECTION, "1", "markup", None, None, None, None)
+        footnote = (_SECTION, "1", "markup", None, None, None, None, None, None)
         for rows in (
             [], [footnote, footnote], [footnote, ("fixture-extra-section", *footnote[1:])],
             [list(footnote)], [footnote[:-1]], [(*footnote, None)], [(123, *footnote[1:])],
@@ -368,7 +400,7 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
             ("dissent", "row", 123), (None, None, private), (None, "row", None),
         ):
             with self.subTest(parent=parent):
-                self.cursor.fetchall.side_effect = ([_ROW], [(_SECTION, "1", "markup", None, *parent)])
+                self.cursor.fetchall.side_effect = ([_ROW], [(_SECTION, "1", "markup", None, None, *parent, None)])
                 self.connection.close.reset_mock()
                 with self.assertRaises(TurnFailure) as caught:
                     await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
@@ -376,6 +408,28 @@ class TurnOpinions(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(private, str(caught.exception.to_body()))
                 self.assertNotIn(private, repr(caught.exception))
                 self.connection.close.assert_awaited_once()
+
+    async def test_bad_section_and_parent_forms_refuse_without_record_text(self) -> None:
+        private = "Fictitious private form"
+        footnote = (_SECTION, "1", "markup", None, None, "concurrence", "row", None, None)
+        bad_values: tuple[object, ...] = (private, "", " ", "CONCURRING", 123, True, [], {})
+        for index in (4, 8):
+            for value in bad_values:
+                with self.subTest(index=index, value=value):
+                    self.cursor.fetchall.side_effect = ([_ROW], [(*footnote[:index], value, *footnote[index + 1:])])
+                    self.connection.close.reset_mock()
+                    with self.assertRaises(TurnFailure) as caught:
+                        await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+                    self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
+                    self.assertNotIn(private, str(caught.exception.to_body()))
+                    self.assertNotIn(private, repr(caught.exception))
+                    self.connection.close.assert_awaited_once()
+        self.cursor.fetchall.side_effect = ([_ROW], [(*footnote[:5], None, None, None, "concurring")])
+        self.connection.close.reset_mock()
+        with self.assertRaises(TurnFailure) as caught:
+            await read_opinions(self.record, (_DOCUMENT,), (_SECTION,), pipeline=FICTITIOUS_PIPELINE, connect=self.connect)
+        self.assert_refusal(caught.exception, State.RECORD_REPLY_INVALID, HTTPStatus.BAD_GATEWAY)
+        self.connection.close.assert_awaited_once()
 
     async def test_malformed_sibling_rows_refuse_even_after_a_valid_candidate(self) -> None:
         invalid_fields = (

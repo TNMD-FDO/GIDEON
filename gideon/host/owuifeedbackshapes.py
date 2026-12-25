@@ -2,10 +2,10 @@
 
 The list route and record were read from ``routers/evaluations.py`` and
 ``models/feedbacks.py`` at the pinned tag, the thumb integers and down reasons
-from ``ResponseMessage.svelte`` and ``RateComment.svelte``. Three readers share
-these shapes: the retention sweep's listing, the candidate packet's snapshot
-read, and the nightly capture of rated Legal turns. Every reader here answers
-what it found, so each caller keeps its own acceptance rule and refusal.
+from ``ResponseMessage.svelte`` and ``RateComment.svelte``. Two readers share
+these shapes: the retention sweep's listing and the nightly capture of rated
+Legal turns. Every reader here answers what it found, so each caller keeps
+its own acceptance rule and refusal.
 """
 
 import re
@@ -64,8 +64,6 @@ _SNAPSHOT_MESSAGES: Final[str] = "".join(f"->'{key}'" for key in SNAPSHOT_MESSAG
 CONTENT_KEY: Final[str] = "content"
 ROLE_KEY: Final[str] = "role"
 PARENT_ID_KEY: Final[str] = "parentId"
-START_VARIABLE: Final[str] = "snapshot_start"
-END_VARIABLE: Final[str] = "snapshot_end"
 ID_SHAPE: Final = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
@@ -140,57 +138,6 @@ def decode_reason(rating: str, value: object) -> str | None:
     if rating == "down" and isinstance(value, str) and value in DOWN_REASONS:
         return value
     return None
-
-
-def snapshot_statement(start: int, end: int) -> str:
-    """Build the one-row-per-rating query for a half-open time window."""
-
-    for name, value in (("start", start), ("end", end)):
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"{name} must be a non-negative integer")
-    return f"""\\set {START_VARIABLE} {start}
-\\set {END_VARIABLE} {end}
-WITH selected AS (
-    SELECT
-        {ID_KEY},
-        {CREATED_AT_KEY},
-        {DATA_KEY}->'{RATING_KEY}' AS {RATING_KEY},
-        {DATA_KEY}->'{REASON_KEY}' AS {REASON_KEY},
-        {DATA_KEY}->>'{MODEL_ID_KEY}' AS {MODEL_ID_KEY},
-        {META_KEY}->>'{CHAT_ID_KEY}' AS {CHAT_ID_KEY},
-        {META_KEY}->>'{MESSAGE_ID_KEY}' AS {MESSAGE_ID_KEY},
-        {SNAPSHOT_KEY}{_SNAPSHOT_MESSAGES} AS messages
-    FROM {FEEDBACK_TABLE}
-    WHERE {TYPE_KEY} = '{RATING_TYPE}'
-      AND {CREATED_AT_KEY} >= :{START_VARIABLE}
-      AND {CREATED_AT_KEY} < :{END_VARIABLE}
-), rated AS (
-    SELECT
-        {ID_KEY},
-        {CREATED_AT_KEY},
-        {RATING_KEY},
-        {REASON_KEY},
-        {MODEL_ID_KEY},
-        {CHAT_ID_KEY},
-        {MESSAGE_ID_KEY},
-        messages,
-        messages->{MESSAGE_ID_KEY} AS rated_message
-    FROM selected
-)
-SELECT json_build_object(
-    '{ID_KEY}', {ID_KEY},
-    '{CREATED_AT_KEY}', {CREATED_AT_KEY},
-    '{RATING_KEY}', {RATING_KEY},
-    '{REASON_KEY}', {REASON_KEY},
-    '{MODEL_ID_KEY}', {MODEL_ID_KEY},
-    '{CHAT_ID_KEY}', {CHAT_ID_KEY},
-    '{MESSAGE_ID_KEY}', {MESSAGE_ID_KEY},
-    '{ANSWER_KEY}', rated_message->>'{CONTENT_KEY}',
-    '{ANSWER_ROLE_KEY}', rated_message->>'{ROLE_KEY}',
-    '{QUESTION_KEY}', messages->(rated_message->>'{PARENT_ID_KEY}')->>'{CONTENT_KEY}'
-)::text
-FROM rated
-ORDER BY {CREATED_AT_KEY}, {ID_KEY};"""
 
 
 def capture_statement(model_id: str) -> str:

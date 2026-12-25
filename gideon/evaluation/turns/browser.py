@@ -146,6 +146,8 @@ class Page(Protocol):
 
 # Selectors for the LDAP form and its alternate-form toggle.
 USERNAME_SELECTOR = "#username"
+EMAIL_SELECTOR = "#email"
+SIGNIN_BUTTON_SELECTOR = 'role=button[name="Sign in"]'
 PASSWORD_SELECTOR = "#password"
 AUTHENTICATE_SELECTOR = 'role=button[name="Authenticate"]'
 LDAP_TOGGLE_SELECTOR = 'text="Continue with LDAP"'
@@ -210,6 +212,36 @@ STATUS_LINE_SELECTOR: Final[str] = (
 LINE_OUTSIDE: Final[str] = "outside"
 
 _CERTIFICATE_FIX = "Run with --trust-ca once, then retry."
+
+
+def open_loopback_auth(page: Page, *, fix: str) -> Problem | None:
+    """Open the email form relative to the page's origin; *fix* is the caller's logs fix."""
+
+    try:
+        page.goto("/auth")
+    except PageError:
+        return Problem("the browser could not load the email form", fix)
+    return None
+
+
+def form_signin(page: Page, email: str, password: str, *, timeout: float, fix: str) -> Problem | None:
+    """Submit the email form and wait for the signed-in composer; *fix* is the caller's logs fix."""
+
+    try:
+        if not page.wait_until(lambda: page.count(EMAIL_SELECTOR) > 0, timeout):
+            return Problem("the email form was not found", fix)
+        if not page.count(PASSWORD_SELECTOR):
+            return Problem("the email form has no password field", fix)
+        if not page.count(SIGNIN_BUTTON_SELECTOR):
+            return Problem("the email form has no sign-in button", fix)
+        page.fill(EMAIL_SELECTOR, email)
+        page.fill(PASSWORD_SELECTOR, password)
+        page.click(SIGNIN_BUTTON_SELECTOR)
+        if not page.wait_until(lambda: not _on_auth(page) and page.count(CHAT_INPUT_SELECTOR) > 0, timeout):
+            return Problem("the composer did not appear after email form sign-in", fix)
+    except PageError:
+        return Problem("the email form could not be submitted", fix)
+    return None
 
 
 def open_auth(

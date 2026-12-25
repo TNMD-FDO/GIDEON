@@ -91,6 +91,25 @@ TEST_READERS["refusal"] = "tests.test_parse_service:refuse"
 TEST_READERS.update(READERS)
 
 
+def write_environment(input_path: Path, output_path: Path, limits: Limits) -> None:
+    # Read the environment at exec, before Python's locale coercion adds LC_CTYPE.
+    initial = Path("/proc/self/environ").read_bytes().split(b"\0")
+    values = dict(os.fsdecode(item).split("=", 1) for item in initial if item)
+    output_path.write_text(json.dumps(values), encoding="ascii")
+
+
+def serve_test_readers() -> int:
+    """Run the normal entry point with the test registry available to real children."""
+
+    readers = {
+        **READERS,
+        "first": "tests.test_parse_service:write_environment",
+        "second": "tests.test_parse_service:write_environment",
+    }
+    with patch("gideon.parse.__main__.ParseServer", partial(ParseServer, readers=readers)):
+        return main()
+
+
 def refuse(input_path: Path, output_path: Path, limits: Limits) -> None:
     raise ReaderRefusal(input_path.read_text(encoding="ascii"))
 
@@ -938,6 +957,36 @@ class ParseSettings(unittest.TestCase):
         self.assertEqual(loaded.socket_path, root / "spool" / "parse.sock")
         self.assertEqual(loaded.scratch_root, root / "scratch")
         self.assertEqual(loaded.writable_locations, (root / "scratch", root / "spool"))
+        self.assertEqual(loaded.model_snapshots, ())
+
+    def test_present_invalid_snapshots_refuse_by_name_without_content(self) -> None:
+        folder = "example--fictitious-model"
+        path = "/fictitious-snapshot"
+        entry = [folder, path, ["weights"]]
+        cases = {
+            "empty": "",
+            "invalid JSON": "fictitious broken JSON",
+            "empty list": "[]",
+            "short entry": json.dumps([[folder, path]]),
+            "repeated folder": json.dumps([entry, [folder, "/other", ["config"]]]),
+            "bad folder": json.dumps([["example/fiction", path, ["weights"]]]),
+            "relative snapshot": json.dumps([[folder, "relative", ["weights"]]]),
+            "empty list of files": json.dumps([[folder, path, []]]),
+        }
+        for files in (["/absolute"], [""], ["weights", "weights"], ["dir/../weights"]):
+            cases[str(files)] = json.dumps([[folder, path, files]])
+        for case, value in cases.items():
+            with self.subTest(case=case):
+                values = _environment(Path("/fictitious-parse"))
+                values[settings.MODEL_SNAPSHOTS_ENV] = value
+                with self.assertRaises(settings.ParseSettingsError) as error:
+                    settings.load_settings(values)
+                message = str(error.exception)
+                self.assertIn(settings.MODEL_SNAPSHOTS_ENV, message)
+                self.assertIn("Fix:", message)
+                self.assertNotIn("fictitious", message)
+                if value:
+                    self.assertNotIn(value, message)
 
     def test_missing_settings_are_refused_by_name_with_fix(self) -> None:
         for name in (
@@ -1069,18 +1118,41 @@ class ParseHealth(unittest.TestCase):
                 )
 
     def test_entry_binds_group_socket_and_health_detects_stop(self) -> None:
+        self._check_entry(["-m", "gideon.parse"])
+
+    def test_entry_serves_text_and_keeps_children_offline_with_or_without_snapshots(self) -> None:
+        snapshots = (
+            settings.ModelSnapshot("example--layout", "/fictitious/layout", ("config", "a/b")),
+            settings.ModelSnapshot("example--tables", "/fictitious/tables", ("weights",)),
+        )
+        for entries in ((), snapshots):
+            with self.subTest(entries=entries):
+                self._check_entry(
+                    [
+                        "-c",
+                        "from tests.test_parse_service import serve_test_readers; "
+                        "raise SystemExit(serve_test_readers())",
+                    ],
+                    entries,
+                )
+
+    def _check_entry(
+        self, command: list[str], entries: tuple[settings.ModelSnapshot, ...] | None = None
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="parse-", dir="/tmp") as directory:
             root = Path(directory)
             values = _environment(root)
+            if entries:
+                values[settings.MODEL_SNAPSHOTS_ENV] = json.dumps(entries)
             for location in (root / "scratch", root / "spool"):
                 location.mkdir()
                 (location / "leftover").write_bytes(b"fictitious startup leftover")
             path = Path(values[settings.SOCKET_ENV])
             path.write_bytes(b"fictitious stale socket path")
             with subprocess.Popen(
-                [sys.executable, "-B", "-m", "gideon.parse"],
+                [sys.executable, "-B", *command],
                 cwd=ROOT,
-                env={"PYTHONPATH": str(ROOT), **values},
+                env=values,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -1104,6 +1176,8 @@ class ParseHealth(unittest.TestCase):
                     self.assertTrue(path.stat().st_mode & stat.S_IWGRP)
                     self.assertEqual(list((root / "scratch").iterdir()), [])
                     self.assertEqual(list(path.parent.iterdir()), [path])
+                    if entries is not None:
+                        self._check_children(root, path, entries)
                 finally:
                     if server.poll() is None:
                         server.terminate()
@@ -1119,19 +1193,47 @@ class ParseHealth(unittest.TestCase):
                 self.assertEqual(health.main(values), 1)
             self.assertEqual(output.getvalue(), "ConnectionRefusedError\n")
 
+    def _check_children(
+        self, root: Path, path: Path, entries: tuple[settings.ModelSnapshot, ...]
+    ) -> None:
+        text = root / "text"
+        parse(path, root, "text", io.BytesIO(b"fictitious\r\ntext"), text)
+        self.assertEqual(text.read_bytes(), b"fictitious\ntext")
+        for reader in ("first", "second"):
+            destination = root / reader
+            parse(path, root, reader, io.BytesIO(b"fictitious"), destination)
+            environment = json.loads(destination.read_bytes())
+            self.assertEqual(environment.pop("HF_HUB_OFFLINE"), "1")
+            if entries:
+                value = environment.pop(settings.MODEL_SNAPSHOTS_ENV)
+                self.assertEqual(settings.read_model_snapshots(value), entries)
+            self.assertEqual(set(environment), {
+                "PATH", "PYTHONPATH", "HOME", "TMPDIR", "PYTHONDONTWRITEBYTECODE",
+            })
+
 
 class StandardLibraryBoundary(unittest.TestCase):
+    THIRD_PARTY = {"converter.py": {"docling"}}
+
     def test_parse_imports_only_standard_library_and_its_own_modules(self) -> None:
-        sources = sorted((ROOT / "gideon" / "parse").rglob("*.py"))
+        package = ROOT / "gideon" / "parse"
+        sources = sorted(package.rglob("*.py"))
+        external_by_module: dict[str, set[str]] = {}
         for source in sources:
             with self.subTest(source=source.name):
                 siblings = {item.stem for item in source.parent.glob("*.py")}
-                imports: set[str] = set()
-                for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+                tree = ast.parse(source.read_text(encoding="utf-8"))
+                in_function = {
+                    child
+                    for function in ast.walk(tree)
+                    if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef)
+                    for statement in function.body
+                    for child in ast.walk(statement)
+                    if isinstance(child, ast.Import | ast.ImportFrom)
+                }
+                for node in ast.walk(tree):
                     if isinstance(node, ast.Import):
-                        imports.update(
-                            alias.name.split(".", 1)[0] for alias in node.names
-                        )
+                        names = {alias.name.split(".", 1)[0] for alias in node.names}
                     elif isinstance(node, ast.ImportFrom):
                         if node.level:
                             self.assertEqual(node.level, 1)
@@ -1141,9 +1243,18 @@ class StandardLibraryBoundary(unittest.TestCase):
                                 else {alias.name for alias in node.names}
                             )
                             self.assertEqual(modules - siblings, set())
-                        elif node.module:
-                            imports.add(node.module.split(".", 1)[0])
-                self.assertEqual(imports - set(sys.stdlib_module_names), set())
+                            self.assertNotIn("converter", modules)
+                            continue
+                        assert node.module is not None
+                        names = {node.module.split(".", 1)[0]}
+                    else:
+                        continue
+                    external = names - sys.stdlib_module_names
+                    if external:
+                        self.assertIn(node, in_function, f"top-level import at line {node.lineno}")
+                        module = source.relative_to(package).as_posix()
+                        external_by_module.setdefault(module, set()).update(external)
+        self.assertEqual(external_by_module, self.THIRD_PARTY)
 
 
 if __name__ == "__main__":

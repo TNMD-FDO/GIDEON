@@ -4,7 +4,7 @@ import codecs
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -74,10 +74,28 @@ ROOM_TEXT: Final = (
 UNAVAILABLE_TEXT: Final = "GIDEON could not store this file."
 
 OPEN_SQL: Final = "SELECT * FROM public.upload_open(%s, %s)"
+OPEN_FILE_SQL: Final = "SELECT * FROM public.upload_open_file(%s, %s, %s)"
 STATE_SQL: Final = "SELECT * FROM public.upload_state(%s)"
 EXPIRE_SQL: Final = "SELECT * FROM public.upload_expire(%s)"
 _LOG = logging.getLogger(__name__)
 _HASH = re.compile(r"[0-9a-f]{64}")
+_FILENAME_HEADER: Final = b"x-filename"
+_FILE_ID = re.compile(rb"([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})[_.]?")
+
+
+def _file_id(headers: Iterable[tuple[bytes, bytes]]) -> str | None:
+    """Keep only the frontend's UUID and check its boundary before discarding the name."""
+    prefix = None
+    for name, value in headers:
+        if name.lower() == _FILENAME_HEADER:
+            if prefix is not None:
+                return None
+            # exempt: the pinned frontend's 36-character file id and the character after it,
+            # a contract fact re-read at a frontend pin bump.
+            prefix = value[:37]
+    if prefix is None or (match := _FILE_ID.fullmatch(prefix)) is None:
+        return None
+    return match[1].decode("ascii")
 
 
 class ProcessFailure(Exception):
@@ -217,7 +235,7 @@ class ProcessEndpoint:
         self._connect = AsyncConnection.connect if connect is None else connect
         self._sleep = anyio.sleep if sleep is None else sleep
 
-    async def _document(self, sha256: str) -> _DocumentState:
+    async def _document(self, sha256: str, file_id: str | None) -> _DocumentState:
         record = self._settings.upload_record
         if record is None:
             raise ProcessFailure("settings")
@@ -231,9 +249,11 @@ class ProcessEndpoint:
             user=record.role, password=password, autocommit=True,
         )
         try:
-            doc_id, status, reason, canonical, deadline = await _row(
-                connection, OPEN_SQL, (sha256, DEADLINE_SECONDS),
-            )
+            if file_id is None:
+                row = await _row(connection, OPEN_SQL, (sha256, DEADLINE_SECONDS))
+            else:
+                row = await _row(connection, OPEN_FILE_SQL, (sha256, DEADLINE_SECONDS, file_id))
+            doc_id, status, reason, canonical, deadline = row
             if not isinstance(doc_id, str) or _HASH.fullmatch(doc_id) is None:
                 raise ProcessFailure("record")
             state = _document_state(status, reason, canonical)
@@ -269,6 +289,7 @@ class ProcessEndpoint:
             root = self._settings.upload_store_root
             if root is None:
                 raise ProcessFailure("settings")
+            file_id = _file_id(scope.get("headers", ()))
             stored = await _store_body(Request(scope, receive), root)
             if isinstance(stored, gideon.host.cas.SizeLimitExceeded):
                 await PlainTextResponse(TOO_LARGE_TEXT, status_code=413)(scope, receive, capture)
@@ -277,7 +298,7 @@ class ProcessEndpoint:
                 raise ProcessFailure("store")
 
             async def work() -> None:
-                state = await self._document(stored)
+                state = await self._document(stored, file_id)
                 if state.canonical is not None:
                     await _send_text(root, state.canonical, capture)
                 else:

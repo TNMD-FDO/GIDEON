@@ -13,6 +13,7 @@ from gideon.turn.citation import (
     render_citation,
     source_party,
     writing_attribution,
+    writing_form,
     writing_label,
 )
 
@@ -61,7 +62,9 @@ def _writing(hit: CitationHit) -> str:
     if section in HOLDING_SECTIONS:
         return "majority"
     if section in NAMED_SECTIONS:
-        return f"{section}:author:{author}" if author is not None else f"{section}:document:{hit.doc_id}"
+        key = f"{section}:author:{author}" if author is not None else f"{section}:document:{hit.doc_id}"
+        form = writing_form(hit)
+        return f"{key}:form:{form}" if form is not None else key
     return section
 
 

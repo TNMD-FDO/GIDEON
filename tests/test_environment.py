@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from unittest import mock
 
@@ -41,12 +41,14 @@ def run_comparison(
     *,
     packages: Sequence[environment.InstalledDistribution] = (),
     pip_result: tuple[int, str] = (0, ""),
+    node_version: Callable[[], str] | None = None,
     argv: Sequence[str] = (),
 ) -> tuple[int, str, str, list[str]]:
     """Run the module over injected readings and capture both streams."""
 
     distribution_calls: list[str] = []
     pip_calls: list[str] = []
+    node_calls: list[str] = []
 
     def distributions() -> Sequence[environment.InstalledDistribution]:
         distribution_calls.append("read")
@@ -56,6 +58,12 @@ def run_comparison(
         pip_calls.append("check")
         return pip_result
 
+    def read_node() -> str:
+        node_calls.append("node")
+        if node_version is not None:
+            return node_version()
+        return f"v{environment.NODE_MAJOR_FLOOR}.0.0"
+
     stdout = io.StringIO()
     stderr = io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -64,8 +72,9 @@ def run_comparison(
             root=root,
             distributions=distributions,
             pip_check=pip_check,
+            node_version=read_node,
         )
-    return code, stdout.getvalue(), stderr.getvalue(), distribution_calls + pip_calls
+    return code, stdout.getvalue(), stderr.getvalue(), distribution_calls + pip_calls + node_calls
 
 
 class PinInput(unittest.TestCase):
@@ -77,6 +86,9 @@ class PinInput(unittest.TestCase):
     def forbidden_check(self) -> tuple[int, str]:
         raise AssertionError("the pip-check seam was read")
 
+    def forbidden_node(self) -> str:
+        raise AssertionError("the node-version seam was read")
+
     def test_pin_grammar_skips_comments_and_accepts_surrounding_whitespace(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -87,9 +99,9 @@ class PinInput(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("equal to requirements-dev.txt", stdout)
         self.assertEqual(stderr, "")
-        self.assertEqual(calls, ["read"])
+        self.assertEqual(calls, ["read", "node"])
 
-    def test_missing_pin_file_exits_two_before_reading_either_seam(self) -> None:
+    def test_missing_pin_file_exits_two_before_reading_environment_seams(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             stdout = io.StringIO()
@@ -100,6 +112,7 @@ class PinInput(unittest.TestCase):
                     root=root,
                     distributions=self.forbidden,
                     pip_check=self.forbidden_check,
+                    node_version=self.forbidden_node,
                 )
         self.assertEqual(code, 2)
         self.assertEqual(stdout.getvalue(), "")
@@ -118,6 +131,7 @@ class PinInput(unittest.TestCase):
                     root=root,
                     distributions=self.forbidden,
                     pip_check=self.forbidden_check,
+                    node_version=self.forbidden_node,
                 )
         self.assertEqual(code, 2)
         self.assertEqual(stdout.getvalue(), "")
@@ -138,20 +152,23 @@ class PinInput(unittest.TestCase):
                     root=root,
                     distributions=self.forbidden,
                     pip_check=self.forbidden_check,
+                    node_version=self.forbidden_node,
                 )
         self.assertEqual(code, 2)
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("line 2: package fiction-pkg is pinned more than once", stderr.getvalue())
         self.assertIn("Fix: Repair requirements-dev.txt", stderr.getvalue())
 
-    def test_pins_only_does_not_touch_either_seam_on_valid_or_invalid_input(self) -> None:
+    def test_pins_only_does_not_touch_environment_seams_on_valid_or_invalid_input(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_pins(root, "fictional==1000.0.0")
+            node_version = mock.Mock(side_effect=AssertionError("the node-version seam was read"))
             code, stdout, stderr, calls = run_comparison(
                 root,
                 argv=("--pins-only",),
                 packages=(installed("fictional"),),
+                node_version=node_version,
             )
             self.assertEqual(code, 0)
             self.assertIn("valid exact pins", stdout)
@@ -163,11 +180,13 @@ class PinInput(unittest.TestCase):
                 root,
                 argv=("--pins-only",),
                 packages=(installed("fictional"),),
+                node_version=node_version,
             )
         self.assertEqual(code, 2)
         self.assertEqual(stdout, "")
         self.assertIn("Fix: Repair requirements-dev.txt", stderr)
         self.assertEqual(calls, [])
+        node_version.assert_not_called()
 
     def test_names_are_normalized_on_both_sides(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -238,7 +257,7 @@ class Comparison(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("pip check passed", stdout)
         self.assertEqual(stderr, "")
-        self.assertEqual(calls, ["read", "check"])
+        self.assertEqual(calls, ["read", "check", "node"])
 
     def test_all_five_finding_kinds_are_collected_with_pip_lines_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -269,7 +288,7 @@ class Comparison(unittest.TestCase):
             )
         self.assertEqual(code, 1)
         self.assertEqual(stdout, "")
-        self.assertEqual(calls, ["read", "check"])
+        self.assertEqual(calls, ["read", "check", "node"])
         self.assertIn("package outside-package==1000.0.0", stderr)
         self.assertIn("package missing-package==1000.0.0 is not installed", stderr)
         self.assertIn("package wrong-package is installed at 999.0.0, expected 1000.0.0", stderr)
@@ -290,7 +309,7 @@ class Comparison(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("pip check did not run", stdout)
         self.assertEqual(stderr, "")
-        self.assertEqual(calls, ["read"])
+        self.assertEqual(calls, ["read", "node"])
 
     def test_empty_pip_check_output_names_the_exit_without_attributing_a_package(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -307,6 +326,94 @@ class Comparison(unittest.TestCase):
         self.assertNotIn("package pip:", stderr)
 
 
+class NodeFinding(unittest.TestCase):
+    """The node floor is checked independently of the interpreter's pins."""
+
+    def test_absent_and_unreadable_node_have_the_distribution_fix(self) -> None:
+        for error, detail in (
+            (FileNotFoundError("fictitious absent node"), "node is not on PATH"),
+            (PermissionError("fictitious unreadable node"), "cannot read node --version"),
+            (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "fictitious invalid output"), "cannot read node --version"),
+        ):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_pins(root, "root-package==1000.0.0")
+                code, stdout, stderr, calls = run_comparison(
+                    root, packages=(installed("root-package"),), node_version=mock.Mock(side_effect=error),
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertEqual(calls, ["read", "node"])
+                self.assertEqual(stderr.splitlines(), [f"environment: {detail}", f"environment: Fix: {environment.NODE_FIX}"])
+                self.assertIn("distribution's nodejs package", stderr)
+
+    def test_unparseable_node_version_is_a_finding(self) -> None:
+        for version in ("", "fictitious version", f"v{environment.NODE_MAJOR_FLOOR}.fictitious"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_pins(root, "root-package==1000.0.0")
+                code, stdout, stderr, calls = run_comparison(
+                    root, packages=(installed("root-package"),), node_version=mock.Mock(return_value=version),
+                )
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertEqual(calls, ["read", "node"])
+                self.assertIn("cannot parse node --version output", stderr)
+                self.assertIn(f"environment: Fix: {environment.NODE_FIX}", stderr)
+
+    def test_major_floor(self) -> None:
+        floor = environment.NODE_MAJOR_FLOOR
+        for major in (floor - 1, floor, floor + 1):
+            with self.subTest(major=major), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_pins(root, "root-package==1000.0.0")
+                code, stdout, stderr, calls = run_comparison(
+                    root, packages=(installed("root-package"),), node_version=mock.Mock(return_value=f"v{major}.0.0\n"),
+                )
+                self.assertEqual(calls, ["read", "node"])
+                if major < floor:
+                    self.assertEqual(code, 1)
+                    self.assertEqual(stdout, "")
+                    self.assertIn(f"node is at major {major}, expected at least {floor}", stderr)
+                    self.assertIn(f"environment: Fix: {environment.NODE_FIX}", stderr)
+                else:
+                    self.assertEqual(code, 0)
+                    self.assertEqual(stderr, "")
+                    self.assertIn(f"node major >= {floor}", stdout)
+
+    def test_pin_and_node_findings_have_their_own_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_pins(root, "root-package==1000.0.0")
+            code, stdout, stderr, calls = run_comparison(
+                root, node_version=lambda: f"v{environment.NODE_MAJOR_FLOOR - 1}.0.0",
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertEqual(calls, ["read", "node"])
+        self.assertIn("package root-package==1000.0.0 is not installed", stderr)
+        self.assertIn("node is at major", stderr)
+        self.assertEqual(stderr.count("environment: Fix:"), 2)
+        self.assertIn(f"environment: Fix: {environment.NODE_FIX}", stderr)
+
+    def test_node_command_failure_is_a_finding_even_with_version_output(self) -> None:
+        command = ("node", "--version")
+        result = subprocess.CompletedProcess(command, 1, f"v{environment.NODE_MAJOR_FLOOR}.0.0\n", "")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_pins(root, "root-package==1000.0.0")
+            with mock.patch.object(environment.subprocess, "run", return_value=result) as run:
+                code, stdout, stderr, calls = run_comparison(
+                    root, packages=(installed("root-package"),), node_version=environment.read_node_version,
+                )
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertEqual(calls, ["read", "node"])
+        self.assertIn("cannot read node --version", stderr)
+        self.assertIn(f"environment: Fix: {environment.NODE_FIX}", stderr)
+        run.assert_called_once_with(command, capture_output=True, check=False, text=True)
+
+
 class Fixes(unittest.TestCase):
     """The environment repair names the linked or owned interpreter prefix."""
 
@@ -320,6 +427,7 @@ class Fixes(unittest.TestCase):
                 root=root,
                 distributions=lambda: (installed("outside-package"),),
                 pip_check=lambda: (0, ""),
+                node_version=lambda: f"v{environment.NODE_MAJOR_FLOOR}.0.0",
             )
         return code, stderr.getvalue()
 

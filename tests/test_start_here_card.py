@@ -44,9 +44,6 @@ _RETIRED_NAME_PATTERN = re.compile(r"\b" + r"[ \t]+".join(_RETIRED_CARD_NAME.spl
 _KEPT_NAME_LINES = {(Path("CONTEXT.md"), f"_avoid_: {_RETIRED_CARD_NAME}, cheat sheet")}
 _STAND_INS = {
     "<tag>": "v9.9.9",
-    "<label>": "example-set",
-    "<YYYY-MM>": "2026-09",
-    "<dir>": "/root/example-packet",
 }
 
 
@@ -438,7 +435,7 @@ def _seed(root: Path) -> None:
         for entry in situation.entries
     ]
     examples = [
-        example.replace("staging|target", "staging").replace("<tag>", "v9.9.9").replace("<dir>", "/root/example-packet")
+        example.replace("staging|target", "staging").replace("<tag>", "v9.9.9")
         for example in examples
     ]
     halfway = len(examples) // 2

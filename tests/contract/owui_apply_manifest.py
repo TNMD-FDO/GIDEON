@@ -22,10 +22,10 @@ are visible through signed-in config routes and return to their rendered values
 after a frontend restart clears the panel edits. The banner list follows the
 supplied set and starts empty after a restart.
 
-The feedback cases read a rated turn through the snapshot statement and list
-and delete another account's rating with the break-glass session. The capture
-case copies a Legal rating and its update, distinguishes unrated and unreadable
-rows, and reads the chat before and after its owner deletes it. It also checks
+The feedback cases list and delete another account's rating with the
+break-glass session. The capture case copies a Legal rating and its update,
+distinguishes unrated and unreadable rows, and reads the chat before and after
+its owner deletes it. It also checks
 that both reader roles are refused the question and answer, that the metrics role
 reads only its granted columns and the session role none, and that the Postgres log
 holds no text after a forced write failure.
@@ -33,7 +33,7 @@ holds no text after a forced write failure.
 The session reader retains socket access to GIDEON, lacks access to the frontend
 database, creates no large object, and can only set a password that stays expired
 until reconvergence clears it. The upload cases exercise the schema's guarded
-attempt transitions, transaction rollback, row locking and role permissions.
+attempt transitions, frontend file id binding, transaction rollback, row locking and role permissions.
 
 The frontend upload cases send text, audio and video/webm files to the stub
 extraction hook, check a staged media refusal in the stored file, and prove
@@ -67,11 +67,12 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 import wave
 import zipfile
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -108,9 +109,8 @@ from gideon.host.render.owui import (
 from gideon.host.report import Problem
 from gideon.host.site import group_name, load_site
 from gideon.host.sysio import RealHost
-from gideon.improvement import keptfeedback, owuifeedback, owuisnapshot
+from gideon.improvement import keptfeedback, owuifeedback
 from gideon.improvement.feedback import DOWN_REASONS, FeedbackReading, FeedbackRecord
-from gideon.improvement.snapshot import RatedTurn, SnapshotReading
 
 MANIFEST = ROOT / "tests/fixtures/render/example/open-webui/manifest.yaml"
 COMPOSE_TEMPLATE = ROOT / "tests/contract/compose.yaml"
@@ -1004,9 +1004,17 @@ class ApplyManifestContract(FrontendContract):
             time.sleep(0.5)
         self.fail(f"File {file_id} did not reach a terminal status within {UPLOAD_STATUS_TIMEOUT_SECONDS:g} seconds.")
 
-    def _assert_process_record(self, content_type: str, contents: bytes, status: int) -> None:
+    def _assert_process_record(
+        self, uploaded: owui.Response, content_type: str, contents: bytes, status: int, *, boundary: str = "underscore",
+    ) -> None:
+        assert isinstance(uploaded.body, Mapping)
+        file_id = uploaded.body["id"]
+        assert isinstance(file_id, str)
+        self.assertRegex(file_id, r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
         self.assertEqual(self._process_records(), [{
             "key_matched": True,
+            "file_id": file_id,
+            "boundary": boundary,
             "content_type": content_type,
             "byte_count": len(contents),
             "sha256": hashlib.sha256(contents).hexdigest(),
@@ -1026,7 +1034,16 @@ class ApplyManifestContract(FrontendContract):
                 data = self._processed_file(admin, uploaded)
                 self.assertEqual(data["status"], "completed")
                 self.assertEqual(data["content"], text)
-                self._assert_process_record(content_type, contents, 200)
+                self._assert_process_record(uploaded, content_type, contents, 200)
+
+    def test_oversized_basename_reaches_the_hook_with_the_id_and_extension(self) -> None:
+        # The basename fits alone but exceeds the filesystem limit with the id prepended.
+        filename = "FICTITIOUS_LONG_NAME_" + "x" * 220 + ".txt"
+        contents = b"FICTITIOUS_LONG_NAME_CONTENT"
+        admin, uploaded = self._upload_to_frontend(filename, "text/plain", contents)
+        data = self._processed_file(admin, uploaded)
+        self.assertEqual(data["status"], "completed")
+        self._assert_process_record(uploaded, "text/plain", contents, 200, boundary="dot")
 
     def test_upload_media_refusals_keep_the_hooks_error_text(self) -> None:
         refusal = "Fictitious media refusal."
@@ -1038,7 +1055,7 @@ class ApplyManifestContract(FrontendContract):
                 data = self._processed_file(admin, uploaded)
                 self.assertEqual(data["status"], "failed")
                 self.assertEqual(data["error"], f"Error loading document: 422 {refusal}")
-                self._assert_process_record(content_type, contents, 422)
+                self._assert_process_record(uploaded, content_type, contents, 422)
 
     def test_zero_byte_upload_is_refused_before_the_extraction_hook(self) -> None:
         _, uploaded = self._upload_to_frontend("fictitious-empty.txt", "text/plain", b"")
@@ -1250,6 +1267,111 @@ class ApplyManifestContract(FrontendContract):
         ))
         self.assertEqual(jobs, [{"id": job_id, "args": {"doc_id": doc_id, "sha256": sha256}}])
 
+    def _upload_open_file(self, sha256: str, file_id: str) -> dict[str, Any]:
+        return json.loads(self._upload_sql(
+            f"SELECT row_to_json(r) FROM upload_open_file('{sha256}', 600, '{file_id}') AS r;",
+            role="gideon_upload",
+        ))
+
+    def test_upload_open_file_records_each_id_once_and_cascades_on_delete(self) -> None:
+        sha256 = hashlib.sha256(b"FICTITIOUS_SHARED_UPLOAD").hexdigest()
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        opened = self._upload_open_file(sha256, first)
+        self.assertEqual(opened["state"], "opened")
+        doc_id = opened["doc_id"]
+        self.assertEqual(doc_id, hashlib.sha256(b"matter\n" + sha256.encode("ascii")).hexdigest())
+        rows = f"SELECT row_to_json(f) FROM owui_files AS f WHERE doc_id = '{doc_id}' ORDER BY file_id;"
+        original = json.loads(self._upload_sql(rows))
+        self.assertEqual((original["file_id"], original["doc_id"]), (first, doc_id))
+        self.assertIsNotNone(original["seen_at"])
+        joined = self._upload_open(sha256)
+        self.assertEqual(self._upload_open_file(sha256, second), joined)
+        standing = self._upload_sql(rows)
+        bindings = [json.loads(row) for row in standing.splitlines()]
+        self.assertEqual([row["file_id"] for row in bindings], sorted((first, second)))
+        self.assertIn(original, bindings)
+        self.assertEqual(self._upload_open_file(sha256, first), joined)
+        self.assertEqual(self._upload_sql(rows), standing)
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM procrastinate_jobs WHERE lock = '{doc_id}';"), "1")
+
+        other = hashlib.sha256(b"FICTITIOUS_OTHER_UPLOAD").hexdigest()
+        other_id = hashlib.sha256(b"matter\n" + other.encode("ascii")).hexdigest()
+        for file_id in (first, "FICTITIOUS_INVALID_ID"):
+            with self.subTest(file_id=file_id):
+                refused = self._capture_psql(
+                    f"SELECT * FROM upload_open_file('{other}', 600, '{file_id}');", role="gideon_upload",
+                )
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("P0001", refused.stderr)
+                self.assertEqual(self._upload_sql(rows), standing)
+                self.assertEqual(self._upload_sql(f"SELECT count(*) FROM documents WHERE doc_id = '{other_id}';"), "0")
+        self._upload_sql(f"DELETE FROM documents WHERE doc_id = '{doc_id}';", role=keptturns.SUPERUSER)
+        self.assertEqual(self._upload_sql(rows), "")
+
+    def test_upload_open_file_room_refusal_leaves_no_file_or_document(self) -> None:
+        sha256 = hashlib.sha256(b"FICTITIOUS_NO_ROOM").hexdigest()
+        file_id = str(uuid.uuid4())
+        self._upload_sql("SELECT room_read(0, 0, 0, 0, 600);")
+        try:
+            refused = self._upload_open_file(sha256, file_id)
+            self.assertEqual((refused["state"], refused["failure_reason"]), ("failed", "room"))
+            self.assertEqual(self._upload_sql(f"SELECT count(*) FROM owui_files WHERE file_id = '{file_id}';"), "0")
+            self.assertEqual(self._upload_sql(f"SELECT count(*) FROM documents WHERE doc_id = '{refused['doc_id']}';"), "0")
+        finally:
+            self._upload_sql("SELECT room_read(1000000, 0, 0, 0, 600);")
+
+    def test_upload_open_file_concurrent_conflict_rolls_back_the_document_and_job(self) -> None:
+        file_id = str(uuid.uuid4())
+        winner = hashlib.sha256(b"FICTITIOUS_WINNING_UPLOAD").hexdigest()
+        loser = hashlib.sha256(b"FICTITIOUS_LOSING_UPLOAD").hexdigest()
+        winner_id = hashlib.sha256(b"matter\n" + winner.encode("ascii")).hexdigest()
+        loser_id = hashlib.sha256(b"matter\n" + loser.encode("ascii")).hexdigest()
+        # The second session must pass the initial lookup and block on the
+        # uncommitted file id after opening its own document and job.
+        winner_sql = (
+            "SET application_name = 'fictitious-file-winner';\n"
+            "BEGIN;\n"
+            f"SELECT state FROM upload_open_file('{winner}', 600, '{file_id}');\n"
+            "DO $wait$ BEGIN "
+            "FOR probe IN 1..300 LOOP "
+            "IF EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+            "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) THEN RETURN; END IF; "
+            "PERFORM pg_sleep(0.1); END LOOP; "
+            "RAISE EXCEPTION 'file id insert never waited'; END; $wait$;\n"
+            "COMMIT;"
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self._capture_psql, winner_sql, role="gideon_upload")
+            bound = time.monotonic() + 20
+            while True:
+                active = self._upload_sql(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    "WHERE application_name = 'fictitious-file-winner' AND state = 'active' "
+                    "AND query LIKE 'DO $wait$%');", role=keptturns.SUPERUSER,
+                )
+                if active == "t":
+                    break
+                if pending.done():
+                    early = pending.result()
+                    self.fail(f"Winner exited before the competing insert ({early.returncode}): {early.stderr}")
+                self.assertLess(time.monotonic(), bound, "The winning transaction never held the file id.")
+                time.sleep(0.1)
+            refused = self._capture_psql(
+                "SET statement_timeout = '35s';\n"
+                f"SELECT * FROM upload_open_file('{loser}', 600, '{file_id}');", role="gideon_upload",
+            )
+            committed = pending.result()
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.assertEqual(committed.stdout.strip(), "opened")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("P0001", refused.stderr)
+        self.assertEqual(self._upload_sql(f"SELECT doc_id FROM owui_files WHERE file_id = '{file_id}';"), winner_id)
+        row = self._upload_row(winner_id)
+        self.assertEqual(row["status"], "processing")
+        self.assertEqual(self._upload_sql(f"SELECT id FROM procrastinate_jobs WHERE lock = '{winner_id}';"), str(row["job_id"]))
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM documents WHERE doc_id = '{loser_id}';"), "0")
+        self.assertEqual(self._upload_sql(f"SELECT count(*) FROM procrastinate_jobs WHERE lock = '{loser_id}';"), "0")
+
     def test_upload_expire_and_reopen_guard_each_attempt(self) -> None:
         sha256, doc_id, old_job = self._new_upload(b"A fictitious lunar archive catalogue.")
         standing = self._upload_row(doc_id)
@@ -1386,6 +1508,7 @@ class ApplyManifestContract(FrontendContract):
         sha256, doc_id, job_id = self._new_upload(b"A fictitious permissions manuscript.")
         hook_only = (
             f"SELECT * FROM upload_open('{sha256}', 600);",
+            f"SELECT * FROM upload_open_file('{sha256}', 600, '{uuid.uuid4()}');",
             f"SELECT * FROM upload_state('{doc_id}');",
         )
         worker_only = (
@@ -1396,13 +1519,14 @@ class ApplyManifestContract(FrontendContract):
         shared = (f"SELECT * FROM upload_expire('{doc_id}');",)
         upload_refusals = (
             "SELECT count(*) FROM documents;",
+            "SELECT count(*) FROM owui_files;",
             "SELECT procrastinate_defer_jobs_v1(ARRAY["
             "ROW('fictional-queue', 'fictional.task', 0, NULL, NULL, '{}'::jsonb, NULL)"
             "]::procrastinate_job_to_defer_v1[]);",
         )
         for role, statements in (
             ("gideon_upload", (*worker_only, *upload_refusals)),
-            ("gideon_worker", hook_only),
+            ("gideon_worker", (*hook_only, "DELETE FROM owui_files WHERE false;")),
             ("gideon_audit", (*hook_only, *worker_only, *shared)),
         ):
             for statement in statements:
@@ -1410,6 +1534,7 @@ class ApplyManifestContract(FrontendContract):
                     refused = self._capture_psql(statement, role=role)
                     self.assertNotEqual(refused.returncode, 0)
                     self.assertIn("42501", refused.stderr)
+        self.assertEqual(self._upload_sql("SELECT * FROM owui_files WHERE false;", role="gideon_worker"), "")
         # Expire is part of both callers' reach.
         self.assertEqual(self._upload_sql(
             f"SELECT status FROM upload_expire('{doc_id}');", role="gideon_worker",
@@ -1639,44 +1764,6 @@ class ApplyManifestContract(FrontendContract):
             "GET", "/api/v1/evaluations/feedbacks/all/export"
         )
         self.assertEqual(exported.status, 403)
-
-    def test_rating_snapshot_statement_reads_the_rated_message_and_its_parent(self) -> None:
-        self._bootstrap_admin()
-        chat_id = "fictional-snapshot-chat"
-        message_id = "fictional-rated-message"
-        parent_id = "fictional-parent-message"
-        question = "Could an invented moon library lend paper stars?"
-        answer = "The invented moon library lends paper stars on Tuesdays."
-        comment = "FICTIONAL_SNAPSHOT_COMMENT_SENTINEL"
-        tag = "FICTIONAL_SNAPSHOT_TAG_SENTINEL"
-        reason = DOWN_REASONS[-1]
-        messages = {
-            parent_id: {"role": "user", "content": question},
-            message_id: {"role": "assistant", "content": answer, "parentId": parent_id},
-        }
-        feedback_id, posted = self._post_rating(
-            chat_id,
-            message_id,
-            data={"reason": reason, "comment": comment, "tags": [tag]},
-            snapshot={"chat": {"chat": {"history": {"messages": messages}}}},
-        )
-        created_at = posted[owuifeedbackshapes.CREATED_AT_KEY]
-        assert type(created_at) is int
-        start, end = created_at - 1, created_at + 1
-        reading = owuisnapshot.read(ContractHost(), self.stack.directory, start, end)
-        self.assertIsInstance(reading, SnapshotReading)
-        assert isinstance(reading, SnapshotReading)
-        self.assertEqual(
-            [turn for turn in reading.turns if turn.feedback_id == feedback_id],
-            [RatedTurn(
-                FeedbackRecord("down", chat_id, message_id, GENERAL_MODEL_ID, created_at, reason),
-                feedback_id, question, answer, "assistant",
-            )],
-        )
-        values = json.dumps(asdict(reading))
-        for sentinel in (comment, tag):
-            self.assertNotIn(sentinel, values)
-            self.assertNotIn(sentinel, repr(reading))
 
     def test_rating_sweep_lists_and_deletes_another_accounts_row(self) -> None:
         self._bootstrap_admin()

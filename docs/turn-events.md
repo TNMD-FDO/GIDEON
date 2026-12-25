@@ -23,9 +23,9 @@ When retrieval finds no support, the stream goes directly from `retrieve` to `an
 | `risk_parenthetical` | String or `null` | The rendered treatment parenthetical. |
 | `badges` | Array of strings | The applicable badge keys in display order. The array can be empty. |
 | `bare_citation` | String | The full-form citation with any section label retained and the treatment parenthetical, badges, and passage marker omitted. |
-| `writing_label` | String or `null` | The citation's section label for a concurrence, dissent, concurrence-dissent, plurality, syllabus, or headmatter, including the author when shown. A footnote whose recorded parent is one of these sections carries its parent's label without the footnote mark. All other sections carry `null`. |
+| `writing_label` | String or `null` | The citation's section label for a concurrence, dissent, concurrence-dissent, plurality, syllabus, or headmatter, including the author and the byline's form when shown. A footnote whose recorded parent is one of these sections carries its parent's label without the footnote mark. All other sections carry `null`. |
 | `treatment_panel` | Object or `null` | The panel's `heading` string and `paragraphs` array of strings in display order. |
-| `payload` | Object | Retrieval metadata for this passage, including its `doc_id` and `section_type`. Passages from the same case share `case`. Passages from the same writing within that case share `writing`. A footnote with a labelled parent takes its parent's `writing`. All other footnotes use the value “footnote”. Group passages into sources by `case` and `writing` together. |
+| `payload` | Object | Retrieval metadata for this passage, including its `doc_id` and `section_type`. Passages from the same case share `case`. Passages from the same writing within that case share `writing` when that writing's label is also the same. A footnote with a labelled parent takes its parent's `writing`. All other footnotes use the value “footnote”. Group passages into sources by `case` and `writing` together. |
 
 The two risk fields are `null` together when there is no signal to display. When the fields are set, `citation` still includes the same parenthetical.
 
@@ -73,7 +73,7 @@ The server sends applicable keys in the order shown. A passage can carry at most
 
 | Field | Type | Meaning |
 |---|---|---|
-| `text` | String | The clean text of one or more checked sentences, or of a refusal after them. The release's `sentence` unit sends sentences as they are checked, so an event can end inside a paragraph. An evaluation turn can select the `paragraph` unit, which sends whole paragraphs. Sentences that are citations alone can make this an empty string. |
+| `text` | String | The clean text of one or more checked sentences, or of a refusal after them. The release's `sentence` unit sends sentences as they are checked, so an event can end inside a paragraph. An evaluation turn can select the `paragraph` unit, which sends whole paragraphs. A shown heading is sent with the first sentence shown under it, and a heading with no sentence shown under it contributes no text or span. Sentences that are citations alone can make this an empty string. |
 | `sentences` | Array of sentence spans | The spans for this release, in order. Their offsets refer to this event's `text`. |
 
 The terminal `answer` carries the same refusal as a closing part.
@@ -89,6 +89,8 @@ The terminal `answer` carries the same refusal as a closing part.
 | `timings_ms` | Object | Durations in milliseconds. An unavailable measurement can be `null`. |
 | `sentences` | Array of sentence spans | The final spans, in order, with offsets into this event's `text`. |
 | `parts` | Array of closing parts | The labelled paragraphs that close the answer. The array can be empty. |
+
+The terminal answer can include a heading absent from earlier `text` events when a repaired sentence is the first shown under it.
 
 ### With `family`
 
@@ -167,14 +169,14 @@ The entries follow the order of the Removal reasons table below. The server incl
 | `quotations` | Array of quotation entries | The verified quotations for the span, in order. The array is empty for untagged sentences, placeholders, and removed sentences. |
 | `reason` | String or `null` | A reason word for a removed sentence. The value is `null` for a displayed sentence or a placeholder. |
 
-A sentence span can hold line breaks and blank lines when its quotation runs over several paragraphs under one source tag.
+A sentence span can hold line breaks and blank lines when its quotation runs over several paragraphs under one source tag. A shown heading and the first sentence shown under it arrive in the same event, and a heading with no sentence shown under it has no text or span.
 
 ### Sentence kinds
 
 | Kind | Meaning |
 |---|---|
 | `source_claim` | A sentence with a source tag for verification against retrieved evidence. |
-| `analysis` | Analysis or connective prose. |
+| `analysis` | Analysis or connective prose. A shown heading carries the kind determined by its own text. |
 | `user_fact` | A sentence that restates details supplied by the user. |
 
 ### Shown words
@@ -215,6 +217,9 @@ Each removed span carries one reason. If several checks fail, the server uses th
 | `form` | String | The citation form the server chose for this mention. |
 | `bare_text` | String | The citation with any pinpoint reference and section label retained and the un-pinciteable line, treatment parenthetical, badges, and passage marker omitted. |
 | `unpinciteable_line` | String or `null` | The line displayed when a full citation uses a reporter citation and the server cannot compute a pinpoint reference. |
+| `pages` | String or `null` | The pinpoint page text as rendered for this mention, if found. |
+| `pincite` | String | Whether a pinpoint reference was found for this mention. |
+| `full_bare_text` | String | The full-form bare citation carrying this mention's pinpoint reference, if found. |
 
 The `text` field includes all the parts omitted from `bare_text`. The server sends `unpinciteable_line` as `null` for short forms and for citations that use a docket number in place of a reporter citation.
 
@@ -224,6 +229,16 @@ The `text` field includes all the parts omitted from `bare_text`. The server sen
 |---|---|
 | `full` | The first displayed citation to a case in the answer. |
 | `short` | A later displayed citation to the same case. |
+
+### Pincite words
+
+| Word | Meaning |
+|---|---|
+| `found` | A reporter citation is shown and the server computed a pinpoint reference. |
+| `unavailable` | A reporter citation is shown and the server could not compute a pinpoint reference. |
+| `none` | No reporter citation is shown, or the mention has no pincite reading. |
+
+The server sends all three fields on both forms, with `pages` a string exactly when `pincite` is `found` and `full_bare_text` equal to `bare_text` on a full form.
 
 ## Quotation entries
 

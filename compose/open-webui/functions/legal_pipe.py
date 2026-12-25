@@ -56,6 +56,8 @@ _TREATMENT_SIGNAL = "%s: treatment signal %s."
 _CITATION_LABEL = "**Citation**"
 _PASSAGE_LABEL = "**Passage**"
 _SOURCE_TREATMENT_NOTE = "%s. Treatment signal %s."
+# No-break spaces and hyphens keep the source pill's number from wrapping out of view.
+_SOURCE_NAME_NO_BREAK = str.maketrans({" ": "\u00a0", "-": "\u2011"})
 
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 _PARAGRAPH_BREAK = re.compile(r"\n[^\S\n]*\n")
@@ -111,6 +113,9 @@ class _CheckedCitation(NamedTuple):
     form: Literal["full", "short"] | None = None
     bare_text: str | None = None
     unpinciteable_line: str | None = None
+    pages: str | None = None
+    pincite: Literal["found", "unavailable", "none"] | None = None
+    full_bare_text: str | None = None
 
 
 class _CheckedQuotation(NamedTuple):
@@ -406,7 +411,19 @@ def _read_citation(
         unpinciteable_line is not None and not isinstance(unpinciteable_line, str)
     ):
         raise _PipeError(_STREAM_ERROR)
-    return _CheckedCitation(offset, passage, before, text, form, bare_text, unpinciteable_line)
+    pincite = citation.get("pincite")
+    pages = citation.get("pages")
+    if pincite not in ("found", "unavailable", "none") or "pages" not in citation:
+        raise _PipeError(_STREAM_ERROR)
+    if pincite == "found":
+        if not isinstance(pages, str) or not pages:
+            raise _PipeError(_STREAM_ERROR)
+    elif pages is not None:
+        raise _PipeError(_STREAM_ERROR)
+    full_bare_text = _text_field(citation, "full_bare_text")
+    return _CheckedCitation(
+        offset, passage, before, text, form, bare_text, unpinciteable_line, pages, pincite, full_bare_text,
+    )
 
 
 def _read_spans(
@@ -780,22 +797,24 @@ def _sources_table(
     spans: list[_CheckedSpan], passages: Mapping[int, _Passage], names: Mapping[_SourceKey, str],
 ) -> str:
     cited: dict[int, _CheckedCitation] = {}
+    unavailable: set[int] = set()
     for span in spans:
         if span.shown != "sentence":
             continue
         for entry in span.citations:
             earlier = cited.get(entry.passage)
-            if earlier is None or (earlier.form != "full" and entry.form == "full"):
+            if earlier is None or (earlier.pincite != "found" and entry.pincite == "found"):
                 cited[entry.passage] = entry
+            if entry.pincite == "unavailable":
+                unavailable.add(entry.passage)
     if not cited:
         return ""
 
     rows = [_table_row(*_TABLE_HEADER), _TABLE_DIVIDER]
     for number, entry in cited.items():
         passage = passages[number]
-        full = entry.form == "full"
-        citation = (entry.bare_text if full else None) or passage.bare_citation or names[_source_key(passage)]
-        no_pincite = full and entry.unpinciteable_line is not None
+        citation = entry.full_bare_text or passage.bare_citation or names[_source_key(passage)]
+        no_pincite = entry.pincite != "found" and number in unavailable
         rows.append(_table_row(_pill(number), citation, _source_notes(passage.badges, no_pincite=no_pincite)))
     return "\n".join(rows)
 
@@ -870,7 +889,7 @@ def _read_passage(payload: dict[str, Any], *, keep: bool) -> tuple[dict[str, Any
         documents.append("\n\n".join((f"**{heading}**", *paragraphs)))
         entries.append({"source": chunk_id})
     source = {
-        "source": {"name": name},
+        "source": {"name": name.translate(_SOURCE_NAME_NO_BREAK)},
         "document": documents,
         "metadata": entries,
     }

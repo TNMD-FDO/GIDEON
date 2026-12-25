@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from gideon.turn.freeform import SentenceReading
 
 # E69: a starting rule set, which kind each sentence is and so which checks it takes.
-KIND_RULE: Final = 4
+KIND_RULE: Final = 5
 
 # exempt: the kind rule's closed vocabulary.
 SentenceKind = Literal["source_claim", "user_fact", "analysis"]
@@ -89,13 +89,14 @@ class UserDetails:
 
 @dataclass(frozen=True, slots=True)
 class Classification:
-    """A sentence's kind, evidence spans, reason words, and outgoing quotation state."""
+    """A sentence's kind, evidence spans, unmatched details, and outgoing quotation state."""
 
     kind: SentenceKind
     matched_spans: tuple[_Span, ...] = field(repr=False)
     unmatched_types: tuple[DetailType, ...]
     quote_open: bool
     quote_mark: str | None = field(repr=False)
+    unmatched_details: tuple[Detail | FigureDetail, ...] = field(default=(), repr=False)
 
 
 def fold_detail(text: str) -> str:
@@ -195,13 +196,13 @@ def _non_figures(
 
 def read_sentence_details(
     text: str, quote_open: bool, case_names: Iterable[str] = (),
-    *, shielded_spans: Iterable[_Span] = (), claim_quotations: bool = True,
+    *, shielded_spans: Iterable[_Span] = (), claim_quotations: bool = True, skipped_spans: Iterable[_Span] = (),
 ) -> tuple[list[Detail | FigureDetail], bool, str | None]:
     """Read figures and the non-figure details that claim their spans."""
 
     shielded = tuple(shielded_spans)
     non_figures, quote_open, mark = _non_figures(text, quote_open, case_names, shielded=shielded, claim_quotations=claim_quotations)
-    claimed = (*shielded, *((detail.start, detail.end) for detail in non_figures))
+    claimed = (*shielded, *skipped_spans, *((detail.start, detail.end) for detail in non_figures))
     readings: list[Detail | FigureDetail] = [*non_figures, *_figures(text, claimed)]
     readings.sort(key=lambda detail: (detail.start, detail.end))
     return readings, quote_open, mark
@@ -246,7 +247,7 @@ def _match(detail: Detail | FigureDetail, user_details: UserDetails) -> _Span | 
 
 def classify_sentence(
     pieces: Iterable[Piece], quote_open: bool, user_details: UserDetails, case_names: Iterable[str],
-    *, reading: SentenceReading | None = None,
+    *, reading: SentenceReading | None = None, skipped_spans: Iterable[_Span] = (),
 ) -> Classification:
     """Classify one closed sentence and carry its quotation state to the next."""
 
@@ -257,14 +258,18 @@ def classify_sentence(
         return Classification("source_claim", (), (), quotation.quote_open, quotation.quote_mark)
 
     shielded_spans = frozenset(reading.shielded_spans if reading is not None else ())
-    readings, quote_open, mark = read_sentence_details(text, quote_open, case_names, shielded_spans=shielded_spans)
+    readings, quote_open, mark = read_sentence_details(
+        text, quote_open, case_names, shielded_spans=shielded_spans, skipped_spans=skipped_spans,
+    )
     matched: list[_Span] = []
     unmatched: dict[DetailType, None] = {}
+    unmatched_details: list[Detail | FigureDetail] = []
     for detail in readings:
         if (span := _match(detail, user_details)) is not None:
             matched.append(span)
         else:
             unmatched[detail.type] = None
+            unmatched_details.append(detail)
     if reading is not None:
         for finding in reading.findings:
             span = finding.start, finding.end
@@ -273,5 +278,5 @@ def classify_sentence(
         matched.sort()
     return Classification(
         "user_fact" if matched else "analysis", tuple(matched), tuple(unmatched),
-        quote_open, mark,
+        quote_open, mark, tuple(unmatched_details),
     )

@@ -43,6 +43,7 @@ from gideon.host.render.owui import (
 from gideon.host.render.services.model_server import model_flag_arguments
 from gideon.host.report import Problem, StageResult, print_stage
 from gideon.host.sysio import Host, LockingHost, PathLike, RealHost
+from gideon.host.turndoor import RUN_TIMEOUT_MARGIN_SECONDS
 from gideon.turn import plan as query_plan
 
 _SITE_PATH: Final[str] = "/etc/gideon/site.yaml"
@@ -63,8 +64,6 @@ EVAL_WIDTH: Final[int] = 4
 # exempt: acceptance bounds, starting values corrected by measurement.  The
 # smoke is a bounded operator check; the timing is not a pass threshold.
 SMOKE_TIMEOUT_SECONDS: Final[int] = 120
-# exempt: acceptance bounds.  Host.run must outlive curl's bound.
-RUN_TIMEOUT_MARGIN_SECONDS: Final[int] = 15
 # exempt: acceptance bounds. The in-container process argv read bound.
 SEQUENCE_CAP_TIMEOUT_SECONDS: Final[int] = 5
 # The nominal needle lengths (32k, 128k, 256k): a product decision, not a starting value.
@@ -1549,9 +1548,9 @@ def _selected_profile(
     """Load the model lock and select the requested hardware profile."""
 
     models_result = models.load_models_lock(models_path, host=io)
-    if models_result.errors or models_result.lock is None:
-        fix = models_result.errors[0].fix if models_result.errors else _models_fix()
-        return Problem(models.render_errors(models_result.errors), fix)
+    if models_result.errors:
+        return Problem(models.render_errors(models_result.errors), models.MODELS_LOCK_FIX)
+    assert models_result.lock is not None
     return models.select_profile(models_result.lock, hardware_profile)
 
 

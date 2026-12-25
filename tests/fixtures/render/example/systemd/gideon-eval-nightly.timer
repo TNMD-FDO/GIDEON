@@ -2,7 +2,7 @@
 Description=Nightly GIDEON evaluation suites
 
 [Timer]
-OnCalendar=*-*-* 21:00:00 America/Chicago
+OnCalendar=*-*-* 22:00:00 America/Chicago
 Persistent=false
 
 [Install]

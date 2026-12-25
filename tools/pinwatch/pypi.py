@@ -7,7 +7,8 @@ PEP 691's JSON representation, PEP 700's separate file/version lists, and
 PEP 792's quarantined-project status, as described in the verified research
 note. A file whose filename version is at or below the current value by PEP
 440's full order is set aside before attribution, as with a legacy upload or a
-pre-release filed under an older release.
+pre-release filed under an older release. The image build tool's
+resolution calls ``pypi_wheel`` for each resolved wheel's published digest.
 """
 
 import json
@@ -247,10 +248,20 @@ def project_page(project: str, version: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _IndexFile:
-    """The validated file fields used by the release walk."""
+    """The file fields used by the release walk and wheel lookup."""
 
     filename: str
     yanked: bool
+    sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WheelDigest:
+    """PyPI's listing and published SHA-256 for an exact wheel filename."""
+
+    listed: bool
+    yanked: bool
+    sha256: str | None
 
 
 def _json(url: str, response: Response) -> object:
@@ -285,7 +296,11 @@ def _index_files(url: str, value: object) -> tuple[_IndexFile, ...]:
         yanked = item.get("yanked", False)
         if not isinstance(yanked, (bool, str)):
             raise FetchError(url, f"files[{index}].yanked is not a boolean or string")
-        files.append(_IndexFile(filename, bool(yanked)))
+        hashes = item.get("hashes")
+        digest = hashes.get("sha256") if isinstance(hashes, Mapping) else None
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            digest = None
+        files.append(_IndexFile(filename, bool(yanked), digest))
     return tuple(files)
 
 
@@ -332,6 +347,27 @@ def _listed_versions(
             )
         listed[identity] = version
     return listed
+
+
+def normalize_project(name: str) -> str:
+    """Return PEP 503's normalized form of a project name."""
+
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def pypi_wheel(fetcher: Fetcher, project: str, filename: str) -> WheelDigest:
+    """Look up one exact wheel filename on the project's PyPI index."""
+
+    url = f"{PYPI_INDEX_ROOT}/{normalize_project(project)}/"
+    response = fetcher.get(url, headers={"Accept": PYPI_ACCEPT})
+    _, files = _index_document(url, _json(url, response))
+    matches = [file for file in files if file.filename == filename]
+    if not matches:
+        return WheelDigest(False, False, None)
+    if len(matches) > 1:
+        raise FetchError(url, f"files lists duplicate filename {filename!r}")
+    wheel = matches[0]
+    return WheelDigest(True, wheel.yanked, wheel.sha256)
 
 
 def pypi_version(fetcher: Fetcher, project: str, current: str) -> str | None:

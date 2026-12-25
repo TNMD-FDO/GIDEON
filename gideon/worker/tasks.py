@@ -16,7 +16,7 @@ import gideon.worker.dupes
 import gideon.worker.upload
 
 from . import agreement as citation_agreement
-from . import binding, room, settings, staging
+from . import binding, reconcile, room, settings, staging
 from . import caselaw as document_ingest
 from . import lexical as lexical_build
 from . import overruled as listed_overrulings
@@ -113,7 +113,7 @@ def caselaw(
         raise document_ingest.CaselawFailure("invalid")
     try:
         document_ingest.ingest(
-            SNAPSHOTS_ROOT, staging.WORK_ROOT, gideon.host.cas.ROOT,
+            staging.WORK_ROOT, gideon.host.cas.ROOT,
             label, snapshot, court, limit, job_id, document_ingest.PsycopgRecord(),
             courts=courts, pipeline=pipeline,
         )
@@ -142,6 +142,38 @@ def upload(context: procrastinate.JobContext, doc_id: str, sha256: str) -> None:
         doc_id, sha256, job_id,
         gideon.worker.upload.PsycopgUploadRecord(worker_settings=configuration),
     )
+
+
+def reconcile_bindings(timestamp: int) -> None:
+    """Reconcile frontend memberships outside the worker's event loop."""
+
+    del timestamp
+    try:
+        _reconcile_bindings()
+    except reconcile.ReconcileFailure as exc:
+        _LOGGER.info("binding reconcile failed reason=%s", exc.reason)
+        raise
+
+
+def _reconcile_bindings() -> None:
+    try:
+        configuration = settings.load_settings()
+    except settings.WorkerSettingsError:
+        reconcile.record_failure("local")
+        raise reconcile.ReconcileFailure("local") from None
+    if not configuration.reader_configured:
+        reconcile.record_failure("local")
+        raise reconcile.ReconcileFailure("local")
+    reader = reconcile.PsycopgFrontendReader(configuration)
+    record = None
+    try:
+        record = reconcile.PsycopgReconcileRecord(worker_settings=configuration)
+        reconcile.run(reader, record)
+    finally:
+        for client in (record, reader):
+            if client is not None:
+                with suppress(Exception):
+                    client.close()
 
 
 def read_room(timestamp: int) -> None:
@@ -185,10 +217,13 @@ def bind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
 def unbind(context: procrastinate.JobContext, kb_id: str, doc_id: str) -> None:
     """Remove one matter binding outside the worker's event loop."""
 
-    _binding_task(context, kb_id, doc_id, "unbind")
+    if _binding_task(context, kb_id, doc_id, "unbind") is True:
+        reconcile.report_removal(kb_id, doc_id)
 
 
-def _binding_task(context: procrastinate.JobContext, kb_id: str, doc_id: str, operation: Literal["bind", "unbind"]) -> None:
+def _binding_task(
+    context: procrastinate.JobContext, kb_id: str, doc_id: str, operation: Literal["bind", "unbind"],
+) -> bool | None:
     job_id = context.job.id
     started = time.monotonic()
     clients: list[binding.BindingRecord | binding.VectorStore | binding.LexicalStore | gideon.worker.dense.Embedder] = []
@@ -221,8 +256,8 @@ def _binding_task(context: procrastinate.JobContext, kb_id: str, doc_id: str, op
             raise failure from None
         if operation == "bind":
             binding.bind(configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store, embedder)
-        else:
-            binding.unbind(configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store)
+            return None
+        return binding.unbind(configuration, kb_id, doc_id, job_id, record, vector_store, lexical_store)
     finally:
         for client in reversed(clients):
             with suppress(Exception):
@@ -273,9 +308,8 @@ def overruled(
 
 
 def lexical(
-    context: procrastinate.JobContext, name: str, collection: str, label: str,
-    snapshot: str, courts: Mapping[str, Mapping[str, object]], pipeline: str,
-    embedding_space: str, inputs_hash: str, *, sample: Mapping[str, object] | None = None,
+    context: procrastinate.JobContext, *, sample: Mapping[str, object] | None = None,
+    **fields: object,
 ) -> None:
     """Build a lexical generation outside the worker's event loop."""
 
@@ -283,12 +317,7 @@ def lexical(
     if job_id is None:
         raise lexical_build.LexicalFailure("invalid")
     lexical_build.build(
-        {
-            "name": name, "collection": collection, "label": label,
-            "snapshot": snapshot, "courts": courts, "pipeline": pipeline,
-            "embedding_space": embedding_space, "inputs_hash": inputs_hash,
-            "sample": sample,
-        },
+        {**fields, "sample": sample},
         job_id, lexical_build.PsycopgGenerations(),
         lexical_build.HttpxStore(), gideon.host.cas.ROOT,
         work_root=staging.WORK_ROOT,
@@ -296,10 +325,9 @@ def lexical(
 
 
 def dense(
-    context: procrastinate.JobContext, name: str, collection: str, label: str,
-    snapshot: str, courts: Mapping[str, Mapping[str, object]], pipeline: str,
-    embedding_space: str, inputs_hash: str, served_model: str, dimensions: int,
+    context: procrastinate.JobContext, served_model: str, dimensions: int,
     limit: int | None = None, *, sample: Mapping[str, object] | None = None, header: str | None = None,
+    **fields: object,
 ) -> None:
     """Build a dense generation outside the worker's event loop."""
 
@@ -319,9 +347,7 @@ def dense(
                     client.close()
         raise
     inputs: dict[str, object] = {
-        "name": name, "collection": collection, "label": label,
-        "snapshot": snapshot, "courts": courts, "pipeline": pipeline,
-        "embedding_space": embedding_space, "inputs_hash": inputs_hash,
+        **fields,
         "served_model": served_model, "dimensions": dimensions, "limit": limit,
         "sample": sample,
     }
@@ -334,9 +360,8 @@ def dense(
 
 
 def dupes(
-    context: procrastinate.JobContext, name: str, collection: str, label: str,
-    snapshot: str, courts: Mapping[str, Mapping[str, object]], pipeline: str,
-    embedding_space: str, inputs_hash: str, *, sample: Mapping[str, object] | None = None,
+    context: procrastinate.JobContext, *, sample: Mapping[str, object] | None = None,
+    **fields: object,
 ) -> None:
     """Cluster a generation outside the worker's event loop."""
 
@@ -344,12 +369,7 @@ def dupes(
     if job_id is None:
         raise gideon.worker.dupes.DupesFailure("invalid")
     gideon.worker.dupes.build(
-        {
-            "name": name, "collection": collection, "label": label,
-            "snapshot": snapshot, "courts": courts, "pipeline": pipeline,
-            "embedding_space": embedding_space, "inputs_hash": inputs_hash,
-            "sample": sample,
-        },
+        {**fields, "sample": sample},
         job_id, gideon.worker.dupes.PsycopgGenerations(),
         gideon.worker.dupes.FileSignatures(),
         gideon.worker.dupes.ProcessSketcher(gideon.host.cas.ROOT),
@@ -357,7 +377,7 @@ def dupes(
     )
 
 
-def register_tasks(app: procrastinate.App) -> None:
+def register_tasks(app: procrastinate.App, *, reader_configured: bool = False) -> None:
     """Register verification, maintenance, and synchronous document and index jobs."""
 
     app.task(name=VERIFY_TASK, queue=VERIFY_QUEUE)(verify)
@@ -376,6 +396,16 @@ def register_tasks(app: procrastinate.App) -> None:
         retry=False,
     )(read_room)
     app.periodic(cron=room.ROOM_CRON)(reading)
+    reconciliation = app.task(
+        name=reconcile.RECONCILE_TASK,
+        queue=reconcile.RECONCILE_QUEUE,
+        queueing_lock=reconcile.RECONCILE_QUEUEING_LOCK,
+        lock=reconcile.RECONCILE_LOCK,
+        priority=reconcile.RECONCILE_PRIORITY,
+        retry=False,
+    )(reconcile_bindings)
+    if reader_configured:
+        app.periodic(cron=reconcile.RECONCILE_CRON)(reconciliation)
     app.task(
         name=FETCH_TASK,
         queue=FETCH_QUEUE,

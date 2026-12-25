@@ -45,6 +45,7 @@ from gideon.evaluation.turns import (
     managed,
     patternbound,
     run,
+    seat,
     session,
 )
 from gideon.host import backuplock, models, nogpu, owuiturn, report, secrets, site
@@ -1523,18 +1524,68 @@ class TurnHarness(TestCase):
         self.assertIn("stack: ci; loaded", stdout.getvalue())
 
     def test_ci_refuses_browser_and_unfiltered_before_signin(self) -> None:
-        for mode, flag in (("browser", "--browser"), ("unfiltered", "--unfiltered")):
-            with self.subTest(mode=mode):
-                output = StringIO()
-                with redirect_stdout(output):
-                    code = cli.main(
-                        ["missing.yaml", "--stack", "ci", flag, "--out", "/tmp/turns-out"],
-                        host=cast(LockingHost, FakeHost()),
-                    )
-                self.assertEqual(code, 1)
-                text = output.getvalue()
-                self.assertIn("--stack production", text)
-                self.assertNotIn("signin:", text)
+        output = StringIO()
+        with redirect_stdout(output):
+            code = cli.main(
+                ["missing.yaml", "--stack", "ci", "--unfiltered", "--out", "/tmp/turns-out"],
+                host=cast(LockingHost, FakeHost()),
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("--stack production", output.getvalue())
+        self.assertNotIn("signin:", output.getvalue())
+
+    def test_ci_browser_hands_off_to_the_seat_and_refuses_root_before_reads(self) -> None:
+        host = FakeHost()
+        output = StringIO()
+        with redirect_stdout(output):
+            code = cli.main(["missing.yaml", "--stack", "ci", "--browser"], host=cast(LockingHost, host))
+        self.assertEqual(code, 1)
+        self.assertIn("preconditions: refuse", output.getvalue())
+        self.assertIn("root", output.getvalue())
+        self.assertIn("session's own account", output.getvalue())
+        self.assertEqual((host.read_paths, host.commands, host.lock_log), ([], [], []))
+
+    def test_production_and_sibling_share_browser_refusals(self) -> None:
+        plain = _chain_file("first")
+        search = "cases:\n  - id: sample\n    prompt: fictional\n    expect: answered\n    search: true\n"
+        table: tuple[tuple[list[str], str, str], ...] = (
+            (["--answers"], plain, "--answers"),
+            (["--stream"], plain, "--stream"),
+            (["--concurrent", "2"], plain, "--concurrent"),
+            (["--model", "legal"], plain, "--model legal"),
+            (["--service"], plain, "--service"),
+            (["--unfiltered"], plain, "--unfiltered"),
+            ([], plain, "--out"),
+            ([], search, "search cases"),
+            ([], _chain_file("first", "second"), "carries follows"),
+        )
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(cli.chromium, "password_file_problem", return_value=None),
+            patch.object(cli.chromium, "read_password", return_value=PASSWORD),
+            patch.object(cli.chromium, "playwright_problem", return_value=None),
+            patch.object(cli.chromium, "browser_problem", return_value=None),
+            patch.object(seat, "password", return_value=seat.Password(PASSWORD)),
+        ):
+            for flags, document, fragment in table:
+                with self.subTest(flags=flags, fragment=fragment):
+                    args = ["--browser", *flags, "--dry-run"]
+                    if fragment != "--out":
+                        args.extend(("--out", str(Path(directory) / "out")))
+                    results = []
+                    for stack, uid in ((PRODUCTION_STACK, 0), (CI_STACK, 1234)):
+                        host = FakeHost(euid=uid)
+                        result = _run_file(
+                            Frontend(guardrail, {}), document, host=host, args=[*args, "--stack", stack],
+                        )
+                        self.assertEqual(result[0], 1, result)
+                        self.assertIn(fragment, result[1])
+                        self.assertIn("Fix:", result[1])
+                        self.assertEqual(host.lock_log, [])
+                        results.append(result)
+                    # Both forms refuse the same flag; a fix may differ where it names a form-only flag.
+                    problems = [(code, [line.split(" Fix:")[0] for line in text.splitlines()]) for code, text, *_ in results]
+                    self.assertEqual(*problems)
 
     def test_missing_rendered_tree_fix_names_stack_writer(self) -> None:
         self.addCleanup(secrets.select_directory, secrets.current_directory())

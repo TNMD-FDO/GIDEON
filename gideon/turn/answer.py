@@ -48,6 +48,7 @@ def _sentence_payloads(spans: Iterable[SentenceSpan]) -> list[SentencePayload]:
                 {
                     "offset": cite.offset, "passage": cite.passage, "before": cite.before, "text": cite.text,
                     "form": cite.form, "bare_text": cite.bare_text, "unpinciteable_line": cite.unpinciteable_line,
+                    "pages": cite.pages, "pincite": cite.pincite, "full_bare_text": cite.full_bare_text,
                 }
                 for cite in span.citations
             ],

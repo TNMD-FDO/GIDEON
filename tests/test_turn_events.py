@@ -145,14 +145,17 @@ class TurnEvents(unittest.TestCase):
                 {
                     "offset": quote_end, "passage": 3, "before": " ", "text": "Fictitious Dock [3]",
                     "form": "full", "bare_text": "Fictitious Dock", "unpinciteable_line": None,
+                    "pages": None, "pincite": "none", "full_bare_text": "Fictitious Dock",
                 },
                 {
                     "offset": boundary, "passage": 1, "before": " ", "text": "Fictitious Zed [1]",
                     "form": "short", "bare_text": "Fictitious Zed", "unpinciteable_line": None,
+                    "pages": None, "pincite": "none", "full_bare_text": "Fictitious Zed v. Quay",
                 },
                 {
                     "offset": boundary, "passage": 2, "before": "; ", "text": "Fictitious Alder [2]",
                     "form": "full", "bare_text": "Fictitious Alder", "unpinciteable_line": None,
+                    "pages": None, "pincite": "none", "full_bare_text": "Fictitious Alder",
                 },
             ],
             "quotations": [{"start": clean.index("“"), "end": quote_end, "whole": False}], "reason": None,
@@ -162,6 +165,7 @@ class TurnEvents(unittest.TestCase):
             "citations": [{
                 "offset": boundary, "passage": 4, "before": "\t", "text": "Fictitious Beacon [4]",
                 "form": "full", "bare_text": "Fictitious Beacon", "unpinciteable_line": None,
+                "pages": None, "pincite": "none", "full_bare_text": "Fictitious Beacon",
             }],
             "quotations": [], "reason": None,
         }
@@ -286,6 +290,7 @@ class TurnEventsDocument(unittest.TestCase):
                 "offset": quote_end, "passage": 1, "before": " ",
                 "text": f"{bare_citation} {line} {parenthetical} {badge_text} [1]",
                 "form": "full", "bare_text": bare_citation, "unpinciteable_line": line,
+                "pages": None, "pincite": "unavailable", "full_bare_text": bare_citation,
             }],
             "quotations": [{"start": text.index("“"), "end": quote_end, "whole": False}], "reason": None,
         }
@@ -375,6 +380,8 @@ class TurnEventsDocument(unittest.TestCase):
         _, _, *forms = self.tables[("Citation entries", "Citation forms")]
         self.assertEqual(dict(forms)["`short`"], "A later displayed citation to the same case.")
         self.assertEqual(get_args(events.CitationForm), get_args(citation.CitationForm))
+        self.assertEqual(self.table_keys("Citation entries", "Pincite words"), set(get_args(events.PinciteWord)))
+        self.assertEqual(get_args(events.PinciteWord), get_args(citation.PinciteWord))
         self.assertEqual(self.table_keys("Answer end words"), set(get_args(events.EndWord)))
         self.assertEqual(self.table_keys("Sentence spans", "Sentence kinds"), set(get_args(events.SentenceKind)))
         self.assertEqual(self.table_keys("Sentence spans", "Shown words"), set(get_args(events.SentenceShown)))

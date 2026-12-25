@@ -2,14 +2,17 @@
 
 A citation tail is a run of flat parenthesized or bracketed groups separated
 by single spaces and ending in a numbered marker. A footnote badge is a flat
-bracketed group. Each tail counts at most once per section type. A tail with
-a footnote badge counts as a footnote alone, so its parent writing's label
+bracketed group. Each tail counts at most once per section type, with the three
+separate opinion types counted together. The ``label_counts`` and
+``required_labels`` mappings use ``separate_opinion`` for their combined count.
+A tail with a footnote badge counts as a footnote alone, so its parent writing's label
 cannot stand in for one missing from another citation. Labels in loose prose
 do not count. A label in a tail counts even when the marker is
 within a quotation. A parenthetical containing another parenthesis is unread.
 
 A case passes when its report is present, every non-body section has at least
-as many labels as the report counts, and a displayed hit of the requested
+as many labels as the report counts (summed across the three separate opinion
+types), and a displayed hit of the requested
 section type belongs to a must-cite source by source id, to another document of
 its recorded cluster, or to a document of another cluster that is the same
 decision by the key below. A document without a key matches by source id or
@@ -100,6 +103,23 @@ NAMED_SECTIONS: Final[Mapping[str, str]] = MappingProxyType({
     "dissent": "dissenting",
     "concurrence_dissent": "concurring in part and dissenting in part",
 })
+SECTION_FORMS: Final = (
+    "dissenting",
+    "concurring",
+    "concurring in the judgment",
+    "concurring in part and dissenting in part",
+    "concurring in part and concurring in the judgment",
+    "concurring in the result",
+    "dissenting in part",
+    "concurring in part",
+    "concurring in the judgment in part and dissenting in part",
+    "concurring and dissenting",
+    "dissenting in part and concurring in part",
+    "concurring specially",
+    "concurring in part, concurring in the judgment in part, and dissenting in part",
+    "concurring in part and concurring in the result",
+)
+_SEPARATE_OPINION: Final = "separate_opinion"
 FOOTNOTE_OPENING: Final = "[fn"
 
 _FOOTNOTE_GROUP: Final = r"\[fn(?: [^()[\]\r\n]+)?\]"
@@ -276,11 +296,17 @@ def _citation_tails(text: str) -> Iterator[tuple[int, tuple[str, ...]]]:
 def _tail_labels(groups: tuple[str, ...]) -> set[str]:
     if any(group == f"{FOOTNOTE_OPENING}]" or group.startswith(f"{FOOTNOTE_OPENING} ") for group in groups):
         return {"footnote"}
-    labels = {section for section, label in SECTION_LABELS.items() if label in groups}
-    for section, participle in NAMED_SECTIONS.items():
-        ending = f", J., {participle})"
-        if any(group.startswith("(") and group.endswith(ending) and len(group) > len(ending) + 1 for group in groups):
-            labels.add(section)
+    labels = {
+        _SEPARATE_OPINION if section in NAMED_SECTIONS else section
+        for section, label in SECTION_LABELS.items() if label in groups
+    }
+    for form in SECTION_FORMS:
+        ending = f", J., {form})"
+        if f"(opinion {form})" in groups or any(
+            group.startswith("(") and group.endswith(ending) and len(group) > len(ending) + 1 for group in groups
+        ):
+            labels.add(_SEPARATE_OPINION)
+            break
     return labels
 
 
@@ -367,7 +393,10 @@ def section_attribution(
     if report is None:
         return SectionAttribution(False, metrics, ("no-report",))
 
-    required = {section: count for section, count in report.sections.items() if section != "majority"}
+    required: Counter[str] = Counter()
+    for section, count in report.sections.items():
+        if section != "majority":
+            required[_SEPARATE_OPINION if section in NAMED_SECTIONS else section] += count
     requested_chunks = tuple(
         chunk for hit in report.displayed_hits
         if (chunk := chunks.get(hit.chunk_id)) is not None and chunk.section_type == section_type
@@ -381,7 +410,7 @@ def section_attribution(
     )
     tagged = tagged_by_source or tagged_by_cluster or tagged_by_decision
     metrics.update(
-        required_labels=required, section_tagged=tagged,
+        required_labels=dict(required), section_tagged=tagged,
         tagged_by_cluster=tagged_by_cluster, tagged_by_decision=tagged_by_decision,
     )
     codes: list[SectionAttributionCode] = []

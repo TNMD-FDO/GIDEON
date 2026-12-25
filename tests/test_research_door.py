@@ -868,6 +868,7 @@ class FullResearchTurn(unittest.TestCase):
             "citations": [{
                 "offset": len(clause), "passage": 1, "before": " ", "text": rendered,
                 "form": "full", "bare_text": "Fictitious Quay", "unpinciteable_line": None,
+                "pages": None, "pincite": "none", "full_bare_text": "Fictitious Quay",
             }],
             "quotations": [], "reason": None,
         }
@@ -1493,6 +1494,7 @@ class FrozenResearchTurn(unittest.TestCase):
                 "citations": [{
                     "offset": len(text) - 1, "passage": passage, "before": " ", "text": citation,
                     "form": "full", "bare_text": citation, "unpinciteable_line": None,
+                    "pages": None, "pincite": "none", "full_bare_text": citation,
                 }], "quotations": [], "reason": None,
             }
 

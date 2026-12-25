@@ -1,11 +1,12 @@
-"""Provision the standalone session hook and its managed settings drop-in."""
+"""Provision the standalone session fence and its managed harness documents."""
 
 import json
 import stat
+import subprocess
 from pathlib import Path
 from typing import Final
 
-from gideon.host import sessionhook
+from gideon.host import sessionadapter, sessionhook
 from gideon.host.steps import (
     CheckResult,
     Disposition,
@@ -19,12 +20,22 @@ from gideon.host.sysio import Host
 _DIRECTORY_MODE: Final = 0o755
 _PROGRAM_MODE: Final = 0o755
 _SETTINGS_MODE: Final = 0o644
-# The harness drops a settings file its user cannot read, so each directory above it is checked.
+# Each managed directory must be open to every session user.
 _SETTINGS_DIRECTORIES: Final = (
     sessionhook.MANAGED_SETTINGS_DIR, str(Path(sessionhook.HOOK_SETTINGS).parent),
+    sessionhook.CODEX_MANAGED_DIR, sessionhook.OPENCODE_MANAGED_DIR, sessionhook.PLUGIN_DIR,
 )
 # exempt: a harness bound on one local process, in seconds.
 _HOOK_TIMEOUT: Final = 10
+MANAGED_MARKER: Final = "Managed by the GIDEON session-hook provision step. Do not edit."
+_CODEX_MARKER_LINE: Final = f"# {MANAGED_MARKER}"
+_OPENCODE_MARKER_LINE: Final = f"// {MANAGED_MARKER}"
+ADAPTER_WITHDRAWALS: Final = (
+    (sessionhook.CODEX_REQUIREMENTS, _CODEX_MARKER_LINE),
+    (sessionhook.OPENCODE_CONFIG, _OPENCODE_MARKER_LINE),
+    (sessionhook.PLUGIN_FILE, None),
+    (sessionhook.ADAPTER_PROGRAM, None),
+)
 _DROP_IN: Final = json.dumps({
     "hooks": {
         "PreToolUse": [{
@@ -40,12 +51,60 @@ _DROP_IN: Final = json.dumps({
     },
 }, indent=2) + "\n"
 
+_PROOF_SESSION_ID: Final = "gideon-provision-proof"
+_PROOF_COMMAND: Final = f"stat {sessionhook.DRILL_ROOT}"
+_PROOF_CALLS: Final = {
+    "codex": {
+        "session_id": _PROOF_SESSION_ID,
+        "turn_id": "gideon-provision-turn",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "cwd": "/",
+        "tool_input": {"command": _PROOF_COMMAND},
+    },
+    "opencode": {
+        "tool": "shell",
+        "input": {"command": _PROOF_COMMAND},
+        "sessionID": _PROOF_SESSION_ID,
+        "directory": "/",
+    },
+}
+
 # A path, the text it holds (None for a directory), its mode, and its finding.
 _Finding = tuple[str, str | None, int, CheckResult | None]
 
 
+def codex_requirements() -> str:
+    """Render the managed Codex hook requirements."""
+
+    return (
+        f"{_CODEX_MARKER_LINE}\n"
+        "[features]\n"
+        "hooks = true\n\n"
+        "[[hooks.PreToolUse]]\n"
+        "[[hooks.PreToolUse.hooks]]\n"
+        'type = "command"\n'
+        f'command = "{sessionhook.ADAPTER_PROGRAM} codex"\n'
+        f"timeout = {_HOOK_TIMEOUT}\n"
+        'onFailure = "block"\n'
+    )
+
+
+def opencode_config() -> str:
+    """Render the managed OpenCode plugin policy and configuration."""
+
+    # The last matching policy decides, so the allow follows the blanket deny.
+    return f"{_OPENCODE_MARKER_LINE}\n" + json.dumps({
+        "policies": [
+            {"action": "plugin.use", "resource": "*", "effect": "deny"},
+            {"action": "plugin.use", "resource": sessionhook.PLUGIN_DIR, "effect": "allow"},
+        ],
+        "plugins": [sessionhook.PLUGIN_DIR],
+    }, indent=2) + "\n"
+
+
 def _directory_check(host: Host, path: str) -> CheckResult | None:
-    """Check that a directory above the drop-in is root's and open to every session user."""
+    """Check that a managed directory is root's and open to every session user."""
 
     fix = f"Make {path} a root-owned directory with mode {_DIRECTORY_MODE:04o}, then re-run provision."
     try:
@@ -70,15 +129,41 @@ def _directory_check(host: Host, path: str) -> CheckResult | None:
     return None
 
 
-def _findings(context: ProvisionContext) -> list[_Finding]:
-    source = Path(sessionhook.__file__)
+def _source_text(source: Path, name: str) -> str:
     try:
-        program_text = source.read_text(encoding="utf-8")
+        return source.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise StepFailure(
-            f"cannot read the release's session hook source {source}: {exc}",
-            "Restore the session hook source in the release checkout, then re-run provision.",
+            f"cannot read the release's {name} source {source}: {exc}",
+            f"Restore the {name} source in the release checkout, then re-run provision.",
         ) from exc
+
+
+def _managed_document_check(host: Host, path: str, expected: str) -> CheckResult | None:
+    fix = f"Repair {path}, then re-run provision."
+    finding = owned_file_check(host, path, expected, _SETTINGS_MODE, fix)
+    if finding is None or finding.disposition is Disposition.UNFIXABLE:
+        return finding
+    # A document with drift is repairable only when absent or carrying our marker.
+    try:
+        current = host.read_text(path)
+    except FileNotFoundError:
+        return finding
+    except (OSError, UnicodeError) as exc:
+        return CheckResult(Disposition.UNFIXABLE, f"cannot read {path}: {exc}", fix)
+    if current.partition("\n")[0] != expected.partition("\n")[0]:
+        return CheckResult(
+            Disposition.UNFIXABLE,
+            f"{path} belongs to another party and GIDEON never overwrites it",
+            f"Ask the owner to move {path} out of the managed path, then re-run provision.",
+        )
+    return finding
+
+
+def _findings(context: ProvisionContext) -> list[_Finding]:
+    program_text = _source_text(Path(sessionhook.__file__), "session hook")
+    adapter_text = _source_text(Path(sessionadapter.__file__), "session adapter")
+    plugin_text = _source_text(Path(__file__).resolve().parent.parent / "sessionplugin.js", "session plugin")
     directories: list[_Finding] = [
         (path, None, _DIRECTORY_MODE, _directory_check(context.host, path))
         for path in _SETTINGS_DIRECTORIES
@@ -89,10 +174,39 @@ def _findings(context: ProvisionContext) -> list[_Finding]:
         ))
         for path, text, mode in (
             (sessionhook.HOOK_PROGRAM, program_text, _PROGRAM_MODE),
+            (sessionhook.ADAPTER_PROGRAM, adapter_text, _PROGRAM_MODE),
+            (sessionhook.PLUGIN_FILE, plugin_text, _SETTINGS_MODE),
             (sessionhook.HOOK_SETTINGS, _DROP_IN, _SETTINGS_MODE),
         )
     ]
+    for path, text in (
+        (sessionhook.CODEX_REQUIREMENTS, codex_requirements()),
+        (sessionhook.OPENCODE_CONFIG, opencode_config()),
+    ):
+        files.append((path, text, _SETTINGS_MODE, _managed_document_check(context.host, path, text)))
     return directories + files
+
+
+def _prove(host: Host) -> None:
+    """Require each installed adapter to refuse the fenced call by effect."""
+
+    fix = "Repair the installed session adapter or hook, then re-run provision."
+    for word, call in _PROOF_CALLS.items():
+        proof = f"{word} session adapter proof"
+        try:
+            result = host.run([sessionhook.ADAPTER_PROGRAM, word], input=json.dumps(call), timeout=_HOOK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise StepFailure(f"{proof} timed out", fix) from None
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise StepFailure(f"{proof} could not run or read its result", fix) from None
+        if result.returncode == 0:
+            raise StepFailure(f"{proof} answered the call", fix)
+        if result.returncode != 2:
+            raise StepFailure(f"{proof} exited {result.returncode}", fix)
+        if result.stdout:
+            raise StepFailure(f"{proof} wrote to stdout", fix)
+        if not result.stderr.startswith(f"{sessionhook.HOOK_IDENTIFIER} (data-path):"):
+            raise StepFailure(f"{proof} returned the wrong refusal rule", fix)
 
 
 class SessionHookStep(Step):
@@ -105,15 +219,18 @@ class SessionHookStep(Step):
     def check(self, context: ProvisionContext) -> CheckResult:
         try:
             findings = _findings(context)
+            for disposition in (Disposition.UNFIXABLE, Disposition.DRIFT):
+                for _, _, _, result in findings:
+                    if result is not None and result.disposition is disposition:
+                        return result
+            _prove(context.host)
         except StepFailure as exc:
             return CheckResult(Disposition.UNFIXABLE, exc.detail, exc.fix)
-        for disposition in (Disposition.UNFIXABLE, Disposition.DRIFT):
-            for _, _, _, result in findings:
-                if result is not None and result.disposition is disposition:
-                    return result
         return CheckResult(
             Disposition.CONVERGED,
-            f"{sessionhook.HOOK_PROGRAM} and {sessionhook.HOOK_SETTINGS} match the release",
+            f"{sessionhook.HOOK_PROGRAM}, {sessionhook.ADAPTER_PROGRAM}, {sessionhook.PLUGIN_FILE}, "
+            f"{sessionhook.HOOK_SETTINGS}, {sessionhook.CODEX_REQUIREMENTS} and {sessionhook.OPENCODE_CONFIG} "
+            "match the release and both adapter proofs passed",
             "",
         )
 
@@ -126,7 +243,7 @@ class SessionHookStep(Step):
             return None
 
         host = context.host
-        # Directories first and the program before the drop-in, so no drop-in names an absent file.
+        # Directories and programs precede the documents so no document names an absent file.
         for path, text, mode, _ in repairs:
             if text is None:
                 host.mkdir(path, mode=mode, parents=True, exist_ok=True)
@@ -134,7 +251,10 @@ class SessionHookStep(Step):
                 host.write_text(path, text, mode=mode)
             host.chmod(path, mode)
             host.chown(path, 0, 0)
+        _prove(host)
         return (
-            "The session fence is installed. A person can remove it by running "
-            f"sudo rm {sessionhook.HOOK_SETTINGS}."
+            "The session fence is installed. Each harness session must restart to pick up the change. "
+            "A person can remove it by running "
+            f"sudo rm {sessionhook.HOOK_SETTINGS}, sudo rm {sessionhook.CODEX_REQUIREMENTS}, "
+            f"and sudo rm {sessionhook.OPENCODE_CONFIG}."
         )

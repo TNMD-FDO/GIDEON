@@ -37,6 +37,7 @@ from gideon.host.sysio import PathLike
 DEFINITION_KEY: Final[str] = "definition"
 DOOR_KEY: Final[str] = "door"
 CONFIG_HASH_KEY: Final[str] = "config_hash"
+QUERY_PLAN_KEY: Final[str] = "query_plan"
 TURN_OVERRIDES_KEY: Final[str] = "turn_overrides"
 REQUIRED_OVERRIDES_KEY: Final[str] = "required_overrides"
 PARTS_KEY: Final[str] = "parts"
@@ -91,9 +92,10 @@ class SliceSpec:
     ``judgments`` names the stores surface for the manifest its definition reads.
     ``accepts_assessments`` is whether ``eval run`` admits ``--assessed``, the
     model assessor's grades file, for the slice. ``accepts_ranked`` admits
-    ``--ranked``. ``run_surfaces`` substitutes the ranked-file surface for
-    Research when an accepted file is supplied, then adds the engine if the
-    run still names Research and its query plan is on. ``door_facts_key``
+    ``--ranked``. ``plan_decides_engine`` is true when the slice names Research
+    without the engine. ``run_surfaces`` substitutes the ranked-file surface for
+    Research when an accepted file is supplied, otherwise adding the engine if
+    ``plan_decides_engine`` and the query plan is on. ``door_facts_key``
     names the run row's overrides key for Research door facts, and
     ``door_definition_id`` optionally records a definition with those facts.
     ``live_only`` requires the stores generation to be live on the selected stack.
@@ -221,12 +223,16 @@ class SliceSpec:
         elif self.door_facts_key is not None or self.door_definition_id is not None:
             raise ValueError("a slice naming Research door facts must name the Research surface")
 
+    @property
+    def plan_decides_engine(self) -> bool:
+        return CallSurface.RESEARCH in self.surfaces and CallSurface.ENGINE not in self.surfaces
+
     def run_surfaces(self, *, has_ranked: bool, query_plan_on: bool) -> frozenset[CallSurface]:
         """Resolve the surfaces for the supplied ranked file and effective query plan."""
 
         if self.accepts_ranked and has_ranked:
             return (self.surfaces - {CallSurface.RESEARCH}) | {CallSurface.RANKED_FILE}
-        if query_plan_on and CallSurface.RESEARCH in self.surfaces and CallSurface.ENGINE not in self.surfaces:
+        if query_plan_on and self.plan_decides_engine:
             return self.surfaces | {CallSurface.ENGINE}
         return self.surfaces
 
@@ -252,6 +258,9 @@ def is_plain_run(spec: SliceSpec, overrides: Mapping[str, object]) -> bool:
     """Whether the recorded overrides contain only the slice's ordinary run facts.
 
     The left-out cases key makes a run non-plain for every slice.
+    A query-plan door fact is plain only for a slice whose plan decides the
+    engine and only at ``on`` or ``off``. Its absence on an otherwise plain row
+    is admitted for runs recorded before the pin.
     """
 
     keys = overrides.keys() - {WIDTH_KEY}
@@ -269,6 +278,10 @@ def is_plain_run(spec: SliceSpec, overrides: Mapping[str, object]) -> bool:
     if not isinstance(door_facts, Mapping):
         return False
     door_keys = {DEFINITION_KEY, DOOR_KEY, CONFIG_HASH_KEY}
+    if QUERY_PLAN_KEY in door_facts:
+        if not spec.plan_decides_engine or door_facts[QUERY_PLAN_KEY] not in ("on", "off"):
+            return False
+        door_keys.add(QUERY_PLAN_KEY)
     required = spec.required_overrides
     if required:
         if (

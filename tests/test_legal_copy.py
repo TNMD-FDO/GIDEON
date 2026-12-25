@@ -128,7 +128,12 @@ class PasteVersions(unittest.TestCase):
             for look in test_legal_pipe.LOOKS:
                 with self.subTest(case=name, look=look):
                     expected = pastes[name][look]
-                    self._assert_versions(case[look]["stored"], html=expected["html"], plain=expected["plain"])
+                    blocks = ACTION._read_blocks(case[look]["stored"])
+                    versions = {"html": ACTION._write_html(blocks), "plain": ACTION._write_plain(blocks)}
+                    self.assertEqual(versions, expected)
+                    for character in ("\u00a0", "\u2011"):
+                        self.assertNotIn(character, versions["plain"])
+                        self.assertNotIn(character, versions["html"])
 
     def test_statutes_paste_in_both_looks_and_keep_separate_warnings_in_cards(self) -> None:
         case = turn_fixture("answer-looks.json")["statutes"]

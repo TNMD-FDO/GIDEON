@@ -1,0 +1,17 @@
+[
+  {"exit_code": 0, "stdout_kind": "empty", "stderr_kind": "any", "outcome": "allow"},
+  {"exit_code": 0, "stdout_kind": "non-json-text", "stderr_kind": "any", "outcome": "allow"},
+  {"exit_code": 0, "stdout_kind": "deny-json", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": 0, "stdout_kind": "block-json", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": 0, "stdout_kind": "allow-with-updated-input", "stderr_kind": "any", "outcome": "rewrite"},
+  {"exit_code": 0, "stdout_kind": "invalid-fields", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": 0, "stdout_kind": "malformed-json", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": 2, "stdout_kind": "any", "stderr_kind": "text", "outcome": "block"},
+  {"exit_code": 2, "stdout_kind": "any", "stderr_kind": "empty", "outcome": "block"},
+  {"exit_code": "other", "stdout_kind": "any", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": "signal", "stdout_kind": "any", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": "timeout", "stdout_kind": "any", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": "io-error", "stdout_kind": "any", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": 126, "stdout_kind": "any", "stderr_kind": "any", "outcome": "block"},
+  {"exit_code": 127, "stdout_kind": "any", "stderr_kind": "any", "outcome": "block"}
+]

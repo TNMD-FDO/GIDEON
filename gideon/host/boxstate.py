@@ -15,6 +15,10 @@ container names, with a checked time value. Nightly timer changes hold one
 lock. A stop arms its return before stopping the timer, and a replacement
 arms a bridge before cancelling the old return. A start confirms the timer
 active before clearing either transient unit.
+Rendered rows report the units directory's state and count, each service in
+name order, the records' agreement and rendered time, then the sibling's source
+mounts. Only absolute working directories and mount sources inside the path
+grammar are printed, with counts of the other values.
 Every refusal names the bound wrapper and its fix on one line, with exit 2
 for arguments or caller and exit 1 for a wrapper failure. No child's output
 or journal message reaches a refusal.
@@ -113,6 +117,17 @@ _UNIT_PROPERTIES = "LoadState,ActiveState,InactiveEnterTimestamp,NextElapseUSecR
 _LOAD_STATES = frozenset({"loaded", "not-found", "masked", "error", "bad-setting", "stub", "merged"})
 _SYSTEMD_FIX = "Restore systemd access for root, then retry the wrapper."
 
+# exempt: a workflow tool's bounds, no product figure
+UNIT_LIMIT: Final = 128
+UNIT_BYTES: Final = 65536
+RECORD_BYTES: Final = 1 << 20
+COMPOSE_BYTES: Final = 1 << 20
+UNIT_NAME_LIMIT: Final = 255
+PATH_LIMIT: Final = 4096
+UNIT_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*\.service")
+PATH_COMPONENT: Final = re.compile(r"[A-Za-z0-9._+-]+")
+SOURCE_MOUNT: Final = r"""^[ \t]*-[ \t]+["']?([^"'\n]*?):{target}(?::[\w,-]+)?["']?[ \t]*$"""
+
 
 class Facts(TypedDict, total=False):
     wrapper_runs: dict[str, tuple[str, ...]]
@@ -121,6 +136,12 @@ class Facts(TypedDict, total=False):
     production_project: str
     ci_project: str
     service_containers: dict[str, str]
+    rendered_root: str
+    units_dir: str
+    manifest_name: str
+    applied_name: str
+    sibling_compose: str
+    source_mount_target: str
 
 
 class Refusal(Exception):
@@ -399,6 +420,125 @@ def _read_containers(
         return [_container_row(document) for document in documents]
     except (ValueError, RecursionError) as exc:
         raise Refusal("Docker returned an unreadable container document.", tool_fix, 1) from exc
+
+
+def _absolute_path(value: str) -> str | None:
+    if len(value) > PATH_LIMIT or not value.startswith("/"):
+        return None
+    path = value.rstrip("/")
+    if not path or any(part in {".", ".."} or not PATH_COMPONENT.fullmatch(part) for part in path[1:].split("/")):
+        return None
+    return path
+
+
+def _rendered_file(directory: int, name: str, limit: int) -> tuple[bytes, int]:
+    """Read a bounded regular file and its mtime from the same descriptor."""
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    with os.fdopen(os.open(name, flags, dir_fd=directory), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular rendered file")
+        content = file.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError("rendered file exceeds the read bound")
+    return content, info.st_mtime_ns // 1_000_000_000
+
+
+def _unit_row(directory: int, name: str) -> dict[str, object]:
+    content, _ = _rendered_file(directory, name, UNIT_BYTES)
+    directories = []
+    other = 0
+    for line in content.decode("utf-8").split("\n"):
+        if line.startswith("WorkingDirectory="):
+            path = _absolute_path(line.removeprefix("WorkingDirectory=").removesuffix("\r"))
+            if path is None:
+                other += 1
+            else:
+                directories.append(path)
+    return {"unit": name, "directories": directories, "other": other}
+
+
+def _rendered_units(root: int, units_dir: str) -> list[dict[str, object]]:
+    try:
+        directory = os.open(units_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+    except FileNotFoundError:
+        return [{"units": "absent", "count": 0}]
+    try:
+        names: list[str] = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.endswith(".service"):
+                    if len(names) >= UNIT_LIMIT:
+                        raise ValueError("too many service files")
+                    names.append(entry.name)
+        rows: list[dict[str, object]] = [{"units": "listed", "count": len(names)}]
+        for name in sorted(names):
+            if len(name) > UNIT_NAME_LIMIT or not UNIT_NAME.fullmatch(name):
+                raise ValueError("invalid service name")
+            rows.append(_unit_row(directory, name))
+        return rows
+    finally:
+        os.close(directory)
+
+
+def _records_row(root: int, facts: Facts) -> dict[str, object]:
+    try:
+        manifest, rendered_at = _rendered_file(root, facts["manifest_name"], RECORD_BYTES)
+    except FileNotFoundError:
+        manifest = None
+    try:
+        applied, _ = _rendered_file(root, facts["applied_name"], RECORD_BYTES)
+    except FileNotFoundError:
+        applied = None
+    if manifest is None or applied is None:
+        return {"records": "missing", "rendered_at": None}
+    return {"records": "agree" if manifest == applied else "differ", "rendered_at": rendered_at}
+
+
+def _sibling_row(facts: Facts) -> dict[str, object]:
+    compose = Path(facts["sibling_compose"])
+    try:
+        directory = os.open(compose.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            content, _ = _rendered_file(directory, compose.name, COMPOSE_BYTES)
+        finally:
+            os.close(directory)
+    except FileNotFoundError:
+        return {"sibling": "absent", "sources": [], "other": 0}
+    pattern = re.compile(SOURCE_MOUNT.format(target=re.escape(facts["source_mount_target"])), re.MULTILINE)
+    sources: set[str] = set()
+    other = 0
+    for match in pattern.finditer(content.decode("utf-8")):
+        path = _absolute_path(match[1])
+        if path is None:
+            other += 1
+        else:
+            sources.add(path)
+    return {"sibling": "listed", "sources": sorted(sources), "other": other}
+
+
+def _rendered_tree(facts: Facts) -> list[dict[str, object]]:
+    try:
+        root = os.open(facts["rendered_root"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return [{"units": "absent", "count": 0}, {"records": "missing", "rendered_at": None}]
+    try:
+        rows = _rendered_units(root, facts["units_dir"])
+        rows.append(_records_row(root, facts))
+        return rows
+    finally:
+        os.close(root)
+
+
+def _read_rendered(facts: Facts, words: Sequence[str], fix: str) -> list[dict[str, object]]:
+    _no_words(words, fix)
+    try:
+        rows = _rendered_tree(facts)
+        rows.append(_sibling_row(facts))
+        return rows
+    except (OSError, ValueError) as exc:
+        raise Refusal("cannot read the rendered state.", "Check the rendered files and their permissions, then retry.", 1) from exc
 
 
 def _priority_counts(text: str) -> dict[str, int]:
@@ -698,6 +838,7 @@ def main(
         "log-counts": (" NAME [NAME ...] --since TIME", partial(_read_log_counts, facts, journalctl=journalctl, run=run, timeout=timeout)),
         "nightly-stop": (' --until "YYYY-MM-DD HH:MM"', partial(timer_change, stop=True)),
         "nightly-start": ("", partial(timer_change, stop=False)),
+        "rendered": ("", partial(_read_rendered, facts)),
     }
     entry = verbs.get(verb)
     wrapper = f"gideon-dev-{verb}" if entry is not None else "boxstate"

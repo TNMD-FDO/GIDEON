@@ -54,7 +54,7 @@ Failure: Stop on an unexpected recreate row; a failed apply calls for `docs/runb
 
 Bring the box to its newest tag first. Fetch the proposal and make a separate checkout of its branch on the box. Keep the install directory at the outgoing tag, so that a failure after the swap can return the box to that tag from there. Confirm the proposal includes current `main`, and record the exact commit to be applied.
 
-Begin before the nightly timer's 21:00 office hour, or after that night's run has ended. If `apply` refuses because an evaluation holds the engine lock, read the named holder and wait for it to finish. Do not stop a run in flight.
+Begin before the nightly timer's 22:00 office hour, or after that night's run has ended. If `apply` refuses because an evaluation holds the engine lock, read the named holder and wait for it to finish. Do not stop a run in flight.
 
 Run every Python command from the proposal checkout with `-B`, including the two commands above, so root leaves no bytecode cache there. The preview's `Services apply would recreate:` row must name exactly `gideon-generator`, `gideon-api`, `gideon-worker`, `gideon-parse-1`, `gideon-parse-2`, and `gideon-egress`. The generator's Compose command contains the pinned `--revision`. The API, worker, parse, and egress services each mount the applying checkout's `gideon` package read-only, so all five mount paths change on the swap. If the row names another service, upgrade the box to the newest tag and reassess before applying this branch.
 

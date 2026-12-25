@@ -20,6 +20,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from acceptancewrap_harness import BOOT, _AcceptanceFixture, wait_for
 from conftest import disable_git_auto_maintenance
 from test_boxstate import (
     CONTAINER_ID,
@@ -58,9 +59,15 @@ from gideon.host import (
     siblingtree,
     sysio,
 )
+from gideon.host.render import command, stackroots
+from gideon.host.render.api import API_MOUNT_TARGET
 from gideon.host.render.ci import CI_PROJECT
 from gideon.host.render.compose import PROJECT_NAME, container_name
-from gideon.host.render.systemd import NIGHTLY_SERVICE_UNIT, NightlyTimerArtifact
+from gideon.host.render.systemd import (
+    NIGHTLY_SERVICE_UNIT,
+    NightlyServiceArtifact,
+    NightlyTimerArtifact,
+)
 from gideon.host.steps import StepFailure
 from gideon.host.steps import devwrappers as wrappers
 from gideon.host.steps.command import COMMAND_PATH, command_text
@@ -182,9 +189,10 @@ class WrapperTests(unittest.TestCase):
                       "ci-program": ("--worktree", "/example/.claude/worktrees/example", "gideon-api"),
                       "apply": (), "render-diff": (), "host-provision": ("--only", "example-step", "--dry-run", "--list"),
                       "upgrade": ("v9875.4.3-rc.1",),
-                      "journal-starts": (), "nightly-rows": (), "containers": (),
+                      "journal-starts": (), "nightly-rows": (), "containers": (), "rendered": (),
                       "log-counts": (self.service, "--since", COUNT_SINCE),
-                      "nightly-stop": ("--until", TIMER_UNTIL.strftime("%Y-%m-%d %H:%M")), "nightly-start": ()}
+                      "nightly-stop": ("--until", TIMER_UNTIL.strftime("%Y-%m-%d %H:%M")), "nightly-start": (),
+                      "acceptance": ("v9875.4.3-rc.1",)}
         self.valid.update({verb: form[0] for verb, form in FORMS.items()})
         self.lock_paths = tuple(str(self.root / f"example-{index}.lock") for index in range(len(wrappers.LOCK_PATHS)))
         self.journal_log = self.root / "journal-called"
@@ -224,7 +232,7 @@ class WrapperTests(unittest.TestCase):
         elif spec.grammar in harnesswrap.VERBS:
             self.write_harness(spec, uid=os.getuid() if uid == "0" else os.getuid() + 1)
             argv = [sys.executable, "-I", str(self.wrapper), *arguments]
-        elif spec.grammar.startswith("ci-"):
+        elif spec.grammar.startswith("ci-") or spec.grammar in {"acceptance", "rendered"}:
             self.wrapper.write_text(wrappers.wrapper_text(spec))
             argv = lock_argv(self.wrapper, uid, *arguments)
         elif spec.grammar in {"nightly-stop", "nightly-start"}:
@@ -258,7 +266,7 @@ class WrapperTests(unittest.TestCase):
             argv, cwd=self.caller,
             env={"PATH": str(self.caller), "HOME": str(self.caller), "LANG": "C",
                  "PYTHONPATH": str(self.pythonpath if spec.grammar in {"journal-starts", "nightly-rows", "containers", "log-counts",
-                                                                     "nightly-stop", "nightly-start"} else self.caller),
+                                                                     "nightly-stop", "nightly-start", "rendered"} else self.caller),
                  "PYTHONSTARTUP": str(self.caller / "sitecustomize.py"), "PYTHONUSERBASE": str(self.caller),
                  report.GIDEON_SESSION_WRAPPER: "fictitious inherited value"},
             input="fictitious input\n", text=True, capture_output=True, check=False, timeout=5,
@@ -301,7 +309,9 @@ class WrapperTests(unittest.TestCase):
         standin.write_text(f"#!{sys.executable}\n"
             "import os, signal\n"
             "def stop(signum, frame):\n"
-            "    print(f'stopped {os.getpid()}', flush=True)\n"
+            # os.write, not print: the signal can land while print's flush still
+            # holds stdout's writer, which a second print re-enters.
+            "    os.write(1, f'stopped {os.getpid()}\\n'.encode())\n"
             "    raise SystemExit(0)\n"
             "signal.signal(signal.SIGTERM, stop)\n"
             "print(f'ready {os.getpid()}', flush=True)\n"
@@ -413,8 +423,11 @@ class WrapperTests(unittest.TestCase):
         for spec in wrappers.WRAPPERS:
             with self.subTest(wrapper=spec.name):
                 text = wrappers.wrapper_text(spec)
+                # The acceptance text embeds the sibling program's source whole, so the name appears there,
+                # though its own harness child runs without the mark.
                 self.assertEqual(report.GIDEON_SESSION_WRAPPER in text, (
                     spec.tree == "install-home" or spec.grammar in harnesswrap.VERBS or spec.grammar.startswith("ci-")
+                    or spec.grammar == "acceptance"
                 ))
                 guarded = spec.grammar in {"apply", "host-provision", "upgrade"}
                 self.assertEqual(spec.requires_session_guard, guarded)
@@ -719,6 +732,38 @@ class WrapperTests(unittest.TestCase):
         self.assertFalse(self.systemctl_log.exists())
         self.assertFalse(self.docker_log.exists())
 
+    def test_rendered_binds_release_paths_and_ignores_the_caller_environment(self) -> None:
+        spec = self.specs["rendered"]
+        self.assertEqual(spec.name, "gideon-dev-rendered")
+        self.assertEqual((spec.command, spec.passes_stdin), ((), False))
+        facts = {
+            "rendered_root": command._RENDERED_DIR,
+            "units_dir": Path(NightlyServiceArtifact.relative_path).parent.name,
+            "manifest_name": command._MANIFEST_NAME,
+            "applied_name": command._APPLIED_NAME,
+            "sibling_compose": str(Path(stackroots.CI_ROOT) / "compose.yaml"),
+            "source_mount_target": API_MOUNT_TARGET,
+        }
+        self.assertEqual(wrappers.wrapper_text(spec), "#!/usr/bin/python3 -I\n" + wrappers._HEADER
+                         + Path(boxstate.__file__).read_text().rstrip()
+                         + f"\nraise SystemExit(main({spec.grammar!r}, sys.argv[1:], {facts!r}))\n")
+        units = self.root / facts["units_dir"]
+        units.mkdir()
+        (units / "example.service").write_text("WorkingDirectory=/example/tree/\n")
+        with (
+            patch.object(command, "_RENDERED_DIR", str(self.root)),
+            patch.object(stackroots, "CI_ROOT", str(self.root / "example-ci")),
+        ):
+            result = self.invoke(spec)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], [
+            {"units": "listed", "count": 1},
+            {"unit": "example.service", "directories": ["/example/tree"], "other": 0},
+            {"records": "missing", "rendered_at": None},
+            {"sibling": "absent", "sources": [], "other": 0},
+        ])
+        self.assertFalse(self.planted.exists())
+
     def test_nightly_timer_wrappers_use_the_timer_fact_and_isolated_program(self) -> None:
         timer = Path(NightlyTimerArtifact.relative_path).name
         facts = {"nightly_timer": timer}
@@ -753,6 +798,15 @@ class WrapperTests(unittest.TestCase):
         report.set_installed_form(True)
         self.assertEqual([wrappers.wrapper_text(spec) for spec in wrappers.WRAPPERS], texts)
 
+    def test_acceptance_text_refuses_before_tools_in_isolation(self) -> None:
+        spec = self.specs["acceptance"]
+        (self.caller / "yaml.py").write_text(f"from pathlib import Path\nPath({str(self.planted)!r}).touch()\n")
+        self.assert_refused(spec, self.invoke(spec, *self.valid[spec.grammar]), "caller has no resolvable non-root sudo account")
+        result = subprocess.run([sys.executable, "-I", str(self.wrapper), "--out", "/example"],
+                                cwd=self.caller, env={"PYTHONPATH": str(self.caller), "PATH": str(self.caller)},
+                                capture_output=True, text=True, check=False)
+        self.assert_refused(spec, result, "arguments")
+
     def test_marker_name_is_reserved_for_the_copy(self) -> None:
         root = Path(__file__).resolve().parent.parent
         self.assertFalse((root / wrappers.MARKER).exists())
@@ -761,6 +815,28 @@ class WrapperTests(unittest.TestCase):
                                     text=True, capture_output=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "")
+
+
+class AcceptanceTextTests(_AcceptanceFixture):
+    def test_built_acceptance_text_is_isolated_and_relays_a_signal(self) -> None:
+        self.configure(mode="interrupt")
+        marker = self.base / "planted"
+        planted = f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
+        (self.primary / "gideon").mkdir()
+        (self.primary / "gideon/__init__.py").write_text(planted)
+        (self.primary / "yaml.py").write_text(planted)
+        process = self.built_process(self.tag, env={"PATH": str(self.primary), "HOME": str(self.primary),
+                                                    "PYTHONPATH": str(self.primary), "SUDO_UID": "hostile", "LANG": "C"})
+        run_id = self.run_id()
+        wait_for(lambda: BOOT in self.rows(run_id))
+        os.kill(process.pid, signal.SIGTERM)
+        out, err = process.communicate(timeout=10)
+        self.assertEqual((process.returncode, err), (1, ""))
+        self.assertIn("fictitious interrupted teardown", out)
+        self.assertIn("stopped: VM absent, run directory absent, firewall rule absent", out)
+        self.assertEqual((self.base / "interrupts").read_text().splitlines(), [run_id])
+        self.assertFalse(marker.exists())
+        self.assert_closed()
 
 
 @unittest.skipUnless(shutil.which("git"), "git is not installed")

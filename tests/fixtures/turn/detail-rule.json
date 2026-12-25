@@ -771,6 +771,42 @@
         {"figures": [{"type": "number", "span": [32, 35], "run_start": 36, "tags": [1], "verdict": "passage_or_record"}], "failures": {}}
       ],
       "tally": {"read": 1, "matched": 1}
+    },
+    {
+      "name": "a surname alone does not supply the whole name",
+      "users": [],
+      "hits": [{"number": 1, "passage": "The fictitious clerk hired Finch."}],
+      "line": "The fictitious clerk hired Rowan Finch [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"names_read": 1, "names_unmatched": 1, "sentences_unmatched_name": 1}
+    },
+    {
+      "name": "the opening name is unmatched and the later name is held",
+      "users": [],
+      "hits": [{"number": 1, "passage": "The fictitious clerk hired Mira Vale."}],
+      "line": "Rowan Finch joined Mira Vale at the fictitious harbor [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"names_read": 2, "names_unmatched": 1, "sentences_unmatched_name": 1}
+    },
+    {
+      "name": "100 does not supply two hundred",
+      "users": [],
+      "hits": [{"number": 1, "passage": "The fictitious keeper counted 100 lanterns."}],
+      "line": "The fictitious keeper counted two hundred lanterns [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"number_words_read": 1, "number_words_passages_lack": 1, "number_words_all_sources_lack": 1}
+    },
+    {
+      "name": "200 supplies two hundred",
+      "users": [],
+      "hits": [{"number": 1, "passage": "The fictitious keeper counted 200 lanterns."}],
+      "line": "The fictitious keeper counted two hundred lanterns [SRC:1].",
+      "answer_findings": [],
+      "sentences": [{"figures": [], "failures": {}}],
+      "tally": {"number_words_read": 1}
     }
   ]
 }

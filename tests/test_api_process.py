@@ -51,6 +51,7 @@ from gideon.worker.upload import ROW_FAILURE_REASONS, document_id
 NOW = datetime(2099, 1, 2, 12, 34, tzinfo=UTC)
 TEXT_MARKER = "FICTITIOUS_UPLOAD_TEXT_MARKER"
 NAME_MARKER = "FICTITIOUS_UPLOAD_NAME_MARKER.txt"
+FILE_ID = "abcdef01-2345-4678-9abc-def012345678"
 ID_MARKER = "FICTITIOUS_UPLOAD_IDENTITY_MARKER"
 EXTRACTION_KEY = "FICTITIOUS_UPLOAD_EXTRACTION_KEY"
 SERVICE_KEY = "FICTITIOUS_UPLOAD_SERVICE_KEY"
@@ -128,6 +129,26 @@ class Record:
 
     async def close(self) -> None:
         self.closed += 1
+
+
+class FileId(unittest.TestCase):
+    def test_accepts_the_frontend_boundaries(self) -> None:
+        for suffix in (b"_name.txt", b".txt", b"", b"_\xff"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(process._file_id([(b"x-filename", FILE_ID.encode() + suffix)]), FILE_ID)
+
+    def test_missing_duplicate_and_malformed_ids_are_ignored(self) -> None:
+        header = b"x-filename"
+        valid = FILE_ID.encode()
+        self.assertIsNone(process._file_id([]))
+        self.assertIsNone(process._file_id([(header, valid), (b"X-Filename", valid)]))
+        for value in (
+            b"tmp12345678.txt", valid.upper(), valid.replace(b"a", b"%61", 1),
+            valid.replace(b"-4", b"-5"), valid.replace(b"-9", b"-7"),
+            valid[:-1], valid + b"-name", valid + b"\n", b" " + valid,
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(process._file_id([(header, value)]))
 
 
 class Process(unittest.TestCase):
@@ -300,6 +321,40 @@ class Process(unittest.TestCase):
             self.assertEqual(record.connects, [])
             self.assertFalse(cas.object_path(SHA256, self.root).exists())
             self.assert_staging_empty()
+
+    def test_open_statement_and_parameters_across_states_with_and_without_a_file_id(self) -> None:
+        self.assertEqual(process.OPEN_FILE_SQL, "SELECT * FROM public.upload_open_file(%s, %s, %s)")
+        for name, statement, parameters in (
+            (NAME_MARKER, process.OPEN_SQL, (SHA256, process.DEADLINE_SECONDS)),
+            (f"{FILE_ID}_{NAME_MARKER}", process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID)),
+        ):
+            for state, reason, status in (
+                ("opened", None, 200), ("processing", None, 200), ("ready", None, 200),
+                ("failed", "empty", 422), ("failed", room.ROOM_REASON, 507),
+            ):
+                with self.subTest(name=name, state=state, reason=reason):
+                    waiting = state in ("opened", "processing")
+                    deadline = NOW + timedelta(seconds=process.DEADLINE_SECONDS) if waiting else None
+                    canonical = self.canonical if state == "ready" else None
+                    steps: list[Step] = [(statement, (DOC_ID, state, reason, canonical, deadline))]
+                    calls: list[tuple[str, tuple[object, ...]]] = [(statement, parameters)]
+                    if waiting:
+                        steps.append((process.STATE_SQL, self.clock.state("ready", canonical=self.canonical)))
+                        calls.append((process.STATE_SQL, (DOC_ID,)))
+                    record = Record(steps)
+                    response = self.request(record, headers={**HEADERS, "X-Filename": name})
+                    self.assertEqual(response.status_code, status)
+                    self.assertEqual(record.calls, calls)
+
+    def test_file_id_refusal_logs_only_the_exception_class(self) -> None:
+        error = psycopg.errors.RaiseException(" ".join(MARKERS))
+        record = Record([(process.OPEN_FILE_SQL, error)])
+        with self.assertLogs(process.__name__, level="WARNING") as logs:
+            response = self.request(record, headers={**HEADERS, "X-Filename": f"{FILE_ID}.txt"})
+        self.assert_reply(response, 503, process.UNAVAILABLE_TEXT)
+        self.assertEqual(record.calls, [(process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID))])
+        self.assertEqual(record.closed, 1)
+        self.assertEqual([row.getMessage() for row in logs.records], [type(error).__name__])
 
     def test_opened_and_processing_attempts_poll_until_ready(self) -> None:
         for opened in ("opened", "processing"):
@@ -492,8 +547,10 @@ class Process(unittest.TestCase):
                 self.assertIn(marker, control)
             logs.records.clear()
 
-            ready = self.ready_record()
-            answer = self.request(ready)
+            marked_headers = {**HEADERS, "X-Filename": f"{FILE_ID}_{NAME_MARKER}"}
+            ready = Record([(process.OPEN_FILE_SQL, (DOC_ID, "ready", None, self.canonical, None))])
+            answer = self.request(ready, headers=marked_headers)
+            self.assertEqual(ready.calls, [(process.OPEN_FILE_SQL, (SHA256, process.DEADLINE_SECONDS, FILE_ID))])
             self.assert_ready(answer)
             self.assertIn(TEXT_MARKER, answer.json()["page_content"])
             marked_upload = b"%PDF-" + TEXT_MARKER.encode()
@@ -502,14 +559,14 @@ class Process(unittest.TestCase):
             reason = allowlist.FORMAT_VERDICTS["pdf"]
             assert isinstance(reason, str)
             type_refused = Record([
-                (process.OPEN_SQL, (marked_doc_id, "opened", None, None,
-                                    NOW + timedelta(seconds=process.DEADLINE_SECONDS))),
+                (process.OPEN_FILE_SQL, (marked_doc_id, "opened", None, None,
+                                         NOW + timedelta(seconds=process.DEADLINE_SECONDS))),
                 (process.STATE_SQL, self.clock.state("failed", reason=reason)),
             ])
-            type_answer = self.request(type_refused, content=marked_upload, headers=HEADERS)
+            type_answer = self.request(type_refused, content=marked_upload, headers=marked_headers)
             self.assert_reply(type_answer, 422, process.TYPE_REFUSAL_TEXTS[reason])
             self.assertEqual(type_refused.calls, [
-                (process.OPEN_SQL, (marked_sha256, process.DEADLINE_SECONDS)),
+                (process.OPEN_FILE_SQL, (marked_sha256, process.DEADLINE_SECONDS, FILE_ID)),
                 (process.STATE_SQL, (marked_doc_id,)),
             ])
             self.assertEqual(type_refused.closed, 1)
@@ -519,12 +576,12 @@ class Process(unittest.TestCase):
                     self.assertNotIn(marker, surface)
             other = Record()
             with patch.object(cas, "put_stream", return_value=Problem(TEXT_MARKER, NAME_MARKER)):
-                refused = self.request(other)
+                refused = self.request(other, headers=marked_headers)
             self.assert_reply(refused, 503, "GIDEON could not store this file.")
             self.assertEqual(other.connects, [])
             for method, path, headers in (
-                ("PUT", process.PROCESS_PATH, {**HEADERS, "Authorization": f"Bearer {SERVICE_KEY}"}),
-                ("POST", "/turn", HEADERS),
+                ("PUT", process.PROCESS_PATH, {**marked_headers, "Authorization": f"Bearer {SERVICE_KEY}"}),
+                ("POST", "/turn", marked_headers),
             ):
                 unauthorized = self.request(other, method=method, path=path, headers=headers)
                 self.assertEqual(unauthorized.status_code, 401)
@@ -534,20 +591,20 @@ class Process(unittest.TestCase):
 
             failed_connect = Record()
             failed_connect.connect_error = psycopg.OperationalError(" ".join(MARKERS))
-            failed_open = Record([(process.OPEN_SQL, psycopg.OperationalError(" ".join(MARKERS)))])
+            failed_open = Record([(process.OPEN_FILE_SQL, psycopg.OperationalError(" ".join(MARKERS)))])
             failed_poll = Record([
-                self.open_row("processing", deadline=NOW),
+                (process.OPEN_FILE_SQL, (DOC_ID, "processing", None, None, NOW)),
                 (process.STATE_SQL, psycopg.OperationalError(" ".join(MARKERS))),
             ])
             failed_expire = Record([
-                self.open_row("processing", deadline=NOW),
+                (process.OPEN_FILE_SQL, (DOC_ID, "processing", None, None, NOW)),
                 (process.STATE_SQL, self.clock.state("processing")),
                 (process.EXPIRE_SQL, psycopg.OperationalError(" ".join(MARKERS))),
             ])
-            malformed = Record([(process.OPEN_SQL, (ID_MARKER, "ready", None, self.canonical, None))])
+            malformed = Record([(process.OPEN_FILE_SQL, (ID_MARKER, "ready", None, self.canonical, None))])
             for record in (failed_connect, failed_open, failed_poll, failed_expire, malformed):
                 with self.subTest(record=record.steps):
-                    failed = self.request(record)
+                    failed = self.request(record, headers=marked_headers)
                     self.assert_reply(failed, 503, "GIDEON could not store this file.")
                     self.assertEqual(record.closed, int(record.connect_error is None))
                     for marker in MARKERS:

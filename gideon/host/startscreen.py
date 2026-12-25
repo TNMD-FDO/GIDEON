@@ -93,7 +93,6 @@ SITUATIONS: Final = (
         (
             Entry("proposals"),
             Entry("feedback review", "--reviewer <role-id>", value=Value("role ID", flag="--reviewer")),
-            Entry("eval candidates", "--out <dir>", value=Value("dir", flag="--out")),
         ),
     ),
     Situation(

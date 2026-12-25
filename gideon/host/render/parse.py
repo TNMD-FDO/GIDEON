@@ -1,8 +1,11 @@
 """Identity, spool paths, and container backstops for the parse services."""
 
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
+
+from gideon.host.models import MODELS_LOCK_FIX, UnservedPin
 
 PARSE_IMAGE_NAME: Final = "gideon-parse"
 PARSE_SERVICE_PREFIX: Final = f"{PARSE_IMAGE_NAME}-"
@@ -23,6 +26,8 @@ PARSE_PRIVATE_DIR_MODE: Final = 0o700
 SOCKET_ENV: Final = "GIDEON_PARSE_SOCKET"
 SCRATCH_ROOT_ENV: Final = "GIDEON_PARSE_SCRATCH_ROOT"
 WRITABLE_LOCATIONS_ENV: Final = "GIDEON_PARSE_WRITABLE_LOCATIONS"
+MODEL_SNAPSHOTS_ENV: Final = "GIDEON_PARSE_MODEL_SNAPSHOTS"
+PARSE_MODEL_NAMES: Final = ("docling-layout", "docling-tables")
 PARSE_WRITABLE_LOCATIONS: Final = (
     str(PARSE_SCRATCH_ROOT), str(PARSE_SPOOL_MOUNT), "/dev/shm", "/dev/mqueue",
 )
@@ -43,6 +48,34 @@ PARSE_HEALTHCHECK: Final[Mapping[str, object]] = {
 }
 # exempt: room to kill and reap a parse and empty its files before the server's drain ends.
 PARSE_STOP_GRACE_PERIOD: Final = "10s"
+
+
+def view_folder_name(repo: str) -> str:
+    """Docling looks up each repository under owner--name."""
+
+    return repo.replace("/", "--")
+
+
+def render_model_snapshots(unserved: tuple[UnservedPin, ...]) -> str:
+    """Write the parse models in service order and their files in lock order."""
+
+    # The disk step imported by weights reads this module's spool constants.
+    from gideon.host import weights
+
+    pins = {pin.name: pin for pin in unserved}
+    entries = []
+    for name in PARSE_MODEL_NAMES:
+        if name not in pins:
+            raise ValueError(
+                f"Cannot render Compose: models.lock's unserved section has no {name} pin, "
+                f"which the parse service reads. {MODELS_LOCK_FIX}"
+            )
+        pin = pins[name]
+        snapshot = weights.repository_dir(pin.repo) / "snapshots" / pin.revision
+        entries.append(
+            (view_folder_name(pin.repo), str(snapshot), [file.path for file in pin.files])
+        )
+    return json.dumps(entries, separators=(",", ":"))
 
 
 def parse_service_names() -> tuple[str, ...]:

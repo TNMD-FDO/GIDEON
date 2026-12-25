@@ -15,6 +15,7 @@
 - `freeform-rule.json` records `FREEFORM_RULE`, fictitious user messages and answer lines, the folded finder's typed findings, and the expected free-form reading of each sentence.
 - `frozen-evidence.json` supplies the pincite turn's final passages in order, with the fixture lockfile label, opinion facts, canonical offsets, and reporter-page data.
 - `generator-astral.sse` supplies a fictitious generator stream with a character outside the Basic Multilingual Plane before a cited sentence in the same paragraph.
+- `heading-rule.json` records `HEADING_RULE` and fictitious closed and open lines with their expected heading shapes, opening number spans, and whether they can still close as a heading.
 - `kind-rule.json` records `KIND_RULE` and fictitious sentences with their expected kinds, matched spans, unmatched types, and quotation states, including the sentence after a joined quotation and a reopening mark inside a carried quotation.
 - `lean-rule.json` records `LEAN_RULE` and fictitious answers with each sentence's line and paragraph positions and expected lean shape.
 - `legal-prompt.json` records a fictitious Legal turn with its citation-bearing history, expected name-only answer, evidence with court-file names and treatment signals, retrieval provenance, question, and assembled messages.

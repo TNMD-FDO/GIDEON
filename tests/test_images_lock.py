@@ -10,9 +10,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from test_improvement_triggers import DictHost
+
 from gideon.host.egress import load_egress_allowlist
 from gideon.host.images import (
     DIGEST,
+    IMAGE_LOCK_FIX,
     SOURCE_REFERENCE,
     AptWatch,
     BuiltImagePin,
@@ -390,13 +393,50 @@ class CommittedLock(unittest.TestCase):
 
 
 class Refusals(unittest.TestCase):
+    def test_fix_restores_from_the_tag_and_points_to_the_lock_section(self) -> None:
+        self.assertEqual(
+            IMAGE_LOCK_FIX,
+            "Restore images.lock from the installed release tag; "
+            "a change to it is a pull request; consult docs/runbooks/release-files.md §3.",
+        )
+        self.assertNotIn("Edit", IMAGE_LOCK_FIX)
+        runbook = Path("docs/runbooks/release-files.md").read_text(encoding="utf-8")
+        self.assertIn("\n## 3. `images.lock`\n", runbook)
+
+    def test_read_and_parse_failures_each_report_one_fix(self) -> None:
+        path = "/fictitious/images.lock"
+        cases: tuple[tuple[str | None, BaseException | None, str], ...] = (
+            (None, None, "missing"),
+            (None, PermissionError(path), "permissions"),
+            (None, OSError("read failure"), "unreadable"),
+            (None, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"), "UTF-8"),
+            ("", None, "empty"),
+            ("[]", None, "root must be a mapping"),
+            ("version: [", None, "YAML parse error"),
+            ("version: 1\nversion: 1\n", None, "duplicate mapping key"),
+        )
+        for text, error, reason in cases:
+            with self.subTest(text=text, error=error):
+                host = DictHost(
+                    files={} if text is None else {path: text},
+                    errors={} if error is None else {path: error},
+                )
+                result = load_image_lock(path, host=host)
+                self.assertFalse(result.ok)
+                self.assertIsNone(result.lock)
+                finding, = result.errors
+                self.assertIsNone(finding.key_path)
+                self.assertIn(reason, finding.problem)
+                self.assertEqual(finding.fix, IMAGE_LOCK_FIX)
+                self.assertTrue(render_errors(result.errors).endswith(f"Fix: {finding.fix}"))
+
     def assert_single_error(self, text: str, key_path: str | None, fragment: str) -> None:
         result = load_text(text)
         self.assertIsNone(result.lock)
         self.assertEqual(len(result.errors), 1, result.errors)
         self.assertEqual(result.errors[0].key_path, key_path)
         self.assertIn(fragment, result.errors[0].problem)
-        self.assertTrue(result.errors[0].fix)
+        self.assertEqual(result.errors[0].fix, IMAGE_LOCK_FIX)
 
     def test_missing_file(self) -> None:
         result = load_image_lock("/tmp/none.lock", host=FakeHost())
@@ -573,7 +613,7 @@ class Refusals(unittest.TestCase):
             assert error.key_path is not None
             with self.subTest(path=error.key_path):
                 self.assertIn(expected[error.key_path.removeprefix("images.postgres.build_files.")], error.problem)
-                self.assertTrue(error.fix)
+                self.assertEqual(error.fix, IMAGE_LOCK_FIX)
         self.assertEqual(render_errors(result.errors).count("Fix:"), len(expected))
 
     def test_unbuilt_sentinels_must_be_paired_and_reference_refuses(self) -> None:

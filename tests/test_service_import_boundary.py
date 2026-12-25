@@ -35,6 +35,7 @@ SHARED_TURN_SOURCES = (
     "gideon/turn/partynames.py",
     "gideon/turn/hold.py", "gideon/turn/kinds.py", "gideon/turn/pincite.py", "gideon/turn/quotes.py",
     "gideon/turn/freeform.py", "gideon/turn/details.py", "gideon/turn/lean.py", "gideon/turn/links.py",
+    "gideon/turn/heading.py",
     "gideon/extraction/__init__.py", "gideon/extraction/contract.py", "gideon/extraction/grammar.py",
 )
 ALLOWED_DEPENDENCIES = frozenset(
@@ -45,6 +46,9 @@ ALLOWED_DEPENDENCIES = frozenset(
 # its callers import it where it is used and refuse by name when it is missing.
 _CASE_ADAPTER = "gideon.casecite.adapter"
 DEFERRED_MODULES = frozenset({_CASE_ADAPTER})
+# The converter loads the parse image's PDF library inside its functions alone,
+# and no other module of its package imports the converter.
+DEFERRED_DEPENDENCIES = {"gideon/parse/converter.py": frozenset({"docling"})}
 _FIX = (
     "Keep service imports at module level and limited to the standard library, "
     "the image dependencies, or the service's declared sources."
@@ -159,6 +163,7 @@ def _internal_import_error(
 def import_violations(
     path: Path, source: str, modules: frozenset[str], *,
     allowed_dependencies: frozenset[str] = ALLOWED_DEPENDENCIES,
+    deferred_dependencies: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Return import violations against one service's declared modules."""
 
@@ -179,11 +184,13 @@ def import_violations(
                 targets = []
                 for alias in node.names:
                     name = f"{base}.{alias.name}"
-                    targets.append(name if name in DEFERRED_MODULES else base)
+                    # A service may mount individual submodules of a host package.
+                    targets.append(name if name in modules or name in DEFERRED_MODULES else base)
         for dotted in dict.fromkeys(targets):
             top = dotted.partition(".")[0]
             if top != "gideon":
-                if top not in sys.stdlib_module_names and top not in allowed_dependencies:
+                deferred = top in deferred_dependencies and not module_level
+                if top not in sys.stdlib_module_names and top not in allowed_dependencies and not deferred:
                     problems.append(
                         _error(
                             path,
@@ -257,9 +264,44 @@ class ServiceImportBoundary(unittest.TestCase):
             dependencies = frozenset() if service in parse_service_names() else ALLOWED_DEPENDENCIES
             for path in sorted(files):
                 with self.subTest(service=service, path=path):
+                    deferred = DEFERRED_DEPENDENCIES.get(path.relative_to(REPO_ROOT).as_posix(), frozenset())
                     self.assertEqual(
-                        import_violations(path, path.read_text(), modules, allowed_dependencies=dependencies), [],
+                        import_violations(
+                            path, path.read_text(), modules,
+                            allowed_dependencies=dependencies, deferred_dependencies=deferred,
+                        ),
+                        [],
                     )
+
+    def test_the_converter_defers_its_one_image_library(self) -> None:
+        self.assertEqual(DEFERRED_DEPENDENCIES, {"gideon/parse/converter.py": frozenset({"docling"})})
+        path = REPO_ROOT / "gideon/parse/converter.py"
+        deferred = DEFERRED_DEPENDENCIES["gideon/parse/converter.py"]
+        sources = declared_sources()
+        for service in (*parse_service_names(), WORKER_SERVICE_NAME):
+            with self.subTest(service=service):
+                modules = declared_modules(sources[service])
+                inside = "def load() -> None:\n    from docling.document_converter import DocumentConverter\n"
+                self.assertEqual(
+                    import_violations(path, inside, modules, allowed_dependencies=frozenset(),
+                                      deferred_dependencies=deferred),
+                    [],
+                )
+                for source in ("import docling\n", "def load() -> None:\n    import onnxruntime\n"):
+                    problems = import_violations(path, source, modules, allowed_dependencies=frozenset(),
+                                                 deferred_dependencies=deferred)
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn("neither stdlib nor an allowed image dependency", problems[0])
+
+    def test_worker_snapshot_requires_the_declared_feedback_shapes(self) -> None:
+        path = REPO_ROOT / "gideon/host/owuitables.py"
+        modules = declared_modules(declared_sources()[WORKER_SERVICE_NAME])
+        shapes = "gideon.host.owuifeedbackshapes"
+        self.assertIn(module_name(path), modules)
+        self.assertIn(shapes, modules)
+        source = path.read_text()
+        self.assertEqual(import_violations(path, source, modules), [])
+        self.assertTrue(import_violations(path, source, modules - {shapes}))
 
     def test_parse_image_refuses_imports_of_other_services_dependencies(self) -> None:
         sources = declared_sources()

@@ -47,6 +47,7 @@ READABLE_TABLES: Final = (
     "panel_grades",
     "search_turns",
     "section_authors",
+    "section_forms",
     "sections",
     "source_snapshots",
     "stage_counts",

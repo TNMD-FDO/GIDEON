@@ -58,7 +58,7 @@ from gideon.host.render.services.worker import (
     WorkerService,
 )
 from gideon.host.secrets import SECRET_REGISTRY
-from gideon.host.stores import ROLE_SPECS
+from gideon.host.stores import DATABASE_SPECS, OWUI_READER_ROLE, ROLE_SPECS
 from gideon.worker import (
     agreement,
     anchors,
@@ -72,6 +72,7 @@ from gideon.worker import (
     metrics,
     opiniontext,
     overruled,
+    reconcile,
     sections,
     settings,
     staging,
@@ -83,6 +84,18 @@ from gideon.worker.pipeline import PIPELINE_VERSION, PIPELINES
 
 
 class WorkerIdentity(unittest.TestCase):
+    def test_reader_matches_the_store_grants_and_reconcile_schedule(self) -> None:
+        self.assertEqual(worker.READER_ROLE, OWUI_READER_ROLE)
+        role = next(spec for spec in ROLE_SPECS if spec.name == worker.READER_ROLE)
+        self.assertEqual(worker.READER_SECRET_NAME, role.secret_name)
+        self.assertEqual(
+            [spec.name for spec in DATABASE_SPECS if role.name in spec.connect_roles],
+            [worker.READER_DATABASE_NAME],
+        )
+        for name in ("RECONCILE_TASK", "RECONCILE_QUEUE", "RECONCILE_CRON"):
+            with self.subTest(name=name):
+                self.assertEqual(getattr(worker, name), getattr(reconcile, name))
+
     def test_binding_identity_matches_the_worker(self) -> None:
         for name in (
             "BIND_TASK", "UNBIND_TASK", "BINDING_QUEUE", "BINDING_PRIORITY",
@@ -301,6 +314,11 @@ class WorkerIdentity(unittest.TestCase):
                 worker.CORPUS_DATABASE_NAME_ENV,
                 worker.CORPUS_DATABASE_ROLE_ENV,
                 worker.CORPUS_PASSWORD_FILE_ENV,
+                worker.READER_DATABASE_HOST_ENV,
+                worker.READER_DATABASE_PORT_ENV,
+                worker.READER_DATABASE_NAME_ENV,
+                worker.READER_DATABASE_ROLE_ENV,
+                worker.READER_PASSWORD_FILE_ENV,
                 worker.CONCURRENCY_ENV,
                 worker.OPENSEARCH_URL_ENV,
                 worker.OPENSEARCH_USER_ENV,
@@ -327,6 +345,11 @@ class WorkerIdentity(unittest.TestCase):
                 settings.CORPUS_DATABASE_NAME_ENV,
                 settings.CORPUS_DATABASE_ROLE_ENV,
                 settings.CORPUS_PASSWORD_FILE_ENV,
+                settings.READER_DATABASE_HOST_ENV,
+                settings.READER_DATABASE_PORT_ENV,
+                settings.READER_DATABASE_NAME_ENV,
+                settings.READER_DATABASE_ROLE_ENV,
+                settings.READER_PASSWORD_FILE_ENV,
                 settings.CONCURRENCY_ENV,
                 settings.OPENSEARCH_URL_ENV,
                 settings.OPENSEARCH_USER_ENV,
@@ -437,6 +460,7 @@ class WorkerBlock(unittest.TestCase):
                 "gideon/host/report.py", "gideon/casecite", "gideon/extraction",
                 "gideon/host/index/sample.py", "gideon/host/index/header.py",
                 "gideon/host/index/matterslayout.py",
+                "gideon/host/owuitables.py", "gideon/host/owuifeedbackshapes.py",
             ),
             "Fix: declare the worker package and its store dependencies.",
         )
@@ -499,7 +523,7 @@ class WorkerBlock(unittest.TestCase):
                         "group_add": [str(rendered_inputs.facts.service_gid)],
                         "secrets": [
                             worker.WORKER_SECRET_NAME, OPENSEARCH_PASSWORD_SECRET_NAME,
-                            QDRANT_SECRET_NAME, EMBED_SECRET_NAME,
+                            QDRANT_SECRET_NAME, EMBED_SECRET_NAME, worker.READER_SECRET_NAME,
                         ],
                         "environment": {
                             worker.DATABASE_HOST_ENV: worker.WORKER_DATABASE_HOST,
@@ -516,6 +540,11 @@ class WorkerBlock(unittest.TestCase):
                             worker.CORPUS_PASSWORD_FILE_ENV: (
                                 f"/run/secrets/{worker.WORKER_SECRET_NAME}"
                             ),
+                            worker.READER_DATABASE_HOST_ENV: worker.WORKER_DATABASE_HOST,
+                            worker.READER_DATABASE_PORT_ENV: str(worker.WORKER_DATABASE_PORT),
+                            worker.READER_DATABASE_NAME_ENV: worker.READER_DATABASE_NAME,
+                            worker.READER_DATABASE_ROLE_ENV: worker.READER_ROLE,
+                            worker.READER_PASSWORD_FILE_ENV: f"/run/secrets/{worker.READER_SECRET_NAME}",
                             worker.CONCURRENCY_ENV: str(worker.WORKER_CONCURRENCY),
                             worker.UPLOAD_STORE_ROOT_ENV: str(cas.ROOT),
                             worker.OPENSEARCH_URL_ENV: f"http://{OPENSEARCH_SERVICE_NAME}:{OPENSEARCH_REST_PORT}",

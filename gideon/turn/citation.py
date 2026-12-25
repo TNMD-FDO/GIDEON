@@ -16,8 +16,8 @@ from gideon.turn.notice import UNPINCITEABLE_LINE
 from gideon.turn.scope import STATE_NAMES
 from gideon.turn.tier import AuthorityTier
 
-# Bump when rendered citation text or the choice of full and short forms changes.
-CITATION_FORMAT: Final = 15
+# Bump when rendered citation text, the section forms, or the choice of full and short forms changes.
+CITATION_FORMAT: Final = 16
 
 SECTION_LABELS: Final[Mapping[str, str]] = MappingProxyType({
     "syllabus": "(syllabus — not the opinion of the Court)",
@@ -41,6 +41,22 @@ NAMED_SECTIONS: Final[Mapping[str, str]] = MappingProxyType({
     "dissent": "dissenting",
     "concurrence_dissent": "concurring in part and dissenting in part",
 })
+SECTION_FORMS: Final = (
+    "dissenting",
+    "concurring",
+    "concurring in the judgment",
+    "concurring in part and dissenting in part",
+    "concurring in part and concurring in the judgment",
+    "concurring in the result",
+    "dissenting in part",
+    "concurring in part",
+    "concurring in the judgment in part and dissenting in part",
+    "concurring and dissenting",
+    "dissenting in part and concurring in part",
+    "concurring specially",
+    "concurring in part, concurring in the judgment in part, and dissenting in part",
+    "concurring in part and concurring in the result",
+)
 # exempt: a closed list of the title words the dump writes where a separate opinion's
 # author should be, read from the installed courts' values; a change moves CITATION_FORMAT.
 _AUTHOR_TITLE_WORDS: Final = frozenset({"justice", "judge", "chief", "court", "the", "mr"})
@@ -152,6 +168,7 @@ _TAG_NUMBER: Final = re.compile(r"[1-9][0-9]*")
 
 RiskState = Literal["negative", "caution"]
 CitationForm = Literal["full", "short"]
+PinciteWord = Literal["found", "unavailable", "none"]
 PinciteState = Literal["pinned", "ranged", "unpinciteable"]
 PinciteCause = Literal["no_reporter", "no_anchor", "unbound", "uncovered"]
 PinciteBasis = Literal["quotation", "passage"]
@@ -237,6 +254,8 @@ class CitationHit:
     case_key: str | None = None
     parent_section_type: str | None = field(default=None, repr=False)
     parent_section_author: str | None = field(default=None, repr=False)
+    section_form: str | None = field(default=None, repr=False)
+    parent_section_form: str | None = field(default=None, repr=False)
 
     @property
     def case(self) -> str:
@@ -807,12 +826,22 @@ def writing_attribution(hit: CitationHit) -> tuple[str, str | None]:
     return hit.section_type, shown_section_attribution(hit)[1]
 
 
-def _writing_section_label(section_type: str, author: str | None) -> str:
+def writing_form(hit: CitationHit) -> str | None:
+    """Return the form shown in the writing's label, including for a footnote."""
+
+    if hit.section_type == "footnote":
+        return hit.parent_section_form if hit.parent_section_type in NAMED_SECTIONS else None
+    return hit.section_form if hit.section_type in NAMED_SECTIONS else None
+
+
+def _writing_section_label(section_type: str, author: str | None, form: str | None) -> str:
     label = SECTION_LABELS.get(section_type)
     if label is None:
         raise ValueError("unsupported citation section type")
     if author:
-        return f"({author}, J., {NAMED_SECTIONS[section_type]})"
+        return f"({author}, J., {form or NAMED_SECTIONS[section_type]})"
+    if form is not None:
+        return f"({form} opinion)" if form in ("concurring", "dissenting") else f"(opinion {form})"
     return label
 
 
@@ -820,7 +849,7 @@ def writing_label(hit: CitationHit) -> str | None:
     """Return the citation's writing label for a labelled writing."""
 
     section_type, author = writing_attribution(hit)
-    return _writing_section_label(section_type, author) if section_type in LABELLED_SECTIONS else None
+    return _writing_section_label(section_type, author, writing_form(hit)) if section_type in LABELLED_SECTIONS else None
 
 
 def _section_label(hit: CitationHit) -> str:
@@ -829,7 +858,7 @@ def _section_label(hit: CitationHit) -> str:
         mark = f"[fn {footnote}]" if footnote else "[fn]"
         label = writing_label(hit)
         return f"{label} {mark}" if label else mark
-    return _writing_section_label(*writing_attribution(hit))
+    return _writing_section_label(*writing_attribution(hit), writing_form(hit))
 
 
 def _badges(hit: CitationHit) -> dict[str, str]:
@@ -846,6 +875,15 @@ def _badges(hit: CitationHit) -> dict[str, str]:
 
 def _writes_unpinciteable_line(cite: str | None, short: bool, pincite: MentionPincite | None) -> bool:
     return not short and cite is not None and pincite is not None and pincite.state == "unpinciteable"
+
+
+def _pincite_word(cite: str | None, pincite: MentionPincite | None) -> PinciteWord:
+    # The same condition that writes a page into the rendered string, so a page is sent exactly when one is shown.
+    if cite is None or pincite is None:
+        return "none"
+    if pincite.state == "unpinciteable":
+        return "unavailable"
+    return "found" if pincite.pages else "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1275,6 +1313,9 @@ class PlacedCitation:
     form: CitationForm
     bare_text: str = field(repr=False)
     unpinciteable_line: str | None = field(repr=False)
+    pages: str | None = field(repr=False)
+    pincite: PinciteWord
+    full_bare_text: str = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1407,9 +1448,13 @@ class CitationRenderer:
                 pincite = pincites[len(citations)] if pincites is not None else None
                 use = CitationUse(piece.hit, piece.hit.case in self._mentioned, pincite)
                 parts = build_citation_parts(use.hit, short=use.short, pincite=use.pincite)
+                word = _pincite_word(shown_cite(use.hit), use.pincite)
+                full_bare_text = build_citation_parts(use.hit, pincite=use.pincite).bare if use.short else parts.bare
                 placed.append(PlacedCitation(
                     layout.offset, before, parts.whole, piece.hit.number,
                     form="short" if use.short else "full", bare_text=parts.bare, unpinciteable_line=parts.line,
+                    pages=pincite.pages if word == "found" and pincite is not None else None,
+                    pincite=word, full_bare_text=full_bare_text,
                 ))
                 citations.append(use)
                 self._record(use)

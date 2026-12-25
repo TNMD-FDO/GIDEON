@@ -262,7 +262,7 @@ _DOCKER_ACCESS_FIX: Final = (
 )
 _BUILD_FIX: Final = "Build it with python3 -m tools.imagebuild {name} --to {registry}."
 _RECORD_FIX: Final = "Fix the lock or fixture regeneration, then re-run image build."
-_PROXY_ARGS: Final = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+PROXY_ARGS: Final = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
 
 
 def _docker_fix() -> str:
@@ -277,11 +277,11 @@ def _child_env(environment: Mapping[str, str] | None) -> dict[str, str] | None:
     return {**os.environ, **environment}
 
 
-def _repository(target: RegistryTarget, name: str) -> str:
+def registry_repository(target: RegistryTarget, name: str) -> str:
     return f"{target.authority}/{target.prefix}{name}"
 
 
-def _docker_error(
+def docker_error(
     action: str, result: subprocess.CompletedProcess[str], *, fix: str
 ) -> BuildResult:
     if result.returncode == 127:
@@ -355,7 +355,7 @@ def build_plan(
 ) -> BuildPlan:
     """Compute the build tag, labels, argv, and context without host access."""
 
-    repository = _repository(target, pin.name)
+    repository = registry_repository(target, pin.name)
     base_tag = pin.base.rsplit(":", 1)[1]
     tag = f"{repository}:{base_tag}-gideon"
     base_reference = f"{repository}@{pin.base_digest}"
@@ -379,7 +379,7 @@ def build_plan(
     # or the dry-run row; it reaches the build only through `_child_env`.
     argv.extend(
         item
-        for name in _PROXY_ARGS
+        for name in PROXY_ARGS
         if name in environment
         for item in ("--build-arg", name)
     )
@@ -468,7 +468,7 @@ def prune(host: Host, plan: BuildPlan) -> PruneResult:
     )
     usage = host.run(plan.usage_argv, env=_child_env(plan.environment))
     if usage.returncode != 0:
-        error = _docker_error("buildx du", usage, fix=fix)
+        error = docker_error("buildx du", usage, fix=fix)
         return PruneResult(0, 0, "", error.problem, fix)
     try:
         records = parse_usage(usage.stdout)
@@ -481,7 +481,7 @@ def prune(host: Host, plan: BuildPlan) -> PruneResult:
     fix = f"Run sudo {shlex.join(argv)} by hand, then re-run image build --check."
     result = host.run(argv, env=_child_env(plan.environment))
     if result.returncode != 0:
-        error = _docker_error("buildx prune", result, fix=fix)
+        error = docker_error("buildx prune", result, fix=fix)
         return PruneResult(len(ids), 0, "", error.problem, fix)
     pruned = 0
     reclaimed = "unreported"
@@ -551,7 +551,7 @@ def build(host: Host, plan: BuildPlan) -> BuildResult:
 
     result = host.run(plan.build_argv, env=_child_env(plan.environment))
     if result.returncode != 0:
-        return _docker_error("build", result, fix="Correct the Dockerfile or build inputs, then retry.")
+        return docker_error("build", result, fix="Correct the Dockerfile or build inputs, then retry.")
 
     smoke_error = _smoke(host, plan.tag, plan.pin, plan.smoke, plan.environment)
     if smoke_error is not None:
@@ -559,14 +559,14 @@ def build(host: Host, plan: BuildPlan) -> BuildResult:
 
     result = host.run(("docker", "push", plan.tag), env=_child_env(plan.environment))
     if result.returncode != 0:
-        return _docker_error("push", result, fix="Check the destination registry, then retry.")
+        return docker_error("push", result, fix="Check the destination registry, then retry.")
 
     inspect = host.run(
         ("docker", "image", "inspect", "--format", "{{json .RepoDigests}}", plan.tag),
         env=_child_env(plan.environment),
     )
     if inspect.returncode != 0:
-        return _docker_error("image inspect", inspect, fix="Check the pushed image, then retry.")
+        return docker_error("image inspect", inspect, fix="Check the pushed image, then retry.")
     try:
         digests = json.loads(inspect.stdout)
     except json.JSONDecodeError:
@@ -589,12 +589,12 @@ def build(host: Host, plan: BuildPlan) -> BuildResult:
 def _check_error(
     action: str, result: subprocess.CompletedProcess[str], *, fix: str
 ) -> CheckReport:
-    docker_error = _docker_error(action, result, fix=fix)
+    error = docker_error(action, result, fix=fix)
     return CheckReport(
         ok=False,
-        problem=docker_error.problem or "Docker command failed",
-        fix=docker_error.fix,
-        refusal=docker_error.refusal,
+        problem=error.problem or "Docker command failed",
+        fix=error.fix,
+        refusal=error.refusal,
     )
 
 

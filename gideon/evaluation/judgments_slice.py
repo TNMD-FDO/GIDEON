@@ -3,7 +3,7 @@
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from gideon.evaluation import baselines, omission, pool_coordinates, research_door
 from gideon.evaluation.assessments import Assessments, agreement
@@ -344,7 +344,9 @@ def run_judgments(eval_set: LoadedSet, slice_name: str, context: RunContext) -> 
     if uses_turn:
         label = baselines.baseline_label(context.baseline, context.override_keys)
         hash_text = expected_hash if expected_hash is not None else "unavailable"
-        door_detail = f"door {research_door.TURN_PATH}, config hash {hash_text}, {label}"
+        plan = (context.turn_overrides or {}).get("query_plan")
+        clause = baselines.plan_clause(cast(Literal["on", "off"], plan) if plan in ("on", "off") else None)
+        door_detail = f"door {research_door.TURN_PATH}, config hash {hash_text}, {label}{clause}"
     if generation is None:
         ranked_flag = "" if uses_turn else " --ranked <file>"
         assessed_flag = " --assessed <file>" if assessments is not None else ""

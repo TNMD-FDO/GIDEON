@@ -845,6 +845,80 @@
         {"ordinal": 1, "start": 18, "end": 45, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[220, 245]], "reason": null},
         {"ordinal": 2, "start": 50, "end": 72, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[300, 320]], "reason": null}
       ]
+    },
+    {
+      "name": "space before the optional terminal mark is trimmed",
+      "spans": {"1": {"start": 0, "text": "Fictitious lanterns glow"}},
+      "sentence": "“Fictitious lanterns glow .” [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 0, "end": 28, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[0, 24]], "reason": null}
+      ]
+    },
+    {
+      "name": "mixed straight and curly marks leave the quotation unclosed",
+      "spans": {"1": {"start": 0, "text": "Fictitious lanterns” glow"}, "2": {"start": 0, "text": "Imaginary ferries wait"}},
+      "sentence": "\"Fictitious lanterns” glow\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 0, "end": 27, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "unclosed"}
+      ]
+    },
+    {
+      "name": "two parenthesized straight quotations share one tag",
+      "spans": {"1": {"start": 0, "text": "Fictitious lanterns glow and imaginary ferries wait"}, "2": {"start": 0, "text": "Unrelated paper beacons"}},
+      "sentence": "(\"Fictitious lanterns glow\") and (\"imaginary ferries wait\") [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 1, "end": 27, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[0, 24]], "reason": null},
+        {"ordinal": 2, "start": 34, "end": 58, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[29, 51]], "reason": null}
+      ]
+    },
+    {
+      "name": "a dash opens a second straight quotation under one tag",
+      "spans": {"1": {"start": 0, "text": "Fictitious lanterns glow and imaginary ferries wait"}, "2": {"start": 0, "text": "Unrelated paper beacons"}},
+      "sentence": "\"Fictitious lanterns glow\"—\"imaginary ferries wait\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 0, "end": 26, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[0, 24]], "reason": null},
+        {"ordinal": 2, "start": 27, "end": 51, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[29, 51]], "reason": null}
+      ]
+    },
+    {
+      "name": "a preceding tag leaves a straight pair free to extend",
+      "spans": {"1": {"start": 0, "text": "Imaginary ferries wait"}, "2": {"start": 0, "text": "Fictitious lanterns glow\" after dusk"}},
+      "sentence": "Imaginary ferries wait [SRC:1]. \"Fictitious lanterns glow\" after dusk\" [SRC:2].",
+      "entries": [
+        {"ordinal": 1, "start": 32, "end": 70, "tag_numbers": [2], "verdict": "passed", "hit_number": 2, "matched_ranges": [[0, 36]], "reason": null}
+      ]
+    },
+    {
+      "name": "a repeated single piece matches its first occurrence",
+      "spans": {"1": {"start": 0, "text": "Fictitious lanterns glow and Fictitious lanterns glow"}},
+      "sentence": "\"Fictitious lanterns glow\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 0, "end": 26, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[0, 24]], "reason": null}
+      ]
+    },
+    {
+      "name": "a leading ellipsis and bracketed word leave the literal range intact",
+      "spans": {"1": {"start": 0, "text": "Fictitious lanterns glow"}},
+      "sentence": "\"… [Violet] Fictitious lanterns glow\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 0, "end": 37, "tag_numbers": [1], "verdict": "passed", "hit_number": 1, "matched_ranges": [[0, 24]], "reason": null, "alteration_spans": [[3, 11]]}
+      ]
+    },
+    {
+      "name": "bracket at the bound in an untagged passage",
+      "spans": {"1": {"start": 0, "text": "Imaginary ferries wait"}, "2": {"start": 0, "text": "Fictitious lantern éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "in_other_passage"}
+      ]
+    },
+    {
+      "name": "bracket one code point past the bound in an untagged passage",
+      "spans": {"1": {"start": 0, "text": "Imaginary ferries wait"}, "2": {"start": 0, "text": "Fictitious lantern ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé stayed lit"}},
+      "sentence": "The panel wrote \"Fictitious lantern [glowed] stayed lit\" [SRC:1].",
+      "entries": [
+        {"ordinal": 1, "start": 16, "end": 56, "tag_numbers": [1], "verdict": "failed", "hit_number": null, "matched_ranges": [], "reason": "not_in_passage"}
+      ]
     }
   ]
 }

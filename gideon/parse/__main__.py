@@ -33,7 +33,9 @@ def main(environ: Mapping[str, str] | None = None) -> int:
         stop = threading.Event()
         install_stop_handlers(stop)
         server = ParseServer(
-            settings.scratch_root, writable_locations=settings.writable_locations
+            settings.scratch_root,
+            writable_locations=settings.writable_locations,
+            model_snapshots=settings.model_snapshots,
         )
         with bind_listener(settings.socket_path, SOCKET_MODE) as listening:
             server.serve(listening, stop)

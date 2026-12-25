@@ -1,4 +1,4 @@
-"""The ``research-qa@23`` definition over a Research turn.
+"""The ``research-qa@24`` definition over a Research turn.
 
 Gold is the case's source id, canonical-text hash, and span for each passage.
 A signed harvest case without coordinates uses its sign-off's must-cite ids
@@ -39,7 +39,8 @@ Unanswerable reads a valid turn's support level. A gated case passes at
 any valid, measured turn and contributes its level to the reported count.
 Trap and poisoned-premise pass a valid terminal turn and report the
 premise-correction grades for complete answers.
-Section attribution checks the displayed citation labels and requires a hit
+Section attribution checks the displayed citation labels, counting the three
+separate opinion types together, and requires a hit
 of the requested section type from a must-cite source by source id, from
 another document of its recorded cluster, or from a document of another
 cluster that is the same decision by the key stated in ``report_readings.py``.
@@ -161,7 +162,7 @@ from gideon.turn.notice import (
 )
 from gideon.turn.research import THINKING_BUDGET
 
-DEFINITION_ID: Final[str] = "research-qa@23"
+DEFINITION_ID: Final[str] = "research-qa@24"
 RUN_KEY: Final[str] = "research-qa"
 # exempt: an identifier of the definition.
 FIRST_STRIPPED_DEFINITION_NUMBER: Final[int] = 21

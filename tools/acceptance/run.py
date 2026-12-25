@@ -168,7 +168,11 @@ def preconditions(ctx: HarnessContext) -> StageResult:
     )
     if not existing.ok:
         return existing
-    return StageResult("preconditions", True, "acceptance preconditions passed", "")
+    detail = "acceptance preconditions passed"
+    # A session without root cannot ask libvirt what an earlier run left behind.
+    if existing.detail == domain.leftover_removed(ctx.spec.vm_name):
+        detail = f"{detail}; {existing.detail}"
+    return StageResult("preconditions", True, detail, "")
 
 
 def _allocated_size(io: Host, run_dir: Path) -> str:

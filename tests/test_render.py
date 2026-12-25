@@ -27,7 +27,7 @@ from forms_harness import host_without_units
 from regenerate_render_fixtures import FIXED_SECRETS, fixture_lockfile_inputs
 
 from gideon.cli import build_parser, main
-from gideon.evaluation import challenger, command, runlists
+from gideon.evaluation import challenger, command, runlists, window
 from gideon.evaluation.evalset import SET_ROOT, EvalSetLoadResult
 from gideon.host import gpus, nogpu, report, secrets, weights
 from gideon.host.corpus.lockfile import read_lockfile_directory
@@ -319,6 +319,7 @@ def inputs(site_path: Path = EXAMPLE, **overrides: object) -> RenderInputs:
         images=images,
         facts=FACTS,
         profile=profile,
+        unserved=models.unserved,
         templates=render_templates(),
         release="fixture",
         secrets={
@@ -1820,7 +1821,7 @@ class Core(unittest.TestCase):
                 )
 
     def test_nightly_units_are_zoned_bounded_and_carry_no_secrets(self) -> None:
-        self.assertEqual(systemd.NIGHTLY_CALENDAR, "*-*-* 21:00:00")
+        self.assertEqual(systemd.NIGHTLY_CALENDAR, "*-*-* 22:00:00")
         expected_suites = (
             "general-smoke",
             "guardrails",
@@ -1890,6 +1891,11 @@ class Core(unittest.TestCase):
                     )
                     self.assertIn("Persistent=false", timer)
 
+    def test_nightly_timeout_covers_the_night_plus_one_hour(self) -> None:
+        start_hour = time.fromisoformat(systemd.NIGHTLY_CALENDAR.split()[-1]).hour
+        night_hours = (window.QUIET_WINDOW_END_HOUR - start_hour) % 24
+        self.assertEqual(systemd.NIGHTLY_TIMEOUT_START_SECONDS, (night_hours + 1) * 3600)
+
     def test_rendered_nightly_execstarts_pass_eval_run_flag_checks(self) -> None:
         service = systemd.NightlyServiceArtifact().emit(inputs(build_box=True))
         suites, challenger_run = (
@@ -1940,7 +1946,7 @@ class Core(unittest.TestCase):
 
     def test_weekly_units_are_gpu_only_zoned_bounded_and_carry_no_secrets(self) -> None:
         self.assertEqual(systemd.WEEKLY_CALENDAR, "Sat *-*-* 07:00:00")
-        self.assertEqual(systemd.WEEKLY_TIMEOUT_START_SECONDS, 15 * 60 * 60)
+        self.assertEqual(systemd.WEEKLY_TIMEOUT_START_SECONDS, 16 * 60 * 60)
         service_path = "systemd/gideon-eval-weekly.service"
         timer_path = "systemd/gideon-eval-weekly.timer"
         for name, site_path, no_gpu, build_box in FIXTURE_CASES:
@@ -1974,6 +1980,12 @@ class Core(unittest.TestCase):
                     "[Install]",
                     "WantedBy=timers.target",
                 ])
+
+    def test_weekly_timeout_covers_the_weekly_run_plus_one_hour(self) -> None:
+        weekly_start = time.fromisoformat(systemd.WEEKLY_CALENDAR.split()[-1]).hour
+        nightly_start = time.fromisoformat(systemd.NIGHTLY_CALENDAR.split()[-1]).hour
+        weekly_hours = nightly_start - weekly_start
+        self.assertEqual(systemd.WEEKLY_TIMEOUT_START_SECONDS, (weekly_hours + 1) * 3600)
 
     def test_rendered_weekly_execstart_passes_eval_run_flag_checks(self) -> None:
         rendered_inputs = inputs(build_box=True)

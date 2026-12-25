@@ -1,6 +1,5 @@
 """Capture rated turns over an invented frontend read and a fake Postgres writer."""
 
-import hashlib
 import io
 import json
 import re
@@ -20,7 +19,6 @@ from gideon.host import keptturns, owuifeedbackshapes, sessionhook, stack, store
 from gideon.host.render import owui
 from gideon.host.render.compose import service_blocks
 from gideon.host.report import Problem
-from gideon.improvement import owuisnapshot
 
 FIXTURE = (Path(__file__).parent / "fixtures/frontend/kept-turns.jsonl").read_text(encoding="utf-8")
 CLOCK, UP, DOWN, BOOLEAN, MARKER, ABSENT, ORPHAN, RECENT = (
@@ -503,20 +501,9 @@ class Statements(unittest.TestCase):
         self.assertIn("SELECT 0 AS line_order", recorded)
         self.assertIn("ORDER BY line_order, created_at, id;", recorded)
 
-    def test_snapshot_statement_keeps_its_recorded_bytes(self) -> None:
-        # The digest is of the recorded statement for this invented one-day window.
-        statement = owuifeedbackshapes.snapshot_statement(UP["created_at"], UP["created_at"] + 86_400)
-        self.assertEqual(
-            hashlib.sha256(statement.encode()).hexdigest(),
-            "d41fe1a53d30ef065b3605909a985a183498eb4ac260051ba4027e56c7960d36",
-        )
-
     def test_capture_constants_match_their_owners(self) -> None:
-        self.assertEqual(keptturns.POSTGRES_SERVICE, owuisnapshot.POSTGRES_SERVICE)
         self.assertEqual(keptturns.POSTGRES_SERVICE, stores._POSTGRES_SERVICE)
-        self.assertEqual(keptturns.SUPERUSER, owuisnapshot.SUPERUSER)
         self.assertEqual(keptturns.SUPERUSER, stores._SUPERUSER)
-        self.assertEqual(keptturns.FRONTEND_DATABASE, owuisnapshot.FRONTEND_DATABASE)
         self.assertIn(keptturns.FRONTEND_DATABASE, {db.name for db in stores.DATABASE_SPECS})
         self.assertEqual(keptturns.KEEPER_DATABASE, stores._SCHEMA_DATABASE)
         self.assertIn(keptturns.KEEPER_ROLE, {role.name for role in stores.ROLE_SPECS})

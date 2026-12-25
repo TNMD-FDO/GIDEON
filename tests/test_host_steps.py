@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 import unittest
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -28,7 +29,7 @@ from unittest.mock import patch
 
 import yaml  # type: ignore[import-untyped]
 
-from gideon.host import dockerdaemon, releasetag, report, sessionhook
+from gideon.host import dockerdaemon, releasetag, report, sessionadapter, sessionhook
 from gideon.host.checks import format_gb
 from gideon.host.cotenants import (
     DOCKER_ACTIVE_ARGV,
@@ -187,7 +188,14 @@ from gideon.host.steps.services import (
     mask_wrapper_text,
     smoke_wrapper_text,
 )
-from gideon.host.steps.session import _DROP_IN, SessionHookStep
+from gideon.host.steps.session import (
+    _DROP_IN,
+    _HOOK_TIMEOUT,
+    MANAGED_MARKER,
+    SessionHookStep,
+    codex_requirements,
+    opencode_config,
+)
 from gideon.host.steps.site_dirs import (
     AGE_IDENTITY_LINE,
     AGE_IDENTITY_MODE,
@@ -7311,39 +7319,125 @@ class ArchiveToolsStepTests(unittest.TestCase):
 
 class SessionHookStepTests(unittest.TestCase):
     PROGRAM = sessionhook.HOOK_PROGRAM
+    ADAPTER = sessionhook.ADAPTER_PROGRAM
+    PLUGIN = sessionhook.PLUGIN_FILE
     SETTINGS = sessionhook.HOOK_SETTINGS
+    REQUIREMENTS = sessionhook.CODEX_REQUIREMENTS
+    OPENCODE_CONFIG = sessionhook.OPENCODE_CONFIG
     ROOT = sessionhook.MANAGED_SETTINGS_DIR
     DIRECTORY = str(Path(SETTINGS).parent)
+    CODEX_DIRECTORY = sessionhook.CODEX_MANAGED_DIR
+    OPENCODE_DIRECTORY = sessionhook.OPENCODE_MANAGED_DIR
+    PLUGIN_DIRECTORY = sessionhook.PLUGIN_DIR
     SOURCE = Path(sessionhook.__file__).read_text(encoding="utf-8")
-    MODES = {PROGRAM: 0o755, SETTINGS: 0o644}
+    ADAPTER_SOURCE = Path(sessionadapter.__file__).read_text(encoding="utf-8")
+    PLUGIN_SOURCE_PATH = Path(sessionhook.__file__).with_name("sessionplugin.js")
+    PLUGIN_SOURCE = PLUGIN_SOURCE_PATH.read_text(encoding="utf-8")
+    MODES = {
+        PROGRAM: 0o755, ADAPTER: 0o755, PLUGIN: 0o644, SETTINGS: 0o644, REQUIREMENTS: 0o644, OPENCODE_CONFIG: 0o644,
+    }
+    PROOFS = ((ADAPTER, "codex"), (ADAPTER, "opencode"))
+    REFUSAL = f"{sessionhook.HOOK_IDENTIFIER} (data-path): fictitious refusal\n"
+
+    def proof_result(self, proof: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(proof), 2, "", self.REFUSAL)
+
+    def stale_content(self, path: str) -> str:
+        if path == self.REQUIREMENTS:
+            return f"# {MANAGED_MARKER}\n# fictitious stale content\n"
+        if path == self.OPENCODE_CONFIG:
+            return f"// {MANAGED_MARKER}\n// fictitious stale content\n"
+        return "fictitious stale content\n"
 
     def installed_host(self) -> FakeHost:
         return FakeHost(
-            files={self.PROGRAM: self.SOURCE, self.SETTINGS: _DROP_IN},
+            commands={proof: self.proof_result(proof) for proof in self.PROOFS},
+            files={
+                self.PROGRAM: self.SOURCE, self.ADAPTER: self.ADAPTER_SOURCE, self.PLUGIN: self.PLUGIN_SOURCE,
+                self.SETTINGS: _DROP_IN, self.REQUIREMENTS: codex_requirements(), self.OPENCODE_CONFIG: opencode_config(),
+            },
             stats={
                 self.ROOT: directory_stat(0o755),
                 self.DIRECTORY: directory_stat(0o755),
+                self.CODEX_DIRECTORY: directory_stat(0o755),
+                self.OPENCODE_DIRECTORY: directory_stat(0o755),
+                self.PLUGIN_DIRECTORY: directory_stat(0o755),
                 **{path: file_stat(mode, 0, 0) for path, mode in self.MODES.items()},
             },
         )
 
-    def test_converged_check_reads_the_directories_program_then_settings(self) -> None:
+    def test_converged_check_reads_the_directories_programs_then_settings_and_proves(self) -> None:
         step = SessionHookStep()
         host = self.installed_host()
         self.assertFalse(step.needs_site)
-        result = step.check(context(host, no_site=True))
+        with patch.object(host, "run", wraps=host.run) as run:
+            result = step.check(context(host, no_site=True))
         self.assertEqual(result.disposition, Disposition.CONVERGED)
-        self.assertIn(self.PROGRAM, result.detail)
-        self.assertIn(self.SETTINGS, result.detail)
+        for path in self.MODES:
+            self.assertIn(path, result.detail)
         self.assertEqual(host.calls, [
-            ("stat", self.ROOT), ("stat", self.DIRECTORY),
+            ("stat", self.ROOT), ("stat", self.DIRECTORY), ("stat", self.CODEX_DIRECTORY),
+            ("stat", self.OPENCODE_DIRECTORY), ("stat", self.PLUGIN_DIRECTORY),
             ("read_text", self.PROGRAM), ("stat", self.PROGRAM),
+            ("read_text", self.ADAPTER), ("stat", self.ADAPTER),
+            ("read_text", self.PLUGIN), ("stat", self.PLUGIN),
             ("read_text", self.SETTINGS), ("stat", self.SETTINGS),
+            ("read_text", self.REQUIREMENTS), ("stat", self.REQUIREMENTS),
+            ("read_text", self.OPENCODE_CONFIG), ("stat", self.OPENCODE_CONFIG),
+            *(("run", (proof, False)) for proof in self.PROOFS),
         ])
+        for proof, invocation in zip(self.PROOFS, run.call_args_list, strict=True):
+            self.assertEqual(invocation.args, (list(proof),))
+            self.assertEqual(invocation.kwargs["timeout"], _HOOK_TIMEOUT)
+        payload = json.loads(run.call_args_list[0].kwargs["input"])
+        session_id = payload["session_id"]
+        for key in ("session_id", "turn_id"):
+            value = payload.pop(key)
+            self.assertIsInstance(value, str)
+            self.assertTrue(value)
+        self.assertEqual(payload, {
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": "/",
+            "tool_input": {"command": f"stat {sessionhook.DRILL_ROOT}"},
+        })
+        self.assertEqual(json.loads(run.call_args_list[1].kwargs["input"]), {
+            "tool": "shell", "input": {"command": f"stat {sessionhook.DRILL_ROOT}"},
+            "sessionID": session_id, "directory": "/",
+        })
+
+    def test_proof_failures_are_unfixable_without_echoing_the_call(self) -> None:
+        call_text = f"stat {sessionhook.DRILL_ROOT}"
+        for index, proof in enumerate(self.PROOFS):
+            for detail, outcome in (
+                ("answered the call", subprocess.CompletedProcess(list(proof), 0, call_text, "")),
+                ("wrong refusal rule", subprocess.CompletedProcess(
+                    list(proof), 2, "", f"{sessionhook.HOOK_IDENTIFIER} (own-files): {call_text}",
+                )),
+                ("exited 1", subprocess.CompletedProcess(list(proof), 1, "", call_text)),
+                ("exited -9", subprocess.CompletedProcess(list(proof), -9, "", "")),
+                ("wrote to stdout", subprocess.CompletedProcess(list(proof), 2, call_text, self.REFUSAL)),
+                ("wrong refusal rule", subprocess.CompletedProcess(list(proof), 2, "", "")),
+                ("timed out", subprocess.TimeoutExpired(list(proof), _HOOK_TIMEOUT, output=call_text)),
+                ("could not run", OSError(call_text)),
+                ("could not run", subprocess.CalledProcessError(1, list(proof), output=call_text)),
+            ):
+                with self.subTest(word=proof[1], detail=detail):
+                    host = self.installed_host()
+                    outcomes = [self.proof_result(previous) for previous in self.PROOFS[:index]] + [outcome]
+                    with patch.object(host, "run", side_effect=outcomes) as run:
+                        result = SessionHookStep().check(context(host, no_site=True))
+                    self.assertEqual([invocation.args for invocation in run.call_args_list],
+                                     [(list(previous),) for previous in self.PROOFS[:index + 1]])
+                    self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                    self.assertIn(proof[1], result.detail)
+                    self.assertIn(detail, result.detail)
+                    self.assertNotIn(sessionhook.DRILL_ROOT, result.detail)
+                    self.assertIn("Repair the installed session adapter or hook", result.fix)
+                    self.assertIn("re-run provision", result.fix)
+                    self.assertEqual(host.write_modes, [])
 
     def test_a_directory_the_session_user_cannot_enter_is_drift_and_repaired(self) -> None:
         step = SessionHookStep()
-        for path in (self.ROOT, self.DIRECTORY):
+        for path in (self.ROOT, self.DIRECTORY, self.CODEX_DIRECTORY, self.OPENCODE_DIRECTORY, self.PLUGIN_DIRECTORY):
             for case, details in (
                 ("root-only", directory_stat(0o700)),
                 ("owner", directory_stat(0o755, 1000, 0)),
@@ -7365,15 +7459,17 @@ class SessionHookStepTests(unittest.TestCase):
 
     def test_a_directory_path_holding_another_file_is_unfixable(self) -> None:
         step = SessionHookStep()
-        host = self.installed_host()
-        host.stats[self.DIRECTORY] = file_stat(0o755, 0, 0)
-        ctx = context(host, no_site=True)
-        result = step.check(ctx)
-        self.assertEqual(result.disposition, Disposition.UNFIXABLE)
-        self.assertIn(f"{self.DIRECTORY} is not a directory", result.detail)
-        with self.assertRaises(StepFailure):
-            step.apply(ctx)
-        self.assertEqual(host.write_modes, [])
+        for path in (self.DIRECTORY, self.OPENCODE_DIRECTORY, self.PLUGIN_DIRECTORY):
+            with self.subTest(path=path):
+                host = self.installed_host()
+                host.stats[path] = file_stat(0o755, 0, 0)
+                ctx = context(host, no_site=True)
+                result = step.check(ctx)
+                self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                self.assertIn(f"{path} is not a directory", result.detail)
+                with self.assertRaises(StepFailure):
+                    step.apply(ctx)
+                self.assertEqual(host.write_modes, [])
 
     def test_file_drift_reports_the_path_and_fix(self) -> None:
         step = SessionHookStep()
@@ -7385,7 +7481,7 @@ class SessionHookStepTests(unittest.TestCase):
                         del host.files[path]
                         del host.stats[path]
                     elif case == "content":
-                        host.files[path] = "fictitious stale content\n"
+                        host.files[path] = self.stale_content(path)
                     elif case == "mode":
                         host.stats[path] = file_stat(0o600, 0, 0)
                     elif case == "owner":
@@ -7398,6 +7494,7 @@ class SessionHookStepTests(unittest.TestCase):
                     self.assertIn(path, result.detail)
                     self.assertIn(path, result.fix)
                     self.assertIn("re-run provision", result.fix)
+                    self.assertFalse(host.runs)
 
     def test_unreadable_file_is_unfixable(self) -> None:
         step = SessionHookStep()
@@ -7421,29 +7518,82 @@ class SessionHookStepTests(unittest.TestCase):
 
     def test_unreadable_settings_prevent_apply_even_with_a_missing_program(self) -> None:
         step = SessionHookStep()
-        host = self.installed_host()
-        del host.files[self.PROGRAM]
-        del host.stats[self.PROGRAM]
-        read = host.read_text
+        for settings in (self.SETTINGS, self.REQUIREMENTS, self.OPENCODE_CONFIG):
+            with self.subTest(settings=settings):
+                host = self.installed_host()
+                del host.files[self.PROGRAM]
+                del host.stats[self.PROGRAM]
 
-        def read_text(path: PathLike) -> str:
-            if os.fspath(path) == self.SETTINGS:
-                raise PermissionError("fictitious unreadable settings")
-            return read(path)
+                def read_text(path: PathLike, target: str = settings, read=host.read_text) -> str:
+                    if os.fspath(path) == target:
+                        raise PermissionError("fictitious unreadable settings")
+                    return read(path)
 
-        ctx = context(host, no_site=True)
-        with patch.object(host, "read_text", side_effect=read_text):
-            self.assertEqual(step.check(ctx).disposition, Disposition.UNFIXABLE)
-            with self.assertRaises(StepFailure) as refused:
-                step.apply(ctx)
-        self.assertIn(self.SETTINGS, refused.exception.detail)
-        self.assertIn("re-run provision", refused.exception.fix)
-        self.assertEqual(host.write_modes, [])
+                ctx = context(host, no_site=True)
+                with patch.object(host, "read_text", side_effect=read_text):
+                    self.assertEqual(step.check(ctx).disposition, Disposition.UNFIXABLE)
+                    with self.assertRaises(StepFailure) as refused:
+                        step.apply(ctx)
+                self.assertIn(settings, refused.exception.detail)
+                self.assertIn("re-run provision", refused.exception.fix)
+                self.assertEqual(host.write_modes, [])
 
-    def test_apply_installs_the_program_before_the_managed_drop_in(self) -> None:
-        host = FakeHost()
+    def test_foreign_managed_documents_prevent_all_repairs(self) -> None:
+        step = SessionHookStep()
+        for path, comment in ((self.REQUIREMENTS, "#"), (self.OPENCODE_CONFIG, "//")):
+            for text in ("", f"{comment} fictitious foreign requirements\n", f"\n{comment} {MANAGED_MARKER}\n"):
+                with self.subTest(path=path, text=text):
+                    host = self.installed_host()
+                    host.files[path] = text
+                    del host.files[self.ADAPTER]
+                    del host.stats[self.ADAPTER]
+                    ctx = context(host, no_site=True)
+                    result = step.check(ctx)
+                    self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                    self.assertIn(path, result.detail)
+                    self.assertIn("another party", result.detail)
+                    self.assertIn("GIDEON never overwrites it", result.detail)
+                    self.assertIn("re-run provision", result.fix)
+                    with self.assertRaises(StepFailure) as refused:
+                        step.apply(ctx)
+                    self.assertEqual(refused.exception.detail, result.detail)
+                    self.assertEqual(refused.exception.fix, result.fix)
+                    self.assertEqual(host.files[path], text)
+                    self.assertTrue(all(operation in {"read_text", "stat"} for operation, _ in host.calls))
+
+    def test_unreadable_adapter_or_plugin_source_prevents_all_repairs(self) -> None:
+        original_read = Path.read_text
+        step = SessionHookStep()
+        for source, name in ((Path(sessionadapter.__file__), "adapter"), (self.PLUGIN_SOURCE_PATH, "plugin")):
+            with self.subTest(source=source):
+                host = FakeHost()
+                ctx = context(host, no_site=True)
+
+                def unreadable(path: Path, *, encoding: str | None = None, target: Path = source,
+                               kind: str = name) -> str:
+                    if path == target:
+                        raise PermissionError(f"fictitious unreadable {kind} source")
+                    return original_read(path, encoding=encoding)
+
+                with patch.object(Path, "read_text", autospec=True, side_effect=unreadable):
+                    result = step.check(ctx)
+                    self.assertEqual(result.disposition, Disposition.UNFIXABLE)
+                    self.assertIn(str(source), result.detail)
+                    self.assertIn(f"fictitious unreadable {name} source", result.detail)
+                    self.assertIn(f"Restore the session {name} source", result.fix)
+                    with self.assertRaises(StepFailure) as refused:
+                        step.apply(ctx)
+                self.assertEqual(refused.exception.detail, result.detail)
+                self.assertEqual(refused.exception.fix, result.fix)
+                self.assertEqual(host.write_modes, [])
+                self.assertFalse(host.runs)
+
+    def test_apply_installs_programs_before_documents_and_then_proves(self) -> None:
+        host = FakeHost(commands={proof: self.proof_result(proof) for proof in self.PROOFS})
         announcement = SessionHookStep().apply(context(host, no_site=True))
         self.assertEqual(host.files[self.PROGRAM], self.SOURCE)
+        self.assertEqual(host.files[self.ADAPTER], self.ADAPTER_SOURCE)
+        self.assertEqual(host.files[self.PLUGIN], self.PLUGIN_SOURCE)
         self.assertEqual(host.write_modes, list(self.MODES.items()))
         drop_in = host.files[self.SETTINGS]
         self.assertEqual(json.loads(drop_in), {
@@ -7455,31 +7605,100 @@ class SessionHookStepTests(unittest.TestCase):
                         "command": self.PROGRAM,
                         "args": [],
                         "onFailure": "block",
-                        "timeout": 10,
+                        "timeout": _HOOK_TIMEOUT,
                     }],
                 }],
             },
         })
+        requirements = host.files[self.REQUIREMENTS]
+        self.assertEqual(requirements.splitlines()[0], f"# {MANAGED_MARKER}")
+        self.assertEqual(requirements.splitlines().count(f"# {MANAGED_MARKER}"), 1)
+        self.assertEqual(tomllib.loads(requirements), {
+            "features": {"hooks": True},
+            "hooks": {"PreToolUse": [{"hooks": [{
+                "type": "command", "command": f"{self.ADAPTER} codex",
+                "timeout": _HOOK_TIMEOUT, "onFailure": "block",
+            }]}]},
+        })
+        config = host.files[self.OPENCODE_CONFIG]
+        self.assertEqual(config.splitlines()[0], f"// {MANAGED_MARKER}")
+        self.assertEqual(config.splitlines().count(f"// {MANAGED_MARKER}"), 1)
+        self.assertEqual(json.loads(config.partition("\n")[2]), {
+            "policies": [
+                {"action": "plugin.use", "resource": "*", "effect": "deny"},
+                {"action": "plugin.use", "resource": self.PLUGIN_DIRECTORY, "effect": "allow"},
+            ],
+            "plugins": [self.PLUGIN_DIRECTORY],
+        })
+        self.assertEqual(sessionadapter.HOOK_PROGRAM, self.PROGRAM)
+        self.assertEqual(sessionadapter.HOOK_IDENTIFIER, sessionhook.HOOK_IDENTIFIER)
+        self.assertEqual(sessionadapter.SYSLOG_SOCKET, sessionhook.SYSLOG_SOCKET)
+        program, = re.findall(r"^const ADAPTER_PROGRAM = (.+);$", self.PLUGIN_SOURCE, re.MULTILINE)
+        timeout, = re.findall(r"^const PLUGIN_TIMEOUT_MS = (.+);$", self.PLUGIN_SOURCE, re.MULTILINE)
+        self.assertEqual(json.loads(program), self.ADAPTER)
+        self.assertLess(sessionadapter.ADAPTER_TIMEOUT, _HOOK_TIMEOUT)
+        self.assertEqual(json.loads(timeout), _HOOK_TIMEOUT * 1000)
         self.assertEqual([call for call in host.calls if call[0] not in {"stat", "read_text"}], [
             ("mkdir", (self.ROOT, 0o755, True, True)),
             ("chmod", (self.ROOT, 0o755)), ("chown", (self.ROOT, 0, 0)),
             ("mkdir", (self.DIRECTORY, 0o755, True, True)),
             ("chmod", (self.DIRECTORY, 0o755)), ("chown", (self.DIRECTORY, 0, 0)),
+            ("mkdir", (self.CODEX_DIRECTORY, 0o755, True, True)),
+            ("chmod", (self.CODEX_DIRECTORY, 0o755)), ("chown", (self.CODEX_DIRECTORY, 0, 0)),
+            ("mkdir", (self.OPENCODE_DIRECTORY, 0o755, True, True)),
+            ("chmod", (self.OPENCODE_DIRECTORY, 0o755)), ("chown", (self.OPENCODE_DIRECTORY, 0, 0)),
+            ("mkdir", (self.PLUGIN_DIRECTORY, 0o755, True, True)),
+            ("chmod", (self.PLUGIN_DIRECTORY, 0o755)), ("chown", (self.PLUGIN_DIRECTORY, 0, 0)),
             ("write_text", (self.PROGRAM, self.SOURCE)),
             ("chmod", (self.PROGRAM, 0o755)), ("chown", (self.PROGRAM, 0, 0)),
+            ("write_text", (self.ADAPTER, self.ADAPTER_SOURCE)),
+            ("chmod", (self.ADAPTER, 0o755)), ("chown", (self.ADAPTER, 0, 0)),
+            ("write_text", (self.PLUGIN, self.PLUGIN_SOURCE)),
+            ("chmod", (self.PLUGIN, 0o644)), ("chown", (self.PLUGIN, 0, 0)),
             ("write_text", (self.SETTINGS, drop_in)),
             ("chmod", (self.SETTINGS, 0o644)), ("chown", (self.SETTINGS, 0, 0)),
+            ("write_text", (self.REQUIREMENTS, requirements)),
+            ("chmod", (self.REQUIREMENTS, 0o644)), ("chown", (self.REQUIREMENTS, 0, 0)),
+            ("write_text", (self.OPENCODE_CONFIG, config)),
+            ("chmod", (self.OPENCODE_CONFIG, 0o644)), ("chown", (self.OPENCODE_CONFIG, 0, 0)),
+            *(("run", (proof, False)) for proof in self.PROOFS),
         ])
         assert announcement is not None
         self.assertIn("The session fence is installed", announcement)
         self.assertIn(f"sudo rm {self.SETTINGS}", announcement)
+        self.assertIn(f"sudo rm {self.REQUIREMENTS}", announcement)
+        self.assertIn(f"sudo rm {self.OPENCODE_CONFIG}", announcement)
+        self.assertEqual(announcement.count("sudo rm "), 3)
+        self.assertIn("Each harness session must restart", announcement)
+
+    def test_apply_raises_when_the_proof_fails_after_repairs(self) -> None:
+        step = SessionHookStep()
+        for index, proof in enumerate(self.PROOFS):
+            with self.subTest(word=proof[1]):
+                host = self.installed_host()
+                ctx = context(host, no_site=True)
+                self.assertEqual(step.check(ctx).disposition, Disposition.CONVERGED)
+                host.files[self.ADAPTER] = self.stale_content(self.ADAPTER)
+                host.commands[proof] = completed(proof)
+                host.calls.clear()
+                with self.assertRaises(StepFailure) as refused:
+                    step.apply(ctx)
+                self.assertIn(proof[1], refused.exception.detail)
+                self.assertIn("answered the call", refused.exception.detail)
+                self.assertIn("re-run provision", refused.exception.fix)
+                self.assertEqual(host.files[self.ADAPTER], self.ADAPTER_SOURCE)
+                self.assertEqual(host.write_modes, [(self.ADAPTER, self.MODES[self.ADAPTER])])
+                self.assertEqual(host.calls[-(index + 2):], [
+                    ("chown", (self.ADAPTER, 0, 0)),
+                    *(("run", (previous, False)) for previous in self.PROOFS[:index + 1]),
+                ])
 
     def test_apply_repairs_only_the_drifting_file_then_converges(self) -> None:
         step = SessionHookStep()
         for path, mode in self.MODES.items():
             with self.subTest(path=path):
                 host = self.installed_host()
-                host.files[path] = "fictitious stale content\n"
+                host.files[path] = self.stale_content(path)
                 ctx = context(host, no_site=True)
                 step.apply(ctx)
                 self.assertEqual(host.write_modes, [(path, mode)])
@@ -7495,8 +7714,8 @@ class SessionHookStepTests(unittest.TestCase):
             code = run_provision(object(), host=host, lock_path=LOCK, steps=[SessionHookStep()])
         self.assertEqual(code, 0, stderr.getvalue())
         self.assertIn("session-hook: skipped", stdout.getvalue())
-        self.assertNotIn(("read_text", self.PROGRAM), host.calls)
-        self.assertNotIn(("read_text", self.SETTINGS), host.calls)
+        for path in self.MODES:
+            self.assertNotIn(("read_text", path), host.calls)
         self.assertEqual(host.write_modes, [])
 
 
@@ -9600,8 +9819,9 @@ class DevWrappersStepTests(unittest.TestCase):
                          {"tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "ci-turns", "ci-eval-run", "ci-sample-build", "ci-program", "status",
                           "apply", "render-diff", "host-provision", "upgrade",
                           "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
-                          "engine-verify", "eval-pair", "eval-reference", "eval-run", "turns"})
-        self.assertEqual(len(wrappers.WRAPPERS), 27)
+                          "rendered", "engine-verify", "eval-pair", "eval-reference", "eval-run", "turns",
+                          "acceptance"})
+        self.assertEqual(len(wrappers.WRAPPERS), 29)
         host = DevWrapperHost()
         self.assertEqual(self.check(host).disposition, Disposition.DRIFT)
         announcement = self.apply(host)

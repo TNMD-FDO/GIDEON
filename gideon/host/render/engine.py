@@ -28,12 +28,12 @@ EMBED_SERVICE_NAME: Final = "gideon-embed"
 EMBED_SECRET_NAME: Final = "embed_api_key"
 EMBED_JOB_NAME: Final = "embed"
 EMBED_PORT: Final = 8000
-# The smallest whole multiple of 300 seconds at least four times the slower of
-# two measured starts on the reference box: a fresh container healthy after
-# 57.7 s, and the same container after its weights were evicted from the page
-# cache after 24.6 s (its compile cache kept). A slower start re-derives it.
+# The smallest whole multiple of 300 seconds at least four times the slowest
+# measured start on the reference box: the pinned embedder after a restore,
+# healthy after 85.6 s (four times that is 342.4 s). A slower start re-derives it.
+# A start above 150 s gives at least 900 s.
 # exempt: a starting bound no register measures
-EMBED_READY_SECONDS: Final = 300
+EMBED_READY_SECONDS: Final = 600
 
 RERANK_SERVICE_NAME: Final = "gideon-rerank-2"
 RERANK_SECRET_NAME: Final = "rerank_2_api_key"

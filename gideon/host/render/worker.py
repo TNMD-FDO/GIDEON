@@ -17,18 +17,26 @@ WORKER_METRICS_PORT: Final[int] = ENGINE_PORT
 WORKER_METRICS_PATH: Final[str] = "/metrics"
 WORKER_ROLE: Final[str] = "gideon_worker"
 WORKER_SECRET_NAME: Final[str] = "postgres_gideon_worker_password"
+READER_ROLE: Final[str] = "gideon_ro_owui"
+READER_SECRET_NAME: Final[str] = "postgres_gideon_ro_owui_password"
+READER_DATABASE_NAME: Final[str] = "openwebui"
 METRICS_ROLE: Final[str] = "gideon_ro_metrics"
 METRICS_SECRET_NAME: Final[str] = "postgres_gideon_ro_metrics_password"
 WORKER_DATABASE_HOST: Final[str] = "postgres"
 WORKER_DATABASE_PORT: Final[int] = 5432
 WORKER_DATABASE_NAME: Final[str] = "gideon"
-# exempt: four job slots are the starting value until a bulk build measures one.
+# exempt: four job slots are a starting value. The next bulk build, tranche 3's
+# (the home courts), measures the slots from its queue rows. The stall window,
+# recovery cron, and stop grace stay starting values until that same build.
 WORKER_CONCURRENCY: Final[int] = 4
 WORKER_VERIFY_TASK: Final[str] = "gideon.worker.tasks.verify"
 WORKER_VERIFY_QUEUE: Final[str] = "verify"
 WORKER_RECOVERY_TASK: Final[str] = "gideon.worker.tasks.retry_stalled_jobs"
 WORKER_RECOVERY_QUEUE: Final[str] = "maintenance"
 WORKER_RECOVERY_CRON: Final[str] = "* * * * *"
+RECONCILE_TASK: Final[str] = "gideon.worker.tasks.reconcile_bindings"
+RECONCILE_QUEUE: Final[str] = "maintenance"
+RECONCILE_CRON: Final[str] = "* * * * * */30"
 WORKER_MIGRATION_STEM: Final[str] = "0007_procrastinate_queue"
 
 FETCH_TASK: Final[str] = "gideon.worker.tasks.fetch"
@@ -225,6 +233,11 @@ CORPUS_DATABASE_PORT_ENV: Final[str] = "GIDEON_WORKER_CORPUS_DB_PORT"
 CORPUS_DATABASE_NAME_ENV: Final[str] = "GIDEON_WORKER_CORPUS_DB_NAME"
 CORPUS_DATABASE_ROLE_ENV: Final[str] = "GIDEON_WORKER_CORPUS_DB_ROLE"
 CORPUS_PASSWORD_FILE_ENV: Final[str] = "GIDEON_WORKER_CORPUS_PASSWORD_FILE"
+READER_DATABASE_HOST_ENV: Final[str] = "GIDEON_WORKER_READER_DB_HOST"
+READER_DATABASE_PORT_ENV: Final[str] = "GIDEON_WORKER_READER_DB_PORT"
+READER_DATABASE_NAME_ENV: Final[str] = "GIDEON_WORKER_READER_DB_NAME"
+READER_DATABASE_ROLE_ENV: Final[str] = "GIDEON_WORKER_READER_DB_ROLE"
+READER_PASSWORD_FILE_ENV: Final[str] = "GIDEON_WORKER_READER_PASSWORD_FILE"
 CONCURRENCY_ENV: Final[str] = "GIDEON_WORKER_CONCURRENCY"
 OPENSEARCH_URL_ENV: Final[str] = "GIDEON_WORKER_OPENSEARCH_URL"
 OPENSEARCH_USER_ENV: Final[str] = "GIDEON_WORKER_OPENSEARCH_USER"

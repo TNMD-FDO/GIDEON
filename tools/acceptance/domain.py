@@ -140,6 +140,12 @@ def _existing(io: Host, name: str) -> tuple[StageResult | None, str | None]:
     return _domain_xml(io, name)
 
 
+def leftover_removed(name: str) -> str:
+    """The words a passing row carries when a sweep removed an earlier run's VM."""
+
+    return f"removed leftover acceptance VM {name}"
+
+
 def sweep_leftover(
     io: Host,
     *,
@@ -173,7 +179,10 @@ def sweep_leftover(
     )
     if not undefined.ok:
         return undefined
-    return _remove_run_dir(io, current, root)
+    removed = _remove_run_dir(io, current, root)
+    if not removed.ok:
+        return removed
+    return StageResult("preconditions", True, leftover_removed(name), "")
 
 
 def define(

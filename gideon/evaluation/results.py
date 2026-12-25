@@ -149,10 +149,12 @@ class RunContext:
     ``image`` is present for a slice that runs code in the pinned service image.
     ``generation`` is present for a slice that names the stores surface.
     ``turn_overrides`` is the mapping sent to the Research turn, or None for
-    the shipped configuration. ``baseline`` is the selected baseline word, or
-    None when omitted. ``override_keys`` names the explicitly supplied retrieval
-    override keys. ``turn_generation`` is the name sent to ``/turn``, or None
-    for its default live read.
+    the shipped configuration. A slice whose plan decides whether it reaches
+    the engine carries ``query_plan`` even on a shipped run, so the turn uses
+    the plan that decided engine admission. ``baseline`` is the selected
+    baseline word, or None when omitted. ``override_keys`` names the explicitly
+    supplied retrieval override keys. ``turn_generation`` is the name sent to
+    ``/turn``, or None for its default live read.
     ``expected_config_hash`` is prepared for the
     selected Research stack, or None for a slice without a Research surface.
     ``part_facts`` holds, by part name, the facts prepared for a composite's

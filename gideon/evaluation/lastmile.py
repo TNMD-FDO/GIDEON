@@ -7,6 +7,7 @@ must be one exact note alert over the door's released paragraphs and reach
 line, with no stored sources. A generated door turn uses parts mode even
 when either answer ends with a fixed note because nothing was verified.
 The stored reading undoes the Pipe's link escape before keeping or comparing its text.
+It also reads a stored source's name with its no-break spaces and hyphens put back to ordinary ones.
 
 Parts mode first requires known cards-look blocks. A statutes block is a
 one-paragraph WARNING alert whose text matches the service's statute notice
@@ -121,6 +122,8 @@ _UNKNOWN_PUBLICATION = "Publication status unknown"
 _PERSUASIVE_NOTE = ", persuasive"
 _SOURCE_TREATMENT_NOTE = "%s. Treatment signal %s."
 _LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+# The Pipe stores a source's name with no-break spaces and hyphens; the stored reading puts both back.
+_SOURCE_NAME_ORDINARY = str.maketrans({"\u00a0": " ", "\u2011": "-"})
 
 # A chunk id is a SHA-256 digest, copied from the staging module and held equal by test.
 
@@ -415,7 +418,9 @@ def _source(entry: object) -> _Source | None:
         or any(not isinstance(item, Mapping) or item.get("source") != chunk_id for item in metadata[1:])
     ):
         return None
-    return _Source(_Chip(name, documents[0], documents[1], chunk_id), len(documents) == 3)
+    return _Source(
+        _Chip(name.translate(_SOURCE_NAME_ORDINARY), documents[0], documents[1], chunk_id), len(documents) == 3,
+    )
 
 
 def _alert_block(lines: Sequence[str]) -> _Block:

@@ -1,4 +1,4 @@
-"""Install fixed session wrappers and a root-owned copy of the signed tag's whole tree."""
+"""Install fixed session wrappers, a root-owned copy of the signed tag's whole tree, and signed tags' acceptance."""
 
 import contextlib
 import shlex
@@ -10,9 +10,17 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from os import stat_result
 from pathlib import Path
+from types import ModuleType
 from typing import Final, Literal, cast
 
-from gideon.host import boxstate, harnesswrap, releasetag, report, siblingtree
+from gideon.host import (
+    acceptancewrap,
+    boxstate,
+    harnesswrap,
+    releasetag,
+    report,
+    siblingtree,
+)
 from gideon.host.releasetag import MARKER
 from gideon.host.steps import (
     CheckResult,
@@ -44,7 +52,9 @@ class WrapperSpec:
         "tables-read", "window-show", "logs", "locks", "ci-up", "ci-smoke", "ci-down", "ci-turns", "ci-eval-run", "ci-sample-build", "ci-program", "status",
         "apply", "render-diff", "host-provision", "upgrade",
         "journal-starts", "nightly-rows", "containers", "log-counts", "nightly-stop", "nightly-start",
+        "rendered",
         "engine-verify", "eval-pair", "eval-reference", "eval-run", "turns",
+        "acceptance",
     ]
     passes_stdin: bool
     tree: Literal["copy", "install-home"] = "copy"
@@ -79,32 +89,46 @@ WRAPPERS: Final = (
     WrapperSpec("gideon-dev-log-counts", "count production service lines by stream", (), "log-counts", False),
     WrapperSpec("gideon-dev-nightly-stop", "stop the nightly timer until a bounded return time", (), "nightly-stop", False),
     WrapperSpec("gideon-dev-nightly-start", "start the nightly timer and clear its return", (), "nightly-start", False),
+    WrapperSpec("gideon-dev-rendered", "read rendered units, record agreement and sibling source mounts", (), "rendered", False),
     WrapperSpec("gideon-dev-engine-verify", "verify the production engine", ("engine", "verify"), "engine-verify", False),
     WrapperSpec("gideon-dev-eval-pair", "compare recorded evaluation runs", ("eval", "pair"), "eval-pair", True),
     WrapperSpec("gideon-dev-eval-reference", "print reference files from a recorded run", ("eval", "reference", "--print"),
                 "eval-reference", False),
     WrapperSpec("gideon-dev-eval-run", "run production evaluation slices", ("eval", "run"), "eval-run", True),
     WrapperSpec("gideon-dev-turns", "run production turn cases", (), "turns", True),
+    WrapperSpec("gideon-dev-acceptance", "run a signed release tag's acceptance harness", (), "acceptance", False),
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _Program:
+    modules: tuple[ModuleType, ...]
+    entry: str
+    verb: str | None
+    kind: str
+
+
 _PROGRAMS: Final = {
-    "ci-up": (siblingtree, "up"),
-    "ci-smoke": (siblingtree, "smoke"),
-    "ci-down": (siblingtree, "down"),
-    "ci-turns": (siblingtree, "turns"),
-    "ci-eval-run": (siblingtree, "eval-run"),
-    "ci-sample-build": (siblingtree, "sample-build"),
-    "ci-program": (siblingtree, "program"),
-    "journal-starts": (boxstate, "journal-starts"),
-    "nightly-rows": (boxstate, "nightly-rows"),
-    "containers": (boxstate, "containers"),
-    "log-counts": (boxstate, "log-counts"),
-    "nightly-stop": (boxstate, "nightly-stop"),
-    "nightly-start": (boxstate, "nightly-start"),
-    "engine-verify": (harnesswrap, "engine-verify"),
-    "eval-pair": (harnesswrap, "eval-pair"),
-    "eval-reference": (harnesswrap, "eval-reference"),
-    "eval-run": (harnesswrap, "eval-run"),
-    "turns": (harnesswrap, "turns"),
+    "ci-up": _Program((siblingtree,), "main", "up", "sibling"),
+    "ci-smoke": _Program((siblingtree,), "main", "smoke", "sibling"),
+    "ci-down": _Program((siblingtree,), "main", "down", "sibling"),
+    "ci-turns": _Program((siblingtree,), "main", "turns", "sibling"),
+    "ci-eval-run": _Program((siblingtree,), "main", "eval-run", "sibling"),
+    "ci-sample-build": _Program((siblingtree,), "main", "sample-build", "sibling"),
+    "ci-program": _Program((siblingtree,), "main", "program", "sibling"),
+    "journal-starts": _Program((boxstate,), "main", "journal-starts", "box-state"),
+    "nightly-rows": _Program((boxstate,), "main", "nightly-rows", "box-state"),
+    "containers": _Program((boxstate,), "main", "containers", "box-state"),
+    "log-counts": _Program((boxstate,), "main", "log-counts", "box-state"),
+    "nightly-stop": _Program((boxstate,), "main", "nightly-stop", "box-state"),
+    "nightly-start": _Program((boxstate,), "main", "nightly-start", "box-state"),
+    "rendered": _Program((boxstate,), "main", "rendered", "box-state"),
+    "engine-verify": _Program((harnesswrap,), "main", "engine-verify", "harness"),
+    "eval-pair": _Program((harnesswrap,), "main", "eval-pair", "harness"),
+    "eval-reference": _Program((harnesswrap,), "main", "eval-reference", "harness"),
+    "eval-run": _Program((harnesswrap,), "main", "eval-run", "harness"),
+    "turns": _Program((harnesswrap,), "main", "turns", "harness"),
+    "acceptance": _Program((siblingtree, acceptancewrap), "acceptance", None, "acceptance"),
 }
 _NO_WORDS: Final = ('[ "$#" -eq 0 ]', "")
 _GRAMMARS: Final = {
@@ -226,6 +250,24 @@ def _boxstate_facts(verb: str) -> boxstate.Facts:
         from gideon.host.render.systemd import NightlyTimerArtifact
 
         return {"nightly_timer": Path(NightlyTimerArtifact.relative_path).name}
+    if verb == "rendered":
+        from gideon.host.render.api import API_MOUNT_TARGET
+        from gideon.host.render.command import (
+            _APPLIED_NAME,
+            _MANIFEST_NAME,
+            _RENDERED_DIR,
+        )
+        from gideon.host.render.stackroots import CI_ROOT
+        from gideon.host.render.systemd import NightlyServiceArtifact
+
+        return {
+            "rendered_root": _RENDERED_DIR,
+            "units_dir": Path(NightlyServiceArtifact.relative_path).parent.name,
+            "manifest_name": _MANIFEST_NAME,
+            "applied_name": _APPLIED_NAME,
+            "sibling_compose": str(Path(CI_ROOT) / "compose.yaml"),
+            "source_mount_target": API_MOUNT_TARGET,
+        }
     if verb == "containers":
         from gideon.host.render.ci import CI_PROJECT
         from gideon.host.render.compose import PROJECT_NAME
@@ -244,11 +286,13 @@ def _boxstate_facts(verb: str) -> boxstate.Facts:
         if spec.command:
             wrapper_runs[spec.name] = ("-m", "gideon", *spec.command)
         elif spec.grammar in _PROGRAMS:
-            module, command = _PROGRAMS[spec.grammar]
-            if module is siblingtree:
-                wrapper_runs[spec.name] = ("-m", "tools.cistack", command)
-            elif module is harnesswrap:
-                harness = harnesswrap.VERBS[command]
+            program = _PROGRAMS[spec.grammar]
+            if program.verb is None:
+                continue
+            if program.modules == (siblingtree,):
+                wrapper_runs[spec.name] = ("-m", "tools.cistack", program.verb)
+            elif program.modules == (harnesswrap,):
+                harness = harnesswrap.VERBS[program.verb]
                 wrapper_runs[spec.name] = ("-m", harness.module, *harness.fixed_words)
     return {"wrapper_runs": wrapper_runs}
 
@@ -302,20 +346,26 @@ def wrapper_text(
     if spec.grammar == "locks":
         return locks_text(spec)
     if spec.grammar in _PROGRAMS:
-        module, verb = _PROGRAMS[spec.grammar]
-        source = module.__file__
-        try:
-            if source is None:
-                raise OSError("missing program source")
-            program = Path(source).read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            kind = "harness" if module is harnesswrap else "sibling" if module is siblingtree else "box-state"
-            raise StepFailure(
-                f"cannot read the release's {kind} wrapper source {source or module.__name__}",
-                f"Restore the {kind} wrapper source in the release checkout, then re-run provision.",
-            ) from exc
-        facts = f", {_boxstate_facts(verb)!r}" if module is boxstate else ""
-        return f"#!/usr/bin/python3 -I\n{_HEADER}{program.rstrip()}\nraise SystemExit(main({verb!r}, sys.argv[1:]{facts}))\n"
+        program = _PROGRAMS[spec.grammar]
+        sources = []
+        for module in program.modules:
+            source = module.__file__
+            try:
+                if source is None:
+                    raise OSError("missing program source")
+                sources.append(Path(source).read_text(encoding="utf-8").rstrip())
+            except (OSError, UnicodeError) as exc:
+                raise StepFailure(
+                    f"cannot read the release's {program.kind} wrapper source {source or module.__name__}",
+                    f"Restore the {program.kind} wrapper source in the release checkout, then re-run provision.",
+                ) from exc
+        call_arguments = ["sys.argv[1:]"]
+        if program.verb is not None:
+            call_arguments.insert(0, repr(program.verb))
+            if program.modules == (boxstate,):
+                call_arguments.append(repr(_boxstate_facts(program.verb)))
+        text = "\n".join(sources)
+        return f"#!/usr/bin/python3 -I\n{_HEADER}{text}\nraise SystemExit({program.entry}({', '.join(call_arguments)}))\n"
 
     def refuse(problem: str, fix: str) -> str:
         return f"{{ printf '%s\\n' {shlex.quote(f'{spec.name}: {problem} Fix: {fix}')} >&2; exit 2; }}"
@@ -629,7 +679,7 @@ def _export(host: LstatHost, state: _State) -> None:
 
 class DevWrappersStep(Step):
     name = "dev-wrappers"
-    summary = "install fixed session wrappers and a root-owned copy of the signed tag's whole tree"
+    summary = "install fixed session wrappers, a root-owned copy of the signed tag's whole tree, and signed tags' acceptance"
     build_box_only = True
     requires = ("session-hook",)
 

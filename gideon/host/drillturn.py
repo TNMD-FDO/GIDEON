@@ -1,28 +1,17 @@
 """Send the backup drill's Legal turn and read its content-free result."""
 
-import json
-import math
 import subprocess
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Final, Literal
-from urllib.parse import quote
-from uuid import UUID, uuid4
 
-from gideon.host import report, stack, stages
-from gideon.host.engine import RUN_TIMEOUT_MARGIN_SECONDS
-from gideon.host.render.api import (
-    API_SECRET_NAME,
-    API_SERVICE_NAME,
-    API_USER_EMAIL_HEADER,
-    API_USER_NAME_HEADER,
-    API_USER_ROLE_HEADER,
-)
+from gideon.host import report, stack, stages, turndoor
 from gideon.host.render.drill import DRILL_ROOT
-from gideon.host.render.engine import ENGINE_PORT
-from gideon.host.render.owui import EVAL_IDENTITY
 from gideon.host.report import Problem
 from gideon.host.sysio import Host
+from gideon.host.turndoor import ROW_WAIT_SECONDS as ROW_WAIT_SECONDS
+from gideon.host.turndoor import TURN_DEADLINE_SECONDS as TURN_DEADLINE_SECONDS
+from gideon.host.turndoor import TURN_PATH as TURN_PATH
 
 QUESTION: Final = "What must a defendant show to establish ineffective assistance of counsel?"
 # The corresponding turn service values are held equal in the client tests.
@@ -30,11 +19,11 @@ NO_LIVE_GENERATION: Final = "no_live_generation"
 SEARCH_UNAVAILABLE: Final = "Legal's search is unavailable right now. Try again later."
 COMPLETE_END: Final = "complete"
 _ANSWER_END_WORDS: Final = frozenset({COMPLETE_END, "truncated", "tripped", "abstained", "unverified"})
-TURN_PATH: Final = "/turn"
-# exempt: use the full Research request bound so a stalled turn ends before the unit does.
-TURN_DEADLINE_SECONDS: Final = 900
-# exempt: the record writer runs after the response, so allow its insert to arrive.
-ROW_WAIT_SECONDS: Final = 30
+_ROW_COLUMNS: Final = (
+    "outcome, failure_state,\n    "
+    "COALESCE((gate_report #>> '{citations,full}')::bigint, 0) + "
+    "COALESCE((gate_report #>> '{citations,short}')::bigint, 0) AS citation_count"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,30 +47,6 @@ class TurnRow:
     citation_count: int
 
 
-def _object(text: str) -> dict[str, object] | None:
-    try:
-        value = json.loads(text)
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def _code(value: object) -> str | None:
-    if isinstance(value, str) and value.isascii() and value.isidentifier():
-        return value
-    return None
-
-
-def _seconds(value: object) -> float | None:
-    if type(value) is not int and type(value) is not float:
-        return None
-    try:
-        seconds = float(value)
-    except OverflowError:
-        return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
-
-
 def _status(head: dict[str, object] | None) -> int | None:
     status = head.get("status") if head is not None and head.get("kind") == "head" else None
     return status if type(status) is int and 100 <= status <= 599 else None
@@ -102,8 +67,8 @@ def _read_body(status: int, records: list[dict[str, object]], elapsed: float | N
     text = records[0].get("text")
     if not isinstance(text, str) or status == HTTPStatus.OK:
         return _malformed(status)
-    error = _error(_object(text))
-    code = _code(error.get("code"))
+    error = _error(turndoor.read_object(text))
+    code = turndoor.read_word(error.get("code"))
     if (
         status == HTTPStatus.SERVICE_UNAVAILABLE and code == NO_LIVE_GENERATION
         and error.get("message") == SEARCH_UNAVAILABLE
@@ -125,9 +90,12 @@ def _read_stream(status: int, records: list[dict[str, object]], elapsed: float |
     for index, record in enumerate(records, start=1):
         name = record.get("name")
         raw = record.get("payload")
-        if record.get("kind") != "event" or _seconds(record.get("offset")) is None or not isinstance(raw, str):
+        if (
+            record.get("kind") != "event" or turndoor.read_seconds(record.get("offset")) is None
+            or not isinstance(raw, str)
+        ):
             return _malformed(status)
-        payload = _object(raw)
+        payload = turndoor.read_object(raw)
         if payload is None:
             return _malformed(status)
         match name:
@@ -136,11 +104,11 @@ def _read_stream(status: int, records: list[dict[str, object]], elapsed: float |
             case "phase" | "text":
                 pass
             case "answer" if index == len(records):
-                end = _code(payload.get("end"))
+                end = turndoor.read_word(payload.get("end"))
                 if end not in _ANSWER_END_WORDS or not isinstance(payload.get("text"), str):
                     return _malformed(status)
             case "failure" if index == len(records):
-                failure = _code(_error(payload).get("code"))
+                failure = turndoor.read_word(_error(payload).get("code"))
                 if failure is None:
                     return _malformed(status)
             case _:
@@ -155,24 +123,24 @@ def _read_stream(status: int, records: list[dict[str, object]], elapsed: float |
 
 def _read_reply(result: subprocess.CompletedProcess[str]) -> TurnReply:
     lines = [line for line in result.stdout.splitlines() if line.strip()]
-    head = _object(lines[0]) if lines else None
+    head = turndoor.read_object(lines[0]) if lines else None
     status = _status(head)
     if result.returncode != 0:
-        last = _object(lines[-1]) if lines else None
-        exception = _code(last.get("exception")) if last is not None and last.get("kind") == "failure" else None
+        last = turndoor.read_object(lines[-1]) if lines else None
+        exception = turndoor.read_word(last.get("exception")) if last is not None and last.get("kind") == "failure" else None
         return TurnReply("failed", status, exception if exception is not None else result.returncode)
     if head is None or status is None or not isinstance(media_type := head.get("media_type"), str):
         return _malformed(status)
 
     records: list[dict[str, object]] = []
     for line in lines[1:]:
-        record = _object(line)
+        record = turndoor.read_object(line)
         if record is None:
             return _malformed(status)
         records.append(record)
     elapsed = None
     if records and records[-1].get("kind") == "elapsed":
-        elapsed = _seconds(records.pop().get("seconds"))
+        elapsed = turndoor.read_seconds(records.pop().get("seconds"))
         if elapsed is None:
             return _malformed(status)
     if media_type.casefold() == "text/event-stream":
@@ -183,64 +151,41 @@ def _read_reply(result: subprocess.CompletedProcess[str]) -> TurnReply:
 def send(io: Host) -> tuple[str, TurnReply]:
     """Send one fixed turn and return its fresh message id and retained reply."""
 
-    message_id = str(uuid4())
-    request = {
-        "headers": {
-            API_USER_NAME_HEADER: quote(EVAL_IDENTITY.username, safe=""),
-            API_USER_EMAIL_HEADER: EVAL_IDENTITY.email,
-            API_USER_ROLE_HEADER: EVAL_IDENTITY.role,
-        },
-        "body": {"message": QUESTION, "message_id": message_id},
-    }
-    argv = stack.exec_argv(
-        DRILL_ROOT, API_SERVICE_NAME, "python3", "-m", "gideon.evaluation.turns.doorclient",
-        f"/run/secrets/{API_SECRET_NAME}", f"http://127.0.0.1:{ENGINE_PORT}{TURN_PATH}",
-        str(TURN_DEADLINE_SECONDS),
-    )
-    try:
-        result = io.run(argv, input=json.dumps(request), timeout=TURN_DEADLINE_SECONDS + RUN_TIMEOUT_MARGIN_SECONDS)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        return message_id, TurnReply("failed", code=type(exc).__name__)
+    message_id, result = turndoor.send(io, DRILL_ROOT, QUESTION)
+    if isinstance(result, turndoor.SendFailure):
+        return message_id, TurnReply("failed", code=result.exception)
     return message_id, _read_reply(result)
 
 
-def read_turn_row(io: Host, message_id: str) -> TurnRow | None | Problem:
+def read_turn_row(io: Host, message_id: str, timeout: float | None = None) -> TurnRow | None | Problem:
     """Read the projected row for the sent id, or return None while it is absent."""
 
-    try:
-        identifier = UUID(message_id)
-    except ValueError:
-        return Problem(
-            "the drill turn message id is invalid",
-            f"Run {report.command('backup drill')} again to send a fresh turn.",
-        )
-
-    # UUID canonicalization above makes the interpolated value safe for SQL.
-    statement = (
-        "SELECT json_build_object('outcome', outcome, 'failure_state', failure_state, "
-        "'citation_count', COALESCE((gate_report #>> '{citations,full}')::bigint, 0) + "
-        "COALESCE((gate_report #>> '{citations,short}')::bigint, 0)) "
-        f"FROM public.turn_log WHERE message_id = '{identifier}' LIMIT 2;\n"
-    )
     fix = stack.logs_fix(DRILL_ROOT, "postgres")
-    try:
-        result = io.run(stages.psql_argv(DRILL_ROOT, "gideon", on_error_stop=True), input=statement)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        return Problem(f"drill turn row query failed: {type(exc).__name__}", fix)
-    if result.returncode != 0:
-        return Problem(f"drill turn row query failed (exit {result.returncode})", fix)
+    invalid = Problem("the drill turn row query returned an invalid result", fix)
+    row = turndoor.read_row(
+        io, stages.psql_argv(DRILL_ROOT, "gideon", on_error_stop=True), message_id, _ROW_COLUMNS, timeout=timeout,
+    )
+    if isinstance(row, turndoor.RowFailure):
+        if row.kind == "invalid_id":
+            return Problem(
+                "the drill turn message id is invalid",
+                f"Run {report.command('backup drill')} again to send a fresh turn.",
+            )
+        if row.kind == "could_not_run":
+            return Problem(f"drill turn row query failed: {row.detail}", fix)
+        if row.kind == "nonzero_exit":
+            return Problem(f"drill turn row query failed (exit {row.detail})", fix)
+        return invalid
 
-    output = result.stdout.strip()
-    if not output:
+    if row is None:
         return None
-    row = _object(output)
-    if row is not None and set(row) == {"outcome", "failure_state", "citation_count"}:
-        outcome = _code(row["outcome"])
-        failure_state = _code(row["failure_state"])
+    if set(row) == {"outcome", "failure_state", "citation_count"}:
+        outcome = turndoor.read_word(row["outcome"])
+        failure_state = turndoor.read_word(row["failure_state"])
         count = row["citation_count"]
         if (
             outcome is not None and (row["failure_state"] is None or failure_state is not None)
             and type(count) is int and count >= 0
         ):
             return TurnRow(outcome, failure_state, count)
-    return Problem("the drill turn row query returned an invalid result", fix)
+    return invalid

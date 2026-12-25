@@ -75,7 +75,10 @@
                 "text": "Fictitious Compass, folio 1 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Compass, folio 1",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -100,7 +103,10 @@
                 "text": "Fictitious Compass [1]",
                 "form": "short",
                 "bare_text": "Fictitious Compass",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -126,7 +132,10 @@
               "text": "Fictitious Compass, folio 1 [1]",
               "form": "full",
               "bare_text": "Fictitious Compass, folio 1",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -146,7 +155,10 @@
               "text": "Fictitious Compass [1]",
               "form": "short",
               "bare_text": "Fictitious Compass",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -213,7 +225,10 @@
                 "text": "Fictitious Compass, folio 1 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Compass, folio 1",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -233,7 +248,10 @@
                 "text": "Fictitious Compass [1]",
                 "form": "short",
                 "bare_text": "Fictitious Compass",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -274,7 +292,10 @@
               "text": "Fictitious Compass, folio 1 [1]",
               "form": "full",
               "bare_text": "Fictitious Compass, folio 1",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -294,7 +315,10 @@
               "text": "Fictitious Compass [1]",
               "form": "short",
               "bare_text": "Fictitious Compass",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -371,7 +395,10 @@
                 "text": "Fictitious Compass, folio 1 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Compass, folio 1",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -396,7 +423,10 @@
                 "text": "Fictitious Compass [1]",
                 "form": "short",
                 "bare_text": "Fictitious Compass",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -437,7 +467,10 @@
               "text": "Fictitious Compass, folio 1 [1]",
               "form": "full",
               "bare_text": "Fictitious Compass, folio 1",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -457,7 +490,10 @@
               "text": "Fictitious Compass [1]",
               "form": "short",
               "bare_text": "Fictitious Compass",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -566,7 +602,10 @@
                 "text": "Fictitious Compass, folio 1 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Compass, folio 1",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [
@@ -653,7 +692,10 @@
               "text": "Fictitious Compass, folio 1 [1]",
               "form": "full",
               "bare_text": "Fictitious Compass, folio 1",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [
@@ -757,7 +799,10 @@
                 "text": "Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1]",
                 "form": "full",
                 "bare_text": "Fictitious Reed, folio 8",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Reed, folio 8"
               }
             ],
             "quotations": [],
@@ -782,7 +827,10 @@
                 "text": "Fictitious Reed [1]",
                 "form": "short",
                 "bare_text": "Fictitious Reed",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Reed, folio 8"
               }
             ],
             "quotations": [],
@@ -807,7 +855,10 @@
                 "text": "Fictitious Reed [1]",
                 "form": "short",
                 "bare_text": "Fictitious Reed",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Reed, folio 8"
               }
             ],
             "quotations": [],
@@ -833,7 +884,10 @@
               "text": "Fictitious Reed, folio 8 (overruled in part — see Fictitious Marsh) [1]",
               "form": "full",
               "bare_text": "Fictitious Reed, folio 8",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Reed, folio 8"
             }
           ],
           "quotations": [],
@@ -853,7 +907,10 @@
               "text": "Fictitious Reed [1]",
               "form": "short",
               "bare_text": "Fictitious Reed",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Reed, folio 8"
             }
           ],
           "quotations": [],
@@ -873,7 +930,10 @@
               "text": "Fictitious Reed [1]",
               "form": "short",
               "bare_text": "Fictitious Reed",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Reed, folio 8"
             }
           ],
           "quotations": [],
@@ -942,7 +1002,10 @@
                 "text": "Fictitious Compass, folio 1 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Compass, folio 1",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -982,7 +1045,10 @@
                 "text": "Fictitious Compass [1]",
                 "form": "short",
                 "bare_text": "Fictitious Compass",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -1008,7 +1074,10 @@
               "text": "Fictitious Compass, folio 1 [1]",
               "form": "full",
               "bare_text": "Fictitious Compass, folio 1",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -1028,7 +1097,10 @@
               "text": "Fictitious Compass [1]",
               "form": "short",
               "bare_text": "Fictitious Compass",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -1048,7 +1120,10 @@
               "text": "Fictitious Compass [1]",
               "form": "short",
               "bare_text": "Fictitious Compass",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -1117,7 +1192,10 @@
                 "text": "Fictitious Compass, folio 1 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Compass, folio 1",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -1142,7 +1220,10 @@
                 "text": "Fictitious Compass [1]",
                 "form": "short",
                 "bare_text": "Fictitious Compass",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -1172,7 +1253,10 @@
               "text": "Fictitious Compass, folio 1 [1]",
               "form": "full",
               "bare_text": "Fictitious Compass, folio 1",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -1192,7 +1276,10 @@
               "text": "Fictitious Compass [1]",
               "form": "short",
               "bare_text": "Fictitious Compass",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -1281,7 +1368,10 @@
                 "text": "Fictitious Compass, folio 1 [1]",
                 "form": "full",
                 "bare_text": "Fictitious Compass, folio 1",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Compass, folio 1"
               }
             ],
             "quotations": [],
@@ -1321,7 +1411,10 @@
               "text": "Fictitious Compass, folio 1 [1]",
               "form": "full",
               "bare_text": "Fictitious Compass, folio 1",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Compass, folio 1"
             }
           ],
           "quotations": [],
@@ -1428,7 +1521,10 @@
                 "text": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
                 "form": "full",
                 "bare_text": "Fictitious western vane, folio 2",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious western vane, folio 2"
               }
             ],
             "quotations": [],
@@ -1453,7 +1549,10 @@
                 "text": "Fictitious eastern vane, folio 4 [2]",
                 "form": "full",
                 "bare_text": "Fictitious eastern vane, folio 4",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious eastern vane, folio 4"
               }
             ],
             "quotations": [],
@@ -1479,7 +1578,10 @@
               "text": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
               "form": "full",
               "bare_text": "Fictitious western vane, folio 2",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious western vane, folio 2"
             }
           ],
           "quotations": [],
@@ -1499,7 +1601,10 @@
               "text": "Fictitious eastern vane, folio 4 [2]",
               "form": "full",
               "bare_text": "Fictitious eastern vane, folio 4",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious eastern vane, folio 4"
             }
           ],
           "quotations": [],
@@ -1604,7 +1709,10 @@
                 "text": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
                 "form": "full",
                 "bare_text": "Fictitious western vane, folio 2",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious western vane, folio 2"
               }
             ],
             "quotations": [],
@@ -1629,7 +1737,10 @@
                 "text": "Fictitious eastern vane, folio 4 [2]",
                 "form": "full",
                 "bare_text": "Fictitious eastern vane, folio 4",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious eastern vane, folio 4"
               }
             ],
             "quotations": [],
@@ -1654,7 +1765,10 @@
                 "text": "Fictitious Weathervane [1]",
                 "form": "short",
                 "bare_text": "Fictitious Weathervane",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious western vane, folio 2"
               }
             ],
             "quotations": [],
@@ -1680,7 +1794,10 @@
               "text": "Fictitious western vane, folio 2 (overruled in part — see Fictitious Marsh) [3]",
               "form": "full",
               "bare_text": "Fictitious western vane, folio 2",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious western vane, folio 2"
             }
           ],
           "quotations": [],
@@ -1700,7 +1817,10 @@
               "text": "Fictitious eastern vane, folio 4 [2]",
               "form": "full",
               "bare_text": "Fictitious eastern vane, folio 4",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious eastern vane, folio 4"
             }
           ],
           "quotations": [],
@@ -1720,7 +1840,10 @@
               "text": "Fictitious Weathervane [1]",
               "form": "short",
               "bare_text": "Fictitious Weathervane",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious western vane, folio 2"
             }
           ],
           "quotations": [],
@@ -1865,7 +1988,10 @@
                 "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]",
                 "form": "full",
                 "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)"
               }
             ],
             "quotations": [],
@@ -1890,7 +2016,10 @@
                 "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]",
                 "form": "full",
                 "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)"
               }
             ],
             "quotations": [],
@@ -1915,7 +2044,10 @@
                 "text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]",
                 "form": "short",
                 "bare_text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2]",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring) [fn 2]"
               }
             ],
             "quotations": [],
@@ -1940,7 +2072,10 @@
                 "text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]",
                 "form": "full",
                 "bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)"
               }
             ],
             "quotations": [],
@@ -1965,7 +2100,10 @@
                 "text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]",
                 "form": "full",
                 "bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)"
               }
             ],
             "quotations": [],
@@ -1993,7 +2131,10 @@
               "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) [1]",
               "form": "full",
               "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099)"
             }
           ],
           "quotations": [],
@@ -2013,7 +2154,10 @@
               "text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (overruled in part — see Fictitious Marsh) (Quillwhistle, J., concurring) [2]",
               "form": "full",
               "bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring)"
             }
           ],
           "quotations": [],
@@ -2033,7 +2177,10 @@
               "text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2] [3]",
               "form": "short",
               "bare_text": "Beacon, 999 F.3d 42 (Quillwhistle, J., concurring) [fn 2]",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Beacon v. Quay, 999 F.3d 42 (6th Cir. 2099) (Quillwhistle, J., concurring) [fn 2]"
             }
           ],
           "quotations": [],
@@ -2053,7 +2200,10 @@
               "text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion) [4]",
               "form": "full",
               "bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Lantern v. Marsh, 999 F.3d 60 (6th Cir. 2099) (dissenting opinion)"
             }
           ],
           "quotations": [],
@@ -2073,7 +2223,10 @@
               "text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion) [5]",
               "form": "full",
               "bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "999 F.3d 88 (6th Cir. 2099) (plurality opinion)"
             }
           ],
           "quotations": [],
@@ -2145,7 +2298,10 @@
                 "text": "Fictitious Harbor v. Beacon [1]",
                 "form": "full",
                 "bare_text": "Fictitious Harbor v. Beacon",
-                "unpinciteable_line": null
+                "unpinciteable_line": null,
+                "pages": null,
+                "pincite": "none",
+                "full_bare_text": "Fictitious Harbor v. Beacon"
               }
             ],
             "quotations": [
@@ -2179,7 +2335,10 @@
               "text": "Fictitious Harbor v. Beacon [1]",
               "form": "full",
               "bare_text": "Fictitious Harbor v. Beacon",
-              "unpinciteable_line": null
+              "unpinciteable_line": null,
+              "pages": null,
+              "pincite": "none",
+              "full_bare_text": "Fictitious Harbor v. Beacon"
             }
           ],
           "quotations": [
@@ -2207,6 +2366,228 @@
       ],
       "stored": ":::source{subject=\"Fictitious Harbor\"}\nThe rule says[1]\n\n> (a) retain the fictitious ledger;\n>\n> (b) inspect the amber lantern;\n>\n> (c) return the paper flag.\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [1] | Fictitious Harbor v. Beacon | Published |",
       "history": "Fictitious Harbor. The rule says[1] “(a) retain the fictitious ledger; (b) inspect the amber lantern; (c) return the paper flag.”\n"
+    }
+  },
+  "pincite-full-then-short-split": {
+    "generate": true,
+    "passages": [
+      {
+        "number": 1,
+        "chunk_id": "fictitious-compass-page-1",
+        "pool_rank": 1,
+        "name": "Fictitious Compass [1]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]",
+        "document": "Fictitious passage 1 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      },
+      {
+        "number": 2,
+        "chunk_id": "fictitious-compass-page-2",
+        "pool_rank": 2,
+        "name": "Fictitious Compass [2]",
+        "citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [2]",
+        "document": "Fictitious passage 2 of the compass opinion.",
+        "risk_state": null,
+        "risk_parenthetical": null,
+        "badges": [],
+        "bare_citation": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+        "writing_label": null,
+        "payload": {
+          "doc_id": "fictitious-compass-opinion",
+          "section_type": "majority",
+          "case": "fictitious-compass-case",
+          "writing": "majority"
+        }
+      }
+    ],
+    "texts": [
+      {
+        "text": "The fictitious compass pointed west.",
+        "sentences": [
+          {
+            "start": 0,
+            "end": 36,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 35,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]",
+                "form": "full",
+                "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+                "unpinciteable_line": "(page unavailable)",
+                "pages": null,
+                "pincite": "unavailable",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious lantern stayed lit.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 35,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 34,
+                "passage": 1,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d at 53 [1]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d at 53",
+                "unpinciteable_line": null,
+                "pages": "53",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      },
+      {
+        "text": " The fictitious keeper recorded the bearing.",
+        "sentences": [
+          {
+            "start": 1,
+            "end": 44,
+            "kind": "source_claim",
+            "shown": "sentence",
+            "details": [],
+            "citations": [
+              {
+                "offset": 43,
+                "passage": 2,
+                "before": " ",
+                "text": "Fictitious Compass, 999 F.3d at 49 [2]",
+                "form": "short",
+                "bare_text": "Fictitious Compass, 999 F.3d at 49",
+                "unpinciteable_line": null,
+                "pages": "49",
+                "pincite": "found",
+                "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+              }
+            ],
+            "quotations": [],
+            "reason": null
+          }
+        ]
+      }
+    ],
+    "answer": {
+      "text": "The fictitious compass pointed west. The fictitious lantern stayed lit. The fictitious keeper recorded the bearing.",
+      "sentences": [
+        {
+          "start": 0,
+          "end": 36,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 35,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]",
+              "form": "full",
+              "bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)",
+              "unpinciteable_line": "(page unavailable)",
+              "pages": null,
+              "pincite": "unavailable",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 37,
+          "end": 71,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 70,
+              "passage": 1,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d at 53 [1]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d at 53",
+              "unpinciteable_line": null,
+              "pages": "53",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        },
+        {
+          "start": 72,
+          "end": 115,
+          "kind": "source_claim",
+          "shown": "sentence",
+          "details": [],
+          "citations": [
+            {
+              "offset": 114,
+              "passage": 2,
+              "before": " ",
+              "text": "Fictitious Compass, 999 F.3d at 49 [2]",
+              "form": "short",
+              "bare_text": "Fictitious Compass, 999 F.3d at 49",
+              "unpinciteable_line": null,
+              "pages": "49",
+              "pincite": "found",
+              "full_bare_text": "Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)"
+            }
+          ],
+          "quotations": [],
+          "reason": null
+        }
+      ],
+      "end": "complete",
+      "timings_ms": {},
+      "parts": []
+    },
+    "inline": {
+      "streamed": [
+        "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2].",
+        "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1].",
+        "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 49 [2]."
+      ],
+      "stored": "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 49 [2]."
+    },
+    "cards": {
+      "streamed": [
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1]\n:::",
+        ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2]\n:::"
+      ],
+      "stored": ":::source{subject=\"Fictitious Compass\"}\nThe fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2]\n:::\n\n| Source | Citation | Notes |\n| --- | --- | --- |\n| [2] | Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) | Published |\n| [1] | Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020) | Published |"
     }
   }
 }

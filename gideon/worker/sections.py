@@ -8,6 +8,8 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final
 
+from . import sectionforms
+
 if TYPE_CHECKING:
     from .opiniontext import Block, Parsed
 
@@ -90,6 +92,7 @@ _DISPOSITION_WORDS: Final = (
     r"(?:in|part|and|the|judgment|result|concurring|dissenting|from|denial|of|"
     r"certiorari|per|curiam|specially)\b"
 )
+_DISPOSITION_START: Final = r"\(?(?:concurring|dissenting|concurred|concurs|dissented|dissents)\b"
 _BYLINE_END: Final = r"(?:[\s.,:;]*$|\.[*†‡]?(?=\s)|(?<=\.)(?=\s))"
 _NAME_SUFFIX: Final = r"(?:,\s*(?i:Jr|Sr|II|III|IV)\.?)?"
 _JUDGE: Final = re.compile(
@@ -107,7 +110,7 @@ _BYLINE_JOINERS: Final = (
 )
 _BYLINE_TAIL: Final = (
     rf"(?:(?:delivered|announced|for\s+the\s+court)\b(?:{_ROLE}|[^.])*?{_BYLINE_END}"
-    rf"|\(?(?:concurring|dissenting|concurred|concurs|dissented|dissents)\b"
+    rf"|{_DISPOSITION_START}"
     rf"(?:[\s,]+{_DISPOSITION_WORDS})*\)?{_BYLINE_END}"
     r")"
 )
@@ -124,6 +127,9 @@ _BYLINE_SUFFIX: Final = (
 _AUTHOR: Final = re.compile(
     rf"{_BYLINE_START}(?i:{_BYLINE_SUFFIX})"
 )
+_SEPARATE_TAIL: Final = re.compile(_DISPOSITION_START, re.IGNORECASE)
+_PARTICIPLE: Final = re.compile(r"\b(?:concurring|dissenting)\b", re.IGNORECASE)
+_STANDALONE_TAIL: Final = re.compile(_BYLINE_TAIL, re.IGNORECASE)
 _PER_CURIAM: Final = re.compile(r"per\s+curiam\b", re.IGNORECASE)
 _CONCUR: Final = re.compile(r"\bconcurr(?:ing|ence|ed|s)?\b", re.IGNORECASE)
 _DISSENT: Final = re.compile(r"\bdissent(?:ing|ed|s)?\b", re.IGNORECASE)
@@ -168,7 +174,7 @@ _CIRCUIT_FOOTNOTE: Final = re.compile(r"^[ \t]*([0-9]{1,3})[ \t]*$", re.MULTILIN
 
 @dataclass(frozen=True, slots=True)
 class Section:
-    """A typed span with optional author and footnote metadata."""
+    """A typed span with optional author, disposition form, and footnote metadata."""
 
     section_type: str
     typed_by: str
@@ -179,6 +185,7 @@ class Section:
     parent: int | None
     author: str | None = field(default=None, repr=False)
     author_basis: str | None = field(default=None, repr=False)
+    form: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,7 +213,15 @@ class _Run:
 
 
 _Author = tuple[str | None, str]
-_Opening = tuple[int, str, str, str | None, _Author | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _FormReading:
+    form: str
+    judge: str | None
+
+
+_Opening = tuple[int, str, str, str | None, _Author | None, _FormReading | None]
 
 
 @dataclass(slots=True)
@@ -574,10 +589,60 @@ def _bare(
     return running, armed, bare_opened, opener
 
 
+def _read_form(
+    prefix: str, previous: _FormReading | None, following: str | None,
+) -> tuple[_FormReading | None, bool]:
+    """Read the disposition and whether it came from the following paragraph."""
+    match = _AUTHOR.match(prefix, _after_closing(prefix))
+    if match is None:
+        return None, False
+    group = "tail" if match.group("tail") is not None else "tail_after_preamble"
+    tail = match.group(group)
+    # The joiners may take a clause of the disposition, so a tail after another participle is only its end.
+    clipped = tail is not None and _PARTICIPLE.search(prefix, match.start(), match.start(group)) is not None
+    from_following = False
+    if tail is None and following is not None:
+        bounded = _unbroken(following)[:LINE_MAX_CHARS + 1]
+        next_tail = _STANDALONE_TAIL.match(bounded)
+        if next_tail is not None and _eligible(next_tail.group()):
+            tail = next_tail.group()
+            from_following = True
+    form = sectionforms.fold(tail) if tail is not None and not clipped and _SEPARATE_TAIL.match(tail) else None
+    from_following = from_following and form is not None
+    # A writing is one judge's; a joint byline names none.
+    first = _first_judge(prefix)
+    judge = " ".join(_kept_name(first[0]).casefold().split()) if first is not None and not first[1] else None
+    # A second byline of the same writing may abbreviate its disposition.
+    if judge is not None and previous is not None and (merged := _merged_judge(previous.judge, judge)) is not None:
+        return _FormReading(previous.form, merged), from_following
+    return (_FormReading(form, judge) if form is not None else None), from_following
+
+
+def _given_match(left: str, right: str) -> bool:
+    left, right = left.rstrip("."), right.rstrip(".")
+    return left == right or (len(left) == 1 and right.startswith(left)) or (len(right) == 1 and left.startswith(right))
+
+
+def _merged_judge(kept: str | None, read: str) -> str | None:
+    # Two lines name one judge when their surnames agree and their given names
+    # agree word by word, an initial matching the word it begins; a running head
+    # or short byline names fewer. The merged name keeps each line's fuller words.
+    if kept is None or _surname(kept) != _surname(read):
+        return None
+    kept_given, read_given = kept.split()[:-1], read.split()[:-1]
+    if not all(_given_match(left, right) for left, right in zip(kept_given, read_given, strict=False)):
+        return None
+    longer = kept_given if len(kept_given) >= len(read_given) else read_given
+    merged = [max(left, right, key=lambda word: len(word.rstrip(".")))
+              for left, right in zip(kept_given, read_given, strict=False)]
+    return " ".join([*merged, *longer[len(merged):], kept.split()[-1]])
+
+
 def _read_byline(
     prefix: str, running: tuple[str, str], base: tuple[str, str], armed: bool, bare_opened: bool,
-    opener: str | None,
-) -> tuple[tuple[str, str], bool, bool, str | None, _Author | None]:
+    opener: str | None, running_form: _FormReading | None, following: str | None = None,
+) -> tuple[tuple[str, str], bool, bool, str | None, _Author | None, _FormReading | None, bool]:
+    previous_type = running[0]
     disposition = _disposition(prefix)
     if disposition is None:
         running, armed, bare_opened, opener = _bare(running, base, armed, bare_opened, prefix, opener)
@@ -589,7 +654,11 @@ def _read_byline(
     if running[0] in _SEPARATE and running[1] == "line" and (first := _first_judge(prefix)) is not None:
         name, joint = first
         author = (None, "two_judges") if joint else (_kept_name(name), "author_line")
-    return running, armed, bare_opened, opener, author
+    form, from_following = (None, False)
+    if running[0] in _SEPARATE:
+        previous = running_form if previous_type == running[0] else None
+        form, from_following = _read_form(prefix, previous, following)
+    return running, armed, bare_opened, opener, author, form, from_following
 
 
 def _label(text: str, start: int, end: int, block_label: str | None, parsed: Parsed) -> str | None:
@@ -723,11 +792,13 @@ def _runs(text: str, spans: list[_Span], opinions: list[Block]) -> list[_Run]:
     return runs
 
 
-def _finalize(text: str, openings: list[_Opening]) -> tuple[Section, ...]:
+def _finalize(
+    text: str, openings: list[_Opening], form_conflicts: list[tuple[int, str]],
+) -> tuple[Section, ...]:
     if not text:
         return ()
     if not openings:
-        openings = [(0, "unknown", "none", None, None)]
+        openings = [(0, "unknown", "none", None, None, None)]
     openings.sort(key=lambda opening: opening[0])
     distinct: list[_Opening] = []
     for opening in openings:
@@ -737,14 +808,22 @@ def _finalize(text: str, openings: list[_Opening]) -> tuple[Section, ...]:
             distinct.append(opening)
     distinct[0] = (0, *distinct[0][1:])
     sections: list[Section] = []
-    for index, (start, kind, typed_by, label, reading) in enumerate(distinct):
+    for index, (start, kind, typed_by, label, reading, form_reading) in enumerate(distinct):
         end = distinct[index + 1][0] if index + 1 < len(distinct) else len(text)
         if start >= end:
             continue
         author = author_basis = None
         if kind in _SEPARATE and typed_by == "line":
             author, author_basis = reading if reading is not None else (None, "no_author_line")
-        sections.append(Section(kind, typed_by, start, end, label, None, None, author, author_basis))
+        form = None
+        if kind in _SEPARATE and form_reading is not None and not any(
+            start < offset < end and (form_reading.judge is None or _surname(form_reading.judge) != judge)
+            for offset, judge in form_conflicts
+        ):
+            form = form_reading.form
+        sections.append(Section(
+            kind, typed_by, start, end, label, None, None, author, author_basis, form,
+        ))
     assert sections[0].char_start == 0
     assert sections[-1].char_end == len(text)
     assert all(left.char_end == right.char_start and left.char_start < left.char_end
@@ -772,11 +851,14 @@ def segment(
     base: tuple[str, str] = ("unknown", "none")
     running: tuple[str, str] | None = None
     running_author: _Author | None = None
+    running_form: _FormReading | None = None
     armed = bare_opened = False
     opener: str | None = None
     pending: str | None = None
     head_conflict: str | None = None
     conflicts: list[tuple[int, str]] = []
+    form_head_conflict: str | None = None
+    form_conflicts: list[tuple[int, str]] = []
     current_opinion: int | None = None
     page = _PageState() if column == "plain_text" else None
     for run in _runs(text, spans, opinions):
@@ -785,7 +867,7 @@ def segment(
             start = run.start + len(text[run.start:run.end]) - len(text[run.start:run.end].lstrip())
             if start < run.end:
                 label = _label(text, run.start, run.end, span.label, parsed) if span.section_type == "footnote" else None
-                openings.append((start, span.section_type, span.typed_by, label, None))
+                openings.append((start, span.section_type, span.typed_by, label, None, None))
             if span.section_type == "headmatter" and span.typed_by == "markup":
                 # An author line closing the block cues the body after it;
                 # the block keeps its markup type.
@@ -803,16 +885,18 @@ def segment(
             element = opinions[run.opinion].label if run.opinion is not None else None
             base = running = _base(opinion_type, per_curiam, element)
             running_author = None
+            running_form = None
             bare_opened = False
             opener = None
             current_opinion = run.opinion
         if pending is not None:
-            running, armed, bare_opened, opener, running_author = _read_byline(
-                pending, running, base, armed, bare_opened, opener,
+            running, armed, bare_opened, opener, running_author, running_form, _ = _read_byline(
+                pending, running, base, armed, bare_opened, opener, running_form,
             )
             pending = None
         start = run.start + len(content) - len(content.lstrip())
-        openings.append((start, *running, None, running_author))
+        openings.append((start, *running, None, running_author, running_form))
+        form_heading: int | None = None
         for paragraph_index in range(bisect_left(paragraph_starts, run.start), len(paragraph_rows)):
             paragraph = paragraph_rows[paragraph_index]
             if paragraph.start >= run.end:
@@ -828,7 +912,13 @@ def segment(
                     if running_author is not None and running_author[0] is not None and (
                             _surname(running_author[0]) != page.head_judge):
                         running_author = None
+                        running_form = None
                         head_conflict = page.head_judge
+                    elif running_form is not None and (
+                            running_form.judge is None or _surname(running_form.judge) != page.head_judge):
+                        # A row- or element-typed writing can have a form without a kept author.
+                        running_form = None
+                        form_head_conflict = page.head_judge
                     page.head_judge = None
                 if opening is not None:
                     kind = opening.section_type, opening.typed_by
@@ -838,13 +928,19 @@ def segment(
                             opener = None
                         if kind != running:
                             running_author = None
+                            if running[1] == "line" or kind[0] != running[0]:
+                                running_form = None
                         running = kind
-                    openings.append((opening.start, *kind, opening.label, None if skip else running_author))
+                    openings.append((opening.start, *kind, opening.label,
+                                     None if skip else running_author, None if skip else running_form))
                 if skip:
                     continue
                 if head_conflict is not None:
                     conflicts.append((paragraph.start, head_conflict))
                     head_conflict = None
+                if form_head_conflict is not None:
+                    form_conflicts.append((paragraph.start, form_head_conflict))
+                    form_head_conflict = None
             heading = _heading(paragraph.line) if _eligible(paragraph.line) else None
             if heading == "notes":
                 continue
@@ -853,24 +949,34 @@ def segment(
                 opener = None
                 running = _cued(heading, running, base)
                 running_author = None
+                # A disposition read after a bare byline may itself be the heading.
+                if paragraph_index != form_heading:
+                    running_form = None
             elif _before(paragraph.line):
                 armed = True
                 continue
             elif (prefix := _byline(paragraph.line)) is not None:
-                running, armed, bare_opened, opener, running_author = _read_byline(
-                    prefix, running, base, armed, bare_opened, opener,
+                following = None
+                if paragraph_index + 1 < len(paragraph_rows):
+                    candidate = paragraph_rows[paragraph_index + 1]
+                    if candidate.end <= run.end and not _overlaps(
+                            candidate.start, candidate.end, quote_starts, quote_ends):
+                        following = candidate.line
+                running, armed, bare_opened, opener, running_author, running_form, from_following = _read_byline(
+                    prefix, running, base, armed, bare_opened, opener, running_form, following,
                 )
+                form_heading = paragraph_index + 1 if from_following else None
             else:
                 continue
-            openings.append((paragraph.start, *running, None, running_author))
+            openings.append((paragraph.start, *running, None, running_author, running_form))
     # A section running on past another judge's page head holds two judges' text.
     sections = tuple(
-        replace(section, author=None, author_basis="two_judges")
+        replace(section, author=None, author_basis="two_judges", form=None)
         if section.author is not None and any(
             section.char_start < start < section.char_end and _surname(section.author) != judge
             for start, judge in conflicts
         ) else section
-        for section in _finalize(text, openings)
+        for section in _finalize(text, openings, form_conflicts)
     )
 
     marks: dict[str, deque[int]] = defaultdict(deque)

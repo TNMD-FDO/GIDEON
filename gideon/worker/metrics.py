@@ -1,4 +1,4 @@
-"""Expose queue depth, worker liveness, and parse measures as Prometheus text."""
+"""Expose queue depth, worker liveness, parse and reconcile measures as Prometheus text."""
 
 import logging
 import threading
@@ -10,7 +10,7 @@ from typing import Any, Final
 
 import psycopg
 
-from . import parsing
+from . import parsing, reconcile
 from .caselaw import CASELAW_QUEUE
 from .fetch import FETCH_QUEUE
 from .health import CONNECT_TIMEOUT
@@ -39,6 +39,26 @@ PARSE_HISTOGRAMS: Final = tuple(
     (figure, f"gideon_worker_parse_{figure}", f"M37 Parse {figure.replace('_', ' ')}.")
     for figure in parsing.FIGURES
 )
+RECONCILE_CORRECTIONS_METRIC: Final = "gideon_worker_reconcile_last_corrections"
+RECONCILE_CORRECTIONS_HELP: Final = "M14 Binding corrections in the last reconcile run by kind."
+RECONCILE_CORRECTIONS_TOTAL_METRIC: Final = "gideon_worker_reconcile_corrections_total"
+RECONCILE_CORRECTIONS_TOTAL_HELP: Final = "M14 Binding corrections since worker start by kind."
+RECONCILE_UNMATCHED_METRIC: Final = "gideon_worker_reconcile_unmatched_memberships"
+RECONCILE_UNMATCHED_HELP: Final = "M14 Memberships without a recorded file id in the last read."
+RECONCILE_ROOM_METRIC: Final = "gideon_worker_reconcile_room_total"
+RECONCILE_ROOM_HELP: Final = "M14 Binding opens refused for lack of room."
+RECONCILE_STUCK_METRIC: Final = "gideon_worker_reconcile_stuck_bindings"
+RECONCILE_STUCK_HELP: Final = "M14 Outstanding bindings with at least one retry attempt."
+RECONCILE_DROPPED_METRIC: Final = "gideon_worker_reconcile_dropped_rows_total"
+RECONCILE_DROPPED_HELP: Final = "M14 Frontend rows dropped during validation by table."
+RECONCILE_RUNS_METRIC: Final = "gideon_worker_reconcile_runs_total"
+RECONCILE_RUNS_HELP: Final = "M14 Reconcile runs by outcome and failure reason."
+RECONCILE_LAG_METRIC: Final = "gideon_worker_reconcile_deletion_lag_seconds"
+RECONCILE_LAG_HELP: Final = "M16 Seconds from the last complete read showing membership or tenant to row removal."
+RECONCILE_UNOBSERVED_METRIC: Final = "gideon_worker_reconcile_unobserved_total"
+RECONCILE_UNOBSERVED_HELP: Final = "M16 Removed bindings without an observed start, excluded from the lag histogram."
+RECONCILE_UNOBSERVED_SECONDS_METRIC: Final = "gideon_worker_reconcile_unobserved_seconds_total"
+RECONCILE_UNOBSERVED_SECONDS_HELP: Final = "M16 Seconds from the finding read to removal for bindings without an observed start."
 # exempt: mechanics; three seconds to connect plus two statements at 2.5
 # seconds each leaves two seconds under the ten-second scrape timeout.
 STATEMENT_TIMEOUT_MS: Final = 2500
@@ -88,8 +108,9 @@ def format_metrics(
     heartbeat_age: float | None,
     concurrency: int,
     parses: parsing.ParseSnapshot,
+    corrections: reconcile.ReconcileSnapshot,
 ) -> str:
-    """Format queue, worker, and parse measures as stable Prometheus exposition text."""
+    """Format worker measures as stable Prometheus exposition text."""
 
     counts = {(queue, status): count for queue, status, count in rows}
     other_queues = sorted({queue for queue, _ in counts} - set(KNOWN_QUEUES))
@@ -133,7 +154,56 @@ def format_metrics(
                 f"{metric}_sum{{{label}}} {histogram.total}",
                 f"{metric}_count{{{label}}} {sum(histogram.buckets)}",
             ))
+    lines.extend(_reconcile_lines(corrections))
     return "\n".join(lines) + "\n"
+
+
+def _reconcile_lines(snapshot: reconcile.ReconcileSnapshot) -> list[str]:
+    """Emit the same series before and after the first correction."""
+
+    lines: list[str] = []
+    for metric, help_text, metric_type, values in (
+        (RECONCILE_CORRECTIONS_METRIC, RECONCILE_CORRECTIONS_HELP, "gauge", snapshot.last),
+        (RECONCILE_CORRECTIONS_TOTAL_METRIC, RECONCILE_CORRECTIONS_TOTAL_HELP, "counter", snapshot.totals),
+    ):
+        lines.extend((f"# HELP {metric} {help_text}", f"# TYPE {metric} {metric_type}"))
+        for kind in reconcile.CORRECTION_KINDS:
+            lines.append(f'{metric}{{kind="{kind}"}} {values[kind]}')
+    for metric, help_text, kind, value in (
+        (RECONCILE_UNMATCHED_METRIC, RECONCILE_UNMATCHED_HELP, "gauge", snapshot.unmatched),
+        (RECONCILE_ROOM_METRIC, RECONCILE_ROOM_HELP, "counter", snapshot.room),
+        (RECONCILE_STUCK_METRIC, RECONCILE_STUCK_HELP, "gauge", snapshot.stuck),
+    ):
+        lines.extend((f"# HELP {metric} {help_text}", f"# TYPE {metric} {kind}", f"{metric} {value}"))
+    lines.extend((
+        f"# HELP {RECONCILE_DROPPED_METRIC} {RECONCILE_DROPPED_HELP}",
+        f"# TYPE {RECONCILE_DROPPED_METRIC} counter",
+    ))
+    for table in reconcile.READ_TABLES:
+        lines.append(f'{RECONCILE_DROPPED_METRIC}{{table="{table}"}} {snapshot.dropped[table]}')
+    lines.extend((
+        f"# HELP {RECONCILE_RUNS_METRIC} {RECONCILE_RUNS_HELP}",
+        f"# TYPE {RECONCILE_RUNS_METRIC} counter",
+    ))
+    for outcome, reason in reconcile.RUN_OUTCOMES:
+        lines.append(
+            f'{RECONCILE_RUNS_METRIC}{{outcome="{outcome}",reason="{reason}"}} {snapshot.runs[outcome, reason]}'
+        )
+    metric = RECONCILE_LAG_METRIC
+    lines.extend((f"# HELP {metric} {RECONCILE_LAG_HELP}", f"# TYPE {metric} histogram"))
+    for edge, count in zip((*reconcile.LAG_BUCKETS, "+Inf"), accumulate(snapshot.lag_buckets), strict=True):
+        lines.append(f'{metric}_bucket{{le="{edge}"}} {count}')
+    lines.extend((
+        f"{metric}_sum {snapshot.lag_sum}",
+        f"{metric}_count {sum(snapshot.lag_buckets)}",
+        f"# HELP {RECONCILE_UNOBSERVED_METRIC} {RECONCILE_UNOBSERVED_HELP}",
+        f"# TYPE {RECONCILE_UNOBSERVED_METRIC} counter",
+        f"{RECONCILE_UNOBSERVED_METRIC} {snapshot.unobserved}",
+        f"# HELP {RECONCILE_UNOBSERVED_SECONDS_METRIC} {RECONCILE_UNOBSERVED_SECONDS_HELP}",
+        f"# TYPE {RECONCILE_UNOBSERVED_SECONDS_METRIC} counter",
+        f"{RECONCILE_UNOBSERVED_SECONDS_METRIC} {snapshot.unobserved_sum}",
+    ))
+    return lines
 
 
 def start_metrics_server(
@@ -143,6 +213,7 @@ def start_metrics_server(
     port: int = METRICS_PORT,
     read: Callable[[Settings], MetricsRead] = read_metrics,
     read_parse: Callable[[], parsing.ParseSnapshot] = parsing.read_measures,
+    read_reconcile: Callable[[], reconcile.ReconcileSnapshot] = reconcile.read_measures,
 ) -> HTTPServer:
     """Serve one scrape at a time on a daemon thread."""
 
@@ -155,7 +226,7 @@ def start_metrics_server(
                 return
             try:
                 rows, age = read(settings)
-                body = format_metrics(rows, age, settings.concurrency, read_parse()).encode("utf-8")
+                body = format_metrics(rows, age, settings.concurrency, read_parse(), read_reconcile()).encode("utf-8")
             except Exception as exc:  # noqa: BLE001 - a failed scrape is unavailable.
                 logger.error("Metrics read failed: %s", type(exc).__name__)
                 self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)

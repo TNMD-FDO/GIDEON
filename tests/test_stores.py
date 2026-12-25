@@ -144,6 +144,9 @@ MIGRATIONS = {
         ROOT / "migrations/0069_kept_turns_review_columns.sql"
     ).read_text(),
     f"{ROOT}/migrations/0070_turn_log_failure_cause.sql": (ROOT / "migrations/0070_turn_log_failure_cause.sql").read_text(),
+    f"{ROOT}/migrations/0071_section_forms.sql": (ROOT / "migrations/0071_section_forms.sql").read_text(),
+    f"{ROOT}/migrations/0072_owui_files.sql": (ROOT / "migrations/0072_owui_files.sql").read_text(),
+    f"{ROOT}/migrations/0073_binding_learned.sql": (ROOT / "migrations/0073_binding_learned.sql").read_text(),
     f"{ROOT}/migrations/README.md": "not a migration",
 }
 
@@ -394,6 +397,9 @@ class Converge(unittest.TestCase):
                 "0068_operational_partition_drop",
                 "0069_kept_turns_review_columns",
                 "0070_turn_log_failure_cause",
+                "0071_section_forms",
+                "0072_owui_files",
+                "0073_binding_learned",
             ),
         )
 
@@ -740,6 +746,9 @@ class Converge(unittest.TestCase):
                 "0068_operational_partition_drop",
                 "0069_kept_turns_review_columns",
                 "0070_turn_log_failure_cause",
+                "0071_section_forms",
+                "0072_owui_files",
+                "0073_binding_learned",
             ),
         )
 
@@ -2242,6 +2251,7 @@ class Migration0064(unittest.TestCase):
     CASE_LAW_ONLY = {
         "opinions": "only the case-law ingest writes a row; an upload writes none",
         "section_authors": "only the case-law author pass writes a row; an upload writes none",
+        "section_forms": "only the case-law form pass writes a row; an upload writes none",
         "citations": "only the case-law citation pass writes a row; an upload writes none",
         "citation_signals": "only the case-law treatment pass writes a row; an upload writes none",
     }
@@ -3205,3 +3215,123 @@ class Migration0070(unittest.TestCase):
                 text = MIGRATIONS[f"{ROOT}/migrations/{migration}.sql"]
                 grants = re.findall(r"GRANT SELECT ON TABLE\s+([^;]+?)\s+TO " + role + ";", text)
                 self.assertIn("turn_log", [table.strip() for grant in grants for table in grant.split(",")])
+
+
+class Migration0071(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0071_section_forms.sql"]
+        self.sql = " ".join(line for line in text.splitlines() if not line.lstrip().startswith("--"))
+        self.sql = " ".join(self.sql.split())
+
+    def test_columns_keys_and_document_index(self) -> None:
+        for clause in (
+            "CREATE TABLE IF NOT EXISTS section_forms (",
+            "section_id text NOT NULL,",
+            "pipeline text NOT NULL,",
+            "doc_id text NOT NULL REFERENCES documents(doc_id),",
+            "form text CHECK (form IN (",
+            "PRIMARY KEY (section_id, pipeline),",
+            "FOREIGN KEY (section_id, pipeline) REFERENCES sections (section_id, pipeline)",
+            "CREATE INDEX IF NOT EXISTS section_forms_doc_id_idx ON section_forms (doc_id);",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, self.sql)
+
+    def test_statements_are_rerunnable_and_grants_are_insert_only(self) -> None:
+        statements = [statement.strip() for statement in self.sql.split(";") if statement.strip()]
+        self.assertTrue(statements[0].startswith("CREATE TABLE IF NOT EXISTS section_forms ("))
+        self.assertEqual(statements[1], "CREATE INDEX IF NOT EXISTS section_forms_doc_id_idx ON section_forms (doc_id)")
+        self.assertCountEqual(statements[2:], [
+            "GRANT SELECT, INSERT ON TABLE section_forms TO gideon_worker",
+            "GRANT SELECT ON TABLE section_forms TO gideon_ro_turn",
+            "GRANT SELECT ON TABLE section_forms TO gideon_ro_metrics",
+            "GRANT SELECT ON TABLE section_forms TO gideon_ro_session",
+            "GRANT SELECT ON TABLE section_forms TO gideon_ro_sibling",
+        ])
+
+
+class Migration0072(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0072_owui_files.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_rerunnable_table_and_index_with_cascading_document_reference(self) -> None:
+        self.assertIn("CREATE TABLE IF NOT EXISTS owui_files (", self.sql)
+        self.assertIn(
+            "file_id text PRIMARY KEY CHECK (file_id ~ "
+            "'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')",
+            self.sql,
+        )
+        self.assertIn("doc_id text NOT NULL REFERENCES public.documents(doc_id) ON DELETE CASCADE", self.sql)
+        self.assertIn("seen_at timestamptz NOT NULL DEFAULT clock_timestamp()", self.sql)
+        self.assertIn("CREATE INDEX IF NOT EXISTS owui_files_doc_id_idx ON public.owui_files (doc_id);", self.sql)
+        self.assertNotRegex(self.sql, r"ALTER TABLE [^;]*OWNER TO")
+
+    def test_definer_function_and_grants(self) -> None:
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.upload_open_file( p_sha256 text, p_deadline_seconds integer, p_file_id text ) "
+            "RETURNS TABLE ( doc_id text, state text, failure_reason text, canonical_text_sha256 text, deadline_at timestamptz ) "
+            "LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp",
+            self.sql,
+        )
+        function = "public.upload_open_file(text, integer, text)"
+        self.assertIn(f"ALTER FUNCTION {function} OWNER TO gideon;", self.sql)
+        self.assertIn(f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC;", self.sql)
+        self.assertEqual(
+            re.findall(r"GRANT [^;]+;", self.sql),
+            [
+                "GRANT SELECT ON TABLE public.owui_files TO gideon_worker;",
+                f"GRANT EXECUTE ON FUNCTION {function} TO gideon_upload;",
+            ],
+        )
+
+
+class Migration0073(unittest.TestCase):
+    def setUp(self) -> None:
+        text = MIGRATIONS[f"{ROOT}/migrations/0073_binding_learned.sql"]
+        self.sql = " ".join(re.sub(r"--[^\n]*", "", text).split())
+
+    def test_existing_bindings_start_unmarked_and_reruns_preserve_marks(self) -> None:
+        self.assertIn(
+            "ALTER TABLE kb_documents ADD COLUMN IF NOT EXISTS learned boolean NOT NULL DEFAULT false;",
+            self.sql,
+        )
+        self.assertNotIn("UPDATE public.kb_documents", self.sql.split("CREATE OR REPLACE FUNCTION", 1)[0])
+
+    def test_open_changes_only_validation_insert_and_reopen(self) -> None:
+        previous = MIGRATIONS[f"{ROOT}/migrations/0067_search_room.sql"]
+        sql = " ".join(re.sub(r"--[^\n]*", "", previous).split())
+        old = re.search(r"CREATE OR REPLACE FUNCTION public\.binding_open\(.*?\$function\$;", sql)
+        assert old is not None
+        expected = old[0].replace("p_added_by text)", "p_added_by text, p_learned boolean)")
+        expected = expected.replace(
+            "BEGIN INSERT INTO public.kb_registry",
+            "IF p_learned IS NULL THEN RAISE EXCEPTION 'invalid learned mark'; END IF; "
+            "BEGIN INSERT INTO public.kb_registry",
+        )
+        pending = worker.BINDING_STATES[0]
+        expected = expected.replace(
+            f"(kb_id, doc_id, added_by, state) VALUES (p_kb_id, p_doc_id, p_added_by, '{pending}')",
+            f"(kb_id, doc_id, added_by, state, learned) VALUES (p_kb_id, p_doc_id, p_added_by, '{pending}', p_learned)",
+        )
+        expected = expected.replace("indexed_at = NULL", "indexed_at = NULL, learned = p_learned")
+        self.assertEqual(expected.count("learned = p_learned"), 1)
+        self.assertIn(f"'{pending}', p_learned)", expected)
+        self.assertIn(expected, self.sql)
+
+    def test_three_argument_open_delegates_with_false(self) -> None:
+        self.assertIn(
+            "CREATE OR REPLACE FUNCTION public.binding_open(p_kb_id text, p_doc_id text, p_added_by text) "
+            "RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp "
+            "AS $function$ SELECT public.binding_open(p_kb_id, p_doc_id, p_added_by, false); $function$;",
+            self.sql,
+        )
+
+    def test_both_signatures_grant_execute_to_the_worker(self) -> None:
+        grants = []
+        for arguments in ("text, text, text, boolean", "text, text, text"):
+            function = f"public.binding_open({arguments})"
+            self.assertIn(f"ALTER FUNCTION {function} OWNER TO gideon;", self.sql)
+            self.assertIn(f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC;", self.sql)
+            grants.append(f"GRANT EXECUTE ON FUNCTION {function} TO {worker.WORKER_ROLE};")
+        self.assertEqual(re.findall(r"GRANT [^;]+;", self.sql), grants)

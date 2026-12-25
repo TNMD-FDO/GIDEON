@@ -1,6 +1,7 @@
 """Contract tests for the site-file loader and validator."""
 
 import copy
+import ipaddress
 import os
 import tempfile
 import unittest
@@ -12,6 +13,8 @@ import yaml  # type: ignore[import-untyped]
 from gideon.host.site import (
     _EXAMPLE_LINES,
     FIELD_REGISTRY,
+    HTTPS_ONLY_MAX_ADDRESSES,
+    LAN_MAX_ADDRESSES,
     SSH_ONLY_MAX_ADDRESSES,
     derive_search_base,
     load_site,
@@ -378,13 +381,14 @@ class SiteValidation(unittest.TestCase):
             ("malformed", "not-a-cidr"),
             ("non-string", 98765),
             ("IPv6", "2001:db8::/32"),
+            ("IPv6 zero prefix", "::/0"),
             ("host bits", "203.0.113.7/24"),
             ("bare host", "203.0.113.7"),
             ("dotted netmask", "203.0.113.0/255.255.255.0"),
             ("zero prefix", "0.0.0.0/0"),
             ("repeat", first),
         )
-        for key in ("https_only_cidrs", "ssh_only_cidrs"):
+        for key in ("lan_cidrs", "https_only_cidrs", "ssh_only_cidrs"):
             for label, item in cases:
                 with self.subTest(key=key, case=label):
                     document = self._example_document()
@@ -409,7 +413,7 @@ class SiteValidation(unittest.TestCase):
                         self.assertEqual(error.fix, GENERAL_FIX.removeprefix("Fix: "))
 
     def test_optional_cidr_lists_require_a_list(self) -> None:
-        for key in ("https_only_cidrs", "ssh_only_cidrs"):
+        for key in ("lan_cidrs", "https_only_cidrs", "ssh_only_cidrs"):
             with self.subTest(key=key):
                 document = self._example_document()
                 document[key] = "198.51.100.0/24"
@@ -419,19 +423,105 @@ class SiteValidation(unittest.TestCase):
                 self.assertNotIn("198.51.100.0/24", render_errors(result.errors))
                 self.assertEqual(result.errors[0].fix, GENERAL_FIX.removeprefix("Fix: "))
 
+    def test_lan_cidrs_requires_a_non_empty_list(self) -> None:
+        document = self._example_document()
+        document["lan_cidrs"] = []
+        result = self._load_document(document)
+        self.assertEqual([error.key_path for error in result.errors], ["lan_cidrs"])
+        self.assertEqual(
+            result.errors[0].problem,
+            "Invalid value for 'lan_cidrs': expected a non-empty list of IPv4 CIDRs.",
+        )
+        self.assertEqual(result.errors[0].fix, GENERAL_FIX.removeprefix("Fix: "))
+        self.assertNotIn("[]", render_errors(result.errors))
+
+    def test_https_only_cidrs_counts_split_and_nested_ranges_once(self) -> None:
+        for ranges in (
+            ["198.51.100.0/24", "203.0.113.0/24"],
+            ["198.51.100.0/25", "198.51.100.128/25", "203.0.113.0/24"],
+            ["198.51.100.0/25", "198.51.100.0/24", "203.0.113.0/24"],
+            ["198.51.100.0/24", "203.0.113.0/24", "198.51.100.0/25"],
+        ):
+            with self.subTest(ranges=ranges):
+                document = self._example_document()
+                document["https_only_cidrs"] = ranges
+                result = self._load_document(document)
+                self.assertTrue(result.ok, render_errors(result.errors))
+                assert result.config is not None
+                self.assertEqual(result.config.https_only_cidrs, ranges)
+
+    def test_https_only_cidrs_refuses_split_address_space(self) -> None:
+        for ranges in (
+            ["0.0.0.0/1", "128.0.0.0/1"],
+            ["0.0.0.0/2", "64.0.0.0/2", "128.0.0.0/2", "192.0.0.0/2"],
+        ):
+            with self.subTest(ranges=ranges):
+                document = self._example_document()
+                document["https_only_cidrs"] = ranges
+                result = self._load_document(document)
+                self.assertEqual([error.problem for error in result.errors], [
+                    f"https_only_cidrs[0] brings the total above {HTTPS_ONLY_MAX_ADDRESSES} distinct addresses.",
+                ])
+                for value in ranges:
+                    self.assertNotIn(value.split("/")[0], render_errors(result.errors))
+
+    def test_address_limits_refuse_the_first_excess_address(self) -> None:
+        for key, limit, scope in (
+            ("lan_cidrs", LAN_MAX_ADDRESSES, "own networks"),
+            ("https_only_cidrs", HTTPS_ONLY_MAX_ADDRESSES, "VPN pools"),
+            ("ssh_only_cidrs", SSH_ONLY_MAX_ADDRESSES, "VPN pools"),
+        ):
+            prefix = 32 - (limit - 1).bit_length()
+            network = ipaddress.IPv4Network(("198.18.0.0", prefix))
+            ranges = [str(network)] if key == "lan_cidrs" else [
+                str(subnet) for subnet in network.subnets()
+            ]
+            document = self._example_document()
+            document[key] = ranges
+            result = self._load_document(document)
+            self.assertTrue(result.ok, render_errors(result.errors))
+            for entries, index in (
+                ([str(network.supernet())], 0),
+                ([*ranges, "203.0.113.7/32"], len(ranges)),
+            ):
+                with self.subTest(key=key, entries=entries):
+                    document[key] = entries
+                    result = self._load_document(document)
+                    self.assertEqual([error.key_path for error in result.errors], [key])
+                    error = result.errors[0]
+                    self.assertEqual(
+                        error.problem,
+                        f"{key}[{index}] brings the total above {limit} distinct addresses.",
+                    )
+                    self.assertEqual(
+                        error.fix,
+                        f"Name the office's {scope} alone in {key} in /etc/gideon/site.yaml.",
+                    )
+                    rendered = render_errors(result.errors)
+                    for value in entries:
+                        self.assertNotIn(value.split("/")[0], rendered)
+
+    def test_address_limits_follow_overlap_errors_in_registry_order(self) -> None:
+        document = self._example_document()
+        document["lan_cidrs"] = ["198.18.0.0/15"]
+        document["https_only_cidrs"] = ["198.18.0.0/15"]
+        result = self._load_document(document)
+        self.assertEqual([error.problem for error in result.errors], [
+            "https_only_cidrs[0] repeats lan_cidrs[0].",
+            f"lan_cidrs[0] brings the total above {LAN_MAX_ADDRESSES} distinct addresses.",
+            f"https_only_cidrs[0] brings the total above {HTTPS_ONLY_MAX_ADDRESSES} distinct addresses.",
+        ])
+
     def test_https_only_cidrs_refuses_every_pair_of_equal_networks(self) -> None:
         document = self._example_document()
-        document["lan_cidrs"] = [
-            "192.0.2.0/24", "2001:db8::/32", "192.0.2.0/255.255.255.0", "203.0.113.7",
-        ]
+        document["lan_cidrs"] = ["192.0.2.0/24", "203.0.113.7/32"]
         document["https_only_cidrs"] = ["203.0.113.7/32", "192.0.2.0/24"]
         result = self._load_document(document)
         self.assertFalse(result.ok)
-        self.assertEqual([error.key_path for error in result.errors], ["https_only_cidrs"] * 3)
+        self.assertEqual([error.key_path for error in result.errors], ["https_only_cidrs"] * 2)
         self.assertEqual([error.problem for error in result.errors], [
-            "https_only_cidrs[0] repeats lan_cidrs[3].",
+            "https_only_cidrs[0] repeats lan_cidrs[1].",
             "https_only_cidrs[1] repeats lan_cidrs[0].",
-            "https_only_cidrs[1] repeats lan_cidrs[2].",
         ])
         for error in result.errors:
             self.assertEqual(
@@ -440,7 +530,7 @@ class SiteValidation(unittest.TestCase):
                 "in https_only_cidrs to open HTTPS alone in /etc/gideon/site.yaml.",
             )
         rendered = render_errors(result.errors)
-        for address in ("192.0.2.0", "2001:db8::", "203.0.113.7"):
+        for address in ("192.0.2.0", "203.0.113.7"):
             self.assertNotIn(address, rendered)
 
     def test_https_only_cidrs_allows_overlapping_unequal_networks(self) -> None:
@@ -488,7 +578,7 @@ class SiteValidation(unittest.TestCase):
 
     def test_ssh_only_cidrs_may_also_gain_https(self) -> None:
         document = self._example_document()
-        document["lan_cidrs"] = ["192.0.2.0/24", "2001:db8::/32"]
+        document["lan_cidrs"] = ["192.0.2.0/24", "203.0.113.0/24"]
         document["https_only_cidrs"] = ["198.51.100.0/24"]
         document["ssh_only_cidrs"] = ["198.51.100.0/24"]
         result = self._load_document(document)
@@ -504,7 +594,7 @@ class SiteValidation(unittest.TestCase):
         ):
             with self.subTest(lan=lan, ssh=ssh):
                 document = self._example_document()
-                document["lan_cidrs"] = ["2001:db8::/32", lan]
+                document["lan_cidrs"] = ["203.0.113.0/24", lan]
                 document["ssh_only_cidrs"] = [ssh]
                 result = self._load_document(document)
                 self.assertFalse(result.ok)
@@ -619,8 +709,8 @@ class SiteValidation(unittest.TestCase):
     def test_docker_address_pool_refuses_overlaps_in_both_lists_without_addresses(self) -> None:
         document = self._example_document()
         document["docker_address_pool"] = "198.18.0.0/16"
-        document["lan_cidrs"] = ["192.0.2.0/24", "198.18.0.0/24", "2001:db8::/32"]
-        document["https_only_cidrs"] = ["203.0.113.0/24", "198.18.1.0/24", "198.18.2.0/24"]
+        document["lan_cidrs"] = ["192.0.2.0/24", "198.18.0.0/24"]
+        document["https_only_cidrs"] = ["203.0.113.0/24", "198.18.1.0/25", "198.18.2.0/25"]
         result = self._load_document(document)
         self.assertFalse(result.ok)
         self.assertEqual([error.key_path for error in result.errors], ["docker_address_pool"] * 3)
@@ -636,7 +726,7 @@ class SiteValidation(unittest.TestCase):
                 "/etc/gideon/site.yaml; consult config/site.example.yaml.",
             )
         rendered = render_errors(result.errors)
-        for address in ("198.18.0.0", "198.18.1.0", "198.18.2.0", "192.0.2.0", "2001:db8::", "203.0.113.0"):
+        for address in ("198.18.0.0", "198.18.1.0", "198.18.2.0", "192.0.2.0", "203.0.113.0"):
             self.assertNotIn(address, rendered)
 
     def test_pool_still_judges_a_valid_list_when_the_other_is_invalid(self) -> None:

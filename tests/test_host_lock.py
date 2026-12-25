@@ -6,7 +6,10 @@ import unittest
 from dataclasses import is_dataclass
 from pathlib import Path
 
+from test_improvement_triggers import DictHost
+
 from gideon.host.lock import (
+    HOST_LOCK_FIX,
     IMAGE_REFERENCE,
     VERSION,
     HostLock,
@@ -19,6 +22,43 @@ LOCK = ROOT / "host.lock"
 
 
 class HostLockValidation(unittest.TestCase):
+    def test_fix_restores_from_the_tag_and_points_to_the_lock_section(self) -> None:
+        self.assertEqual(
+            HOST_LOCK_FIX,
+            "Restore host.lock from the installed release tag; "
+            "a change to it is a pull request; consult docs/runbooks/release-files.md §2.",
+        )
+        self.assertNotIn("Edit", HOST_LOCK_FIX)
+        runbook = Path("docs/runbooks/release-files.md").read_text(encoding="utf-8")
+        self.assertIn("\n## 2. `host.lock`\n", runbook)
+
+    def test_read_and_parse_failures_each_report_one_fix(self) -> None:
+        path = "/fictitious/host.lock"
+        cases: tuple[tuple[str | None, BaseException | None, str], ...] = (
+            (None, None, "missing"),
+            (None, PermissionError(path), "permissions"),
+            (None, OSError("read failure"), "unreadable"),
+            (None, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"), "UTF-8"),
+            ("", None, "empty"),
+            ("[]", None, "root must be a mapping"),
+            ("version: [", None, "YAML parse error"),
+            ("version: 1\nversion: 1\n", None, "duplicate mapping key"),
+        )
+        for text, error, reason in cases:
+            with self.subTest(text=text, error=error):
+                host = DictHost(
+                    files={} if text is None else {path: text},
+                    errors={} if error is None else {path: error},
+                )
+                result = load_host_lock(path, host=host)
+                self.assertFalse(result.ok)
+                self.assertIsNone(result.lock)
+                finding, = result.errors
+                self.assertIsNone(finding.key_path)
+                self.assertIn(reason, finding.problem)
+                self.assertEqual(finding.fix, HOST_LOCK_FIX)
+                self.assertTrue(render_errors(result.errors).endswith(f"Fix: {finding.fix}"))
+
     def test_committed_lock_loads_with_validated_shapes_and_reference_facts(self) -> None:
         result = load_host_lock(LOCK)
 
@@ -123,6 +163,7 @@ reference_host:
         for line, error in zip(
             render_errors(result.errors).splitlines(), result.errors, strict=True
         ):
+            self.assertEqual(error.fix, HOST_LOCK_FIX)
             self.assertTrue(line.endswith(error.fix))
 
     def test_missing_lock_has_a_fix(self) -> None:

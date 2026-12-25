@@ -492,9 +492,12 @@ def _read_nested(
 
 def read_line(
     sentences: Sequence[Sequence[Piece]], finder: Finder, evidence: CitationEvidence,
-    *, quotations: Sequence[Sequence[QuotationEntry]],
+    *, quotations: Sequence[Sequence[QuotationEntry]], passage_numbers: Iterable[int] | None = None,
 ) -> tuple[SentenceReading, ...]:
-    """Read a closed line once, using quotation verdicts at typed sentence offsets."""
+    """Read a closed line once, using quotation verdicts at typed sentence offsets.
+
+    Supplied passage numbers replace the sentences' own tags for citation support.
+    """
 
     if len(sentences) != len(quotations):
         raise ValueError("expected one quotation reading per sentence")
@@ -511,9 +514,13 @@ def read_line(
     candidates.extend(_authority_candidates(text, spans, [(case.start, case.end) for case in candidates]))
     candidates.extend(_Candidate("bare_marker", *match.span()) for match in BARE_MARKER.finditer(text))
     candidates.extend(_Candidate("rendered_line", *match.span()) for match in _RENDERED_LINE.finditer(text))
-    passages = tuple(tuple(
-        passage for piece in pieces
-        if isinstance(piece, ResolvedTag) and (passage := evidence.passages.get(piece.hit.number)) is not None
-    ) for pieces in sentences)
+    if passage_numbers is None:
+        passages = tuple(tuple(
+            passage for piece in pieces
+            if isinstance(piece, ResolvedTag) and (passage := evidence.passages.get(piece.hit.number)) is not None
+        ) for pieces in sentences)
+    else:
+        supplied = tuple(passage for number in passage_numbers if (passage := evidence.passages.get(number)) is not None)
+        passages = (supplied,) * len(sentences)
     readings = _place_findings(candidates, offsets, sentence_ends, quotations, evidence, passages)
     return _read_nested(sentences, quotations, evidence, readings)

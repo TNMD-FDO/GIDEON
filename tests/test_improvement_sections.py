@@ -90,7 +90,7 @@ class SharedSectionHelpers(unittest.TestCase):
 
 
 class SectionPackage(unittest.TestCase):
-    def test_utc_format_literal_is_written_in_the_package_home_and_packet(self) -> None:
+    def test_utc_format_literal_is_written_in_the_package_home(self) -> None:
         paths = {
             path
             for path in IMPROVEMENT.rglob("*.py")
@@ -99,7 +99,7 @@ class SectionPackage(unittest.TestCase):
                 for node in ast.walk(_source_tree(path))
             )
         }
-        self.assertEqual(paths, {SECTIONS / "__init__.py", IMPROVEMENT / "packet.py"})
+        self.assertEqual(paths, {SECTIONS / "__init__.py"})
 
     def test_section_modules_and_omission_reader_do_not_import_timedelta(self) -> None:
         for path in (*sorted(SECTIONS.rglob("*.py")), IMPROVEMENT / "omissionruns.py"):

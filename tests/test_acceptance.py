@@ -22,6 +22,7 @@ from unittest.mock import patch
 import yaml  # type: ignore[import-untyped]
 
 from gideon.host import (
+    acceptancewrap,
     backuproots,
     backupset,
     cas,
@@ -644,6 +645,17 @@ class HarnessCli(unittest.TestCase):
         self.assertEqual(host.writes, [])
         self.assertEqual(host.chowns, [])
 
+    def test_parser_accepts_the_wrapped_forms(self) -> None:
+        for form in acceptancewrap._ACCEPTANCE_FORMS:
+            with self.subTest(form=form.name):
+                words = ["v9875.4.3", *form.words, "--until", "preconditions", "--out", str(OUT)]
+                if form.words[:1] == ("--pair",):
+                    words.extend(("--transcribe-tag", "v9876.1.2"))
+                code, out, err, _ = invoke(FakeHost(), argv=[*words, "--dry-run"])
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn(f"run directory: {HARNESS_ROOT / form.vm_name}", out)
+                self.assertIn(f"output directory: {OUT}", out)
+
     def test_preconditions_refuse_each_missing_requirement_with_its_fix(self) -> None:
         kvm_fix = "Run sudo python3 -m gideon host provision --only kvm, then retry acceptance."
         cases: list[tuple[str, FakeHost, FakeFetcher, str]] = []
@@ -683,6 +695,7 @@ class HarnessCli(unittest.TestCase):
         host = FakeHost(commands=commands, files=base_files())
         code, out, _err, _ = invoke(host, argv=["HEAD", "--until", "preconditions"])
         self.assertEqual(code, 0, out)
+        self.assertEqual(out.splitlines()[0], "preconditions: ok — acceptance preconditions passed")
 
     def test_image_failure_stops_and_teardown_runs(self) -> None:
         host = FakeHost(commands=base_commands(), files=base_files())
@@ -3159,6 +3172,7 @@ class DomainContracts(unittest.TestCase):
         host.commands[("rm", "-rf", str(RUN_DIR))] = completed(("rm", "-rf"))
         code, out, _err, _ = invoke(host, argv=["HEAD", "--name", "test-vm"])
         self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines()[0], "preconditions: ok — acceptance preconditions passed; removed leftover acceptance VM test-vm")
         self.assertIn(("virsh", "destroy", "test-vm"), [call[0] for call in host.calls])
         self.assertIn(("virsh", "undefine", "test-vm", "--remove-all-storage"), [call[0] for call in host.calls])
 

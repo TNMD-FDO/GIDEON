@@ -4,7 +4,6 @@ import ast
 import io
 import json
 import posixpath
-import re
 import shlex
 import socket
 import subprocess
@@ -35,13 +34,12 @@ from gideon.host.render.services.postgres import PostgresService
 from gideon.host.render.worker import METRICS_SECRET_NAME, WORKER_SECRET_NAME
 from gideon.host.steps import command as command_step
 from gideon.host.steps import devwrappers, services, site_dirs
-from gideon.improvement import candidatesfile, packet, review
+from gideon.improvement import candidatesfile, review
 from tools.cistack import program
 
 SOURCE = Path(sessionhook.__file__)
 CWD = "/fictitious-workspace"
 SESSION_ID = "fixture-session"
-MONTH = "2099-12"
 POSTGRES = PostgresService.name
 FRONTEND = OpenWebuiService.name
 
@@ -119,13 +117,16 @@ def resolve(path: str) -> str:
 
 
 class DecisionTests(unittest.TestCase):
+    def decision(self, payload: object) -> str | None:
+        return sessionhook.decide(payload, resolve=resolve)
+
     def check_rule(
         self, rule: str, *, refused: list[dict[str, object]], allowed: list[dict[str, object]],
     ) -> None:
         for expected, cases in ((rule, refused), (None, allowed)):
             for payload in cases:
                 with self.subTest(expected=expected, payload=payload):
-                    self.assertEqual(sessionhook.decide(payload, resolve=resolve), expected)
+                    self.assertEqual(self.decision(payload), expected)
 
     def test_search_patterns_and_glob_tails(self) -> None:
         drill_root = sessionhook.DRILL_ROOT
@@ -247,10 +248,7 @@ class DecisionTests(unittest.TestCase):
         rendered_frontend = posixpath.join(rendered, frontend)
         raw_path = f"{drill_root}/./fictitious"
         brace_path = f"{drill_name}/{{fictitious,other}}"
-        home_path = f"~/{posixpath.basename(sessionhook.PACKET_HOME)}/./fictitious"
         link_path = "fixture-record/./fictitious"
-        page = sessionhook.PACKET_PAGE.format(month=MONTH)
-        writer = " ".join(sessionhook.PACKET_COMMAND)
         worker = compose.container_name(ci.WorkerService.name, project=sessionhook.PRODUCTION_PROJECT)
         postgres = compose.container_name(sessionhook.POSTGRES_SERVICE, project=sessionhook.PRODUCTION_PROJECT)
         mount = f"{sessionhook.CONTAINER_SECRETS_DIR}/{{fictitious,other}}"
@@ -274,14 +272,11 @@ class DecisionTests(unittest.TestCase):
             (command("grep -r x", search_root), "data-path", None, search_root),
             (command(f"cd {search_cd} && grep -r x", search_parent), "data-path", search_cd, search_parent),
             (command(f"stat {brace_path}", drill_parent), "data-path", brace_path, drill_parent),
-            (command(f"stat {home_path}"), "packet", home_path, None),
             (command(f"stat {link_path}"), "data-path", link_path, CWD),
             (command(f"tar -xOf{link_path}"), "data-path", link_path, CWD),
             (command(f"docker run -v {bind_source}:/x fictitious-image", uploads_parent),
              "data-path", bind_source, uploads_parent),
             (command("docker run -v /:/host fictitious-image"), "data-path", "/", None),
-            (command(f"printf '%s' '{page}'"), "packet", page, None),
-            (command(f"gideon {'  '.join(sessionhook.PACKET_COMMAND)}"), "packet", writer, None),
             (command(f"docker exec {worker} stat {mount}"), "secret", mount, None),
             (command(f"docker exec {worker} grep -rf{attached_mount} ."), "secret", attached_mount, None),
             (command(f"docker exec -w {workdir} {worker} cat {relative_mount}"),
@@ -518,7 +513,7 @@ class DecisionTests(unittest.TestCase):
             command(f"true # x \\\ncd {FRONTEND}\n" r"stat manifest.yam\l", _RENDERED_DIR),
             command(f"stat {FRONTEND}/fictitious-X/../manifest.yaml", _RENDERED_DIR),
             command(f"stat {_RENDERED_DIR}/*"),
-            command("stat /etc/[g-z]*"),
+            command("stat /etc/[g-n]*"),
             call("FutureTool", {"env_file": "manifest.yaml"}, directory),
         ])
 
@@ -690,25 +685,29 @@ class DecisionTests(unittest.TestCase):
             command(f"stat {directory.parent}/site.yaml"),
         ])
 
-    def test_feedback_packet(self) -> None:
-        page = packet.page_name(MONTH)
-        packet_parent, packet_name = posixpath.split(sessionhook.PACKET_HOME)
-        self.check_rule("packet", refused=[
+    def test_retired_packet_paths_and_command_are_open(self) -> None:
+        home = "/root/candidates"
+        page = "candidates-2099-12.txt"
+        parent, name = posixpath.split(home)
+        for payload in [
+            read(home),
             read(page),
             read(f"/fictitious/{page}"),
             command(f"stat /fictitious/{page}"),
-            command("stat /root/candidates/fictitious"),
-            command("sudo stat ~/candidates/fictitious"),
-            command(f"sudo tar -xOf~/{posixpath.basename(sessionhook.PACKET_HOME)}/fictitious"),
-            command("stat ~root/candidates/fictitious"),
-            call("Artifact", {"files": {"report.txt": "~/candidates/fictitious"}}),
+            command(f"grep '{page}' fictitious.txt"),
+            call("Glob", {"pattern": page}),
+            command(f"stat {home}/fictitious"),
+            command(f"sudo stat ~/{name}/fictitious"),
+            command(f"sudo tar -xOf~/{name}/fictitious"),
+            command(f"stat ~root/{name}/fictitious"),
+            call("Artifact", {"files": {"report.txt": f"~/{name}/fictitious"}}),
             command("sudo python3 -m gideon eval candidates --out /fictitious-packet"),
-            command(f"stat {sessionhook.PACKET_HOME[:-6]}*/fictitious"),
-            command(f"grep -r fictitious {packet_parent[:-2]}*"),
-            command(f"stat /fictitious/{page.replace(MONTH, '*')}"),
+            command(f"stat {home[:-6]}*/fictitious"),
+            command(f"grep -r fictitious {parent[:-2]}*"),
+            command(f"grep -r fictitious {parent}"),
+            command(f"stat /fictitious/{page.replace('2099-12', '*')}"),
             read(f"/fictitious*/{page}"),
-            read(f"~root/{packet_name}/fictitious"),
-        ], allowed=[
+            read(f"~root/{name}/fictitious"),
             read(f"{page}.fictitious"),
             command("stat ~/fictitious/candidates-info.txt"),
             command("sudo tar -xOf~/fictitious/candidates-info.txt"),
@@ -718,7 +717,9 @@ class DecisionTests(unittest.TestCase):
             command("stat /fictitious/candidate-*.txt"),
             read("/fictitious*/candidates-info.txt"),
             read("~root/fictitious/report"),
-        ])
+        ]:
+            with self.subTest(payload=payload):
+                self.assertIsNone(sessionhook.decide(payload, resolve=resolve))
 
     def test_feedback_review_command_is_fenced_and_the_candidates_file_is_open(self) -> None:
         path = review.COMMAND_PATH
@@ -729,13 +730,55 @@ class DecisionTests(unittest.TestCase):
             command(f"sudo gideon {path} --reviewer CSA-17"),
             command(f"python3 -m gideon {path} --reviewer CSA-17"),
             command(f"sudo python3 -m gideon {path} --reviewer CSA-17"),
+            command(f"python3 -mgideon {path} --reviewer CSA-17"),
+            command(f"python3 -Imgideon {path} --reviewer CSA-17"),
+            command(f"env FIXTURE=1 nohup gideon {path}"),
+            command(f"gideon 2>/dev/null {path}"),
+            command(f"gideon 2>&1 {path}"),
+            command(f"gideon > /fictitious-log --plain {path}"),
+            command(f"gideon <<<fixture {path}"),
+            command(f"gideon 2>>(cat) {path}"),
+            command(f"gideon 2> >(cat >&2) --plain {path}"),
+            command(f"xargs -I '>' '>' gideon {path} < /dev/null"),
+            command(f"sh -c 'gideon \"$@\"' fixture {path}"),
+            command(f"gideon {first} >/dev/null {second}"),
+            command(f"gideon 2> >(cat | tee /dev/null) {path}"),
+            command(f"(gideon {path})"),
+            command(f"gideon \\{first} '{second}'"),
+            command(f"gideon > log-$(date).log {path}"),
+            command(f"gideon 2>$(date)-err.log --plain {path}"),
+            command(f"gideon $(true){first} {second}"),
+            command(f"gideon $(true) {path}"),
+            command(f"gideon {first[:4]}$(true){first[4:]} {second}"),
+            command(f"sh -c 'python3 -mgideon \"$@\"' fixture {path}"),
+            command(f"gideon --plain {path}"),
             command(f"bash -c 'gideon {path} --reviewer CSA-17'"),
+            command(f"sh -c 'gideon {path} --reviewer CSA-17'"),
+            command(f"docker compose exec fictitious-service gideon {path}"),
+            command(f"tmux send-keys 'gideon {path}' Enter"),
         ], allowed=[
             command(f"gideon {first} --help"),
             command(f"printf '%s' {second}"),
             command(f"printf '%s' {first} fictitious {second}"),
             read(str(candidates)),
             command(f"cat {candidates}"),
+            command(f"git commit -m 'Describe the {path} command'"),
+            command(f"grep '{path}' fictitious.txt"),
+            command(f"tmux send-keys 'Describe the {path} command' Enter"),
+            command(f"printf '%s' '{path}'"),
+            command(f"gideon status && printf '%s ' {path}"),
+            command(f"gideon status 2>&1 | grep {path}"),
+            command(f"git commit -m 'Update gideon docs for {path}'"),
+            command(f"gideon status '>' {path}"),
+            command(f"echo `gideon status` {path}"),
+            command(f"printf '%s\\n' gideon '' {path}"),
+            command(f"printf '%s\\n' gideon ''$(true) {path}"),
+            command(f"printf '%s\\n' gideon $(true)\"\" {path}"),
+            command(
+                r"""awk '/^- \*\*/{print FILENAME": "$0}' """
+                ".scratch/slice-4-2/NOTES.md .scratch/improvement-2/NOTES.md"
+            ),
+            command("python3 - <<'EOF'\nprint(2 ** 10)\nEOF"),
         ])
 
     def test_kept_turns_requires_the_table_word_and_database_access(self) -> None:
@@ -1503,6 +1546,47 @@ class DecisionTests(unittest.TestCase):
             command(f"tar -xOf{sessionhook.HOOK_PROGRAM}-fictitious"),
         ])
 
+    def test_adapter_and_managed_files(self) -> None:
+        # A range over /etc can expand to the managed OpenCode directory.
+        self.check_rule("own-files", refused=[command("stat /etc/[g-z]*")], allowed=[])
+        for path in (
+            sessionhook.CODEX_REQUIREMENTS, sessionhook.OPENCODE_CONFIG,
+            sessionhook.PLUGIN_FILE, sessionhook.ADAPTER_PROGRAM,
+        ):
+            directory, name = posixpath.split(path)
+            # A wildcard in the basename also exercises the glob rule for the program.
+            pattern = name[:-1] + "*"
+            with self.subTest(path=path):
+                self.check_rule("own-files", refused=[
+                    command(f"grep -F fictitious {path}"),
+                    command(f"ls {directory}/*"),
+                    command(f"ls {directory}/{pattern}"),
+                    call("Edit", {"file_path": path}),
+                    call("Write", {"file_path": path, "content": "fictitious"}),
+                ], allowed=[
+                    read(path),
+                    call("Grep", {"path": path, "pattern": "fictitious"}),
+                    call("Glob", {"path": directory, "pattern": pattern}),
+                ])
+
+    def test_managed_directories(self) -> None:
+        for directory in (
+            sessionhook.CODEX_MANAGED_DIR, sessionhook.OPENCODE_MANAGED_DIR, sessionhook.PLUGIN_DIR,
+        ):
+            path = f"{directory}/fictitious-subdirectory/fictitious-file"
+            pattern = f"{directory[:-1]}[{directory[-1]}]/*"
+            with self.subTest(directory=directory):
+                self.check_rule("own-files", refused=[
+                    command(f"stat {directory}"),
+                    command(f"ls {pattern}"),
+                    command(f"grep -F fictitious {path}"),
+                    call("Write", {"file_path": path, "content": "fictitious"}),
+                ], allowed=[
+                    read(path),
+                    call("Glob", {"path": directory, "pattern": "**/*"}),
+                    command(f"stat {directory}-fictitious/fictitious-file"),
+                ])
+
     def test_nested_harness(self) -> None:
         self.check_rule("harness", refused=[
             command("claude --bare -p 'fictitious'"),
@@ -1605,12 +1689,6 @@ class OwnerTests(unittest.TestCase):
 
     def test_install_home_names_the_dev_seat(self) -> None:
         self.assertEqual(sessionhook.INSTALL_HOME, str(command_step.INSTALL_HOME))
-
-    def test_packet_page_and_home(self) -> None:
-        self.assertEqual(sessionhook.PACKET_PAGE.format(month=MONTH), packet.page_name(MONTH))
-        home = re.search(r"(/\S+)/<YYYY-MM>", packet._OUTSIDE_FIX)
-        assert home is not None
-        self.assertEqual(sessionhook.PACKET_HOME, home[1])
 
     def test_review_command_words_and_claude_harness_name_match_their_owners(self) -> None:
         self.assertEqual(sessionhook.REVIEW_COMMAND, tuple(review.COMMAND_PATH.split()))
@@ -2011,7 +2089,7 @@ class EntrypointTests(unittest.TestCase):
                     self.assertEqual(run_hook(stdin, journal, seat=False), (0, "", ""))
 
     def test_copied_program_runs_by_path(self) -> None:
-        writer = " ".join(sessionhook.PACKET_COMMAND)
+        path = review.COMMAND_PATH
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             program = root / sessionhook.HOOK_IDENTIFIER
@@ -2032,7 +2110,7 @@ class EntrypointTests(unittest.TestCase):
             program.chmod(0o755)
             for payload, expected in (
                 (read(str(root / "fictitious-public"), str(root)), 0),
-                (command(f"gideon {writer}", str(root)), 2),
+                (command(f"gideon {path}", str(root)), 2),
             ):
                 with self.subTest(expected=expected):
                     result = subprocess.run(
@@ -2044,8 +2122,8 @@ class EntrypointTests(unittest.TestCase):
                     if expected == 0:
                         self.assertEqual(result.stderr, "")
                     else:
-                        self.assertIn("(packet)", result.stderr)
-                        self.assertIn(f"It matched {writer}.", result.stderr)
+                        self.assertIn("(review)", result.stderr)
+                        self.assertIn(f"It matched {path}.", result.stderr)
                         self.assertIn("The journal line was not written.", result.stderr)
 
             # Run the same copied program with fictitious kernel and account database ids.

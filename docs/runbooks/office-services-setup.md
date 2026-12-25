@@ -188,12 +188,13 @@ $ca | Export-Certificate -FilePath $env:TEMP\ca.cer
 certutil -encode $env:TEMP\ca.cer $env:USERPROFILE\Desktop\root-ca.pem
 ```
 
-Publish the Web Server template and grant Enroll if this CA has not issued one before. On the Windows machine, submit the CSR and encode the issued certificate:
+Publish the Web Server template and grant Enroll if this CA has not issued one before. On the Windows machine, submit the CSR. `certreq` writes the issued certificate in Base64 between `BEGIN CERTIFICATE` and `END CERTIFICATE` lines, which is already the PEM form the server reads, so the file it writes is `gideon-tls.pem` itself:
 
 ```powershell
-certreq -submit -attrib "CertificateTemplate:WebServer" gideon-tls.csr gideon-tls.cer
-certutil -encode gideon-tls.cer gideon-tls.pem
+certreq -submit -attrib "CertificateTemplate:WebServer" gideon-tls.csr gideon-tls.pem
 ```
+
+Running `certutil -encode` over that file wraps it in a second layer, which `openssl` refuses as an unsupported certificate. The root export above needs that encoding because `Export-Certificate` writes the binary DER form.
 
 That template's default validity is two years.
 

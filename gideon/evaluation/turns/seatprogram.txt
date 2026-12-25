@@ -1,0 +1,93 @@
+"""Set or inspect the sibling's browser account inside the frontend."""
+
+import asyncio
+import os
+from pathlib import Path
+
+import bcrypt
+
+
+def refuse(step, detail=None):
+    if detail is None:
+        print(step)
+    else:
+        print(step, detail)
+    return 1
+
+
+async def main(verb, facts):
+    step = "environment"
+    try:
+        if os.environ.get("PASSWORD_HASH_ALGORITHM", "bcrypt") != "bcrypt":
+            return refuse("algorithm")
+        os.environ["WEBUI_SECRET_KEY"] = Path(os.environ["WEBUI_SECRET_KEY_FILE"]).read_text().strip()
+        os.environ["ENABLE_DB_MIGRATIONS"] = "false"
+
+        from open_webui.models.access_grants import AccessGrants
+        from open_webui.models.auths import Auths
+        from open_webui.models.groups import Groups
+        from open_webui.models.users import Users
+
+        email = facts["email"]
+        if verb == "read":
+            step = "lookup"
+            user = await Users.get_user_by_email(email)
+            print("present" if user is not None else "absent")
+            return 0
+
+        step = "grants"
+        grants = await AccessGrants.get_grants_by_resource("model", facts["legal"])
+        groups = {
+            grant.principal_id for grant in grants
+            if grant.principal_type == "group" and grant.permission == "read"
+        }
+        service = await Groups.get_group_by_name(facts["service"])
+        if service is None:
+            return refuse("service")
+        groups.discard(service.id)
+        if len(groups) != 1:
+            return refuse("groups", len(groups))
+        group = groups.pop()
+
+        step = "lookup"
+        user = await Users.get_user_by_email(email)
+        role = facts["role"]
+        step = "hash"
+        hashed = bcrypt.hashpw(facts["password"].encode(), bcrypt.gensalt()).decode()
+        if user is None:
+            step = "create"
+            user = await Auths.insert_new_auth(email, hashed, facts["name"], role=role)
+            if user is None:
+                return refuse(step)
+            account = "created"
+        else:
+            step = "password"
+            if not await Auths.update_user_password_by_id(user.id, hashed):
+                return refuse(step)
+            step = "role"
+            if user.role != role and not await Users.update_user_role_by_id(user.id, role):
+                return refuse(step)
+            account = "reset"
+
+        step = "membership"
+        membership = "member"
+        if user.id not in await Groups.get_group_user_ids_by_id(group):
+            step = "join"
+            # One release answers a failed add with None and the next raises, so the read-back decides.
+            try:
+                await Groups.add_users_to_group(group, [user.id])
+            except Exception:
+                pass
+            membership = "joined"
+
+        step = "verify-user"
+        current = await Users.get_user_by_email(email)
+        if current is None or current.id != user.id or current.role != role:
+            return refuse(step)
+        step = "verify-group"
+        if user.id not in await Groups.get_group_user_ids_by_id(group):
+            return refuse(step)
+        print(account, membership)
+        return 0
+    except (Exception, SystemExit) as error:
+        return refuse(step, type(error).__name__)

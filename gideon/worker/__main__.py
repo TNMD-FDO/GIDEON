@@ -68,6 +68,10 @@ def main(
     install_handler()
     try:
         settings = load_settings(environ)
+        if not settings.reader_configured:
+            logging.getLogger(__name__).info(
+                "Binding reconcile is not scheduled: the frontend reader settings are absent, and apply renders them."
+            )
         stop = threading.Event()
         install_stop_handlers(stop)
         if not wait_for_schema(settings, stop, psycopg.connect):

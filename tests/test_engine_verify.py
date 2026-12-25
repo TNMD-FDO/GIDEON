@@ -2296,7 +2296,10 @@ class CommandTests(unittest.TestCase):
         failure = models.load_models_lock(MODELS_PATH, host=host)
         self.assertEqual(len(failure.errors), 1)
         self.assertIn("models lock is missing", result[1])
-        self.assert_rerank_target_refusal(host, result, models.render_errors(failure.errors), failure.errors[0].fix)
+        self.assert_rerank_target_refusal(host, result, models.render_errors(failure.errors), models.MODELS_LOCK_FIX)
+
+    def test_selected_profile_has_no_models_fix_fallback(self) -> None:
+        self.assertNotIn("_models_fix(", inspect.getsource(engine._selected_profile))
 
     def test_rerank_target_requires_a_rendered_healthy_service(self) -> None:
         compose_path = str(Path(RENDERED) / "compose.yaml")

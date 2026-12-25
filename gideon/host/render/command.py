@@ -899,6 +899,7 @@ def load_render_inputs(
             images=images_result.lock,
             facts=cast(HostFacts, facts),
             profile=profile,
+            unserved=models_result.lock.unserved,
             templates=templates,
             release=gideon.__version__,
             secrets=secrets,

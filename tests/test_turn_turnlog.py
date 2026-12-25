@@ -35,6 +35,7 @@ from gideon.turn import (
 from gideon.turn.carry import Thread, provenance_entry
 from gideon.turn.finalset import SUPPORT_LEVELS, FinalHit, SupportLevel
 from gideon.turn.fusion import PoolEntry
+from gideon.turn.heading import HEADING_RULE
 from gideon.turn.provenance import plan_provenance
 from gideon.turn.research import (
     ANALYSIS_REPAIR,
@@ -390,6 +391,8 @@ class TurnLog(unittest.TestCase):
                 ANALYSIS_REPAIR: "off",
                 "lean_rule": lean.LEAN_RULE,
                 "lean": {key: dict.fromkeys(lean.LEAN_SHAPES, 0) for key in ("read", "removed")},
+                "heading_rule": HEADING_RULE,
+                "headings": {"shown": 0, "dropped": 0, "removed": 0},
                 "paragraphs_released": None, "sentences_checked": 3, "source_claims": 2, "source_claims_shown": None,
                 "kinds": {"source_claim": 2},
                 "sentences": {"held": 3, "repaired": None, "removed": None},
@@ -658,6 +661,56 @@ class TurnLog(unittest.TestCase):
             "check": "analysis_rule", "reason": "figure", "chunk_ids": [], "stage2_scores": [],
         }])
 
+    def test_heading_rule_and_counts_project_only_the_allowed_values(self) -> None:
+        base = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
+        counts = hold.HeadingCounts(shown=7, dropped=3, removed=2)
+        for version, expected in ((HEADING_RULE, HEADING_RULE), (0, None), (-1, None), (True, None), (SENTINEL, None)):
+            with self.subTest(version=version):
+                self.turn.gate_report = replace(base, heading_rule=cast(int, version), headings=counts)
+                row = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+                report = cast(dict[str, dict[str, object]], row["gate_report"])["hold"]
+                self.assertEqual(report["heading_rule"], expected)
+                self.assertEqual(report["headings"], {"shown": 7, "dropped": 3, "removed": 2})
+                self.assertNotIn(SENTINEL, repr(report))
+        for invalid in (hold.HeadingCounts(True, -1, cast(int, SENTINEL)), None, SENTINEL):
+            with self.subTest(counts=invalid):
+                self.turn.gate_report = replace(base, headings=cast(hold.HeadingCounts, invalid))
+                row = turnlog.kept_values(self.turn, elapsed_ms=lambda: 17.0)
+                report = cast(dict[str, dict[str, object]], row["gate_report"])["hold"]
+                self.assertEqual(report["headings"], {"shown": None, "dropped": None, "removed": None})
+                self.assertNotIn(SENTINEL, repr(report))
+
+    def test_unverified_answer_records_only_dropped_and_removed_headings(self) -> None:
+        draft = (
+            "## Lantern\nThe fictitious ferry waits.\n\n"
+            "## 729 days\nThe fictitious gate waits.\n\n"
+            "## Harbor\nThe fictitious record failed [SRC:9]."
+        )
+        reader = citation.TagReader(())
+        gate = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs())
+        self.assertEqual(gate.feed(reader.feed(draft)) + gate.finish(reader.finish()), ())
+        (held,) = gate.held_sentences
+        final = gate.resolve({held.sentence.position: None})
+        assert final is not None
+        self.assertEqual((final.end, final.text), ("unverified", notice.NOTHING_SURVIVES_NOTICE))
+        self.turn.outcome = final.end
+        self.turn.support_level = "ok"
+        self.turn.gate_report = final.report
+        turnlog.record_turn(self.turn, elapsed_ms=lambda: 17.0)
+        _, _, columns, values = self.dispatch.call_args.args
+        row = dict(zip(columns, values, strict=True))
+        report = json.loads(row["gate_report"])["hold"]
+        self.assertEqual(report["heading_rule"], HEADING_RULE)
+        self.assertEqual(report["headings"], {"shown": 0, "dropped": 1, "removed": 1})
+        self.assertEqual(report["sentences_checked"], 6)
+        self.assertEqual(report["sentences"], {"held": 1, "repaired": 0, "removed": 2})
+        self.assertEqual(
+            [(entry["position"], entry["check"], entry["reason"]) for entry in report["entries"]],
+            [({"paragraph": 2, "sentence": 1}, "analysis_rule", "figure"),
+             ({"paragraph": 3, "sentence": 2}, "tag_resolution", "outside_final_set")],
+        )
+        self.assertEqual([miss["position"] for miss in json.loads(row["misses"])], [entry["position"] for entry in report["entries"]])
+
     def test_gate_report_keeps_only_admitted_analysis_repair_arms(self) -> None:
         """Keep E57's arm as a vocabulary word in the turn's row."""
         report = hold.ParagraphHold[object]((), PARAGRAPH_CONFIG, **citation_inputs()).report
@@ -883,7 +936,7 @@ class Imports(unittest.TestCase):
                             "gideon.turn.citation.SeparatorRunCounts", "gideon.turn.citation.SeparatorRunKind",
                             "gideon.turn.finalset.SUPPORT_LEVELS", "gideon.turn.finalset.SupportLevel",
                             "gideon.turn.hold.CHECKS", "gideon.turn.hold.HOLD_ENTRY_LIMIT",
-                            "gideon.turn.hold.CheckCounts", "gideon.turn.hold.HeldEnd",
+                            "gideon.turn.hold.CheckCounts", "gideon.turn.hold.HeadingCounts", "gideon.turn.hold.HeldEnd",
                             "gideon.turn.hold.HoldEntry", "gideon.turn.hold.HoldReport",
                             "gideon.turn.kinds.SentenceKind",
                             "gideon.turn.lean.LEAN_SHAPES",

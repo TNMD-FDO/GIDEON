@@ -18,7 +18,7 @@ GIDEON is a public-domain work of the United States government, so any office ma
 
 ## Status
 
-GIDEON is pre-release and runs at its first office, where staff can use the general-purpose assistant and can research Supreme Court and Sixth Circuit opinions in a second chat, whose citations and quotations code checks before they are shown. Case documents cannot be added yet, the collection holds no statutes, Sentencing Guidelines, or court rules, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.5.6`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
+GIDEON is pre-release and runs at its first office, where staff can use the general-purpose assistant and can research Supreme Court and Sixth Circuit opinions in a second chat, whose citations and quotations code checks before they are shown. Case documents cannot be added yet, the collection holds no statutes, Sentencing Guidelines, or court rules, and another office cannot install until `v1.0.0` publishes the release images, while this tree is `v0.5.7`. [`CHANGELOG.md`](CHANGELOG.md) records what each release changed.
 
 ## Install
 
@@ -112,7 +112,7 @@ An upgrade, run with `upgrade.sh`, moves the server to a newer release after tak
 | Install, upgrade, rollback, removal, and office services | [`docs/runbooks/install-upgrade.md`](docs/runbooks/install-upgrade.md) · [`docs/runbooks/office-services-setup.md`](docs/runbooks/office-services-setup.md) |
 | Backup, restore, and the drill | [`docs/runbooks/backup-restore.md`](docs/runbooks/backup-restore.md) |
 | Observability and alerting | [`docs/runbooks/observability.md`](docs/runbooks/observability.md) |
-| Monthly guardrail and feedback reviews | [`docs/runbooks/guardrail.md`](docs/runbooks/guardrail.md) · [`docs/runbooks/feedback-packet.md`](docs/runbooks/feedback-packet.md) |
+| Guardrail and feedback reviews | [`docs/runbooks/guardrail.md`](docs/runbooks/guardrail.md) · [`docs/runbooks/feedback-review.md`](docs/runbooks/feedback-review.md) |
 | Reporting a vulnerability | [`SECURITY.md`](SECURITY.md) |
 
 ## Contributing and reporting a vulnerability

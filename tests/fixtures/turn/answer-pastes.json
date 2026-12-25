@@ -215,5 +215,75 @@
       "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Harbor.</b> The rule says[1]</p><blockquote><p>“(a) retain the fictitious ledger; (b) inspect the amber lantern; (c) return the paper flag.”</p></blockquote><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[1]</td><td>Fictitious Harbor v. Beacon</td><td>Published</td></tr></tbody></table></div>",
       "plain": "Fictitious Harbor. The rule says[1]\n    “(a) retain the fictitious ledger; (b) inspect the amber lantern; (c) return the paper flag.”\n\nSources\n[1] Fictitious Harbor v. Beacon. Published."
     }
+  },
+  "pincite-full-then-short": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Compass.</b> The fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[2]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)</td><td>Published</td></tr><tr><td>[1]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020)</td><td>Published</td></tr></tbody></table></div>",
+      "plain": "Fictitious Compass. The fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2]\n\nSources\n[2] Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020). Published.\n[1] Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020). Published."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 49 [2].</p></div>",
+      "plain": "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 49 [2]."
+    }
+  },
+  "pincite-short-then-full": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Compass.</b> The fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2] The fictitious log described the light.[1]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[2]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)</td><td>Published</td></tr><tr><td>[1]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)</td><td>Published, no pincite</td></tr></tbody></table></div>",
+      "plain": "Fictitious Compass. The fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2] The fictitious log described the light.[1]\n\nSources\n[2] Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020). Published.\n[1] Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020). Published, no pincite."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious compass pointed west Fictitious Compass, 999 F.3d at 49 [2]. The fictitious lantern stayed lit Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]. The fictitious keeper recorded the bearing Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious log described the light Fictitious Compass, 999 F.3d 42 [1].</p></div>",
+      "plain": "The fictitious compass pointed west Fictitious Compass, 999 F.3d at 49 [2]. The fictitious lantern stayed lit Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) [1]. The fictitious keeper recorded the bearing Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020) (page unavailable) [2]. The fictitious log described the light Fictitious Compass, 999 F.3d 42 [1]."
+    }
+  },
+  "pincite-short-alone-with-page": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Compass.</b> The fictitious compass pointed west.[2]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[2]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)</td><td>Published</td></tr></tbody></table></div>",
+      "plain": "Fictitious Compass. The fictitious compass pointed west.[2]\n\nSources\n[2] Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020). Published."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious compass pointed west Fictitious Compass, 999 F.3d at 49 [2].</p></div>",
+      "plain": "The fictitious compass pointed west Fictitious Compass, 999 F.3d at 49 [2]."
+    }
+  },
+  "pincite-short-alone-with-none": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Compass.</b> The fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[2]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)</td><td>Published, no pincite</td></tr><tr><td>[1]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020)</td><td>Published</td></tr></tbody></table></div>",
+      "plain": "Fictitious Compass. The fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1]\n\nSources\n[2] Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020). Published, no pincite.\n[1] Fictitious Compass v. Lantern, 999 F.3d 42 (6th Cir. 2020). Published."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious compass pointed west Fictitious Compass, 999 F.3d 42 [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d 42 [1].</p></div>",
+      "plain": "The fictitious compass pointed west Fictitious Compass, 999 F.3d 42 [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d 42 [1]."
+    }
+  },
+  "pincite-both-forms-different-pages": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Compass.</b> The fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2] The fictitious log described the light.[1]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[2]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020)</td><td>Published</td></tr><tr><td>[1]</td><td>Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020)</td><td>Published</td></tr></tbody></table></div>",
+      "plain": "Fictitious Compass. The fictitious compass pointed west.[2] The fictitious lantern stayed lit.[1] The fictitious keeper recorded the bearing.[2] The fictitious log described the light.[1]\n\nSources\n[2] Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020). Published.\n[1] Fictitious Compass v. Lantern, 999 F.3d 42, 53 (6th Cir. 2020). Published."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 55 [2]. The fictitious log described the light Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020) [1].</p></div>",
+      "plain": "The fictitious compass pointed west Fictitious Compass v. Lantern, 999 F.3d 42, 49 (6th Cir. 2020) [2]. The fictitious lantern stayed lit Fictitious Compass, 999 F.3d at 53 [1]. The fictitious keeper recorded the bearing Fictitious Compass, 999 F.3d at 55 [2]. The fictitious log described the light Fictitious Compass v. Lantern, 999 F.3d 42, 56 (6th Cir. 2020) [1]."
+    }
+  },
+  "pincite-docket": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Fictitious Compass.</b> The fictitious compass pointed west.[1] The fictitious lantern stayed lit.[1]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[1]</td><td>Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020)</td><td>Published</td></tr></tbody></table></div>",
+      "plain": "Fictitious Compass. The fictitious compass pointed west.[1] The fictitious lantern stayed lit.[1]\n\nSources\n[1] Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020). Published."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious compass pointed west Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020) [1]. The fictitious lantern stayed lit Fictitious Compass, No. 98-41 [1].</p></div>",
+      "plain": "The fictitious compass pointed west Fictitious Compass v. Lantern, No. 98-41 (6th Cir. Mar. 3, 2020) [1]. The fictitious lantern stayed lit Fictitious Compass, No. 98-41 [1]."
+    }
+  },
+  "hyphenated-caption": {
+    "cards": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p><b>Sangineto-Miranda (6th Cir. 2020).</b> The fictitious record describes the lantern.[1]</p><table><thead><tr><th>Source</th><th>Citation</th><th>Notes</th></tr></thead><tbody><tr><td>[1]</td><td>United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020)</td><td>Published</td></tr></tbody></table></div>",
+      "plain": "Sangineto-Miranda (6th Cir. 2020). The fictitious record describes the lantern.[1]\n\nSources\n[1] United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020). Published."
+    },
+    "inline": {
+      "html": "<div style=\"font-family: Calibri, sans-serif\"><p>The fictitious record describes the lantern United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) [1].</p></div>",
+      "plain": "The fictitious record describes the lantern United States v. Sangineto-Miranda, 999 F.3d 42 (6th Cir. 2020) [1]."
+    }
   }
 }

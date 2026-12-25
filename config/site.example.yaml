@@ -17,8 +17,8 @@ office:
 
 hostname: gideon.example.org      # Caddy, WEBUI_URL, certificate subject
 # https_address: ""              # the server's own IPv4 address as a second HTTPS origin; the certificate must carry the address first (see docs/runbooks/office-services-setup.md §6); add the key after upgrading to a release that knows it
-lan_cidrs: [192.0.2.0/24]         # each range opens 443 (HTTPS) and 22 (SSH); one or more CIDRs
-# https_only_cidrs: []            # each range gains a 443 allow alone (example: 198.51.100.0/24); an address also inside a lan_cidrs or ssh_only_cidrs range keeps SSH; a VPN pool or a mobile network belongs here; add the key after upgrading to a release that knows it
+lan_cidrs: [192.0.2.0/24]         # each range opens 443 (HTTPS) and 22 (SSH); one or more canonical IPv4 networks in address/prefix-length form; an IPv6 range, a repeat, and a /0 are refused; at most 65,536 distinct addresses in all
+# https_only_cidrs: []            # each range gains a 443 allow alone (example: 198.51.100.0/24); an address also inside a lan_cidrs or ssh_only_cidrs range keeps SSH; the office's VPN pools belong here; at most 512 distinct addresses in all, so a mobile network's range is refused as too wide and its phones reach the page through the VPN; add the key after upgrading to a release that knows it
 # ssh_only_cidrs: []              # each range gains a 22 allow alone (example: 203.0.113.0/24), for administrators' keys; the office's VPN pools belong here and a mobile network never does; a range may also be in https_only_cidrs; none may overlap lan_cidrs; at most 512 distinct addresses in all; add the key after upgrading to a release that knows it
 
 # Home courts for ranking and labels, pulling nothing into the corpus: its lockfile's

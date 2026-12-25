@@ -28,7 +28,9 @@ either ``text`` for a 200 or a plain-text ``body`` for a 4xx or 5xx refusal.
 Without a script the stub returns one fixed sentence. The route requires the
 bearer from ``STUB_EXTRACTION_KEY``. Each call writes a separate
 ``verdicts/process-<id>.json`` recording ``key_matched``, ``content_type``,
-``byte_count``, ``sha256``, and ``status`` before responding.
+``byte_count``, ``sha256``, ``status``, ``file_id``, and ``boundary`` before responding.
+Only a UUID-shaped prefix of X-Filename survives, or null, and the next
+character's class (underscore, dot, end, or other).
 """
 
 import hashlib
@@ -79,6 +81,16 @@ def _await_gate(path: Path) -> bool:
             return False
         time.sleep(0.02)
     return True
+
+
+def _process_filename(value: str) -> tuple[str | None, str]:
+    prefix = value[:36]
+    boundary = {"_": "underscore", ".": "dot", "": "end"}.get(value[36:37], "other")
+    try:
+        parsed = uuid.UUID(prefix)
+    except ValueError:
+        return None, boundary
+    return prefix if str(parsed) == prefix.lower() else None, boundary
 
 
 def _process_reply() -> tuple[int, bytes, str]:
@@ -360,8 +372,11 @@ class StubHandler(BaseHTTPRequestHandler):
         else:
             status, response, content_type = 401, b"unauthorized\n", "text/plain; charset=utf-8"
 
+        file_id, boundary = _process_filename(self.headers.get("X-Filename", "")[:37])
         record = {
             "key_matched": key_matched,
+            "file_id": file_id,
+            "boundary": boundary,
             "content_type": self.headers.get("Content-Type"),
             "byte_count": len(raw_body),
             "sha256": hashlib.sha256(raw_body).hexdigest(),

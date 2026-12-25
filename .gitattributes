@@ -30,6 +30,7 @@ docs/box-ledger.md export-ignore
 tools/tracker.py export-ignore
 tools/cycles.py export-ignore
 tools/proofs.py export-ignore
+tools/rendered.py export-ignore
 tools/testchanges.py export-ignore
 tools/references.py export-ignore
 tools/replay/ export-ignore
@@ -45,6 +46,7 @@ tools/upstream/ export-ignore
 tests/test_tracker.py export-ignore
 tests/test_cycles.py export-ignore
 tests/test_proofs.py export-ignore
+tests/test_rendered.py export-ignore
 tests/test_testchanges.py export-ignore
 tests/test_references_tool.py export-ignore
 tests/test_replay.py export-ignore

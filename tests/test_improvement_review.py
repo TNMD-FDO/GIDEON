@@ -29,7 +29,6 @@ from gideon.host import (
     backuplock,
     keptturns,
     report,
-    sessionhook,
     site,
     stack,
 )
@@ -1076,5 +1075,5 @@ class ReviewPreconditions(unittest.TestCase):
     def test_candidates_path_is_under_the_site_directory_and_outside_checkouts(self) -> None:
         self.assertTrue(CANDIDATES.is_absolute())
         self.assertTrue(CANDIDATES.is_relative_to(SITE_PATH.parent))
-        for other in (ROOT, INSTALL_HOME, Path(sessionhook.PACKET_HOME)):
+        for other in (ROOT, INSTALL_HOME, Path("/root/candidates")):
             self.assertFalse(CANDIDATES.is_relative_to(other))

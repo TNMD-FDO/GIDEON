@@ -6,12 +6,11 @@ Rule             Refuses
 data-path        Postgres, frontend uploads, backup and drill data, age identity
 rendered-secret  Rendered environment files carrying secrets
 secret           Fenced host secrets and their mounts in GIDEON containers
-packet           The feedback packet's page, conventional home, and writer
-review           The feedback review command, which shows users' text
+review           The feedback review command where its words follow the program word (_runs_review)
 kept-turns       The kept-turns table in a command that also names database access
 container        Data-bearing container access and disclosure of secret env files
 database-client  Clients aimed at production or drill Postgres
-own-files        Shell access to the hook or policy, and file tools that can edit them
+own-files        Shell access to fence programs or policies, and file tools that can edit them
 harness          Nested Claude sessions in minimal mode
 unreadable       Unreadable calls and internal errors
 
@@ -34,8 +33,16 @@ the development sessions' account; another project's account on a shared box
 passes at once. It judges visible text and paths. It starts no child and reads no file
 contents, including scripts named in a command. A person with root can change
 the fence. A person's own ! command or @ mention is subject to the person's-read
-rule. Codex has its own sandbox. Managed policy precedence, workflow agents,
-and harness updates need verification in the running harness.
+rule. Managed policy precedence, workflow agents, and harness updates need
+verification in the running harness.
+
+Claude Code calls the hook directly; Codex CLI and OpenCode call it through the
+session adapter. No hook sees Codex's input typed into an open shell session,
+its hosted tools and MCP app calls, another hook's rewrite after the check, or
+a shell-startup file run before the hook; nor OpenCode's file mentions, its
+server's own shell and file routes, full Code Mode's file globals, a plugin
+that fails to load, or a session's own working directory under its experimental
+machines flag, which the adapter judges as the plugin's load directory. The account wall carries what no hook sees.
 """
 
 import csv
@@ -51,7 +58,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from itertools import chain, takewhile
+from itertools import chain, dropwhile, takewhile
 from typing import Final
 
 # Host data roots and identity from backupset, render.services, and steps.site_dirs.
@@ -107,13 +114,6 @@ FENCED_SECRETS: Final = frozenset({
 })
 CONTAINER_SECRETS_DIR: Final = "/run/secrets"
 
-# improvement.packet owns the page name, month grammar, home, and command words.
-PACKET_HOME: Final = "/root/candidates"
-PACKET_PAGE: Final = "candidates-{month}.txt"
-PACKET_MONTH: Final = r"[0-9]{4}-(?:0[1-9]|1[0-2])"
-PACKET_COMMAND: Final = ("eval", "candidates")
-_PACKET_NAME = re.escape(PACKET_PAGE).replace(r"\{month\}", PACKET_MONTH)
-_PACKET_WORD = re.compile(rf"(?<![\w.+-]){_PACKET_NAME}(?![\w.+-])")
 # gideon/improvement/review.py owns the review command's path.
 REVIEW_COMMAND: Final = ("feedback", "review")
 KEPT_TURNS_TABLE: Final = "kept_turns"
@@ -175,6 +175,17 @@ MANAGED_SETTINGS_DIR: Final = "/etc/claude-code"
 HOOK_IDENTIFIER: Final = "gideon-session-hook"
 HOOK_PROGRAM: Final = f"/usr/local/sbin/{HOOK_IDENTIFIER}"
 HOOK_SETTINGS: Final = f"{MANAGED_SETTINGS_DIR}/managed-settings.d/50-{HOOK_IDENTIFIER}.json"
+ADAPTER_PROGRAM: Final = "/usr/local/sbin/gideon-session-adapter"
+CODEX_MANAGED_DIR: Final = "/etc/codex"
+CODEX_REQUIREMENTS: Final = f"{CODEX_MANAGED_DIR}/requirements.toml"
+OPENCODE_MANAGED_DIR: Final = "/etc/opencode"
+OPENCODE_CONFIG: Final = f"{OPENCODE_MANAGED_DIR}/opencode.jsonc"
+PLUGIN_DIR: Final = "/usr/local/lib/gideon-session-plugin"
+PLUGIN_FILE: Final = f"{PLUGIN_DIR}/index.js"
+_OWN_FILES_ROOTS: Final = (
+    MANAGED_SETTINGS_DIR, HOOK_PROGRAM, ADAPTER_PROGRAM, CODEX_MANAGED_DIR,
+    OPENCODE_MANAGED_DIR, PLUGIN_DIR,
+)
 SYSLOG_SOCKET: Final = "/dev/log"
 # Root, the install home's owner, and the sessions' account are fenced.
 # Another project's account on the shared box passes.
@@ -205,6 +216,10 @@ _SHELL_OPERATOR = re.compile(r"\|&|\|\||&&|[<>]\(|&>>|&>|[<>][&|]|<<<|<<|>>|<>|[
 # A word holding a blank or a shell separator may be an inner command, as sh -c's operand is.
 _INNER_COMMAND = re.compile(r"[\s;|&()`]")
 _INNER_DEPTH: Final = 4
+# An interpreter's attached module option, as in -mgideon or -Imgideon, names the program.
+_MODULE_PROGRAM = re.compile(r"-[A-Za-z]*mgideon")
+# Marks a substitution inside a word; a command holding this character is refused before it is read.
+_EXPANSION: Final = "\0"
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
 # Readers that descend below a directory operand, or below the working directory given none.
 _RECURSIVE_TOOLS = frozenset({
@@ -339,7 +354,6 @@ _REFUSALS = {
     "data-path": "This call touches a path used to store or recover users' data.",
     "rendered-secret": "This call touches a rendered environment file carrying secrets.",
     "secret": "This call touches a fenced secret or secret mount.",
-    "packet": "This call touches the feedback packet, which carries users' text.",
     "review": "This call runs the feedback review command, which shows users' text.",
     "kept-turns": "The kept-turns table carries users' text.",
     "container": "This call accesses a protected container or its secret environment.",
@@ -441,11 +455,7 @@ def _glob_rule(path: str, *, search: bool = False) -> str | None:
         return "rendered-secret"
     if _glob_under(path, SECRETS_DIR, ancestor=search) and not _open_secret_file(path):
         return "secret"
-    if _glob_under(path, PACKET_HOME, ancestor=search) or any(
-        "candidates" in part for part in path.split("/") if _GLOB.search(part)
-    ):
-        return "packet"
-    if _glob_under(path, MANAGED_SETTINGS_DIR) or _glob_under(path, HOOK_PROGRAM):
+    if any(_glob_under(path, root) for root in _OWN_FILES_ROOTS):
         return "own-files"
     return None
 
@@ -485,10 +495,7 @@ def _path_rule(path: str, *, search: bool = False, protect_hook: bool = True) ->
             return "secret"
     elif search and _under(SECRETS_DIR, path):
         return "secret"
-    if (_under(path, PACKET_HOME) or (search and _under(PACKET_HOME, path))
-            or any(re.fullmatch(_PACKET_NAME, part) for part in path.split("/"))):
-        return "packet"
-    if protect_hook and (_under(path, MANAGED_SETTINGS_DIR) or _under(path, HOOK_PROGRAM)):
+    if protect_hook and any(_under(path, root) for root in _OWN_FILES_ROOTS):
         return "own-files"
     return None
 
@@ -522,7 +529,7 @@ def _file_rule(
         pattern = inputs.get("pattern" if tool == "Glob" else "glob", "")
         if not isinstance(root, str) or not isinstance(pattern, str):
             raise ValueError("invalid search input")
-        if "/" in pattern or _PACKET_WORD.search(pattern):
+        if "/" in pattern:
             # Resolve the static directory before the first wildcard as a search root.
             prefix = _GLOB.split(pattern, maxsplit=1)[0]
             if prefix != pattern:
@@ -1402,6 +1409,163 @@ def _has_database_word(
     return False
 
 
+@dataclass(frozen=True, slots=True)
+class _Token:
+    text: str
+    operator: bool
+    # Whether the token touches the one before it, so both belong to one shell word.
+    glued: bool
+    # A quoted part keeps its word an argument even when every expansion in it is empty.
+    quoted: bool = False
+
+
+def _word_token(parts: list[str], glued: bool, quoted: bool) -> _Token:
+    text = "".join(parts)
+    return _Token(text.replace(_EXPANSION, "") if quoted else text, False, glued, quoted)
+
+
+def _shell_tokens(command: str) -> list[_Token]:
+    """Split shell words and unquoted operator runs, marking each operator run.
+
+    A quoted or escaped operator character stays in its word, so it is never read as syntax.
+    """
+
+    tokens: list[_Token] = []
+    word: list[str] = []
+    started = word_glued = quoted = False
+    gap = True
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if char in " \t\r" or char in _SHELL_PUNCTUATION:
+            if started:
+                tokens.append(_word_token(word, word_glued, quoted))
+                word, started, quoted = [], False, False
+            end = index + 1
+            if char in _SHELL_PUNCTUATION:
+                while end < len(command) and command[end] in _SHELL_PUNCTUATION:
+                    end += 1
+                tokens.append(_Token(command[index:end], True, not gap))
+            gap = char not in _SHELL_PUNCTUATION
+            index = end
+            continue
+        if not started:
+            started, word_glued, gap = True, not gap, False
+        if char == "'":
+            quoted = True
+            end = command.index("'", index + 1)
+            word.append(command[index + 1:end])
+            index = end + 1
+        elif char == '"':
+            quoted = True
+            index += 1
+            while command[index] != '"':
+                if command[index] == "\\" and command[index + 1] in '"\\$`\n':
+                    index += 1
+                word.append(command[index])
+                index += 1
+            index += 1
+        elif char == "\\":
+            word.append(command[index + 1])
+            index += 2
+        else:
+            # The dollar sign opening a command substitution is syntax, not the word's text.
+            word.append(_EXPANSION if char == "$" and command[index + 1:index + 2] == "(" else char)
+            index += 1
+    if started:
+        tokens.append(_word_token(word, word_glued, quoted))
+    return tokens
+
+
+def _is_program(word: str) -> bool:
+    return posixpath.basename(word) == "gideon" or bool(_MODULE_PROGRAM.fullmatch(word))
+
+
+def _reviews(words: Sequence[str]) -> bool:
+    # A word that was only an unquoted substitution, read as empty, leaves the arguments.
+    argv = [word.replace(_EXPANSION, "") for word in words if not word or word.strip(_EXPANSION)]
+    for index, word in enumerate(argv):
+        if _is_program(word):
+            rest = list(dropwhile(lambda option: option.startswith("-"), argv[index + 1:]))
+            if tuple(rest[:2]) == REVIEW_COMMAND:
+                return True
+        elif any(map(_is_program, word.split())) and REVIEW_COMMAND in zip(
+            argv[index + 1:], argv[index + 2:], strict=False,
+        ):
+            # A quoted command text naming the program, such as sh -c's, takes the later words as arguments.
+            return True
+    return False
+
+
+def _runs_review(command: str) -> bool:
+    """Find the review command in any simple command's effective arguments.
+
+    Each redirection and its target leave the arguments, as the shell consumes them. A group,
+    command substitution, or process substitution is its own command and leaves its enclosing
+    one whole, so only a separator at a command's own level ends it. A substitution inside a
+    word is read as empty, the one expansion that keeps the word's literal text.
+    """
+
+    try:
+        tokens = _shell_tokens(command)
+    except (ValueError, IndexError):
+        # An incomplete quote or escape keeps the visible words as one command.
+        return _reviews(re.findall(r"[^\s'\"`;|&()<>]+", command))
+    commands: list[list[str]] = [[]]
+    targets = [False]
+    openers = [""]
+    # The word a touching token extends at each level: an argument, a redirection's
+    # target, a word so far only a substitution, or none after a gap or an operator.
+    words: list[str | None] = [None]
+    for token in tokens:
+        if not token.operator:
+            if token.glued and words[-1] == "argument":
+                commands[-1][-1] += token.text
+                if token.quoted:
+                    commands[-1][-1] = commands[-1][-1].replace(_EXPANSION, "")
+            elif token.glued and words[-1] == "target":
+                pass
+            elif targets[-1]:
+                targets[-1], words[-1] = False, "target"
+            else:
+                commands[-1].append(token.text)
+                words[-1] = "argument"
+            continue
+        glued = token.glued
+        for part in _SHELL_OPERATOR.findall(token.text):
+            if part in {"(", "<(", ">("} or (part == "`" and openers[-1] != "`"):
+                if not (glued and words[-1] is not None):
+                    if targets[-1]:
+                        targets[-1], words[-1] = False, "target"
+                    else:
+                        commands[-1].append(_EXPANSION)
+                        words[-1] = "argument"
+                commands.append([])
+                targets.append(False)
+                openers.append(part)
+                words.append(None)
+            elif part in {")", "`"}:
+                if len(commands) > 1:
+                    if _reviews(commands.pop()):
+                        return True
+                    targets.pop()
+                    openers.pop()
+                    words.pop()
+                else:
+                    words[-1] = None
+            elif part in {";", "&", "&&", "||", "|", "|&", "\n"}:
+                if _reviews(commands[-1]):
+                    return True
+                commands[-1], targets[-1], words[-1] = [], False, None
+            else:
+                # A redirection takes its descriptor number and its target out of the arguments.
+                if glued and words[-1] == "argument" and commands[-1][-1].isdigit():
+                    commands[-1].pop()
+                targets[-1], words[-1] = True, None
+            glued = True
+    return any(map(_reviews, commands))
+
+
 def _command_rule(
     command: str, cwd: str, resolve: Callable[[str], str], *, depth: int = 0,
     prior: Sequence[str] = (), scope: _DockerCall | None = None, joined: bool = False,
@@ -1428,8 +1592,6 @@ def _command_rule(
         rule = _path_rule(_normal(path))
         if rule:
             return Refusal(rule, spelling)
-    if page := _PACKET_WORD.search(command):
-        return Refusal("packet", page[0])
     if (table := _KEPT_TURNS_WORD.search(command)) and _has_database_word(command, cwd, resolve, depth):
         return Refusal("kept-turns", table[0])
 
@@ -1499,11 +1661,6 @@ def _command_rule(
                     )
                     if refusal:
                         return refusal
-        for pair in zip(words, words[1:], strict=False):
-            if pair == PACKET_COMMAND:
-                return Refusal("packet", " ".join(pair))
-            if pair == REVIEW_COMMAND:
-                return Refusal("review", " ".join(pair))
         # An exported or prefixed assignment holds for the later segments too.
         assignments.extend(word for word in words if _ASSIGNMENT.match(word))
         minimal_mode |= "CLAUDE_CODE_SIMPLE" in _assigned(words)
@@ -1512,6 +1669,8 @@ def _command_rule(
         ):
             return Refusal("harness")
 
+    if _runs_review(command):
+        return Refusal("review", " ".join(REVIEW_COMMAND))
     for root, (cd_word, cd_base) in implicit_roots.items():
         for path in _path_forms(root, "/", resolve):
             rule = _path_rule(path, search=True)

@@ -157,9 +157,9 @@ DRILL_MAX_GAP_DAYS: Final[dict[str, int]] = {
 # while the engine is away (its model list keeps the last fetch). A first
 # start that outruns it pages once and resolves by itself.
 ENGINE_PENDING_PERIOD: Final = "5m"
-# The timer starts at 21:00, but an engine wait may defer a run until 06:00.
-# Consecutive starts can be 33 hours apart; 36 hours leaves room for that
-# wait and pages a missed night at about 09:00. This is a starting value.
+# The timer starts at 22:00, but an engine wait may defer a run until 06:00.
+# Consecutive starts can be 32 hours apart; 36 hours leaves room for that
+# wait and pages a missed night at about 10:00. This is a starting value.
 NIGHTLY_OVERDUE_SECONDS: Final = 36 * 3600
 # The generation record's served state, a copy of the table's check held by test:
 # without one, the nightly rules read nothing for a suite that reads a generation.

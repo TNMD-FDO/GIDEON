@@ -17,9 +17,11 @@ slice's required settings to an arm and refuses conflicting values.
 ``arm_flags`` rebuilds a recorded arm's flags
 when the merge reproduces its set. ``expected_config_hash`` checks the set
 for the selected profile and includes the run's ``thinking_budget`` and
-``sampling`` in the research config. ``query_plan_on`` reads the effective plan
-with the reranker present to admit overrides for either stack membership. ``baseline_label``
-names the baseline and any override keys in the run's stage detail and reports.
+``sampling`` in the research config. ``effective_query_plan`` reads the plan word
+with the reranker present to admit overrides for either stack membership.
+``query_plan_on`` reads whether that word is on. ``baseline_label`` names the
+baseline and any override keys in the run's stage detail and reports.
+``plan_clause`` appends the effective plan word when supplied.
 """
 
 import json
@@ -27,7 +29,7 @@ import math
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 import gideon.evaluation.treeconfig as treeconfig
 from gideon.host.report import Problem
@@ -167,15 +169,30 @@ def baseline_label(baseline: str | None, override_keys: tuple[str, ...]) -> str:
     return overrides if baseline is None else f"baseline {baseline}, {overrides}"
 
 
+def plan_clause(plan: Literal["on", "off"] | None) -> str:
+    """Append the plan word to a run label when supplied."""
+
+    return "" if plan is None else f", plan {plan}"
+
+
+def effective_query_plan(
+    overrides: Mapping[str, object] | None, *, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
+) -> Literal["on", "off"] | None | Problem:
+    """Read the checkout's effective plan word, or None for refused overrides."""
+
+    effective = reader.read(treeconfig.Request(overrides, reranker=True))
+    if isinstance(effective, Problem):
+        return effective
+    return effective.query_plan if isinstance(effective, treeconfig.Answer) else None
+
+
 def query_plan_on(
     overrides: Mapping[str, object] | None, *, reader: treeconfig.Reader = treeconfig.IN_PROCESS,
 ) -> bool | Problem:
     """Return whether valid overrides leave the checkout's query plan on."""
 
-    effective = reader.read(treeconfig.Request(overrides, reranker=True))
-    if isinstance(effective, Problem):
-        return effective
-    return isinstance(effective, treeconfig.Answer) and effective.query_plan == "on"
+    plan = effective_query_plan(overrides, reader=reader)
+    return plan if isinstance(plan, Problem) else plan == "on"
 
 
 def expected_config_hash(

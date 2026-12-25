@@ -40,16 +40,19 @@ BACKUP_CALENDAR: Final = "*-*-* 01:00:00"
 # to its deadline; the budget backup.py's prune deadline reads.
 BACKUP_TIMEOUT_START_SECONDS: Final = 21600
 VERIFY_ALL_CALENDAR: Final = "Sat *-01,04,07,10-8..14 04:00:00"
-# E62's starting value. The box ledger's earliest GIDEON hour; the readings
-# below decide nothing. The first night of the eight suites, 2026-12-10:
+# E62's starting value. The former 21:00 start marked the end of the cotenant's
+# reserved engine hours, a split since withdrawn. The readings below decide
+# nothing. The first night of the eight suites, 2026-12-10:
 # general-smoke 9 minutes, guardrails 5 h 40 min, three Research suites 46, 47,
 # and 43 minutes, the fourth stopped at 06:00 after 59, research-qa-existence
-# and judgments not reached, the support check's judge calls the night's
+# and judgments not reached, span grounding's judge calls the night's
 # overrun. The Legal door's three guardrail families, 2026-12-12 at width 4
 # with Legal thinking off: 276 turns in 19 minutes against the 84 the width-4
-# projection estimated, moving its 01:55 end to about 00:50. The 01:00 backup shares the disk
-# and not the engine; no hours are left before 06:00 for a hand run.
-NIGHTLY_CALENDAR: Final = "*-*-* 21:00:00"
+# projection estimated, moving its 01:55 end to about 00:50. The ten nights
+# of 2026-12-11 to 12-20 at width 4 ran 3 h 06 min to 3 h 27 min.
+# The 01:00 backup shares the disk and not the engine; at a 22:00 start,
+# those measured durations put the night's end at 01:06 to 01:27.
+NIGHTLY_CALENDAR: Final = "*-*-* 22:00:00"
 # E65's starting value. Leave room after the first-Saturday restore drill's
 # 04:00 start and its two-hour wait for the engine.
 WEEKLY_CALENDAR: Final = "Sat *-*-* 07:00:00"
@@ -111,12 +114,12 @@ NIGHTLY_GENERATION_SUITES: Final = frozenset({
 })
 # The build box's challenger is last: `-` keeps a failed pair off the unit's verdict.
 NIGHTLY_CHALLENGER_COMMAND: Final = "eval run --challenger --stack ci --kind nightly"
-# Ten hours, 21:00 to 06:00 plus the last judge readings and one turn's bound:
+# Nine hours, 22:00 to 06:00 plus the last judge readings and one turn's bound:
 # a backstop the command's own 06:00 deadline is meant to make unreachable.
-NIGHTLY_TIMEOUT_START_SECONDS: Final = 36000
-# exempt: fifteen hours from 07:00 to the nightly's start plus the last judge
+NIGHTLY_TIMEOUT_START_SECONDS: Final = 32400
+# exempt: sixteen hours from 07:00 to the nightly's start plus the last judge
 # readings and one turn's bound. The command's deadline should stop it first.
-WEEKLY_TIMEOUT_START_SECONDS: Final = 54000
+WEEKLY_TIMEOUT_START_SECONDS: Final = 57600
 
 # exempt: allow the drill's 04:00 start to wait for the 06:00 quiet-window close.
 DRILL_ENGINE_WAIT_SECONDS: Final = 7200

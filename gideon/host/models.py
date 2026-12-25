@@ -270,18 +270,9 @@ ModelsLockLoader.add_constructor(
 )
 
 
-_FIX: Final = (
-    "Edit models.lock; consult docs/runbooks/release-files.md §4."
-)
-_MEMORY_FIX: Final = (
-    "Edit models.lock; consult docs/runbooks/release-files.md §4."
-)
-_GUARDS_FIX: Final = _MEMORY_FIX
-_CANDIDATE_CLASH_FIX: Final = (
-    "Rename the candidate in models.lock; consult docs/runbooks/release-files.md §4."
-)
-_UNSERVED_CLASH_FIX: Final = (
-    "Rename the unserved model in models.lock; consult docs/runbooks/release-files.md §4."
+MODELS_LOCK_FIX: Final = (
+    "Restore models.lock from the installed release tag; "
+    "a change to it is a pull request; consult docs/runbooks/release-files.md §4."
 )
 _ROOT_KEYS: Final =("version", "reference", "profiles", "candidates", "unserved")
 _PROFILE_KEYS: Final = (
@@ -362,13 +353,13 @@ def _nearest(path: str, valid: Sequence[str]) -> str:
     return difflib.get_close_matches(path, list(valid), n=1, cutoff=0.0)[0]
 
 
-def _unknown(path: str, valid: Sequence[str], *, fix: str = _FIX) -> ModelsLockError:
+def _unknown(path: str, valid: Sequence[str]) -> ModelsLockError:
     return ModelsLockError(
         key_path=path,
         problem=(
             f"Unknown key '{path}'; nearest valid key is '{_nearest(path, valid)}'."
         ),
-        fix=fix,
+        fix=MODELS_LOCK_FIX,
     )
 
 
@@ -377,8 +368,6 @@ def _walk_unknown(
     keys: Sequence[str],
     prefix: str,
     errors: list[ModelsLockError],
-    *,
-    fix: str = _FIX,
 ) -> None:
     """Append unknown-key errors for one fixed mapping level."""
 
@@ -386,7 +375,7 @@ def _walk_unknown(
         return
     for key in value:
         if not isinstance(key, str) or key not in keys:
-            errors.append(_unknown(_path(prefix, key), keys, fix=fix))
+            errors.append(_unknown(_path(prefix, key), keys))
 
 
 def _lookup(document: Mapping[str, object], path: str) -> tuple[bool, object]:
@@ -398,16 +387,16 @@ def _lookup(document: Mapping[str, object], path: str) -> tuple[bool, object]:
     return True, current
 
 
-def _error(path: str, detail: str, *, fix: str = _FIX) -> ModelsLockError:
+def _error(path: str, detail: str) -> ModelsLockError:
     return ModelsLockError(
         key_path=path,
         problem=f"Invalid value for '{path}': {detail}.",
-        fix=fix,
+        fix=MODELS_LOCK_FIX,
     )
 
 
-def _mapping_error(path: str, value: object, *, fix: str = _FIX) -> ModelsLockError:
-    return _error(path, f"expected a mapping (got {value!r})", fix=fix)
+def _mapping_error(path: str, value: object) -> ModelsLockError:
+    return _error(path, f"expected a mapping (got {value!r})")
 
 
 def _string(
@@ -416,15 +405,14 @@ def _string(
     errors: list[ModelsLockError],
     *,
     error_path: str | None = None,
-    fix: str = _FIX,
 ) -> str | None:
     reported = path if error_path is None else error_path
     present, value = _lookup(document, path)
     if not present:
-        errors.append(_error(reported, "missing required key", fix=fix))
+        errors.append(_error(reported, "missing required key"))
         return None
     if not isinstance(value, str) or not value:
-        errors.append(_error(reported, f"expected a non-empty string (got {value!r})", fix=fix))
+        errors.append(_error(reported, f"expected a non-empty string (got {value!r})"))
         return None
     return value
 
@@ -436,17 +424,16 @@ def _int(
     *,
     positive: bool = True,
     error_path: str | None = None,
-    fix: str = _FIX,
 ) -> int | None:
     reported = path if error_path is None else error_path
     present, value = _lookup(document, path)
     if not present:
-        errors.append(_error(reported, "missing required key", fix=fix))
+        errors.append(_error(reported, "missing required key"))
         return None
     minimum = 1 if positive else 0
     description = "a positive integer" if positive else "a non-negative integer"
     if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
-        errors.append(_error(reported, f"expected {description} (got {value!r})", fix=fix))
+        errors.append(_error(reported, f"expected {description} (got {value!r})"))
         return None
     return value
 
@@ -700,10 +687,10 @@ def _validate_memory(
 
     path = f"{profile_path}.memory"
     if not isinstance(value, Mapping):
-        errors.append(_mapping_error(path, value, fix=_MEMORY_FIX))
+        errors.append(_mapping_error(path, value))
         return {}
     if not value:
-        errors.append(_error(path, "expected a non-empty mapping", fix=_MEMORY_FIX))
+        errors.append(_error(path, "expected a non-empty mapping"))
         return {}
 
     memory: dict[str, MemoryRow] = {}
@@ -718,21 +705,19 @@ def _validate_memory(
                 _error(
                     row_path,
                     "expected a lowercase hyphenated service name",
-                    fix=_MEMORY_FIX,
                 )
             )
         if not isinstance(row_value, Mapping):
-            errors.append(_mapping_error(row_path, row_value, fix=_MEMORY_FIX))
+            errors.append(_mapping_error(row_path, row_value))
             continue
 
         row = cast(Mapping[str, object], row_value)
-        _walk_unknown(row, _MEMORY_ROW_KEYS, row_path, errors, fix=_MEMORY_FIX)
+        _walk_unknown(row, _MEMORY_ROW_KEYS, row_path, errors)
         gb = _int(
             row,
             "gb",
             errors,
             error_path=f"{row_path}.gb",
-            fix=_MEMORY_FIX,
         )
         role: str | None = None
         role_valid = True
@@ -742,7 +727,6 @@ def _validate_memory(
                 "role",
                 errors,
                 error_path=f"{row_path}.role",
-                fix=_MEMORY_FIX,
             )
             role_valid = role is not None and ROLE_NAME.fullmatch(role) is not None
             if role is not None and not role_valid:
@@ -750,7 +734,6 @@ def _validate_memory(
                     _error(
                         f"{row_path}.role",
                         "expected a lowercase hyphenated role name",
-                        fix=_MEMORY_FIX,
                     )
                 )
             elif role is not None and role not in roles:
@@ -758,7 +741,6 @@ def _validate_memory(
                     _error(
                         f"{row_path}.role",
                         f"role '{role}' is not pinned by this profile (available roles: {role_names})",
-                        fix=_MEMORY_FIX,
                     )
                 )
 
@@ -781,18 +763,18 @@ def _validate_chunk_guards(
 
     path = f"{profile_path}.chunk_guards"
     if not isinstance(value, Mapping):
-        errors.append(_mapping_error(path, value, fix=_GUARDS_FIX))
+        errors.append(_mapping_error(path, value))
         return
     guards = cast(Mapping[str, object], value)
-    _walk_unknown(guards, _GUARDS_KEYS, path, errors, fix=_GUARDS_FIX)
+    _walk_unknown(guards, _GUARDS_KEYS, path, errors)
     ceiling, refusal, resident = (
-        _int(guards, key, errors, error_path=f"{path}.{key}", fix=_GUARDS_FIX)
+        _int(guards, key, errors, error_path=f"{path}.{key}")
         for key in _GUARDS_KEYS
     )
     qdrant = memory.get("qdrant")
     if qdrant is None:
         errors.append(_error(
-            path, "the guards require memory.qdrant.gb to derive from", fix=_GUARDS_FIX,
+            path, "the guards require memory.qdrant.gb to derive from",
         ))
     if ceiling is None or refusal is None or resident is None:
         return
@@ -803,7 +785,6 @@ def _validate_chunk_guards(
                 f"{path}.serving_ceiling_million_chunks",
                 f"must be at or below {bound} million chunks from memory.qdrant.gb "
                 f"({qdrant.gb} GB) divided by resident_bytes_per_chunk ({resident})",
-                fix=_GUARDS_FIX,
             ))
     bound = ceiling * 2 // 3
     if refusal > bound:
@@ -811,7 +792,6 @@ def _validate_chunk_guards(
             f"{path}.build_refusal_million_chunks",
             f"must be at or below {bound} million chunks from "
             f"serving_ceiling_million_chunks ({ceiling}) divided by 1.5",
-            fix=_GUARDS_FIX,
         ))
 
 
@@ -970,7 +950,6 @@ def validate_models_lock(document: Mapping[str, object]) -> list[ModelsLockError
                 if line == "default":
                     errors.append(_error(
                         line_path, "'default' is reserved",
-                        fix=f"Omit the corpus_line key for the default line; {_FIX}",
                     ))
                 elif line is not None and not CORPUS_LINE.fullmatch(line):
                     errors.append(_error(line_path, "expected lowercase words and digits joined by single hyphens"))
@@ -1016,11 +995,11 @@ def validate_models_lock(document: Mapping[str, object]) -> list[ModelsLockError
 
             memory: dict[str, MemoryRow] = {}
             if "memory" not in profile:
-                errors.append(_error(f"{profile_path}.memory", "missing required key", fix=_MEMORY_FIX))
+                errors.append(_error(f"{profile_path}.memory", "missing required key"))
             else:
                 memory = _validate_memory(profile_path, profile["memory"], roles, errors)
             if "chunk_guards" not in profile:
-                errors.append(_error(f"{profile_path}.chunk_guards", "missing required key", fix=_GUARDS_FIX))
+                errors.append(_error(f"{profile_path}.chunk_guards", "missing required key"))
             else:
                 _validate_chunk_guards(profile_path, profile["chunk_guards"], memory, errors)
 
@@ -1045,7 +1024,6 @@ def validate_models_lock(document: Mapping[str, object]) -> list[ModelsLockError
                         _error(
                             _path("candidates", name),
                             f"the name is a model role of profile {profile_roles[name]!r}",
-                            fix=_CANDIDATE_CLASH_FIX,
                         )
                     )
 
@@ -1061,7 +1039,6 @@ def validate_models_lock(document: Mapping[str, object]) -> list[ModelsLockError
                         _error(
                             _path("unserved", name),
                             f"the name is a model role of profile {profile_roles[name]!r}",
-                            fix=_UNSERVED_CLASH_FIX,
                         )
                     )
                 elif isinstance(candidates_value, Mapping) and name in candidates_value:
@@ -1069,7 +1046,6 @@ def validate_models_lock(document: Mapping[str, object]) -> list[ModelsLockError
                         _error(
                             _path("unserved", name),
                             "the name is a candidate in models.lock",
-                            fix=_UNSERVED_CLASH_FIX,
                         )
                     )
 
@@ -1222,13 +1198,13 @@ def read_models_lock(path: PathLike, *, host: Host | None = None) -> ModelsLockL
     try:
         text = io.read_text(path)
     except FileNotFoundError:
-        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock is missing: {path}", _FIX),))
+        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock is missing: {path}", MODELS_LOCK_FIX),))
     except PermissionError:
-        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock is unreadable due to permissions: {path}", _FIX),))
+        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock is unreadable due to permissions: {path}", MODELS_LOCK_FIX),))
     except UnicodeDecodeError:
-        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock is not valid UTF-8: {path}", _FIX),))
+        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock is not valid UTF-8: {path}", MODELS_LOCK_FIX),))
     except OSError as exc:
-        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock is unreadable: {path} ({exc})", _FIX),))
+        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock is unreadable: {path} ({exc})", MODELS_LOCK_FIX),))
     return parse_models_lock(text)
 
 
@@ -1238,16 +1214,16 @@ def parse_models_lock(text: str) -> ModelsLockLoadResult:
     try:
         document = yaml.load(text, Loader=ModelsLockLoader)
     except _DuplicateKeyError as exc:
-        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock has a {exc}", _FIX),))
+        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock has a {exc}", MODELS_LOCK_FIX),))
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         line = getattr(mark, "line", None)
         location = f" at line {line + 1}" if isinstance(line, int) else ""
-        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock has a YAML parse error{location}: {exc}", _FIX),))
+        return ModelsLockLoadResult(errors=(ModelsLockError(None, f"models lock has a YAML parse error{location}: {exc}", MODELS_LOCK_FIX),))
     if document is None:
-        return ModelsLockLoadResult(errors=(ModelsLockError(None, "models lock is empty", _FIX),))
+        return ModelsLockLoadResult(errors=(ModelsLockError(None, "models lock is empty", MODELS_LOCK_FIX),))
     if not isinstance(document, Mapping):
-        return ModelsLockLoadResult(errors=(ModelsLockError(None, "models lock root must be a mapping", _FIX),))
+        return ModelsLockLoadResult(errors=(ModelsLockError(None, "models lock root must be a mapping", MODELS_LOCK_FIX),))
     return ModelsLockLoadResult(document=cast(Mapping[str, object], document))
 
 

@@ -58,6 +58,14 @@ from gideon.host.render.worker import (
     PASSWORD_FILE_ENV,
     QDRANT_KEY_FILE_ENV,
     QDRANT_URL_ENV,
+    READER_DATABASE_HOST_ENV,
+    READER_DATABASE_NAME,
+    READER_DATABASE_NAME_ENV,
+    READER_DATABASE_PORT_ENV,
+    READER_DATABASE_ROLE_ENV,
+    READER_PASSWORD_FILE_ENV,
+    READER_ROLE,
+    READER_SECRET_NAME,
     SERVING_CEILING_CHUNKS_ENV,
     SNAPSHOTS_ROOT,
     UPLOAD_STORE_ROOT_ENV,
@@ -99,6 +107,7 @@ class WorkerService(ServiceDefinition):
         "gideon/host/report.py", "gideon/casecite", "gideon/extraction",
         "gideon/host/index/sample.py", "gideon/host/index/header.py",
         "gideon/host/index/matterslayout.py",
+        "gideon/host/owuitables.py", "gideon/host/owuifeedbackshapes.py",
     )
 
     def block(
@@ -135,7 +144,7 @@ class WorkerService(ServiceDefinition):
             "group_add": [str(inputs.facts.service_gid)],
             "secrets": [
                 WORKER_SECRET_NAME, OPENSEARCH_PASSWORD_SECRET_NAME,
-                QDRANT_SECRET_NAME, EMBED_SECRET_NAME,
+                QDRANT_SECRET_NAME, EMBED_SECRET_NAME, READER_SECRET_NAME,
             ],
             "environment": {
                 DATABASE_HOST_ENV: WORKER_DATABASE_HOST,
@@ -148,6 +157,11 @@ class WorkerService(ServiceDefinition):
                 CORPUS_DATABASE_NAME_ENV: WORKER_DATABASE_NAME,
                 CORPUS_DATABASE_ROLE_ENV: WORKER_ROLE,
                 CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{WORKER_SECRET_NAME}",
+                READER_DATABASE_HOST_ENV: WORKER_DATABASE_HOST,
+                READER_DATABASE_PORT_ENV: str(WORKER_DATABASE_PORT),
+                READER_DATABASE_NAME_ENV: READER_DATABASE_NAME,
+                READER_DATABASE_ROLE_ENV: READER_ROLE,
+                READER_PASSWORD_FILE_ENV: f"/run/secrets/{READER_SECRET_NAME}",
                 CONCURRENCY_ENV: str(WORKER_CONCURRENCY),
                 UPLOAD_STORE_ROOT_ENV: str(CAS_ROOT),
                 OPENSEARCH_URL_ENV: f"http://{OPENSEARCH_SERVICE_NAME}:{OPENSEARCH_REST_PORT}",

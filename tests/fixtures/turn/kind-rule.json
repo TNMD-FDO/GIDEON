@@ -1,6 +1,57 @@
 {
-  "version": 4,
+  "version": 5,
   "cases": [
+    {
+      "name": "a skipped opening number is no figure",
+      "question": "What happened at the fictitious harbor?",
+      "history": [],
+      "case_names": [],
+      "sentences": [
+        {
+          "text": "**2. Consent**",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "skipped_spans": [[2, 4]],
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "**2. Consent**",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        },
+        {
+          "text": "## 2. Consent",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "skipped_spans": [[3, 5]],
+          "matched_spans": [],
+          "unmatched_types": [],
+          "quote_open": false
+        },
+        {
+          "text": "## 2. Consent",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        },
+        {
+          "text": "**2. Fictitious Lantern Review of 17 days**",
+          "kind": "analysis",
+          "shielded_spans": [],
+          "skipped_spans": [[2, 4]],
+          "matched_spans": [],
+          "unmatched_types": ["figure"],
+          "quote_open": false
+        }
+      ]
+    },
     {
       "name": "resolved tag takes precedence and opens a quotation",
       "question": "The lantern stayed lit.",

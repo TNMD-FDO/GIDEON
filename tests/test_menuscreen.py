@@ -43,8 +43,8 @@ class Layout(unittest.TestCase):
     def test_window_layout_table(self) -> None:
         for columns, rows, two_columns, utf8, ascii_only in (
             (40, 24, False, None, None), (80, 24, False, None, None),
-            (99, 40, False, 6, 3), (100, 40, False, 6, 3), (109, 30, False, None, None),
-            (110, 30, True, 6, 3), (120, 30, True, 6, 3),
+            (99, 40, False, 6, 3), (100, 40, False, 6, 3), (109, 29, False, None, None),
+            (110, 29, True, 6, 3), (120, 29, True, 6, 3),
             (120, 45, False, 6, 3), (160, 14, True, None, None), (220, 60, False, 6, 3),
         ):
             for encoding, mark in zip(_ENCODINGS, (utf8, ascii_only), strict=True):

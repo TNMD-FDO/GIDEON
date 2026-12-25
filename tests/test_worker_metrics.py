@@ -24,6 +24,7 @@ from gideon.worker import (
     lexical,
     metrics,
     parsing,
+    reconcile,
     staging,
     tasks,
 )
@@ -103,9 +104,10 @@ class WorkerMetrics(unittest.TestCase):
             corpus_password_file=password_file,
         )
         self.measures = parsing.ParseMeasures()
+        self.reconciles = reconcile.ReconcileMeasures()
 
     def test_formatter_emits_known_zeros_and_optional_heartbeat(self) -> None:
-        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot())
+        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot())
         for queue in (
             tasks.VERIFY_QUEUE, tasks.RECOVERY_QUEUE, fetch.FETCH_QUEUE,
             staging.STAGE_QUEUE, caselaw.CASELAW_QUEUE, lexical.LEXICAL_QUEUE,
@@ -133,8 +135,8 @@ class WorkerMetrics(unittest.TestCase):
             (tasks.VERIFY_QUEUE, "todo", 2),
         ]
         snapshot = self.measures.snapshot()
-        body = metrics.format_metrics(rows, 12.5, self.settings.concurrency, snapshot)
-        self.assertEqual(body, metrics.format_metrics(reversed(rows), 12.5, self.settings.concurrency, snapshot))
+        body = metrics.format_metrics(rows, 12.5, self.settings.concurrency, snapshot, self.reconciles.snapshot())
+        self.assertEqual(body, metrics.format_metrics(reversed(rows), 12.5, self.settings.concurrency, snapshot, self.reconciles.snapshot()))
         self.assertIn(
             f'{metrics.QUEUE_JOBS_METRIC}{{queue="extra\\\\path\\"\\nqueue",status="doing"}} 3\n',
             body,
@@ -184,21 +186,111 @@ class WorkerMetrics(unittest.TestCase):
                 for edge in (*parsing.FIGURES[figure].edges, "+Inf"):
                     lines.append(f'{name}_bucket{{reader="{reader}",le="{edge}"}} 0')
                 lines.extend((f'{name}_sum{{reader="{reader}"}} 0', f'{name}_count{{reader="{reader}"}} 0'))
+        lines.extend((
+            "# HELP gideon_worker_reconcile_last_corrections M14 Binding corrections in the last reconcile run by kind.",
+            "# TYPE gideon_worker_reconcile_last_corrections gauge",
+        ))
+        for kind in reconcile.CORRECTION_KINDS:
+            lines.append(f'gideon_worker_reconcile_last_corrections{{kind="{kind}"}} 0')
+        lines.extend((
+            "# HELP gideon_worker_reconcile_corrections_total M14 Binding corrections since worker start by kind.",
+            "# TYPE gideon_worker_reconcile_corrections_total counter",
+        ))
+        for kind in reconcile.CORRECTION_KINDS:
+            lines.append(f'gideon_worker_reconcile_corrections_total{{kind="{kind}"}} 0')
+        lines.extend((
+            "# HELP gideon_worker_reconcile_unmatched_memberships M14 Memberships without a recorded file id in the last read.",
+            "# TYPE gideon_worker_reconcile_unmatched_memberships gauge",
+        ))
+        lines.append("gideon_worker_reconcile_unmatched_memberships 0")
+        lines.extend((
+            "# HELP gideon_worker_reconcile_room_total M14 Binding opens refused for lack of room.",
+            "# TYPE gideon_worker_reconcile_room_total counter",
+        ))
+        lines.append("gideon_worker_reconcile_room_total 0")
+        lines.extend((
+            "# HELP gideon_worker_reconcile_stuck_bindings M14 Outstanding bindings with at least one retry attempt.",
+            "# TYPE gideon_worker_reconcile_stuck_bindings gauge",
+        ))
+        lines.append("gideon_worker_reconcile_stuck_bindings 0")
+        lines.extend((
+            "# HELP gideon_worker_reconcile_dropped_rows_total M14 Frontend rows dropped during validation by table.",
+            "# TYPE gideon_worker_reconcile_dropped_rows_total counter",
+        ))
+        for table in reconcile.READ_TABLES:
+            lines.append(f'gideon_worker_reconcile_dropped_rows_total{{table="{table}"}} 0')
+        lines.extend((
+            "# HELP gideon_worker_reconcile_runs_total M14 Reconcile runs by outcome and failure reason.",
+            "# TYPE gideon_worker_reconcile_runs_total counter",
+        ))
+        for outcome, reason in reconcile.RUN_OUTCOMES:
+            lines.append(f'gideon_worker_reconcile_runs_total{{outcome="{outcome}",reason="{reason}"}} 0')
+        lines.extend((
+            "# HELP gideon_worker_reconcile_deletion_lag_seconds M16 Seconds from the last complete read showing membership or tenant to row removal.",
+            "# TYPE gideon_worker_reconcile_deletion_lag_seconds histogram",
+        ))
+        for edge in (*reconcile.LAG_BUCKETS, "+Inf"):
+            lines.append(f'gideon_worker_reconcile_deletion_lag_seconds_bucket{{le="{edge}"}} 0')
+        lines.extend((
+            "gideon_worker_reconcile_deletion_lag_seconds_sum 0.0",
+            "gideon_worker_reconcile_deletion_lag_seconds_count 0",
+        ))
+        lines.extend((
+            "# HELP gideon_worker_reconcile_unobserved_total M16 Removed bindings without an observed start, excluded from the lag histogram.",
+            "# TYPE gideon_worker_reconcile_unobserved_total counter",
+        ))
+        lines.append("gideon_worker_reconcile_unobserved_total 0")
+        lines.extend((
+            "# HELP gideon_worker_reconcile_unobserved_seconds_total M16 Seconds from the finding read to removal for bindings without an observed start.",
+            "# TYPE gideon_worker_reconcile_unobserved_seconds_total counter",
+            "gideon_worker_reconcile_unobserved_seconds_total 0.0",
+        ))
         self.assertEqual(
-            metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot()),
+            metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot()),
             expected + "\n".join(lines) + "\n",
         )
+
+    def test_reconcile_histogram_is_cumulative_and_excludes_unobserved_removals(self) -> None:
+        edges = reconcile.LAG_BUCKETS
+        pair = ("fictional-tenant", "fictional-document")
+        wanted = reconcile.Plan("complete", tenants=frozenset({pair[0]}), wanted=frozenset({pair}))
+        lost = reconcile.Plan("complete", tenants=frozenset({pair[0]}), removals=(pair,))
+        before = self.reconciles.snapshot()
+        delays = (edges[0], edges[0] + 0.5, edges[-1] + 1)
+        for delay in delays:
+            self.reconciles.begin(wanted, 0)
+            self.reconciles.begin(lost, 1)
+            self.reconciles.removed(*pair, delay)
+        self.reconciles.begin(lost, 2)
+        self.reconciles.removed(*pair, 3)
+        self.reconciles.failed("database")
+        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot())
+        name = metrics.RECONCILE_LAG_METRIC
+        self.assertIn(f"# HELP {name} M16 ", body)
+        self.assertIn(f"# HELP {metrics.RECONCILE_CORRECTIONS_METRIC} M14 ", body)
+        for edge in edges:
+            count = sum(delay <= edge for delay in delays)
+            self.assertIn(f'{name}_bucket{{le="{edge}"}} {count}\n', body)
+        self.assertIn(f'{name}_bucket{{le="+Inf"}} {len(delays)}\n', body)
+        self.assertIn(f"{name}_sum {sum(delays)}\n", body)
+        self.assertIn(f"{name}_count {len(delays)}\n", body)
+        self.assertIn(f"{metrics.RECONCILE_UNOBSERVED_METRIC} 1\n", body)
+        self.assertIn(f"{metrics.RECONCILE_UNOBSERVED_SECONDS_METRIC} 1.0\n", body)
+        self.assertIn(f'{metrics.RECONCILE_RUNS_METRIC}{{outcome="failed",reason="database"}} 1\n', body)
+        self.assertEqual(sum(before.lag_buckets), 0)
+        self.assertNotIn(pair[0], body)
+        self.assertNotIn(pair[1], body)
 
     def test_parse_histograms_are_cumulative_and_include_sum_and_count(self) -> None:
         reader = next(iter(READERS))
         edges = parsing.FIGURES["wall_seconds"].edges
         edge_ms = round(edges[0] * 1000)
         over_ms = limits.WALL_SECONDS * 1000 + 1
-        zero_body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot())
+        zero_body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot())
         for outcome, value in (("success", edge_ms), ("local", edge_ms + 1), ("written", over_ms)):
             self.measures.observe(reader, outcome, Usage(wall_ms=value))
         self.measures.observe(reader, "busy", None)
-        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot())
+        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot())
         for outcome in ("success", "local", "written", "busy"):
             self.assertIn(f'gideon_worker_parse_total{{reader="{reader}",outcome="{outcome}"}} 1\n', body)
         name = "gideon_worker_parse_wall_seconds"
@@ -218,7 +310,7 @@ class WorkerMetrics(unittest.TestCase):
         reader = 'extra\\path"\nreader'
         escaped = 'extra\\\\path\\"\\nreader'
         self.measures.observe(reader, "success", Usage())
-        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot())
+        body = metrics.format_metrics([], None, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot())
         self.assertIn(f'gideon_worker_parse_total{{reader="{escaped}",outcome="success"}} 1\n', body)
         for figure in parsing.FIGURES:
             name = f"gideon_worker_parse_{figure}"
@@ -276,6 +368,14 @@ class WorkerMetrics(unittest.TestCase):
         self.assertTrue(connection.exited)
 
     def test_server_answers_scrapes_and_logs_only_a_read_failure(self) -> None:
+        self.reconciles.failed("local")
+        reads = 0
+
+        def read_reconcile() -> reconcile.ReconcileSnapshot:
+            nonlocal reads
+            reads += 1
+            return self.reconciles.snapshot()
+
         rows = [(tasks.VERIFY_QUEUE, "todo", 2)]
         failing = False
         snapshots = 0
@@ -298,6 +398,7 @@ class WorkerMetrics(unittest.TestCase):
             port=0,
             read=read,
             read_parse=read_parse,
+            read_reconcile=read_reconcile,
         )
         serve_threads = set(threading.enumerate()) - before
         try:
@@ -313,7 +414,7 @@ class WorkerMetrics(unittest.TestCase):
                     self.assertEqual(response.headers["Content-Type"], metrics.CONTENT_TYPE)
                     self.assertEqual(
                         response.read().decode("utf-8"),
-                        metrics.format_metrics(rows, 12.5, self.settings.concurrency, self.measures.snapshot()),
+                        metrics.format_metrics(rows, 12.5, self.settings.concurrency, self.measures.snapshot(), self.reconciles.snapshot()),
                     )
                 with self.assertRaises(urllib.error.HTTPError) as missing:
                     opener.open(address + "/missing", timeout=2)
@@ -332,6 +433,7 @@ class WorkerMetrics(unittest.TestCase):
                 ["Metrics read failed: ValueError"],
             )
             self.assertEqual(snapshots, 1)
+            self.assertEqual(reads, 1)
         finally:
             server.shutdown()
             server.server_close()

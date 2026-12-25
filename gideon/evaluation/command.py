@@ -191,9 +191,10 @@ Stage refusals are reported by row.
   file, eval password and frontend door, and generation read each have
   their own refusals. Research checks the no-GPU marker, the live state of
   production's default generation, the expected config hash for the
-  profile's reranker on both stacks, and ``research_door.probe``. Git
-  provenance and the record writer's connection probe can refuse a run of
-  the release set.
+  profile's reranker on both stacks, and ``research_door.probe``. A slice whose
+  query plan determines engine admission sends that plan on every Research
+  request and records it. Git provenance and the record writer's connection
+  probe can refuse a run of the release set.
 - ``admission`` refuses a list reaching the engine if the caller lacks root,
   the site file is invalid, the start is outside the window without
   ``--force``, or, for a candidate, another holder has the engine lock.
@@ -220,7 +221,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, Literal, cast
 from uuid import uuid4
 
 import gideon
@@ -282,6 +283,7 @@ from gideon.evaluation.slices import (
     DEFINITION_KEY,
     DOOR_KEY,
     PARTS_KEY,
+    QUERY_PLAN_KEY,
     REQUIRED_OVERRIDES_KEY,
     SLICE_RUNNERS,
     TURN_OVERRIDES_KEY,
@@ -453,20 +455,19 @@ class _Request:
     unnamed: bool = False
     reader: treeconfig.Reader = treeconfig.IN_PROCESS
 
-    @property
-    def query_plan_on(self) -> bool | Problem:
-        return baselines.query_plan_on(self.retrieval_overrides, reader=self.reader)
+    def pinned_plan(self, slice_spec: SliceSpec) -> Literal["on", "off"] | None | Problem:
+        """Read the plan a Research run must send when it decides engine admission."""
+
+        if not slice_spec.plan_decides_engine or (slice_spec.accepts_ranked and self.ranked_path is not None):
+            return None
+        return baselines.effective_query_plan(self.retrieval_overrides, reader=self.reader)
 
     def run_surfaces(self, slice_spec: SliceSpec) -> frozenset[CallSurface] | Problem:
-        has_ranked = self.ranked_path is not None
-        plan_on: bool | Problem = False
-        if (CallSurface.RESEARCH in slice_spec.surfaces and CallSurface.ENGINE not in slice_spec.surfaces
-                and not (slice_spec.accepts_ranked and has_ranked)):
-            plan_on = self.query_plan_on
-        if isinstance(plan_on, Problem):
-            return plan_on
+        plan = self.pinned_plan(slice_spec)
+        if isinstance(plan, Problem):
+            return plan
         return slice_spec.run_surfaces(
-            has_ranked=has_ranked, query_plan_on=plan_on,
+            has_ranked=self.ranked_path is not None, query_plan_on=plan == "on",
         )
 
     def effective_width(self, slice_spec: SliceSpec) -> int:
@@ -1433,8 +1434,7 @@ def _baseline_flag_problem(
         if getattr(args, "force", False):
             query_plan_on: bool | Problem = False
             if any(
-                (spec := SLICE_RUNNERS.get(name)) is not None and CallSurface.RESEARCH in spec.surfaces
-                and CallSurface.ENGINE not in spec.surfaces
+                (spec := SLICE_RUNNERS.get(name)) is not None and spec.plan_decides_engine
                 for name in names
             ):
                 query_plan_on = baselines.query_plan_on(overrides, reader=reader)
@@ -1726,7 +1726,7 @@ def _prepare_image(seams: _Seams, registry: str) -> ImageAccess | Problem:
         return Problem("site registry is invalid", "Correct the site registry, then retry.")
     loaded = images.load_image_lock(seams.checkout / "images.lock", host=seams.host)
     if not loaded.ok or loaded.lock is None:
-        return Problem("images.lock is unavailable or invalid", "Correct images.lock, then retry.")
+        return Problem("images.lock is unavailable or invalid", images.IMAGE_LOCK_FIX)
     pin = next((pin for pin in loaded.lock.images if pin.name == "gideon"), None)
     if pin is None or not isinstance(pin, images.BuiltImagePin):
         return Problem("gideon built image pin is missing", "Correct images.lock, then retry.")
@@ -1900,7 +1900,7 @@ def _prepare_research(
     # so the profile's reranker pin determines membership on both stacks.
     loaded_models = models.load_models_lock(seams.models_path, host=seams.host)
     if loaded_models.errors:
-        return Problem(models.render_errors(loaded_models.errors), loaded_models.errors[0].fix)
+        return Problem(models.render_errors(loaded_models.errors), models.MODELS_LOCK_FIX)
     assert loaded_models.lock is not None
     profile = models.select_profile(loaded_models.lock, profile_name)
     if isinstance(profile, Problem):
@@ -1955,6 +1955,9 @@ def _research_preconditions(
     if isinstance(research, (Problem, _Skipped)):
         return research
     expected_hash, part_facts = research
+    plan = request.pinned_plan(slice_spec)
+    if isinstance(plan, Problem):
+        return plan
     facts: dict[str, object] = {**door_overrides, DOOR_KEY: "turn", CONFIG_HASH_KEY: expected_hash}
     turn_overrides: Mapping[str, JSONValue] | None = retrieval_overrides
     if request.baseline is not None:
@@ -1969,8 +1972,13 @@ def _research_preconditions(
         facts[REQUIRED_OVERRIDES_KEY] = sorted(slice_spec.required_overrides)
     override_keys = _override_keys(request.baseline, retrieval_overrides)
     label = baselines.baseline_label(request.baseline, override_keys)
+    if plan is not None:
+        if turn_overrides is None or "query_plan" not in turn_overrides:
+            turn_overrides = {**(turn_overrides or {}), "query_plan": plan}
+        plan = cast(Literal["on", "off"], turn_overrides["query_plan"])
+        facts[QUERY_PLAN_KEY] = plan
     detail = (
-        f", door {research_door.TURN_PATH} probed, {label}"
+        f", door {research_door.TURN_PATH} probed, {label}{baselines.plan_clause(plan)}"
         f"{research_qa_slice.thinking_budget_detail(request.thinking_budget)}"
     )
     if request.sampling is not None:
@@ -2283,7 +2291,7 @@ def _prepare_on_box(
                 end_detail = "until the weekly window ended at" if weekly else "through the night's end"
                 next_firing = (
                     "The next weekly fires Saturday at 07:00 office time. Run"
-                    if weekly else "The next nightly fires at 21:00 office time; run"
+                    if weekly else f"The next nightly fires at {window.NIGHTLY_START_HOUR:02d}:00 office time; run"
                 )
                 print_stage(
                     StageResult(

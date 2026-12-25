@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,10 +50,19 @@ class KindRule(unittest.TestCase):
                         tuple(Finding(**found) for found in sentence.get("citation_findings", ())),
                         tuple(map(tuple, sentence["shielded_spans"])),
                     )
-                    result = classify_sentence(pieces, quote_open, user_details, case_names, reading=reading)
+                    if "skipped_spans" in sentence:
+                        result = classify_sentence(
+                            pieces, quote_open, user_details, case_names, reading=reading,
+                            skipped_spans=tuple(map(tuple, sentence["skipped_spans"])),
+                        )
+                    else:
+                        result = classify_sentence(pieces, quote_open, user_details, case_names, reading=reading)
                     self.assertEqual(result.kind, sentence["kind"])
                     self.assertEqual(result.matched_spans, tuple(map(tuple, sentence["matched_spans"])))
                     self.assertEqual(result.unmatched_types, tuple(sentence["unmatched_types"]))
+                    self.assertEqual(
+                        tuple(dict.fromkeys(detail.type for detail in result.unmatched_details)), tuple(sentence["unmatched_types"]),
+                    )
                     self.assertEqual(result.quote_open, sentence["quote_open"])
                     quote_open = result.quote_open
 
@@ -65,6 +75,34 @@ class KindRule(unittest.TestCase):
         result = classify_sentence(pieces, False, evidence.user_details, ())
         self.assertEqual(result.kind, "user_fact")
         self.assertEqual(result.matched_spans, ((len(prefix), len(prefix + figure)),))
+        self.assertEqual(result.unmatched_details, ())
+
+    def test_unmatched_details_keep_each_span_and_canonical_reading_without_text_in_repr(self) -> None:
+        question = "I waited 14 days."
+        caption = "Fictitious Quay v. Watch"
+        rule = "Rule 77"
+        quotation = "Shut the Gate"
+        years, months = "729 years", "83 months"
+        text = f'After 14 days, {caption} cited {rule} and said "{quotation}" about {years} and {months}.'
+        user = build_citation_evidence(((question, ()),), read_user_details(question)).user_details
+
+        def span(value: str) -> tuple[int, int]:
+            start = text.index(value)
+            return start, start + len(value)
+
+        result = classify_sentence((TextPiece(text),), False, user, ())
+        self.assertEqual((result.kind, result.matched_spans), ("user_fact", (span("14 days"),)))
+        self.assertEqual(result.unmatched_types, ("case", "citation", "quotation", "figure"))
+        self.assertEqual(result.unmatched_details, (
+            Detail("case", *span(caption), caption.casefold()),
+            Detail("citation", *span(rule), ("bare_rule", rule.casefold())),
+            Detail("quotation", *span(quotation), quotation.casefold()),
+            kinds.FigureDetail(*span(years), "number", (details.NumberValue(Decimal("729"), "year"),)),
+            kinds.FigureDetail(*span(months), "number", (details.NumberValue(Decimal("83"), "month"),)),
+        ))
+        for value in (text, caption, caption.casefold(), rule, rule.casefold(), quotation, quotation.casefold(), "729", "83"):
+            self.assertNotIn(value, repr(result))
+        self.assertNotIn("unmatched_details", repr(result))
 
     def test_classification_reports_only_a_changing_quotation_mark(self) -> None:
         hit = fictitious_hit()
@@ -80,6 +118,7 @@ class KindRule(unittest.TestCase):
                 reader = TagReader((hit,))
                 result = classify_sentence(reader.feed(text) + reader.finish(), incoming, user, ())
                 self.assertEqual((result.kind, result.quote_open, result.quote_mark), ("source_claim", outgoing, mark))
+                self.assertEqual(result.unmatched_details, ())
 
     def test_kind_rule_imports_its_detail_and_quotation_readers(self) -> None:
         allowed = {

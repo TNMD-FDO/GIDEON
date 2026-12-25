@@ -20,6 +20,11 @@ CORPUS_DATABASE_PORT_ENV: Final = "GIDEON_WORKER_CORPUS_DB_PORT"
 CORPUS_DATABASE_NAME_ENV: Final = "GIDEON_WORKER_CORPUS_DB_NAME"
 CORPUS_DATABASE_ROLE_ENV: Final = "GIDEON_WORKER_CORPUS_DB_ROLE"
 CORPUS_PASSWORD_FILE_ENV: Final = "GIDEON_WORKER_CORPUS_PASSWORD_FILE"
+READER_DATABASE_HOST_ENV: Final = "GIDEON_WORKER_READER_DB_HOST"
+READER_DATABASE_PORT_ENV: Final = "GIDEON_WORKER_READER_DB_PORT"
+READER_DATABASE_NAME_ENV: Final = "GIDEON_WORKER_READER_DB_NAME"
+READER_DATABASE_ROLE_ENV: Final = "GIDEON_WORKER_READER_DB_ROLE"
+READER_PASSWORD_FILE_ENV: Final = "GIDEON_WORKER_READER_PASSWORD_FILE"
 CONCURRENCY_ENV: Final = "GIDEON_WORKER_CONCURRENCY"
 OPENSEARCH_URL_ENV: Final = "GIDEON_WORKER_OPENSEARCH_URL"
 OPENSEARCH_USER_ENV: Final = "GIDEON_WORKER_OPENSEARCH_USER"
@@ -76,6 +81,17 @@ class Settings:
     embed_space: str | None = None
     embed_dimensions: int | None = None
     serving_ceiling_chunks: int | None = None
+    reader_database_host: str | None = None
+    reader_database_port: int | None = None
+    reader_database_name: str | None = None
+    reader_database_role: str | None = None
+    reader_password_file: Path | None = None
+
+    @property
+    def reader_configured(self) -> bool:
+        """The loader accepts the reader coordinates only as a complete set."""
+
+        return self.reader_database_host is not None
 
 
 def _required(environ: Mapping[str, str], name: str) -> str:
@@ -103,6 +119,25 @@ def _positive_integer(environ: Mapping[str, str], name: str) -> int:
             "Fix: rerun sudo python3 -m gideon apply."
         )
     return number
+
+
+def _reader_identity(
+    environ: Mapping[str, str],
+) -> tuple[str | None, int | None, str | None, str | None, Path | None]:
+    names = (
+        READER_DATABASE_HOST_ENV, READER_DATABASE_PORT_ENV, READER_DATABASE_NAME_ENV,
+        READER_DATABASE_ROLE_ENV, READER_PASSWORD_FILE_ENV,
+    )
+    if not any(name in environ for name in names):
+        return None, None, None, None, None
+
+    host = _required(environ, READER_DATABASE_HOST_ENV)
+    port = _database_port(environ, READER_DATABASE_PORT_ENV)
+    database = _required(environ, READER_DATABASE_NAME_ENV)
+    role = _required(environ, READER_DATABASE_ROLE_ENV)
+    password_file = Path(_required(environ, READER_PASSWORD_FILE_ENV))
+    read_password(password_file)
+    return host, port, database, role, password_file
 
 
 def _embed_identity(environ: Mapping[str, str]) -> tuple[str | None, str | None, int | None]:
@@ -199,6 +234,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     corpus_port = _database_port(values, CORPUS_DATABASE_PORT_ENV)
     corpus_password_file = Path(_required(values, CORPUS_PASSWORD_FILE_ENV))
     read_password(corpus_password_file)
+    reader_host, reader_port, reader_name, reader_role, reader_password_file = _reader_identity(values)
     opensearch_url = _http_url(values, OPENSEARCH_URL_ENV)
     opensearch_user = _required(values, OPENSEARCH_USER_ENV)
     opensearch_password_file = Path(_required(values, OPENSEARCH_PASSWORD_FILE_ENV))
@@ -244,6 +280,11 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         corpus_database_name=_required(values, CORPUS_DATABASE_NAME_ENV),
         corpus_database_role=_required(values, CORPUS_DATABASE_ROLE_ENV),
         corpus_password_file=corpus_password_file,
+        reader_database_host=reader_host,
+        reader_database_port=reader_port,
+        reader_database_name=reader_name,
+        reader_database_role=reader_role,
+        reader_password_file=reader_password_file,
         upload_store_root=upload_store_root,
         parse_sockets=parse_sockets,
         parse_client_directory=parse_client_directory,
@@ -278,6 +319,26 @@ def corpus_connection_kwargs(settings: Settings) -> dict[str, str | int]:
         "dbname": settings.corpus_database_name,
         "user": settings.corpus_database_role,
         "password": read_password(settings.corpus_password_file),
+    }
+
+
+def reader_connection_kwargs(settings: Settings) -> dict[str, str | int]:
+    """Read the frontend reader's mounted password for each connection."""
+
+    if (
+        settings.reader_database_host is None or settings.reader_database_port is None
+        or settings.reader_database_name is None or settings.reader_database_role is None
+        or settings.reader_password_file is None
+    ):
+        raise WorkerSettingsError(
+            "Frontend reader settings are incomplete. Fix: rerun sudo python3 -m gideon apply."
+        )
+    return {
+        "host": settings.reader_database_host,
+        "port": settings.reader_database_port,
+        "dbname": settings.reader_database_name,
+        "user": settings.reader_database_role,
+        "password": read_password(settings.reader_password_file),
     }
 
 

@@ -12,23 +12,32 @@ import unittest
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import procrastinate
+import test_index_dense_host
+import test_index_record
 from procrastinate.testing import InMemoryConnector
+from test_index_lexical_host import JOB_ID, QueueHost, sample_inputs
 from test_worker_dense import (
     FakeDenseRecord,
     FakeEmbedder,
     FakeVectorStore,
     dense_inputs,
 )
+from test_worker_dupes import CheckedSignatures, FixtureRecord, InProcessSketcher
 from test_worker_lexical import TEXT, FakeRecord, FakeStore, inputs_for
 
+import gideon.host.worker
 from gideon.host import cas
-from gideon.host.index import sample
+from gideon.host.index import header, sample
+from gideon.host.index.dense import defer_dense
+from gideon.host.index.dupes import defer_dupes
+from gideon.host.index.lexical import defer_lexical, job_arguments
 from gideon.host.render import worker
 from gideon.worker import (
     agreement,
@@ -39,6 +48,7 @@ from gideon.worker import (
     fetch,
     lexical,
     overruled,
+    reconcile,
     room,
     settings,
     staging,
@@ -140,7 +150,7 @@ class RecoveryTask(unittest.TestCase):
             {tasks.VERIFY_TASK, tasks.RECOVERY_TASK, room.ROOM_TASK, fetch.FETCH_TASK,
              staging.STAGE_TASK, caselaw.CASELAW_TASK, agreement.AGREEMENT_TASK,
              lexical.LEXICAL_TASK, dense.DENSE_TASK, worker.OVERRULED_TASK, dupes.DUPES_TASK,
-             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK},
+             upload.UPLOAD_TASK, binding.BIND_TASK, binding.UNBIND_TASK, reconcile.RECONCILE_TASK},
         )
         reading = app.tasks[room.ROOM_TASK]
         self.assertEqual(reading.queue, tasks.RECOVERY_QUEUE)
@@ -202,6 +212,94 @@ class RecoveryTask(unittest.TestCase):
             self.assertIsNone(registered_binding.retry_strategy)
             self.assertIs(registered_binding.func, function)
             self.assertFalse(inspect.iscoroutinefunction(function))
+
+    def test_reconcile_is_always_registered_and_only_scheduled_with_a_reader(self) -> None:
+        for configured in (False, True):
+            with self.subTest(reader_configured=configured):
+                app = procrastinate.App(connector=InMemoryConnector())
+                if configured:
+                    tasks.register_tasks(app, reader_configured=True)
+                else:
+                    tasks.register_tasks(app)
+                job = app.tasks[reconcile.RECONCILE_TASK]
+                self.assertIs(job.func, tasks.reconcile_bindings)
+                self.assertFalse(inspect.iscoroutinefunction(job.func))
+                self.assertIsNone(job.retry_strategy)
+                self.assertEqual(job.queue, tasks.RECOVERY_QUEUE)
+                self.assertEqual(job.priority, room.ROOM_PRIORITY)
+                self.assertEqual(job.queueing_lock, reconcile.RECONCILE_QUEUEING_LOCK)
+                self.assertEqual(job.lock, reconcile.RECONCILE_LOCK)
+                self.assertTrue(job.queueing_lock)
+                self.assertTrue(job.lock)
+                schedules = app.periodic_registry.periodic_tasks
+                key = (reconcile.RECONCILE_TASK, "")
+                if configured:
+                    self.assertEqual(schedules[key].cron, reconcile.RECONCILE_CRON)
+                    self.assertEqual(reconcile.RECONCILE_CRON, f"* * * * * */{reconcile.INTERVAL_SECONDS}")
+                else:
+                    self.assertNotIn(key, schedules)
+
+    def test_reconcile_runs_off_the_event_loop_and_closes_both_clients(self) -> None:
+        app = procrastinate.App(connector=InMemoryConnector())
+        tasks.register_tasks(app, reader_configured=True)
+        job = app.tasks[reconcile.RECONCILE_TASK]
+        configuration = SimpleNamespace(reader_configured=True)
+        for failure in (None, reconcile.ReconcileFailure("frontend", "OperationalError")):
+            with (
+                self.subTest(failure=failure),
+                patch.object(settings, "load_settings", return_value=configuration),
+                patch.object(reconcile, "PsycopgFrontendReader") as reader,
+                patch.object(reconcile, "PsycopgReconcileRecord") as record,
+                patch.object(reconcile, "run") as run,
+                ThreadPoolExecutor(max_workers=1) as pool,
+            ):
+                def compare(
+                    frontend: object, database: object, error: reconcile.ReconcileFailure | None = failure,
+                ) -> None:
+                    self.assertIsNot(threading.current_thread(), threading.main_thread())
+                    self.assertIs(frontend, reader.return_value)
+                    self.assertIs(database, record.return_value)
+                    if error is not None:
+                        raise error
+
+                run.side_effect = compare
+                if failure is None:
+                    pool.submit(job.func, 0).result(timeout=5)
+                else:
+                    with (
+                        self.assertLogs("gideon.worker.tasks", level="INFO") as logs,
+                        self.assertRaises(reconcile.ReconcileFailure) as caught,
+                    ):
+                        pool.submit(job.func, 0).result(timeout=5)
+                    self.assertIs(caught.exception, failure)
+                    self.assertEqual(logs.output, [
+                        f"INFO:gideon.worker.tasks:binding reconcile failed reason={failure.reason}",
+                    ])
+                reader.assert_called_once_with(configuration)
+                record.assert_called_once_with(worker_settings=configuration)
+                run.assert_called_once()
+                reader.return_value.close.assert_called_once_with()
+                record.return_value.close.assert_called_once_with()
+
+    def test_reconcile_refuses_bad_or_absent_reader_settings_before_opening_clients(self) -> None:
+        reconcile.reset_measures()
+        self.addCleanup(reconcile.reset_measures)
+        for number, failure in enumerate((None, settings.WorkerSettingsError("private setting detail")), start=1):
+            with (
+                self.subTest(failure=failure),
+                patch.object(settings, "load_settings", return_value=SimpleNamespace(reader_configured=False),
+                             side_effect=failure),
+                patch.object(reconcile, "PsycopgFrontendReader") as reader,
+                patch.object(reconcile, "PsycopgReconcileRecord") as record,
+                self.assertLogs("gideon.worker.tasks", level="INFO") as logs,
+                self.assertRaises(reconcile.ReconcileFailure) as caught,
+            ):
+                tasks.reconcile_bindings(0)
+            self.assertEqual(caught.exception.reason, "local")
+            self.assertEqual(logs.output, ["INFO:gideon.worker.tasks:binding reconcile failed reason=local"])
+            self.assertEqual(reconcile.read_measures().runs["failed", "local"], number)
+            reader.assert_not_called()
+            record.assert_not_called()
 
     def test_bind_task_refuses_local_without_embed_identity(self) -> None:
         doc_id = "a" * 64
@@ -294,8 +392,12 @@ class RecoveryTask(unittest.TestCase):
             start_timestamp=0.0, abort_reason=lambda: None,
         )
         configuration = SimpleNamespace(embed_space="fictitious-space")
-        for failure in (None, binding.BindingFailure("store"), lexical.LexicalFailure("local")):
-            with self.subTest(failure=failure):
+        cases = (
+            (True, None), (False, None), (None, None),
+            (None, binding.BindingFailure("store")), (None, lexical.LexicalFailure("local")),
+        )
+        for removed, failure in cases:
+            with self.subTest(removed=removed, failure=failure):
                 record, vector_store, lexical_store = Mock(), Mock(), Mock()
                 constructor_failure = isinstance(failure, lexical.LexicalFailure)
                 with (
@@ -305,14 +407,20 @@ class RecoveryTask(unittest.TestCase):
                     patch.object(lexical, "HttpxStore", return_value=lexical_store,
                                  side_effect=failure if constructor_failure else None) as make_lexical,
                     patch.object(dense, "HttpxEmbedder") as make_embedder,
+                    patch.object(reconcile, "report_removal") as report,
                     patch.object(binding, "unbind", side_effect=failure if not constructor_failure else None) as run,
                 ):
                     if failure is None:
+                        run.return_value = removed
                         tasks.unbind(context, tenant, doc_id)
                     else:
                         with self.assertRaises(binding.BindingFailure) as raised:
                             tasks.unbind(context, tenant, doc_id)
                         self.assertEqual(raised.exception.reason, failure.reason)
+                    if removed is True:
+                        report.assert_called_once_with(tenant, doc_id)
+                    else:
+                        report.assert_not_called()
                     make_record.assert_called_once_with(worker_settings=configuration)
                     make_vectors.assert_called_once_with(configuration)
                     make_lexical.assert_called_once_with(configuration)
@@ -707,6 +815,156 @@ class RecoveryTask(unittest.TestCase):
         record_creation.return_value.fail.assert_not_called()
         store_creation.return_value.close.assert_not_called()
 
+    def test_lexical_task_refuses_malformed_shared_fields_in_build(self) -> None:
+        """A missing or unknown field passes the task and the job's grammar refuses it."""
+
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=77, queue=lexical.LEXICAL_QUEUE, lock=None,
+                                      queueing_lock=None, task_name=lexical.LEXICAL_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        missing = inputs_for()
+        del missing["courts"]
+        unknown = {**inputs_for(), "fictitious_extra": "unexpected"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for values in (missing, unknown):
+                with self.subTest(fields=values.keys()):
+                    record = FakeRecord(hashlib.sha256(TEXT.encode()).hexdigest())
+                    store = FakeStore()
+                    with (
+                        patch.object(lexical, "PsycopgGenerations", return_value=record),
+                        patch.object(lexical, "HttpxStore", return_value=store),
+                        patch.object(cas, "ROOT", root),
+                        patch.object(staging, "WORK_ROOT", root),
+                        self.assertRaises(lexical.LexicalFailure) as raised,
+                    ):
+                        tasks.lexical(context, **values)  # type: ignore[arg-type]
+                    self.assertEqual(raised.exception.reason, "invalid")
+                    self.assertEqual(record.failure, "invalid")
+                    self.assertTrue(record.closed and store.closed)
+
+    def test_dense_task_refuses_malformed_shared_fields_in_build(self) -> None:
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=77, queue=dense.DENSE_QUEUE, lock=None,
+                                      queueing_lock=None, task_name=dense.DENSE_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        missing = dense_inputs()
+        del missing["courts"]
+        unknown = {**dense_inputs(), "fictitious_extra": "unexpected"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for values in (missing, unknown):
+                with self.subTest(fields=values.keys()):
+                    events: list[str] = []
+                    store = FakeVectorStore(events)
+                    record = FakeDenseRecord(hashlib.sha256(TEXT.encode()).hexdigest(), store, events)
+                    embedder = FakeEmbedder(events)
+                    with (
+                        patch.object(dense, "PsycopgGenerations", return_value=record),
+                        patch.object(dense, "HttpxVectorStore", return_value=store),
+                        patch.object(dense, "HttpxEmbedder", return_value=embedder),
+                        patch.object(cas, "ROOT", root),
+                        patch.object(staging, "WORK_ROOT", root),
+                        self.assertRaises(dense.DenseFailure) as raised,
+                    ):
+                        tasks.dense(context, **values)  # type: ignore[arg-type]
+                    self.assertEqual(raised.exception.reason, "invalid")
+                    self.assertEqual(record.failure, "invalid")
+                    self.assertTrue(record.closed and store.closed and embedder.closed)
+
+    def test_dupes_task_refuses_malformed_shared_fields_in_build(self) -> None:
+        context = procrastinate.JobContext(
+            app=procrastinate.App(connector=InMemoryConnector()),
+            job=procrastinate.jobs.Job(id=77, queue=dupes.DUPES_QUEUE, lock=None,
+                                      queueing_lock=None, task_name=dupes.DUPES_TASK),
+            start_timestamp=0.0, abort_reason=lambda: None,
+        )
+        missing = inputs_for()
+        del missing["courts"]
+        unknown = {**inputs_for(), "fictitious_extra": "unexpected"}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for values in (missing, unknown):
+                with self.subTest(fields=values.keys()):
+                    record = FixtureRecord((), ())
+                    signatures = CheckedSignatures(record)
+                    sketcher = InProcessSketcher(root)
+                    with (
+                        patch.object(dupes, "PsycopgGenerations", return_value=record),
+                        patch.object(dupes, "FileSignatures", return_value=signatures),
+                        patch.object(dupes, "ProcessSketcher", return_value=sketcher),
+                        patch.object(signatures, "close", wraps=signatures.close) as close_signatures,
+                        patch.object(cas, "ROOT", root),
+                        patch.object(staging, "WORK_ROOT", root),
+                        self.assertRaises(dupes.DupesFailure) as raised,
+                    ):
+                        tasks.dupes(context, **values)  # type: ignore[arg-type]
+                    self.assertEqual(raised.exception.reason, "invalid")
+                    self.assertEqual(record.failure, "invalid")
+                    self.assertTrue(record.closed and sketcher.closed)
+                    close_signatures.assert_called_once_with(remove=True)
+
+    def test_host_deferred_index_arguments_reach_the_matching_build(self) -> None:
+        """Each host defer's arguments, read back as the queue stores them, run its task."""
+
+        host = QueueHost()
+        rendered = test_index_record.RENDERED
+        app = procrastinate.App(connector=InMemoryConnector())
+        with (
+            patch.object(lexical, "PsycopgGenerations"),
+            patch.object(lexical, "HttpxStore"),
+            patch.object(dense, "PsycopgGenerations"),
+            patch.object(dense, "HttpxVectorStore"),
+            patch.object(dense, "HttpxEmbedder"),
+            patch.object(dupes, "PsycopgGenerations"),
+            patch.object(dupes, "FileSignatures"),
+            patch.object(dupes, "ProcessSketcher"),
+        ):
+            for selection in (None, sample_inputs()):
+                inputs = replace(test_index_record.inputs_for(), sample=selection)
+                dense_scope = replace(test_index_dense_host.dense_inputs(), sample=selection)
+                if selection is not None:
+                    inputs = replace(inputs, name=sample.sample_name(inputs.name))
+                    space = header.embedding_space(dense_scope.embedding_space, "h1")
+                    dense_scope = replace(dense_scope, name=sample.sample_name(f"{dense_scope.name}-h1"),
+                                          embedding_space=space, header="h1")
+                for module, task, defer, defaults in (
+                    (lexical, tasks.lexical, partial(defer_lexical, host, rendered, inputs), {"sample": None}),
+                    (dense, tasks.dense, partial(defer_dense, host, rendered, dense_scope,
+                                                 limit=3 if selection is not None else None),
+                     {"sample": None, "limit": None}),
+                    (dupes, tasks.dupes, partial(defer_dupes, host, rendered, inputs), {"sample": None}),
+                ):
+                    with (
+                        self.subTest(task=task.__name__, sample=selection is not None),
+                        patch.object(gideon.host.worker, "defer", return_value=JOB_ID) as enqueue,
+                        patch.object(module, "build") as build,
+                    ):
+                        self.assertEqual(defer(), JOB_ID)
+                        enqueue.assert_called_once()
+                        queued = enqueue.call_args.kwargs
+                        context = procrastinate.JobContext(
+                            app=app,
+                            job=procrastinate.jobs.Job(id=JOB_ID, queue=queued["queue"], lock=None,
+                                                      queueing_lock=None, task_name=queued["task"]),
+                            start_timestamp=0.0, abort_reason=lambda: None,
+                        )
+                        arguments = json.loads(json.dumps(queued["args"]))
+                        task(context, **arguments)
+                        build.assert_called_once()
+                        self.assertEqual(build.call_args.args[0], {**defaults, **arguments})
+                        self.assertEqual(build.call_args.args[1], JOB_ID)
+
+    def test_index_task_signatures_do_not_repeat_the_shared_fields(self) -> None:
+        fields = job_arguments(test_index_record.inputs_for()).keys()
+        for task in (tasks.lexical, tasks.dense, tasks.dupes):
+            with self.subTest(task=task.__name__):
+                self.assertFalse(fields & inspect.signature(task).parameters.keys())
+
     def test_caselaw_task_files_and_reraises_a_job_failure(self) -> None:
         app = procrastinate.App(connector=InMemoryConnector())
         tasks.register_tasks(app)
@@ -741,7 +999,7 @@ class RecoveryTask(unittest.TestCase):
                           pipeline=worker.PIPELINE_VERSION)
         self.assertIs(raised.exception, failure)
         ingest.assert_called_once_with(
-            tasks.SNAPSHOTS_ROOT, staging.WORK_ROOT, cas.ROOT,
+            staging.WORK_ROOT, cas.ROOT,
             label, snapshot, court, None, job_id, record_factory.return_value,
             courts=courts, pipeline=worker.PIPELINE_VERSION,
         )

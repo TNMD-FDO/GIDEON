@@ -221,3 +221,73 @@ class DetailEquivalence(unittest.TestCase):
             for module in modules:
                 with self.subTest(module=module):
                     self.assertIn(module.partition(".")[0], sys.stdlib_module_names)
+
+
+class DetailReadings(unittest.TestCase):
+    def test_first_amount_inherits_the_range_scale(self) -> None:
+        for text, amount in (
+            ("one to two million dollars", 1_000_000),
+            ("1 to 2 thousand dollars", 1_000),
+        ):
+            with self.subTest(text=text):
+                first, _ = kinds.read_figures(text, False)
+                self.assertEqual(first.figure_type, "amount")
+                self.assertEqual(first.values, (details.AmountValue(Decimal(amount), "usd"),))
+
+    def test_unvaluable_figures_have_empty_readings(self) -> None:
+        for text in ("February 30, 2097", "25:00", "3/0 grams"):
+            with self.subTest(text=text):
+                self.assertEqual(details.read_source(text), frozenset())
+                (match, values), = details.read_values(text, ())
+                self.assertEqual(match.span(), (0, len(text)))
+                self.assertEqual(values, ())
+
+    def test_initial_between_shares_the_year_unit(self) -> None:
+        first, _ = kinds.read_figures("Between 10 and 15 years", False)
+        self.assertEqual(first.values, (details.NumberValue(Decimal(10), "year"),))
+
+    def test_slash_before_a_unitless_range_end_is_a_date(self) -> None:
+        first, _ = kinds.read_figures("3/4 to 2", False)
+        self.assertEqual(first.figure_type, "date")
+        self.assertEqual(first.values, (details.DateValue(month=3, day=4),))
+
+    def test_name_runs_keep_the_whole_span_and_skip_a_single_opening_word(self) -> None:
+        for text, spans in (
+            ("we met Rowan Finch", [(7, 18)]),
+            ("Rowan arrived", []),
+            ("Rowan Finch met Mira", [(0, 11), (16, 20)]),
+            ("Rowan Finch", [(0, 11)]),
+            ("we met Rowan before Mira", [(7, 12), (20, 24)]),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(list(details.read_names(text, ())), spans)
+
+    def test_holds_name_requires_the_whole_name(self) -> None:
+        self.assertFalse(details.holds_name("Rowan Finch", ("we met finch",)))
+        self.assertTrue(details.holds_name("Rowan Finch", ("we met rowan finch",)))
+
+    def test_exclusions_can_abut_a_figure_name_or_number_word(self) -> None:
+        for span in ((0, 2), (4, 6)):
+            self.assertEqual(details.read_source("a 42 b", (span,)), {details.NumberValue(Decimal(42))})
+        self.assertEqual(details.read_source("a 42 b", ((0, 3),)), frozenset())
+        for span in ((0, 2), (7, 9)):
+            self.assertEqual(list(details.read_names("a Rowan b", (span,))), [(2, 7)])
+        for span in ((0, 2), (5, 7)):
+            self.assertEqual(list(details.read_number_words("a two b", (span,))), [
+                ((2, 5), details.NumberValue(Decimal(2))),
+            ])
+
+    def test_empty_exclusions_at_the_edges_of_a_range_gap_keep_the_unit(self) -> None:
+        text = "10 to 15 years"
+        for excluded, unit in (((2, 2), "year"), ((6, 6), "year"), ((3, 5), None)):
+            with self.subTest(excluded=excluded):
+                (_, first), (_, last) = details.read_values(text, (excluded,))
+                self.assertEqual(first, (details.NumberValue(Decimal(10), unit),))
+                self.assertEqual(last, (details.NumberValue(Decimal(15), "year"),))
+
+    def test_bare_number_words_start_at_two_and_exclude_units(self) -> None:
+        self.assertEqual(list(details.read_number_words("one", ())), [])
+        self.assertEqual(list(details.read_number_words("two", ())), [((0, 3), details.NumberValue(Decimal(2)))])
+        self.assertEqual(list(details.read_number_words("two years", ())), [])
+        figure, = kinds.read_figures("two years", False)
+        self.assertEqual(figure.values, (details.NumberValue(Decimal(2), "year"),))

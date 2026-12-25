@@ -10,6 +10,8 @@ from dataclasses import FrozenInstanceError, fields, is_dataclass
 from fractions import Fraction
 from pathlib import Path
 
+from test_improvement_triggers import DictHost
+
 from gideon.host.corpus.lockfile import LINE
 from gideon.host.engine import CONCURRENT_SESSIONS_CEILING
 from gideon.host.images import DIGEST
@@ -22,6 +24,7 @@ from gideon.host.models import (
     FOLLOWS,
     GIGABYTE,
     HF_REPO,
+    MODELS_LOCK_FIX,
     PROFILE_NAME,
     REVISION,
     ROLE_NAME,
@@ -869,6 +872,48 @@ class CommittedLock(unittest.TestCase):
 
 
 class Refusals(unittest.TestCase):
+    def test_fix_restores_from_the_tag_and_points_to_the_lock_section(self) -> None:
+        self.assertEqual(
+            MODELS_LOCK_FIX,
+            "Restore models.lock from the installed release tag; "
+            "a change to it is a pull request; consult docs/runbooks/release-files.md §4.",
+        )
+        self.assertNotIn("Edit", MODELS_LOCK_FIX)
+        runbook = Path("docs/runbooks/release-files.md").read_text(encoding="utf-8")
+        self.assertIn("\n## 4. `models.lock`\n", runbook)
+
+    def test_read_and_parse_failures_each_report_one_fix(self) -> None:
+        path = "/fictitious/models.lock"
+        cases: tuple[tuple[str | None, BaseException | None, str], ...] = (
+            (None, None, "missing"),
+            (None, PermissionError(path), "permissions"),
+            (None, OSError("read failure"), "unreadable"),
+            (None, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid"), "UTF-8"),
+            ("", None, "empty"),
+            ("[]", None, "root must be a mapping"),
+            ("version: [", None, "YAML parse error"),
+            ("version: 1\nversion: 1\n", None, "duplicate mapping key"),
+        )
+        for text, error, reason in cases:
+            with self.subTest(text=text, error=error):
+                host = DictHost(
+                    files={} if text is None else {path: text},
+                    errors={} if error is None else {path: error},
+                )
+                result = load_models_lock(path, host=host)
+                self.assertFalse(result.ok)
+                self.assertIsNone(result.lock)
+                finding, = result.errors
+                self.assertIsNone(finding.key_path)
+                self.assertIn(reason, finding.problem)
+                self.assertEqual(finding.fix, MODELS_LOCK_FIX)
+                self.assertTrue(render_errors(result.errors).endswith(f"Fix: {finding.fix}"))
+
+    def test_models_has_one_lock_fix(self) -> None:
+        source = Path("gideon/host/models.py").read_text(encoding="utf-8")
+        names = re.findall(r"^(\w+_FIX)\s*(?::[^=\n]+)?=", source, re.MULTILINE)
+        self.assertEqual(names, ["MODELS_LOCK_FIX"])
+
     def test_corpus_line_grammar_and_default(self) -> None:
         absent = load_models_lock_text(VALID)
         assert absent.lock is not None
@@ -888,7 +933,7 @@ class Refusals(unittest.TestCase):
                 for error in errors:
                     self.assertIn("docs/runbooks/release-files.md §4", error.fix)
                 if raw == "default":
-                    self.assertIn("Omit the corpus_line key", errors[0].fix)
+                    self.assertEqual(errors[0].fix, MODELS_LOCK_FIX)
 
     def test_corpus_line_grammar_matches_lockfiles(self) -> None:
         self.assertEqual(CORPUS_LINE.pattern, LINE.pattern)
@@ -902,13 +947,13 @@ class Refusals(unittest.TestCase):
         if key_path is not None:
             self.assertIn(key_path, [error.key_path for error in result.errors])
         for error in result.errors:
-            self.assertTrue(error.fix)
+            self.assertEqual(error.fix, MODELS_LOCK_FIX)
         self.assertEqual(render_errors(result.errors).count("Fix:"), len(result.errors))
 
     def assert_space_refused(self, text: str, fragment: str, key_path: str) -> None:
         self.assert_refused(text, fragment, key_path=key_path)
         result = load_text(text)
-        self.assertTrue(all(error.fix == "Edit models.lock; consult docs/runbooks/release-files.md §4." for error in result.errors))
+        self.assertTrue(all(error.fix == MODELS_LOCK_FIX for error in result.errors))
 
     def test_candidate_loads_with_nested_file(self) -> None:
         result = load_text(VALID + CANDIDATE)
@@ -960,7 +1005,7 @@ class Refusals(unittest.TestCase):
                 self.assertTrue(all("docs/runbooks/release-files.md §4" in error.fix for error in result.errors))
 
         clash = load_text(VALID + CANDIDATE.replace("alternate-embed:\n", "generator:\n", 1))
-        self.assertTrue(any("2x96v-256d" in error.problem and "Rename the candidate" in error.fix for error in clash.errors))
+        self.assertTrue(any("2x96v-256d" in error.problem and error.fix == MODELS_LOCK_FIX for error in clash.errors))
 
         gpu = load_text(VALID + CANDIDATE.replace("    role: embed\n", "    role: embed\n    gpu: 0\n"))
         self.assertFalse(gpu.ok)
@@ -1057,7 +1102,7 @@ class Refusals(unittest.TestCase):
                 self.assert_refused(text, fragment, key_path=f"unserved.{name}")
                 result = load_text(text)
                 self.assertEqual(len(result.errors), 1, render_errors(result.errors))
-                self.assertIn("Rename the unserved model", result.errors[0].fix)
+                self.assertEqual(result.errors[0].fix, MODELS_LOCK_FIX)
                 self.assertIn("docs/runbooks/release-files.md §4", result.errors[0].fix)
 
     def test_embedding_space_is_optional(self) -> None:
@@ -1204,7 +1249,7 @@ class Refusals(unittest.TestCase):
         for path, fragment in expected:
             error = next(error for error in result.errors if error.key_path == path)
             self.assertIn(fragment, error.problem)
-            self.assertEqual(error.fix, "Edit models.lock; consult docs/runbooks/release-files.md §4.")
+            self.assertEqual(error.fix, MODELS_LOCK_FIX)
 
     def test_gpu_cards_shape_refusals(self) -> None:
         """Profile card requirements use a non-empty list of mappings."""
@@ -1280,7 +1325,7 @@ class Refusals(unittest.TestCase):
                 )
                 result = load_text(text)
                 self.assertTrue(all(
-                    error.fix == "Edit models.lock; consult docs/runbooks/release-files.md §4."
+                    error.fix == MODELS_LOCK_FIX
                     for error in result.errors
                 ))
 
@@ -1350,13 +1395,13 @@ class Refusals(unittest.TestCase):
                 result = load_text(text)
                 self.assertEqual(len(result.errors), 1, render_errors(result.errors))
                 self.assertTrue(render_errors(result.errors).endswith(
-                    "Fix: Edit models.lock; consult docs/runbooks/release-files.md §4."
+                    f"Fix: {MODELS_LOCK_FIX}"
                 ))
 
         unknown = load_text(VALID.replace("resident_bytes_per_chunk: 1300", "resident_bytes_per_chunck: 1300"))
         error = next(error for error in unknown.errors if error.key_path == f"{path}.resident_bytes_per_chunck")
         self.assertIn("nearest valid key is 'resident_bytes_per_chunk'", error.problem)
-        self.assertTrue(all(error.fix == "Edit models.lock; consult docs/runbooks/release-files.md §4." for error in unknown.errors))
+        self.assertTrue(all(error.fix == MODELS_LOCK_FIX for error in unknown.errors))
         collected = load_text(
             VALID.replace("serving_ceiling_million_chunks: 5", "serving_ceiling_million_chunks: 0")
             .replace("resident_bytes_per_chunk: 1300", "resident_bytes_per_chunk: true")
@@ -1364,7 +1409,7 @@ class Refusals(unittest.TestCase):
         self.assertEqual({error.key_path for error in collected.errors}, {
             f"{path}.serving_ceiling_million_chunks", f"{path}.resident_bytes_per_chunk",
         })
-        self.assertTrue(all(error.fix == "Edit models.lock; consult docs/runbooks/release-files.md §4." for error in collected.errors))
+        self.assertTrue(all(error.fix == MODELS_LOCK_FIX for error in collected.errors))
 
     def test_profile_role_and_flag_names_follow_grammars(self) -> None:
         self.assert_refused(VALID.replace("  2x96v-256d:\n", "  bad.name:\n").replace("reference: 2x96v-256d", "reference: bad.name"), "hardware profile name")
@@ -1420,7 +1465,7 @@ class Refusals(unittest.TestCase):
         invalid = load_models_lock("/tmp/models.lock", host=FakeHost(error=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")))
         self.assertIn("not valid UTF-8", invalid.errors[0].problem)
         for result in (missing, denied, invalid):
-            self.assertTrue(result.errors[0].fix)
+            self.assertEqual(result.errors[0].fix, MODELS_LOCK_FIX)
             self.assertTrue(render_errors(result.errors).endswith(result.errors[0].fix))
 
 

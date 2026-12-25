@@ -1,6 +1,41 @@
 {
-  "version": 4,
+  "version": 5,
   "cases": [
+    {
+      "name": "numbered bold heading stays whole",
+      "text": "**2. Consent**\nThe fictitious lantern glows [SRC:1].",
+      "paragraphs": [
+        ["**2. Consent**", "The fictitious lantern glows [SRC:1]."]
+      ]
+    },
+    {
+      "name": "numbered marks heading stays whole",
+      "text": "\n## 2. Consent\nThe fictitious lantern glows [SRC:1].",
+      "paragraphs": [
+        ["## 2. Consent", "The fictitious lantern glows [SRC:1]."]
+      ]
+    },
+    {
+      "name": "heading with an abbreviation",
+      "text": "## Sept. Lantern Review\nThe fictitious lantern glows [SRC:1].",
+      "paragraphs": [
+        ["## Sept. Lantern Review", "The fictitious lantern glows [SRC:1]."]
+      ]
+    },
+    {
+      "name": "heading with a caption",
+      "text": "**Fictitious Harbor v. Beacon**\nThe fictitious lantern glows [SRC:1].",
+      "paragraphs": [
+        ["**Fictitious Harbor v. Beacon**", "The fictitious lantern glows [SRC:1]."]
+      ]
+    },
+    {
+      "name": "a bold sentence line keeps its sentence breaks",
+      "text": "**The fictitious lantern glows. The ferry waits.**\nThe fictitious harbor closed [SRC:1].",
+      "paragraphs": [
+        ["**The fictitious lantern glows.", "The ferry waits.**", "The fictitious harbor closed [SRC:1]."]
+      ]
+    },
     {
       "name": "an abbreviated month keeps its day",
       "text": "The hearing was Jan. 3. The fictitious harbor closed on Sept. 14, 2025 [SRC:1].",

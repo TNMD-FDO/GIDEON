@@ -92,9 +92,13 @@ class TextReader(TestCase):
     def test_each_rendered_label_form_counts_only_in_a_tail(self) -> None:
         self.assertEqual(readings.SECTION_LABELS, citation.SECTION_LABELS)
         self.assertEqual(readings.NAMED_SECTIONS, citation.NAMED_SECTIONS)
+        self.assertEqual(readings.SECTION_FORMS, citation.SECTION_FORMS)
         labels = (
-            *((section, form) for section, form in citation.SECTION_LABELS.items() if form),
-            *((section, f"(Fiction, J., {ending})") for section, ending in citation.NAMED_SECTIONS.items()),
+            *(("separate_opinion" if section in citation.NAMED_SECTIONS else section, form)
+              for section, form in citation.SECTION_LABELS.items() if form),
+            *(("separate_opinion", f"(Fiction, J., {ending})") for ending in citation.NAMED_SECTIONS.values()),
+            *(("separate_opinion", f"(Fiction, J., {form})") for form in citation.SECTION_FORMS),
+            *(("separate_opinion", f"(opinion {form})") for form in citation.SECTION_FORMS),
             ("footnote", "[fn]"),
             ("footnote", "[fn 17]"),
         )
@@ -108,6 +112,9 @@ class TextReader(TestCase):
                 self.assertEqual(readings.read_text(f'Fictitious "{form}" [17]. {form}  [17].').label_counts, {})
         self.assertEqual(readings.read_text('“Fictitious citation (appendix) [17]”').label_counts, {"appendix": 1})
         self.assertEqual(readings.read_text("(appendix) (appendix) [17]").label_counts, {"appendix": 1})
+        self.assertEqual(readings.read_text(
+            "(Fiction, J., concurring in the judgment) (dissenting opinion) (opinion concurring specially) [17]"
+        ).label_counts, {"separate_opinion": 1})
         bracketed = readings.read_text("Fictitious (overruled by Fiction) [fn [18]] [persuasive] [1].")
         self.assertEqual(bracketed.label_counts, {})
         self.assertEqual(bracketed.risk_forms, {18: readings.RiskForms(), 1: readings.RiskForms()})
@@ -139,6 +146,8 @@ class TextReader(TestCase):
         labels = (
             *(citation.SECTION_LABELS[section] for section in citation.LABELLED_SECTIONS),
             *(f"(Fiction, J., {ending})" for ending in citation.NAMED_SECTIONS.values()),
+            *(f"(Fiction, J., {form})" for form in citation.SECTION_FORMS),
+            *(f"(opinion {form})" for form in citation.SECTION_FORMS),
         )
         for label, mark in product(labels, ("[fn]", "[fn 17]")):
             with self.subTest(label=label, mark=mark):
@@ -152,6 +161,15 @@ class TextReader(TestCase):
         )
         self.assertEqual(facts.label_counts, {})
         self.assertEqual(facts.risk_forms, dict.fromkeys(range(1, 6), readings.RiskForms()))
+
+    def test_unlisted_dispositions_and_incomplete_author_endings_are_unread(self) -> None:
+        for label in (
+            "(Fiction, J., concurring in judgment)", "(opinion concurring and dissenting in part)",
+            "(Fiction, J., concurring in the judgment of the fictitious court)", "(, J., dissenting in part)",
+            "(Fiction, J., dissenting in part and)", "(Fiction, J., concurs)",
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(readings.read_text(f"Fictitious {label} [17].").label_counts, {})
 
     def test_good_law_counts_whole_words_outside_balanced_double_marks(self) -> None:
         examples = (
@@ -202,6 +220,34 @@ class Rules(TestCase):
                 facts = readings.read_text(f"Fictitious dissent{dissent_label} [1]. Fictitious footnote {parent_label} [fn 2] [2].")
                 result = readings.section_attribution(facts, report, chunks, {SOURCE}, {CLUSTER}, set(), "dissent")
                 self.assertEqual((result.passed, result.codes), (not codes, codes))
+                self.assertIs(result.metrics["section_tagged"], True)
+
+    def test_separate_opinion_labels_are_summed_while_other_types_keep_their_counts(self) -> None:
+        chunks = {HIT.chunk_id: readings.DisplayedChunk(SOURCE, "dissent", CLUSTER)}
+        report = readings.ReportFacts({
+            "concurrence": 1, "dissent": 2, "concurrence_dissent": 1, "majority": 3, "footnote": 1, "appendix": 1,
+        }, (HIT,))
+        labels = (
+            "(Fiction, J., concurring in the judgment) [1]",
+            "(concurring opinion) [2]",
+            "(opinion dissenting in part) [3]",
+            "(Fiction, J., concurring in the result) [4]",
+        )
+        footnote = "(Fiction, J., concurring specially) [fn 2] [5]"
+        appendix = "(appendix) [6]"
+        required = {"separate_opinion": 4, "footnote": 1, "appendix": 1}
+        for citations, counts, codes in (
+            ((*labels, footnote, appendix), required, ()),
+            ((*labels[:-1], footnote, appendix), required | {"separate_opinion": 3}, ("label-missing",)),
+            ((*labels, labels[0], footnote), {"separate_opinion": 5, "footnote": 1}, ("label-missing",)),
+            ((*labels, appendix), {"separate_opinion": 4, "appendix": 1}, ("label-missing",)),
+        ):
+            with self.subTest(citations=citations):
+                facts = readings.read_text("; ".join(f"Fictitious {part}" for part in citations) + ".")
+                result = readings.section_attribution(facts, report, chunks, {SOURCE}, {CLUSTER}, set(), "dissent")
+                self.assertEqual((result.passed, result.codes), (not codes, codes))
+                self.assertEqual(result.metrics["required_labels"], required)
+                self.assertEqual(result.metrics["label_counts"], counts)
                 self.assertIs(result.metrics["section_tagged"], True)
 
     def test_section_codes_and_surplus_labels(self) -> None:

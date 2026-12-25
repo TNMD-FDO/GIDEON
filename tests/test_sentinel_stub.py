@@ -513,14 +513,40 @@ class ProcessRouteTests(unittest.TestCase):
         response_headers, _, body = handler.wfile.getvalue().partition(b"\r\n\r\n")
         return response_headers, body, log.getvalue(), record.read_text(encoding="utf-8")
 
-    def assert_record(self, record: str, status: int, *, key_matched: bool = True) -> None:
+    def assert_record(
+        self, record: str, status: int, *, key_matched: bool = True,
+        file_id: str | None = None, boundary: str = "end",
+    ) -> None:
         self.assertEqual(json.loads(record), {
             "key_matched": key_matched,
+            "file_id": file_id,
+            "boundary": boundary,
             "content_type": self.headers.get("Content-Type"),
             "byte_count": len(self.body),
             "sha256": hashlib.sha256(self.body).hexdigest(),
             "status": status,
         })
+
+    def test_filename_records_only_a_uuid_prefix_and_the_boundary_class(self) -> None:
+        file_id = "abcdef01-2345-4678-9abc-def012345678"
+        marker = "FICTITIOUS_PRIVATE_NAME"
+        for filename, expected, boundary in (
+            (f"{file_id}_{marker}.txt", file_id, "underscore"),
+            (f"{file_id}.{marker}", file_id, "dot"),
+            (file_id, file_id, "end"),
+            (f"{file_id}-{marker}", file_id, "other"),
+            (f"{marker}.txt", None, "end"),
+            (f"{marker:0<36}_{marker}", None, "underscore"),
+            (None, None, "end"),
+        ):
+            with self.subTest(filename=filename):
+                if filename is None:
+                    self.headers.pop("X-Filename")
+                else:
+                    self.headers["X-Filename"] = filename
+                _, _, log, record = self.put()
+                self.assert_record(record, 200, file_id=expected, boundary=boundary)
+                self.assertNotIn(marker, record + log)
 
     def test_extraction_key_is_loaded_from_its_own_environment_name(self) -> None:
         with patch.dict(os.environ, {"STUB_API_KEY": self.turn_key, "STUB_EXTRACTION_KEY": self.key}, clear=True):

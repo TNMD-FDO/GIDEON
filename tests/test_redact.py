@@ -82,7 +82,7 @@ class RedactContracts(unittest.TestCase):
                             "non-empty string list",
                             "CIDR",
                             "IPv4 address or empty",
-                            "CIDR list",
+                            "IPv4 CIDR list",
                             "IPv4 CIDR list or empty",
                         },
                     )

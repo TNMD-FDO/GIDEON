@@ -78,6 +78,17 @@ class QuoteRule(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(tuple(quotes.quotation_ranges(text)), expected)
 
+    def test_straight_marks_open_by_the_characters_on_both_sides(self) -> None:
+        for text, closed in (
+            ('"Fictitious lanterns "g', False),
+            ('"Fictitious lanterns "', True),
+            ('"Fictitious X"lanterns glow"', True),
+            ('"Fictitious ["lanterns', False),
+            ('"Fictitious {"lanterns', False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(tuple(quotes.quotation_ranges(text)), ((0, len(text), closed),))
+
     def test_reopening_eligibility_uses_the_original_passage_marks(self) -> None:
         kept = '“Fictitious lanterns glow. “Imaginary ferries wait.” [SRC:1].'
         dropped = kept.replace(" “Imaginary", " Imaginary")
@@ -195,6 +206,22 @@ class QuoteRule(unittest.TestCase):
         self.assertEqual(quotes.folded_quotation_pieces(pieces, entry), ('Fictitious lanterns glow. "Imaginary ferries wait',))
         self.assertEqual(tuple(quotes.folded_prose((pieces,))), ("The register says", "and the harbor is quiet ."))
 
+    def test_folded_prose_carries_sentences_and_splits_at_each_quotation(self) -> None:
+        hit = fictitious_hit()
+        sentences = []
+        for sentence in (
+            "Fictitious[SRC:1]lanterns glow.",
+            "Imaginary ferries wait.",
+            "The register says “Violet flags fly” and “Paper beacons shine” after dusk.",
+        ):
+            reader = TagReader((hit,))
+            sentences.append(reader.feed(sentence) + reader.finish())
+        self.assertEqual(tuple(quotes.folded_prose(sentences)), (
+            "Fictitious lanterns glow. Imaginary ferries wait. The register says",
+            "and",
+            "after dusk.",
+        ))
+
     def test_recorded_cases_match_the_whole_entry_tuple(self) -> None:
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         self.assertEqual(quotes.QUOTE_RULE, fixture["version"])
@@ -264,6 +291,47 @@ class QuoteRule(unittest.TestCase):
                 entry, = quotes.read_quotations(pieces, {hit.number: hit})
                 self.assertEqual(entry.verdict, "failed")
                 self.assertEqual(quotes.folded_quotation_pieces(pieces, entry), expected)
+
+    def test_unclosed_quotation_keeps_the_last_letter(self) -> None:
+        hit = fictitious_hit()
+        reader = TagReader((hit,))
+        pieces = reader.feed("[SRC:1] “Fictitious lanterns glow") + reader.finish()
+        entry, = quotes.read_quotations(pieces, {hit.number: hit})
+        self.assertEqual(entry.reason, "unclosed")
+        self.assertEqual(quotes.folded_quotation_pieces(pieces, entry), ("Fictitious lanterns glow",))
+
+    def test_stray_closing_mark_takes_the_words_since_the_last_closed_pair(self) -> None:
+        hit = fictitious_hit()
+        for sentence, index, expected in (
+            ("Fictitious lanterns glow” [SRC:1].", 0, ("Fictitious lanterns glow",)),
+            ("Fictitious lanterns glow” and “Paper beacons shine” [SRC:1].", 0, ("Fictitious lanterns glow",)),
+            ("“Paper beacons shine” while fictitious lanterns glow” [SRC:1].", 1, ("while fictitious lanterns glow",)),
+            ("“Paper beacons shine”” [SRC:1].", 1, ()),
+        ):
+            with self.subTest(sentence=sentence):
+                reader = TagReader((hit,))
+                pieces = reader.feed(sentence) + reader.finish()
+                entry = quotes.read_quotations(pieces, {hit.number: hit})[index]
+                self.assertEqual(entry.reason, "unclosed")
+                self.assertEqual(quotes.folded_quotation_pieces(pieces, entry), expected)
+
+    def test_tag_inside_a_quotation_folds_to_one_space(self) -> None:
+        hit = fictitious_hit()
+        reader = TagReader((hit,))
+        pieces = reader.feed("“Fictitious[SRC:1]lanterns glow”") + reader.finish()
+        entry, = quotes.read_quotations(pieces, {hit.number: hit})
+        self.assertEqual(entry.reason, "tag_in_quotation")
+        self.assertEqual(quotes.folded_quotation_pieces(pieces, entry), ("Fictitious lanterns glow",))
+
+    def test_failed_quotation_trims_the_space_before_the_terminal_mark(self) -> None:
+        hit = fictitious_hit()
+        passage = "Imaginary ferries wait"
+        hit = replace(hit, span=CanonicalSpan(hit.chunk_id, hit.doc_id, 0, len(passage), passage))
+        reader = TagReader((hit,))
+        pieces = reader.feed("“Fictitious lanterns glow .” [SRC:1].") + reader.finish()
+        entry, = quotes.read_quotations(pieces, {hit.number: hit})
+        self.assertEqual(entry.reason, "not_in_passage")
+        self.assertEqual(quotes.folded_quotation_pieces(pieces, entry), ("Fictitious lanterns glow",))
 
     def test_quotes_imports_only_the_standard_library_and_citation(self) -> None:
         source = Path(quotes.__file__).read_text(encoding="utf-8")

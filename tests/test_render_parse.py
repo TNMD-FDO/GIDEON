@@ -2,6 +2,7 @@
 
 import unittest
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from test_host_steps import image_user_ids
@@ -9,7 +10,7 @@ from test_render import SECOND, inputs, trial_inputs
 
 from gideon.host import weights
 from gideon.host.images import parse_registry, reference
-from gideon.host.models import GIGABYTE
+from gideon.host.models import GIGABYTE, MODELS_LOCK_FIX
 from gideon.host.render import parse
 from gideon.host.render.api import API_MOUNT_TARGET, API_WORKING_DIRECTORY
 from gideon.host.render.compose import SWAP_CEILING_BYTES, service_blocks
@@ -19,6 +20,19 @@ from gideon.parse import limits, settings
 
 
 class ParseBlock(unittest.TestCase):
+    def test_missing_parse_model_refuses_render_by_name(self) -> None:
+        base = inputs()
+        for name in parse.PARSE_MODEL_NAMES:
+            with self.subTest(model=name):
+                remaining = tuple(pin for pin in base.unserved if pin.name != name)
+                with self.assertRaises(ValueError) as error:
+                    service_blocks(replace(base, unserved=remaining))
+                message = str(error.exception)
+                self.assertTrue(message.startswith("Cannot render Compose:"))
+                self.assertIn("models.lock's unserved", message)
+                self.assertIn(name, message)
+                self.assertTrue(message.endswith(MODELS_LOCK_FIX))
+
     def test_definition_and_block_on_each_host_kind(self) -> None:
         names = parse.parse_service_names()
         definitions = tuple(service for service in SERVICES if isinstance(service, ParseService))
@@ -31,6 +45,15 @@ class ParseBlock(unittest.TestCase):
             target = parse_registry(rendered_inputs.site.registry)
             assert target is not None
             blocks = service_blocks(rendered_inputs)
+            pins = {pin.name: pin for pin in rendered_inputs.unserved}
+            expected = tuple(
+                settings.ModelSnapshot(
+                    "--".join(pin.repo.split("/")),
+                    str(weights.repository_dir(pin.repo) / "snapshots" / pin.revision),
+                    tuple(file.path for file in pin.files),
+                )
+                for pin in (pins["docling-layout"], pins["docling-tables"])
+            )
             for definition, spool in zip(definitions, parse.parse_spool_paths(), strict=True):
                 name = definition.name
                 with self.subTest(site=rendered_inputs.site.hostname, no_gpu=rendered_inputs.no_gpu,
@@ -44,6 +67,10 @@ class ParseBlock(unittest.TestCase):
                     assert row is not None
                     memory = row.gb * GIGABYTE
                     block = blocks[name]
+                    assert isinstance(block, Mapping)
+                    environment = block["environment"]
+                    loaded = settings.load_settings(environment)
+                    self.assertEqual(loaded.model_snapshots, expected)
                     self.assertEqual(block, {
                         "image": reference(target, image_pin(rendered_inputs, parse.PARSE_IMAGE_NAME)),
                         "restart": "unless-stopped",
@@ -72,6 +99,7 @@ class ParseBlock(unittest.TestCase):
                             settings.SOCKET_ENV: str(parse.PARSE_SOCKET_PATH),
                             settings.SCRATCH_ROOT_ENV: str(parse.PARSE_SCRATCH_ROOT),
                             settings.WRITABLE_LOCATIONS_ENV: ",".join(parse.PARSE_WRITABLE_LOCATIONS),
+                            settings.MODEL_SNAPSHOTS_ENV: settings.write_model_snapshots(expected),
                             "TZ": rendered_inputs.site.office.timezone,
                         },
                         "labels": {parse.PARSE_SOURCES_DIGEST_LABEL: rendered_inputs.source_digests[name]},
@@ -84,13 +112,13 @@ class ParseBlock(unittest.TestCase):
                         "mem_limit": memory,
                         "memswap_limit": memory + SWAP_CEILING_BYTES,
                     })
-                    assert isinstance(block, Mapping)
                     self.assertIs(block["init"], False)
                     self.assertIs(block["read_only"], True)
                     for forbidden in ("networks", "ports", "secrets", "group_add"):
                         self.assertNotIn(forbidden, block)
 
     def test_rendered_settings_are_the_parse_servers_settings(self) -> None:
+        self.assertEqual(parse.MODEL_SNAPSHOTS_ENV, settings.MODEL_SNAPSHOTS_ENV)
         self.assertEqual(
             (parse.SOCKET_ENV, parse.SCRATCH_ROOT_ENV, parse.WRITABLE_LOCATIONS_ENV),
             (settings.SOCKET_ENV, settings.SCRATCH_ROOT_ENV, settings.WRITABLE_LOCATIONS_ENV),

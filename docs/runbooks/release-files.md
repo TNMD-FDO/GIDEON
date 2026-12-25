@@ -6,7 +6,7 @@ This runbook explains the committed files named by a refusal, what each holds, a
 
 Every file in this runbook is release content. The office edits `/etc/gideon/site.yaml` and the supplied secrets under `/etc/gideon/secrets/`; it does not edit files in the install home. A value in a release file changes in a release, usually through a pin-watch pull request. Provision brings the box's host layer to its target state, and apply brings the running stack in line with the site file and verifies it.
 
-A refusal naming one of these files at `host provision`, `preflight`, `apply`, `models pull`, `upgrade`, or `gideon proposals` means the copy in `/opt/gideon` differs from the release tag. Run `git status --short` there to see the changed file. The install directory's owner restores that file from the release tag or clones the tag again, then repeats the refused command. The refusal's “Edit …” instruction describes a change made in a release by whoever maintains the file there.
+A refusal at `host provision`, `preflight`, `apply`, `models pull`, `upgrade`, or `gideon proposals` saying one of these files is missing, unreadable, or invalid means the copy in `/opt/gideon` differs from the release tag. Run `git status --short` there to see the changed file. The install directory's owner restores that file from the release tag or clones the tag again, then repeats the refused command. When the refusal says the file is unreadable due to permissions and `git status --short` shows it unchanged, the copy already matches the tag, so restore read access to the file and traversal access to its parent directories for the account running the command instead.
 
 ## 2. `host.lock`
 
@@ -14,11 +14,15 @@ This file records the operating-system release, the kernel tested, the NVIDIA dr
 
 `host provision` converges the host to these records, and `preflight` refuses when the lock is missing or invalid. Provision installs an absent package; a present one below a minimum, or a driver below the branch's floor or with closed kernel modules, is a refusal. A person upgrades it by `docs/runbooks/install-upgrade.md §9`. A driver proposal does not mark a version tested: move that record only after the reference box has converged on the version.
 
+A refusal saying the lock is missing, unreadable, or invalid is fixed by restoring `host.lock` from the installed release tag, then running the refused command again. The person changing the file in a pull request corrects the named key so the lock keeps the records this section lists, then runs the command again.
+
 ## 3. `images.lock`
 
 Mirrored images are pinned by their upstream tag and the digest of the published image index. The four GIDEON-built images are pinned by their base image and digest, build inputs, an input digest, and the digest actually pushed to the release registry. The build inputs are the build arguments and, for `gideon-parse`, two build files that list the image's Python packages with their digests. The input digest covers those files' bytes, so changing one line of either requires a rebuild.
 
 `registry mirror` copies the pinned image digests. After a release changes an image pin, `apply` recreates the affected service. The build box is the host declared through provisioning to make the acceptance VM, serve the release registry, and run the organisation's CI runner. Complete a built-image change there using [the built-images procedure](built-images.md); a pull request alone does not build or publish the image.
+
+A refusal saying the lock is missing, unreadable, or invalid is fixed by restoring `images.lock` from the installed release tag, then running the refused command again. The person changing the file in a pull request corrects the named key so each pin keeps its mirrored or built form as this section describes, then runs the command again.
 
 ## 4. `models.lock`
 
@@ -43,6 +47,8 @@ The top-level `unserved` section pins each model a GIDEON service loads itself f
 `models pull` fetches and verifies exactly the files named by the selected profile and by the `unserved` section. It does not select additional files from a model repository.
 
 On the build box the lock may also carry a `candidates:` map of A/B weights. Each entry is keyed by a lowercase hyphenated name that is no profile's model role, and holds `repo`, `revision`, `serve`, and `files` as a profile's model does, but no `gpu`, plus the `role` it stands in for. `models pull <candidate>` pulls the selected profile's files, the unserved models', and then that candidate's. The bare `models pull` keeps a candidate while its block is in the lock and removes its files once the block is deleted. A released lock carries no candidate.
+
+A refusal saying the lock is missing, unreadable, or invalid is fixed by restoring `models.lock` from the installed release tag, then running the refused command again. The person changing the file in a pull request, or on the build box the person who added a `candidates:` block to a working copy, corrects the named key so the lock keeps the rules this section states, then runs the command again.
 
 ### 4.1 What the profile sizes, and how each value moves
 
@@ -131,7 +137,7 @@ The maintaining office reviews the open pin-watch and Dependabot pull requests o
 | `images.caddy`, `images.searxng`, `images.qdrant`, `images.vllm-openai`, `images.open-webui`, `models.*` except `models.unserved.*` | Leave open until a release plans for it. These recreate a service a user's turn uses. A hand merge changes the recreate set of every branch in progress. Plan a change for the bump to move one sooner. A frontend bump goes to the developer. Its cycle proves the frontend's contract modules by hand on the bumped pin before its land, since the contract job runs only after the push: from the bump's checkout, `python3 -m gideon registry mirror --to 127.0.0.1:5000` puts the bumped image in the loopback registry, then `sudo python3 -B -m unittest tests/contract/owui_apply_manifest.py tests/contract/owui_legal_pipe.py tests/contract/owui_reconcile_tables.py` runs the three modules on the system daemon. A model bump follows `model-upgrade.md` §2. A generator bump that moves `generation_config.json`'s digest turns the gate red until `gideon/turn/generator.py`'s sampling entry, every named set in it, is read again from the new snapshot and its model card. An engine bump proves both model servers by `docs/runbooks/model-upgrade.md` §§5–8 before merging. |
 | `models.unserved.*` | Leave open until a planned change takes it up. Prove it on the box with a `models pull` from the branch and with the service that reads the model. The new files reach a box at its next `apply`, which restarts nothing for them. |
 | `images.postgres`, `images.gideon`, and their build arguments | Leave open until a planned change takes it up. Checks stay red until the image is rebuilt on the box (`built-images.md` §2). Postgres is user-facing. |
-| `images.gideon-parse` and its `DOCLING_VERSION` argument | Leave open until a planned change takes it up. A Docling move needs its package files resolved again before the image is rebuilt on the box (`docs/runbooks/built-images.md §2`), and the checks stay red until then. Prove the parse service on the rebuilt image before merging. |
+| `images.gideon-parse` and its `DOCLING_VERSION` argument | Leave open until a planned change takes it up. A Docling move needs its package files resolved again with `python3 -m tools.imagebuild gideon-parse --resolve` before the image is rebuilt on the box (`docs/runbooks/built-images.md §2`), and the checks stay red until then. Prove the parse service on the rebuilt image before merging. |
 | `images.opensearch` | A new base digest under the same tag merges after the box rebuild (`docs/runbooks/built-images.md §2`). A version move waits for the matching plugin release; the hosted checks stay red until both plugin arguments are typed from that release's page and the image is rebuilt on the box. |
 | `host.registry_image`, `host.acceptance_vm_image` | Merge when green. The registry moves at the next provision; the VM image at the next acceptance run. |
 | `host.gh_runner` | Merge when green, then provision the box within thirty days to update both its runner instances. |

@@ -124,6 +124,7 @@ from gideon.turn.config import (
     effective_config,
 )
 from gideon.turn.generation import TURN_COLLECTION, read_generation
+from gideon.turn.heading import HEADING_RULE
 from gideon.turn.hold import CHECKS, HOLD_ENTRY_LIMIT, SENTENCE_RULE, ParagraphHold
 from gideon.turn.instruction import INSTRUCTED_FORM, RETRIEVAL_INSTRUCTION
 from gideon.turn.kinds import KIND_RULE
@@ -252,11 +253,13 @@ def composed_event_text(event: Mapping[str, object]) -> str:
 
 def placed_citation(
     bare_text: str, offset: int, *, before: str = " ", form: events.CitationForm = "full",
-    text: str | None = None, unpinciteable_line: str | None = None,
+    text: str | None = None, unpinciteable_line: str | None = None, full_bare_text: str | None = None,
 ) -> events.CitationPayload:
     return {
         "offset": offset, "passage": 1, "before": before, "text": f"{bare_text} [1]" if text is None else text,
         "form": form, "bare_text": bare_text, "unpinciteable_line": unpinciteable_line,
+        "pages": None, "pincite": "unavailable" if unpinciteable_line is not None else "none",
+        "full_bare_text": bare_text if full_bare_text is None else full_bare_text,
     }
 
 
@@ -452,8 +455,10 @@ class TurnEndpointFixture(unittest.TestCase):
         self.sibling_rows: Sequence[tuple[str, int, str | None, str, list[str], int | None]] = ()
         self.opinion_cursor: AsyncMock
         self.canonical_cursor: AsyncMock
-        self.section_rows: Sequence[tuple[str, str | None, str, str | None, str | None, str | None, str | None]] = [
-            (passage_docs[2]["_source"]["section_id"], None, "row", None, None, None, None),
+        self.section_rows: Sequence[tuple[
+            str, str | None, str, str | None, str | None, str | None, str | None, str | None, str | None,
+        ]] = [
+            (passage_docs[2]["_source"]["section_id"], None, "row", None, None, None, None, None, None),
         ]
         treatment = turn_fixture("cluster-treatment.json")
         self.treatment_pipeline: str = treatment["pipeline"]
@@ -3440,7 +3445,7 @@ class TurnEndpoint(TurnEndpointFixture):
 
     def test_missing_and_repeated_footnote_rows_are_refused_under_opinions(self) -> None:
         self.passage_doc = turn_fixture("passages-mget.json")["docs"][1]
-        footnote = (self.passage_doc["_source"]["section_id"], "7", "markup", None, None, None, None)
+        footnote = (self.passage_doc["_source"]["section_id"], "7", "markup", None, None, None, None, None, None)
         for rows in ([], [footnote, footnote]):
             with self.subTest(rows=rows):
                 self.section_rows = rows
@@ -6279,6 +6284,7 @@ class TurnEndpoint(TurnEndpointFixture):
             [(hit.case_key, hit.case) for hit in build_chips.call_args.args[2]],
             [(None, passage["doc_id"]) for passage in carried],
         )
+        self.assertTrue(all(hit.section_form is None and hit.parent_section_form is None for hit in build_chips.call_args.args[2]))
 
         emitted = self.read_events(response, passage_sources={passage["chunk_id"]: passage for passage in carried})
         self.assertEqual([kind for kind, _ in emitted], ["passage"] * len(carried) + ["phase", "phase", "text", "answer"])
@@ -6310,6 +6316,9 @@ class TurnEndpoint(TurnEndpointFixture):
         attribution = f"{cited['case_name']}, {cite} ({form} {cited['year']})"
         section = citation.SECTION_LABELS[cited["section_type"]]
         self.assertEqual(emitted[cited_number - 1][1]["citation"], f"{attribution} {section} [{cited_number}]")
+        self.assertEqual(emitted[cited_number - 1][1]["writing_label"], section)
+        self.assertEqual(emitted[cited_number - 1][1]["payload"]["writing"],
+                         f"{cited['section_type']}:document:{cited['doc_id']}")
         self.assertIn(f"{attribution} {notice.UNPINCITEABLE_LINE} {section} [{cited_number}]", composed_event_text(emitted[-1][1]))
         for kind, data in emitted:
             if kind in {"text", "answer"}:
@@ -6707,7 +6716,7 @@ class TurnEndpoint(TurnEndpointFixture):
         section_id = self.passage_doc["_source"]["section_id"]
         for label, mark in (("7", "[fn 7]"), (None, "[fn]")):
             with self.subTest(label=label):
-                self.section_rows = [(section_id, label, "markup", None, None, None, None)]
+                self.section_rows = [(section_id, label, "markup", None, None, None, None, None, None)]
                 self.completions = [completion(FixtureStream(sse(payload({"content": "[SRC:1]"}, finish_reason="stop"))))]
                 emitted = self.read_events(self.request(payload=FULL_TURN))
                 self.assertEqual(self.opinion_cursor.execute.await_count, 2)
@@ -6768,16 +6777,20 @@ class TurnEndpoint(TurnEndpointFixture):
         self.opinion_authors[doc_id] = header_author
         named_label = f"({kept_author}, J., dissenting)"
         unnamed_label = "(dissenting opinion)"
-        for typed_by, section_author, label in (
-            ("row", kept_author, named_label),
-            ("row", None, unnamed_label),
-            ("row", "", unnamed_label),
-            ("line", kept_author, named_label),
-            ("line", None, unnamed_label),
-            ("line", "", unnamed_label),
+        section_form = "dissenting in part"
+        for typed_by, section_author, form, label in (
+            ("row", kept_author, None, named_label),
+            ("row", None, None, unnamed_label),
+            ("row", "", None, unnamed_label),
+            ("line", kept_author, None, named_label),
+            ("line", None, None, unnamed_label),
+            ("line", "", None, unnamed_label),
+            ("row", kept_author, section_form, f"({kept_author}, J., {section_form})"),
+            ("line", None, section_form, f"(opinion {section_form})"),
+            ("element", kept_author, section_form, f"(opinion {section_form})"),
         ):
-            with self.subTest(typed_by=typed_by, section_author=section_author):
-                self.section_rows = [(section_id, None, typed_by, section_author, None, None, None)]
+            with self.subTest(typed_by=typed_by, section_author=section_author, form=form):
+                self.section_rows = [(section_id, None, typed_by, section_author, form, None, None, None, None)]
                 self.completions = [completion(FixtureStream(stream))]
                 author_values = (header_author, section_author) if section_author else (header_author,)
                 with patch.object(endpoint.chip, "build_chips", wraps=endpoint.chip.build_chips) as build_chips:
@@ -6790,6 +6803,14 @@ class TurnEndpoint(TurnEndpointFixture):
                 (chip,) = (data for kind, data in emitted if kind == "passage" and data["chunk_id"] == chunk_id)
                 self.assertEqual((chip["number"], chip["citation"]), (number, expected_chip))
                 self.assertEqual(chip["writing_label"], label)
+                expected_heading = (
+                    f"{facts['case_name']} ({courts['courts'][self.opinion_court]['name']} {self.opinion_date.year})"
+                    f" | {TIER_LABELS[chip['payload']['authority_tier']]} | Dissenting opinion"
+                )
+                self.assertEqual(chip["attribution"], expected_heading)
+                self.assertIn(f"[SRC:{number}] {expected_heading}", self.legal_request_messages()[-1]["content"].splitlines())
+                if form is not None:
+                    self.assertNotIn(form, repr(build_chips.call_args.args[2]))
                 texts = [data for kind, data in emitted if kind == "text"]
                 self.assertEqual("".join(data["text"] for data in texts), f"{claim}.")
                 self.assertEqual([
@@ -6814,37 +6835,44 @@ class TurnEndpoint(TurnEndpointFixture):
             "docs": [{**doc, "_index": self.generation} for doc in (concurrence, footnote)],
         }
         author = "Quillwhistle"
-        label = f"({author}, J., concurring)"
-        self.section_rows = [
-            (concurrence["_source"]["section_id"], None, "line", author, None, None, None),
-            (footnote["_source"]["section_id"], "2", "markup", None, "concurrence", "line", author),
-        ]
-        self.completions = [completion(FixtureStream(sse(payload({
+        stream = sse(payload({
             "content": "The fictitious opinion discusses its rule [SRC:1]. The footnote explains the rule [SRC:2].",
-        }, finish_reason="stop"))))]
+        }, finish_reason="stop"))
+        for form in (None, "concurring in the judgment"):
+            with self.subTest(form=form):
+                label = f"({author}, J., {form or 'concurring'})"
+                self.section_rows = [
+                    (concurrence["_source"]["section_id"], None, "line", author, form, None, None, None, None),
+                    (footnote["_source"]["section_id"], "2", "markup", None, None, "concurrence", "line", author, form),
+                ]
+                self.completions = [completion(FixtureStream(stream))]
+                emitted = self.read_events(self.request(payload=FULL_TURN, answer_values=(author,)))
 
-        emitted = self.read_events(self.request(payload=FULL_TURN, answer_values=(author,)))
-
-        row = self.assert_answer_row(emitted, "complete")
-        sources = {data["payload"]["section_type"]: data for kind, data in emitted if kind == "passage"}
-        self.assertEqual(sources.keys(), {"concurrence", "footnote"})
-        parent, nested = sources["concurrence"], sources["footnote"]
-        self.assertEqual(parent["writing_label"], label)
-        self.assertEqual(nested["writing_label"], label)
-        self.assertEqual(parent["payload"]["case"], nested["payload"]["case"])
-        self.assertEqual(parent["payload"]["writing"], nested["payload"]["writing"])
-        self.assertEqual(parent["payload"]["writing"], f"concurrence:author:{author}")
-        self.assertTrue(parent["bare_citation"].endswith(label))
-        self.assertTrue(nested["bare_citation"].endswith(f"{label} [fn 2]"))
-        expected_heading = (
-            f"{self.opinion_name} ({turn_fixture('courts.json')['courts'][self.opinion_court]['name']} "
-            f"{self.opinion_date.year}) | {TIER_LABELS[nested['payload']['authority_tier']]} | Footnote"
-        )
-        self.assertEqual(nested["attribution"], expected_heading)
-        prompt_lines = self.legal_request_messages()[-1]["content"].splitlines()
-        self.assertIn(f"[SRC:{nested['number']}] {expected_heading}", prompt_lines)
-        self.assertNotIn(author, "\n".join(prompt_lines))
-        self.assertEqual(json.loads(row["gate_report"])["citations"]["sections"], {"concurrence": 1, "footnote": 1})
+                row = self.assert_answer_row(emitted, "complete")
+                sources = {data["payload"]["section_type"]: data for kind, data in emitted if kind == "passage"}
+                self.assertEqual(sources.keys(), {"concurrence", "footnote"})
+                parent, nested = sources["concurrence"], sources["footnote"]
+                self.assertEqual(parent["writing_label"], label)
+                self.assertEqual(nested["writing_label"], label)
+                self.assertEqual(parent["payload"]["case"], nested["payload"]["case"])
+                self.assertEqual(parent["payload"]["writing"], nested["payload"]["writing"])
+                key = f"concurrence:author:{author}"
+                self.assertEqual(parent["payload"]["writing"], f"{key}:form:{form}" if form is not None else key)
+                self.assertTrue(parent["bare_citation"].endswith(label))
+                self.assertTrue(nested["bare_citation"].endswith(f"{label} [fn 2]"))
+                self.assertIn(f"{label} [fn 2] [{nested['number']}]", composed_event_text(emitted[-1][1]))
+                expected_heading = (
+                    f"{self.opinion_name} ({turn_fixture('courts.json')['courts'][self.opinion_court]['name']} "
+                    f"{self.opinion_date.year}) | {TIER_LABELS[nested['payload']['authority_tier']]} | Footnote"
+                )
+                self.assertEqual(nested["attribution"], expected_heading)
+                prompt_lines = self.legal_request_messages()[-1]["content"].splitlines()
+                self.assertIn(f"[SRC:{nested['number']}] {expected_heading}", prompt_lines)
+                self.assertNotIn(author, "\n".join(prompt_lines))
+                if form is not None:
+                    self.assertNotIn(form, "\n".join(prompt_lines))
+                self.assertIn(f"[SRC:{parent['number']}] {expected_heading.removesuffix('Footnote')}Concurring opinion", prompt_lines)
+                self.assertEqual(json.loads(row["gate_report"])["citations"]["sections"], {"concurrence": 1, "footnote": 1})
 
     def test_legal_headers_use_record_attribution_and_keep_case_names_private(self) -> None:
         reporter, docket = "777 F.4th 901", "No. 99-901"  # Fictitious citations in the stored caption.
@@ -7433,6 +7461,8 @@ class TurnEndpoint(TurnEndpointFixture):
                 ANALYSIS_REPAIR: RESEARCH_CONFIG[ANALYSIS_REPAIR],
                 "lean_rule": lean.LEAN_RULE,
                 "lean": {key: dict.fromkeys(lean.LEAN_SHAPES, 0) for key in ("read", "removed")},
+                "heading_rule": HEADING_RULE,
+                "headings": {"shown": 0, "dropped": 0, "removed": 0},
                 "paragraphs_released": 1, "sentences_checked": 1, "source_claims": 1, "source_claims_shown": 1,
                 "kinds": {"source_claim": 1, "user_fact": 0, "analysis": 0},
                 "sentences": {"held": 0, "repaired": 0, "removed": 0},
@@ -7516,8 +7546,8 @@ class TurnEndpoint(TurnEndpointFixture):
         short = self.opinion_name.partition(" v. ")[0]
         sentences = [sentence_payload(clean, "source_claim", citations=(
             placed_citation(full, len(claim)),
-            placed_citation(short, len(f"{claim},"), form="short"),
-            placed_citation(short, len(f"{claim}, and"), form="short"),
+            placed_citation(short, len(f"{claim},"), form="short", full_bare_text=full),
+            placed_citation(short, len(f"{claim}, and"), form="short", full_bare_text=full),
         ))]
         self.assertEqual([data for kind, data in emitted if kind == "text"], [{"text": clean, "sentences": sentences}])
         row = self.assert_answer_row(emitted, "complete")
@@ -7784,7 +7814,7 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(emitted[-1][1]["sentences"], [
             supported_span,
             sentence_payload(rewritten, "source_claim", offset=len(supported), citations=(
-                placed_citation(short_name, len(supported + REPAIR_REWRITE), form="short"),
+                placed_citation(short_name, len(supported + REPAIR_REWRITE), form="short", full_bare_text=full_bare),
             )),
             sentence_payload(suffix, offset=len(supported + rewritten)),
         ])
@@ -8602,6 +8632,39 @@ class TurnEndpoint(TurnEndpointFixture):
         self.assertEqual(miss["position"], entry["position"])
         self.assertEqual(notice.removal_reason(miss["check"], miss["reason"]), original["reason"])
 
+    def test_heading_removals_agree_across_the_wire_summary_and_turn_row(self) -> None:
+        dropped, removed = "## Lantern", "## 729 years"
+        draft = f"{dropped}\n{UNSUPPORTED_CHARGE}\n\n{removed}\n{REPAIR_SUPPORTED} [SRC:1]."
+        self.completions = [completion(FixtureStream(sse(payload({"content": draft}, finish_reason="stop"))))]
+        emitted = self.read_events(self.request(payload=FULL_TURN, private_values=(dropped, removed, UNSUPPORTED_CHARGE)))
+
+        kind, answer = emitted[-1]
+        self.assertEqual((kind, answer["end"]), ("answer", "complete"))
+        expected = f"{notice.REMOVAL_NOTICE}\n\n{notice.REMOVAL_NOTICE}\n{REPAIR_SUPPORTED}."
+        self.assertEqual(answer["text"], expected)
+        releases = [body for kind, body in emitted if kind == "text"]
+        self.assertEqual("".join(body["text"] for body in releases), expected)
+        self.assertEqual([span["reason"] for body in releases for span in body["sentences"]],
+                         ["figure_without_passage", "figure_without_passage", None])
+        self.assertEqual([span["shown"] for span in answer["sentences"]], ["removed", "removed", "sentence"])
+        self.assertEqual([span["reason"] for span in answer["sentences"]], ["figure_without_passage", "figure_without_passage", None])
+        (removal,) = (part for part in answer["parts"] if part["kind"] == "removals")
+        self.assertEqual(removal["reasons"], [{"reason": "figure_without_passage", "count": 2}])
+        self.assertEqual(removal["text"], "Legal removed 2 of its own sentences because each gave a date or number without pointing to a passage it found.")
+
+        row = self.assert_answer_row(emitted, "complete")
+        report = json.loads(row["gate_report"])["hold"]
+        self.assertEqual(report["heading_rule"], HEADING_RULE)
+        self.assertEqual(report["headings"], {"shown": 0, "dropped": 1, "removed": 1})
+        self.assertEqual(report["sentences_checked"], 4)
+        self.assertEqual(report["sentences"], {"held": 0, "repaired": 0, "removed": 2})
+        self.assert_hold_shown_count(answer, report)
+        positions = [{"paragraph": 1, "sentence": 2}, {"paragraph": 2, "sentence": 1}]
+        self.assertEqual([entry["position"] for entry in report["entries"]], positions)
+        self.assertEqual([miss["position"] for miss in json.loads(row["misses"])], positions)
+        self.assertEqual([notice.removal_reason(entry["check"], entry["reason"]) for entry in report["entries"]],
+                         [span["reason"] for span in answer["sentences"][:2]])
+
     def test_removals_past_the_hold_entry_limit_keep_their_reasons_and_counts(self) -> None:
         count = HOLD_ENTRY_LIMIT + 1
         draft = " ".join([UNSUPPORTED_CHARGE] * count)
@@ -8667,6 +8730,8 @@ class TurnEndpoint(TurnEndpointFixture):
             ANALYSIS_REPAIR: RESEARCH_CONFIG[ANALYSIS_REPAIR],
             "lean_rule": lean.LEAN_RULE,
             "lean": {key: dict.fromkeys(lean.LEAN_SHAPES, 0) for key in ("read", "removed")},
+            "heading_rule": HEADING_RULE,
+            "headings": {"shown": 0, "dropped": 0, "removed": 0},
             "paragraphs_released": 0, "sentences_checked": 3, "source_claims": 2, "source_claims_shown": 0,
             "kinds": {"source_claim": 0, "user_fact": 0, "analysis": 0},
             "sentences": {"held": 2, "repaired": 0, "removed": 2},
@@ -8843,7 +8908,7 @@ class TurnEndpoint(TurnEndpointFixture):
                 placed_citation(full_bare, first_start + len(tagged_user_figure)),
             )),
             sentence_payload(second_claim, "source_claim", offset=second_start, citations=(
-                placed_citation(short_bare, second_start + len(tagged_record_year), form="short"),
+                placed_citation(short_bare, second_start + len(tagged_record_year), form="short", full_bare_text=full_bare),
             )),
         ]
         self.assertEqual([body for kind, body in emitted if kind == "text"], [{"text": shown, "sentences": spans}])
@@ -9340,6 +9405,8 @@ class TurnEndpoint(TurnEndpointFixture):
                 ANALYSIS_REPAIR: RESEARCH_CONFIG[ANALYSIS_REPAIR],
                 "lean_rule": lean.LEAN_RULE,
                 "lean": {key: dict.fromkeys(lean.LEAN_SHAPES, 0) for key in ("read", "removed")},
+                "heading_rule": HEADING_RULE,
+                "headings": {"shown": 0, "dropped": 0, "removed": 0},
                 "paragraphs_released": count, "sentences_checked": count + 1,
                 "source_claims": count + 1, "source_claims_shown": count,
                 "kinds": {"source_claim": count + 1, "user_fact": 0, "analysis": 0},

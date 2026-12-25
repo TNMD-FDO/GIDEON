@@ -85,6 +85,7 @@ from gideon.host.images import BuiltImagePin, load_image_lock, parse_registry
 from gideon.host.index import matters
 from gideon.host.index.record import GenerationRow
 from gideon.host.models import (
+    MODELS_LOCK_FIX,
     CandidatePin,
     HardwareProfile,
     UnservedPin,
@@ -2394,6 +2395,8 @@ class ModelsStage(unittest.TestCase):
                     }
                 },
                 "unserved": {
+                    # The parse block renders the committed parse models' pins.
+                    **document["unserved"],
                     "example-parser": {
                         "repo": "example-org/parser",
                         "revision": "c" * 40,
@@ -2437,7 +2440,7 @@ class ModelsStage(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(received, [(loaded.candidates, loaded.unserved)])
         self.assertEqual(len(loaded.candidates), 1)
-        self.assertEqual(len(loaded.unserved), 1)
+        self.assertEqual(len(loaded.unserved), len(committed.unserved) + 1)
         self.assertIn(f"models: ok — {len(profile.models) + len(loaded.unserved)} model(s) present", out.splitlines())
 
     def test_present_and_fetched_details(self) -> None:
@@ -2527,6 +2530,24 @@ class ModelsStage(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(err, "")
         self.assertIn("models: refuse — weights pull failed: OSError:", out)
+        self.assertNotIn(RECREATE_POSTGRES, argv_calls(host))
+
+    def test_unloadable_models_after_render_fails_before_pull(self) -> None:
+        host = ApplyHost(healthy_commands(), base_files())
+
+        def remove_lock_before_models(name: str) -> None:
+            if name == "models":
+                del host.files[str(ROOT / LOCK_NAME)]
+
+        with report.observe_stages(remove_lock_before_models):
+            code, out, _ = apply(host)
+        self.assertEqual(code, 1)
+        line, = (line for line in out.splitlines() if line.startswith("models: refuse"))
+        row = report.read_row(line)
+        assert row is not None
+        self.assertEqual(row.fix, f"{MODELS_LOCK_FIX} Then re-run apply.")
+        self.assertNotIn("Correct models.lock, then re-run apply.", out)
+        self.assertEqual(host.pull_calls, [])
         self.assertNotIn(RECREATE_POSTGRES, argv_calls(host))
 
     def test_unloadable_egress_fails_before_pull(self) -> None:

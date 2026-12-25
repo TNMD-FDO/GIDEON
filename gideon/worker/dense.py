@@ -58,7 +58,9 @@ HTTP_TIMEOUT: Final = httpx.Timeout(connect=10.0, read=60.0, write=60.0, pool=10
 EMBED_TIMEOUT: Final = httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=10.0)
 # exempt: three increasing waits bound retries of temporary store pressure.
 RETRY_WAITS: Final = (0.5, 1.0, 2.0)
-# exempt: the waits outlast the embedding server's 300 s ready allowance, so a restart under its policy is absorbed.
+# exempt: the waits total 455 s, more than four times the embedding server's
+# measured start, the margin its ready bound is derived with, so a restart
+# under its policy is absorbed.
 EMBED_RETRY_WAITS: Final = (5.0, 30.0, 120.0, 300.0)
 # exempt: one log and indexed-count callback per minute bound diagnostic overhead.
 LOG_SECONDS: Final = 60.0

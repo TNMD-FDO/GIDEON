@@ -47,7 +47,7 @@ from gideon.host.cotenants import ACKNOWLEDGE_DISRUPTION_FLAG
 from gideon.host.render.command import read_applied_manifest
 from gideon.host.report import StageResult, command_detail, print_stage, refusal
 from gideon.host.stages import aware_now, site_problem
-from gideon.host.steps import Step, devwrappers
+from gideon.host.steps import Step, devwrappers, session
 from gideon.host.steps.site_dirs import AGE_IDENTITY_PATH
 from gideon.host.sysio import (
     Host,
@@ -1476,6 +1476,39 @@ def _withdraw_wrappers(io: LstatHost) -> list[str]:
     return remaining
 
 
+def _withdraw_adapters(io: LstatHost) -> tuple[list[str], list[str]]:
+    """Withdraw the managed adapter files and report remaining and foreign entries."""
+
+    paths = []
+    remaining = []
+    kept = []
+    for path, marker in session.ADAPTER_WITHDRAWALS:
+        if marker is not None:
+            try:
+                current = io.read_text(path)
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeError) as exc:
+                remaining.append(f"cannot confirm withdrawal of {path}: {exc}")
+                continue
+            if current.partition("\n")[0] != marker:
+                kept.append(f"kept {path} (another party owns it)")
+                continue
+        paths.append(path)
+        with contextlib.suppress(OSError):
+            io.unlink(path, missing_ok=True)
+    for path in paths:
+        try:
+            io.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            remaining.append(f"cannot confirm withdrawal of {path}: {exc}")
+        else:
+            remaining.append(f"still in place: {path}")
+    return remaining, kept
+
+
 def _rollback_wrappers_stage(
     io: LstatHost, *, live: style.LiveRun, executable: str, checkout: Path, tag: str,
 ) -> StageResult:
@@ -1502,12 +1535,18 @@ def _rollback_wrappers_stage(
                     else f"{removal}; the checked-out release has no wrapper step to run.")
 
     remaining = _withdraw_wrappers(io)
+    adapter_remaining, kept = _withdraw_adapters(io)
+    remaining.extend(adapter_remaining)
+
+    def row(detail: str, repair: str = "") -> StageResult:
+        return StageResult("wrappers", True, "; ".join((detail, *dict.fromkeys(kept))), repair)
+
     if remaining:
-        return StageResult("wrappers", True, f"incomplete withdrawal; {'; '.join(remaining)}", leftover_fix)
+        return row(f"incomplete withdrawal; {'; '.join(remaining)}", leftover_fix)
     if unreadable:
-        return StageResult("wrappers", True, f"withdrawn ({unreadable})", fix)
+        return row(f"withdrawn ({unreadable})", fix)
     if not has_step:
-        return StageResult("wrappers", True, "withdrawn (the release predates the session wrappers)", "")
+        return row("withdrawn (the release predates the session wrappers)")
 
     for step in steps:
         child = _child_stage(
@@ -1516,11 +1555,14 @@ def _rollback_wrappers_stage(
         )
         if not child.ok:
             remaining = _withdraw_wrappers(io)
+            if step == "session-hook":
+                adapter_remaining, adapter_kept = _withdraw_adapters(io)
+                remaining.extend(adapter_remaining)
+                kept.extend(adapter_kept)
             if remaining:
-                return StageResult("wrappers", True, f"incomplete withdrawal ({child.detail}); {'; '.join(remaining)}",
-                                   leftover_fix)
-            return StageResult("wrappers", True, f"withdrawn ({child.detail})", fix)
-    return StageResult("wrappers", True, f"re-converged {tag}", "")
+                return row(f"incomplete withdrawal ({child.detail}); {'; '.join(remaining)}", leftover_fix)
+            return row(f"withdrawn ({child.detail})", fix)
+    return row(f"re-converged {tag}")
 
 
 def _read_unit_links(io: Host, unit_dir: Path) -> dict[str, list[Path]] | str:

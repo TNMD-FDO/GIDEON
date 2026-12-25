@@ -67,6 +67,7 @@ def citation_span(text: str, citation: str) -> events.SentencePayload:
         "citations": [{
             "offset": len(text), "passage": 1, "before": " ", "text": citation, "form": "full",
             "bare_text": citation, "unpinciteable_line": None,
+            "pages": None, "pincite": "none", "full_bare_text": citation,
         }],
         "quotations": [], "reason": None,
     }
@@ -677,6 +678,21 @@ class LegalSeed(unittest.TestCase):
 
 
 class StoredLegal(unittest.TestCase):
+    def test_stored_shapes_and_source_facts_over_both_looks(self) -> None:
+        """The source label's no-break characters stay outside the stored answer."""
+        for name, case in turn_fixture("answer-looks.json").items():
+            for look in ("inline", "cards"):
+                with self.subTest(case=name, look=look):
+                    stored = case[look]["stored"]
+                    shaped = legal.stored_shape(guardrail, stored)
+                    for character in ("\u00a0", "\u2011"):
+                        self.assertNotIn(character, shaped)
+                    sources = [PIPE._read_passage(passage, keep=look == "cards")[0] for passage in case["passages"]]
+                    for source in sources:
+                        self.assertNotIn(" ", source["source"]["name"])
+                        self.assertNotIn("-", source["source"]["name"])
+                    self.assertEqual(classify.stored_facts({"content": stored, "sources": sources})[2], bool(case["passages"]))
+
     def test_markup_constants_match_the_pipe(self) -> None:
         self.assertEqual(legal._ALERT_MARKERS, PIPE._ALERT_MARKERS)
         self.assertEqual(legal._CAUTION, PIPE._ALERT_OPEN % PIPE._CAUTION)

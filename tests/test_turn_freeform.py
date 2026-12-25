@@ -101,6 +101,57 @@ class FreeformRule(unittest.TestCase):
                 ))
                 finder.assert_called_once_with(_finder_line(sentences))
 
+    def test_supplied_passages_replace_each_sentences_tags(self) -> None:
+        statute = "18 U.S.C. § 9999(a)"
+        hits = _hits({
+            "1": "The fictitious lantern register cites 18 U.S.C. § 9999(b).",
+            "2": "The fictitious harbor had a wooden gate.",
+        })
+        evidence = freeform.build_citation_evidence((), read_user_details(""), hits=tuple((hit, ()) for hit in hits.values()))
+        first = f"The fictitious rule cites {statute}."
+        second = f" The fictitious rule cites {statute} [SRC:1]."
+        reader = citation.TagReader(hits.values())
+        sentences = ((citation.TextPiece(first),), reader.feed(second) + reader.finish())
+        finder = Mock(return_value=())
+
+        def expected(first_held: bool, second_held: bool) -> tuple[freeform.SentenceReading, ...]:
+            return tuple(
+                freeform.SentenceReading((freeform.Finding(
+                    "exact_object", text.index(statute), text.index(statute) + len(statute), passes=held,
+                ),))
+                for text, held in ((first, first_held), (second, second_held))
+            )
+
+        self.assertEqual(freeform.read_line(sentences, finder, evidence, quotations=((), ())), expected(False, True))
+        for numbers, held in (((1,), True), ((2,), False), ((), False), ((9,), False), ((2, 1), True)):
+            with self.subTest(numbers=numbers):
+                self.assertEqual(
+                    freeform.read_line(sentences, finder, evidence, quotations=((), ()), passage_numbers=iter(numbers)),
+                    expected(held, held),
+                )
+
+    def test_supplied_passages_do_not_hold_id_or_supra(self) -> None:
+        identity, supra = "Id. at 250", "Lantern, supra, at 252"
+        line = f"{identity}; {supra}."
+        spans = ((0, len(identity)), (line.index(supra), line.index(supra) + len(supra)))
+        findings = (
+            CitationReading(*spans[0], "id", "case", "999 F.3d 246", "at 250"),
+            CitationReading(*spans[1], "supra", "case", "999 F.3d 246", "at 252"),
+        )
+        hits = _hits({"1": f"The fictitious lantern register writes {line}"})
+        evidence = freeform.build_citation_evidence(
+            ((line, findings),), read_user_details(line), hits=tuple((hit, ()) for hit in hits.values()),
+        )
+        sentences = ((citation.TextPiece(line),),)
+        expected = (freeform.SentenceReading(
+            tuple(freeform.Finding("short_form", *span) for span in spans), spans,
+        ),)
+        finder = Mock(return_value=findings)
+        self.assertEqual(freeform.read_line(sentences, finder, evidence, quotations=((),)), expected)
+        self.assertEqual(
+            freeform.read_line(sentences, finder, evidence, quotations=((),), passage_numbers=(1,)), expected,
+        )
+
     def test_the_line_bound_includes_the_typed_lengths_of_tags(self) -> None:
         hits = _hits({})
         prefix = "Fictitious lantern [SRC:1]."

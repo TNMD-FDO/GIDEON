@@ -40,7 +40,7 @@ def _leaf_schema(spec: FieldSpec) -> dict[str, Any]:
     elif (
         kind == "string list"
         or kind == "non-empty string list"
-        or kind == "CIDR list"
+        or kind == "IPv4 CIDR list"
         or kind == "IPv4 CIDR list or empty"
     ):
         schema["type"] = "array"
@@ -48,7 +48,7 @@ def _leaf_schema(spec: FieldSpec) -> dict[str, Any]:
         if kind == "non-empty string list":
             item_schema["minLength"] = 1
         schema["items"] = item_schema
-        if kind in ("non-empty string list", "CIDR list"):
+        if kind in ("non-empty string list", "IPv4 CIDR list"):
             schema["minItems"] = 1
     else:
         assert_never(kind)

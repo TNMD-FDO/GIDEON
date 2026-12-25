@@ -14,6 +14,7 @@ from test_turn_notice import assert_no_green_state
 
 from gideon.host.render.worker import QUALIFIERS, TREATMENT_SIGNALS
 from gideon.turn import citation, prompt, tier
+from gideon.worker import sectionforms
 
 FIXTURE = Path(__file__).parent / "fixtures" / "turn" / "rendered-citation.json"
 NO_ANCHOR = citation.MentionPincite("unpinciteable", "no_anchor", "passage", None)
@@ -67,7 +68,7 @@ class RenderedCitation(unittest.TestCase):
 
     def test_recorded_citations(self) -> None:
         self.assertEqual(citation.CITATION_FORMAT, self.fixture["citation_format"])
-        self.assertEqual(citation.CITATION_FORMAT, 15)
+        self.assertEqual(citation.CITATION_FORMAT, 16)
         for form, example in self.fixture["examples"].items():
             with self.subTest(form=form):
                 hit = self.hit(form)
@@ -127,12 +128,16 @@ class RenderedCitation(unittest.TestCase):
                 hit = self.hit(name)
                 example = self.fixture["examples"][name]
                 expected = expected_parts[name]
+                mention = self.mention(name)
+                assert mention is not None
                 sentence = self.assert_inline_citation(
-                    hit, example["expected"], short=example.get("short", False), pincite=self.mention(name),
+                    hit, example["expected"], short=example.get("short", False), pincite=mention,
                 )
                 self.assertEqual(sentence.placed, (citation.PlacedCitation(
                     0, "", example["expected"], hit.number,
                     form=expected["form"], bare_text=expected["bare"], unpinciteable_line=expected["line"],
+                    pages=mention.pages, pincite="found" if mention.pages else "unavailable",
+                    full_bare_text=citation.build_citation_parts(hit, pincite=mention).bare,
                 ),))
                 (placed,) = sentence.placed
                 for text in (placed.text, placed.bare_text, placed.unpinciteable_line):
@@ -209,6 +214,52 @@ class RenderedCitation(unittest.TestCase):
                     self.assertEqual(citation.build_citation_parts(nested).section, f"{expected} {mark}" if expected else mark)
                     self.assertEqual(citation.shown_section_attribution(nested), (footnote.footnote_label, None))
         self.assertIsNone(citation.writing_label(footnote))
+
+    def test_form_vocabulary_matches_the_worker(self) -> None:
+        self.assertEqual(citation.SECTION_FORMS, sectionforms.FORMS)
+
+    def test_each_form_labels_each_named_type_with_or_without_an_author(self) -> None:
+        footnote = self.hit("numbered footnote")
+        mark = f"[fn {footnote.footnote_label}]"
+        for form in sectionforms.FORMS:
+            for section in citation.NAMED_SECTIONS:
+                for author in ("Quillwhistle", None, "QUILLWHISTLE"):
+                    with self.subTest(form=form, section=section, author=author):
+                        if author == "Quillwhistle":
+                            expected = f"({author}, J., {form})"
+                        elif form in ("concurring", "dissenting"):
+                            expected = f"({form} opinion)"
+                        else:
+                            expected = f"(opinion {form})"
+                        own = replace(footnote, section_type=section, section_author=author, section_form=form)
+                        nested = replace(footnote, parent_section_type=section, parent_section_author=author,
+                                         parent_section_form=form)
+                        for hit in (own, nested):
+                            self.assertEqual(citation.writing_label(hit), expected)
+                            self.assertEqual(citation.writing_form(hit), form)
+                            for short in (False, True):
+                                label = f"{expected} {mark}" if hit is nested else expected
+                                self.assertEqual(citation.build_citation_parts(hit, short=short).section, label)
+
+    def test_form_is_shown_only_for_the_labelled_separate_writing(self) -> None:
+        footnote = self.hit("numbered footnote")
+        form = "concurring in the judgment"
+        for section in citation.SECTION_LABELS:
+            if section in citation.NAMED_SECTIONS:
+                continue
+            with self.subTest(section=section):
+                own = replace(footnote, section_type=section, section_form=form)
+                nested = replace(footnote, parent_section_type=section, parent_section_form=form, section_form=form)
+                for hit in (own, nested):
+                    self.assertIsNone(citation.writing_form(hit))
+                    without_forms = replace(hit, section_form=None, parent_section_form=None)
+                    self.assertEqual(citation.writing_label(hit), citation.writing_label(without_forms))
+                    self.assertEqual(citation.render_citation(hit), citation.render_citation(without_forms))
+        own = replace(footnote, section_type="concurrence", parent_section_type="dissent", parent_section_form=form)
+        nested = replace(footnote, parent_section_type="concurrence", section_form=form)
+        for hit in (own, nested):
+            self.assertIsNone(citation.writing_form(hit))
+            self.assertEqual(citation.writing_label(hit), citation.SECTION_LABELS["concurrence"])
 
     def test_footnote_without_a_bounded_label_keeps_its_parent_label(self) -> None:
         hit = self.hit("full footnote with named concurrence")
@@ -432,12 +483,17 @@ class RenderedCitation(unittest.TestCase):
         for fact in (hit.case_name, hit.docket, hit.court_form, *hit.reporter_cites):
             self.assertNotIn(fact, rendered)
         for field in ("decided_date", "footnote_label", "section_author", "en_banc", "page_facts",
-                      "parent_section_type", "parent_section_author"):
+                      "parent_section_type", "parent_section_author", "section_form", "parent_section_form"):
             self.assertNotIn(f"{field}=", rendered)
         nested = self.hit("full footnote with named concurrence")
         assert nested.parent_section_author is not None and nested.parent_section_type is not None
         self.assertNotIn(nested.parent_section_author, repr(nested))
         self.assertNotIn(nested.parent_section_type, repr(nested))
+        for name in ("named concurrence in the judgment", "short footnote with a parent form"):
+            formed = self.hit(name)
+            form = formed.section_form or formed.parent_section_form
+            assert form is not None
+            self.assertNotIn(form, repr(formed))
         flagged = self.hit("negative pattern in part")
         assert flagged.risk is not None and flagged.risk.name is not None
         self.assertNotIn(flagged.risk.name, repr(flagged))
@@ -1006,6 +1062,64 @@ class ReleaseCitations(unittest.TestCase):
         self.tags.add(pieces)
         return self.renderer.render(pieces)
 
+    def test_pincite_words_and_full_bare_text_in_both_forms(self) -> None:
+        """Each mention carries its computed page and full citation in either form."""
+        cases: tuple[
+            tuple[citation.CitationHit, citation.MentionPincite | None, citation.PinciteWord, str | None], ...
+        ] = (
+            (self.majority, citation.MentionPincite("pinned", None, "quotation", "49"), "found", "49"),
+            (self.majority, citation.MentionPincite("ranged", None, "passage", "54–55"), "found", "54–55"),
+            (self.majority, NO_ANCHOR, "unavailable", None),
+            (self.majority, citation.MentionPincite("unpinciteable", "unbound", "passage", None), "unavailable", None),
+            (
+                self.majority, citation.MentionPincite("unpinciteable", "uncovered", "quotation", None), "unavailable", None,
+            ),
+            (self.docket, citation.MentionPincite("unpinciteable", "no_reporter", "passage", None), "none", None),
+            (self.majority, None, "none", None),
+            (self.majority, citation.MentionPincite("pinned", None, "passage", None), "none", None),
+            (self.majority, citation.MentionPincite("ranged", None, "passage", ""), "none", None),
+        )
+        for hit, mention, word, pages in cases:
+            with self.subTest(hit=hit.number, mention=mention):
+                reader = citation.TagReader((hit,))
+                pieces = reader.feed(f"[SRC:{hit.number}]") + reader.finish()
+                renderer = citation.CitationRenderer()
+                pincites = (mention,) if mention is not None else None
+                full, = renderer.render(pieces, pincites=pincites).placed
+                short, = renderer.render(pieces, pincites=pincites).placed
+                self.assertEqual((full.form, short.form), ("full", "short"))
+                self.assertEqual((full.pincite, full.pages), (word, pages))
+                self.assertEqual((short.pincite, short.pages), (word, pages))
+                self.assertEqual(full.unpinciteable_line is not None, word == "unavailable")
+                self.assertIsNone(short.unpinciteable_line)
+                self.assertEqual(full.full_bare_text, full.bare_text)
+                self.assertEqual(short.full_bare_text, full.bare_text)
+                if pages is not None:
+                    self.assertIn(f", {pages} (", full.bare_text)
+                    self.assertIn(f" at {pages}", short.bare_text)
+                for placed in (full, short):
+                    self.assertNotIn("pages=", repr(placed))
+                    self.assertNotIn("full_bare_text=", repr(placed))
+
+    def test_two_passages_of_one_case_keep_their_own_pincite(self) -> None:
+        """A later passage's short citation carries its own page and full form."""
+        pieces = self.reader.feed("[SRC:1] [SRC:2]") + self.reader.finish()
+        page = "49"
+        full, short = self.renderer.render(pieces, pincites=(
+            NO_ANCHOR, citation.MentionPincite("pinned", None, "passage", page),
+        )).placed
+        self.assertEqual(
+            (full.passage, full.form, full.pincite, full.pages), (self.majority.number, "full", "unavailable", None),
+        )
+        self.assertEqual(
+            (short.passage, short.form, short.pincite, short.pages), (self.footnote.number, "short", "found", page),
+        )
+        self.assertEqual(full.full_bare_text, self.bare_full)
+        self.assertIsNotNone(full.unpinciteable_line)
+        self.assertEqual(short.full_bare_text, self.bare_full.replace(" (", f", {page} (", 1) + " [fn]")
+        self.assertIn(f" at {page}", short.bare_text)
+        self.assertIsNone(short.unpinciteable_line)
+
     def test_bare_markers_remove_only_preceding_spaces_and_tabs(self) -> None:
         long_marker = "[" + "6" * citation.TAG_LENGTH_LIMIT + "]"
         for typed, expected, removed in (
@@ -1045,8 +1159,8 @@ class ReleaseCitations(unittest.TestCase):
         self.assertEqual(shown.bare_markers_removed, 2)
 
     def test_separator_runs_preserve_rendering_at_every_split(self) -> None:
-        full = citation.PlacedCitation(0, "", self.full, 1, "full", self.bare_full, None)
-        short = citation.PlacedCitation(1, " ", self.short, 1, "short", self.bare_short, None)
+        full = citation.PlacedCitation(0, "", self.full, 1, "full", self.bare_full, None, None, "none", self.bare_full)
+        short = citation.PlacedCitation(1, " ", self.short, 1, "short", self.bare_short, None, None, "none", self.bare_full)
         zero = citation.SeparatorRunCounts()
         punctuation = citation.SeparatorRunCounts(punctuation=1)
         word = citation.SeparatorRunCounts(word=1)
@@ -1209,6 +1323,7 @@ class ReleaseCitations(unittest.TestCase):
         self.assertEqual(second.text, "")
         self.assertEqual(second.placed, (citation.PlacedCitation(
             0, "", self.short, self.majority.number, form="short", bare_text=self.bare_short, unpinciteable_line=None,
+            pages=None, pincite="none", full_bare_text=self.bare_full,
         ),))
         self.assertEqual(second.offsets, (0,) * (len("[SRC:1]") + 1))
 
@@ -1219,14 +1334,17 @@ class ReleaseCitations(unittest.TestCase):
         placed = (
             citation.PlacedCitation(
                 0, " \n", self.full, self.majority.number, form="full", bare_text=self.bare_full, unpinciteable_line=None,
+                pages=None, pincite="none", full_bare_text=self.bare_full,
             ),
             citation.PlacedCitation(
                 0, "; ", self.short_footnote, self.footnote.number,
                 form="short", bare_text=self.bare_short_footnote, unpinciteable_line=None,
+                pages=None, pincite="none", full_bare_text=f"{self.bare_full} [fn]",
             ),
             citation.PlacedCitation(
                 len(body), "\n\t", self.short, self.majority.number,
                 form="short", bare_text=self.bare_short, unpinciteable_line=None,
+                pages=None, pincite="none", full_bare_text=self.bare_full,
             ),
         )
         offsets = (0,) * len(opening + joined) + tuple(range(len(body))) + (len(body),) * (len(closing) + 1)
@@ -1247,10 +1365,12 @@ class ReleaseCitations(unittest.TestCase):
         self.assertEqual(shown.placed, (
             citation.PlacedCitation(
                 0, "", self.full, self.majority.number, form="full", bare_text=self.bare_full, unpinciteable_line=None,
+                pages=None, pincite="none", full_bare_text=self.bare_full,
             ),
             citation.PlacedCitation(
                 0, " \t", self.short_footnote, self.footnote.number,
                 form="short", bare_text=self.bare_short_footnote, unpinciteable_line=None,
+                pages=None, pincite="none", full_bare_text=f"{self.bare_full} [fn]",
             ),
         ))
 

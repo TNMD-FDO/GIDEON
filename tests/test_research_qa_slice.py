@@ -417,6 +417,7 @@ class ResearchQAHost(FakeHost):
                 "citations": [{
                     "offset": end - 1, "passage": 1, "before": ", ", "text": f"{CITE} [1]",
                     "form": "full", "bare_text": CITE, "unpinciteable_line": None,
+                    "pages": None, "pincite": "none", "full_bare_text": CITE,
                 }],
                 "quotations": [], "reason": None,
             })
@@ -880,6 +881,7 @@ class AnswerGates(unittest.TestCase):
                 "citations": [{
                     "offset": end - 1, "passage": number, "before": ", ", "text": parts.whole, "form": "full",
                     "bare_text": parts.bare, "unpinciteable_line": parts.line,
+                    "pages": None, "pincite": "none", "full_bare_text": parts.bare,
                 }],
                 "quotations": [], "reason": None,
             })

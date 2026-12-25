@@ -28,6 +28,7 @@ from gideon.turn.hold import (
     CHECKS,
     HOLD_ENTRY_LIMIT,
     CheckCounts,
+    HeadingCounts,
     HeldEnd,
     HoldEntry,
     HoldReport,
@@ -381,6 +382,16 @@ def _hold_counts(counts: object) -> dict[str, int | None]:
     }
 
 
+def _heading_counts(counts: object) -> dict[str, int | None]:
+    if not isinstance(counts, HeadingCounts):
+        return dict.fromkeys(("shown", "dropped", "removed"))
+    return {
+        "shown": _nonnegative_int(counts.shown),
+        "dropped": _nonnegative_int(counts.dropped),
+        "removed": _nonnegative_int(counts.removed),
+    }
+
+
 def _separator_run_counts(counts: object) -> dict[str, int | None]:
     kinds = get_args(SeparatorRunKind)
     if not isinstance(counts, SeparatorRunCounts):
@@ -465,6 +476,8 @@ def _gate_report(
                 "read": _vocabulary_counts(report.lean.read, LEAN_SHAPES),
                 "removed": _vocabulary_counts(report.lean.removed, LEAN_SHAPES),
             },
+            "heading_rule": _positive_int(report.heading_rule),
+            "headings": _heading_counts(report.headings),
             "paragraphs_released": _nonnegative_int(report.paragraphs_released),
             "sentences_checked": _nonnegative_int(report.sentences_checked),
             "source_claims": _nonnegative_int(report.source_claims),

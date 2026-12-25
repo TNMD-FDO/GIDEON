@@ -862,6 +862,24 @@ class WorktreeTests(_SiblingFixture):
         self.assertFalse(tree.exists())
         self.assertEqual(len([argv for argv, _ in self.calls if argv[0] == str(self.docker)]), 1)
 
+    def test_prune_leaves_the_acceptance_homes_untouched(self) -> None:
+        stale = self.seed_copy(siblingtree.TREES_HOME, "example-unused", "b" * 64)
+        private = self.state / "acceptance"
+        published = self.state / "acceptance-runs"
+        files = {private / "repository/example": b"fictitious live repository",
+                 private / "lock": b"fictitious held run", published / "example/rows.txt": b"fictitious rows"}
+        for path, data in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        private.chmod(0o700)
+        published.chmod(0o755)
+        (private / "lock").chmod(0o600)
+        with (private / "lock").open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.converge()
+        self.assertFalse(stale.exists())
+        self.assertEqual({path: path.read_bytes() for path in files}, files)
+
     def test_prune_absent_document_keeps_mounts_then_removes_all_when_none_remain(self) -> None:
         tree = self.seed_copy(siblingtree.TREES_HOME, "example-mounted", "a" * 64)
         tag = self.seed_copy(siblingtree.TAGS_HOME, "v9875.0.0", "b" * 40)
@@ -1359,7 +1377,7 @@ class RefusalTests(_SiblingFixture):
 
 
 @unittest.skipUnless(shutil.which("git") and shutil.which("ssh-keygen"), "git and ssh-keygen are required")
-class TagTests(_SiblingFixture):
+class _TagFixture(_SiblingFixture):
     tag = "v9875.4.3-rc.1"
 
     def setUp(self) -> None:
@@ -1412,6 +1430,8 @@ class TagTests(_SiblingFixture):
         signed_tag(self.primary_git, key, self.tag, self.commit)
         self.hand_back_primary()
 
+
+class TagTests(_TagFixture):
     def export(self, *, verb: str = "up", **overrides: Any) -> Path:
         self.assertEqual(self.invoke("--tag", self.tag, verb=verb, **overrides), (self.child_code, ""))
         copy = self.state / siblingtree.TAGS_HOME.name / self.tag / self.commit

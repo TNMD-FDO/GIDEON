@@ -129,8 +129,9 @@ _PROXY_CREDENTIALS_FIX: Final = (
     "Correct /etc/gideon/secrets/proxy_auth so it contains user:password, "
     "then retry."
 )
-_FIX: Final = (
-    "Edit images.lock; consult docs/runbooks/release-files.md §3."
+IMAGE_LOCK_FIX: Final = (
+    "Restore images.lock from the installed release tag; "
+    "a change to it is a pull request; consult docs/runbooks/release-files.md §3."
 )
 _ROOT_KEYS: Final = ("version", "images")
 _MIRRORED_KEYS: Final = ("source", "digest")
@@ -216,7 +217,7 @@ def _unknown(path: str, valid: Sequence[str]) -> ImageLockError:
         problem=(
             f"Unknown key '{path}'; nearest valid key is '{_nearest(path, valid)}'."
         ),
-        fix=_FIX,
+        fix=IMAGE_LOCK_FIX,
     )
 
 
@@ -250,7 +251,7 @@ def _error(path: str, detail: str) -> ImageLockError:
     return ImageLockError(
         key_path=path,
         problem=f"Invalid value for '{path}': {detail}.",
-        fix=_FIX,
+        fix=IMAGE_LOCK_FIX,
     )
 
 
@@ -704,23 +705,23 @@ def read_image_lock(path: PathLike, *, host: Host | None = None) -> ImageLockLoa
         text = io.read_text(path)
     except FileNotFoundError:
         return ImageLockLoadResult(
-            errors=(ImageLockError(None, f"image lock is missing: {path}", _FIX),)
+            errors=(ImageLockError(None, f"image lock is missing: {path}", IMAGE_LOCK_FIX),)
         )
     except PermissionError:
         return ImageLockLoadResult(
             errors=(
                 ImageLockError(
-                    None, f"image lock is unreadable due to permissions: {path}", _FIX
+                    None, f"image lock is unreadable due to permissions: {path}", IMAGE_LOCK_FIX
                 ),
             )
         )
     except UnicodeDecodeError:
         return ImageLockLoadResult(
-            errors=(ImageLockError(None, f"image lock is not valid UTF-8: {path}", _FIX),)
+            errors=(ImageLockError(None, f"image lock is not valid UTF-8: {path}", IMAGE_LOCK_FIX),)
         )
     except OSError as exc:
         return ImageLockLoadResult(
-            errors=(ImageLockError(None, f"image lock is unreadable: {path} ({exc})", _FIX),)
+            errors=(ImageLockError(None, f"image lock is unreadable: {path} ({exc})", IMAGE_LOCK_FIX),)
         )
     return parse_image_lock(text)
 
@@ -732,7 +733,7 @@ def parse_image_lock(text: str) -> ImageLockLoadResult:
         document = yaml.load(text, Loader=ImageLockLoader)
     except _DuplicateKeyError as exc:
         return ImageLockLoadResult(
-            errors=(ImageLockError(None, f"image lock has a {exc}", _FIX),)
+            errors=(ImageLockError(None, f"image lock has a {exc}", IMAGE_LOCK_FIX),)
         )
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
@@ -741,15 +742,15 @@ def parse_image_lock(text: str) -> ImageLockLoadResult:
         return ImageLockLoadResult(
             errors=(
                 ImageLockError(
-                    None, f"image lock has a YAML parse error{location}: {exc}", _FIX
+                    None, f"image lock has a YAML parse error{location}: {exc}", IMAGE_LOCK_FIX
                 ),
             )
         )
     if document is None:
-        return ImageLockLoadResult(errors=(ImageLockError(None, "image lock is empty", _FIX),))
+        return ImageLockLoadResult(errors=(ImageLockError(None, "image lock is empty", IMAGE_LOCK_FIX),))
     if not isinstance(document, Mapping):
         return ImageLockLoadResult(
-            errors=(ImageLockError(None, "image lock root must be a mapping", _FIX),)
+            errors=(ImageLockError(None, "image lock root must be a mapping", IMAGE_LOCK_FIX),)
         )
     return ImageLockLoadResult(document=cast(Mapping[str, object], document))
 

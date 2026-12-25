@@ -310,7 +310,6 @@ class Menu(unittest.TestCase):
         answers = {
             ("logs", "<service>"): (f"{len(log_names)}\n", (log_names[-1],)),
             (review.COMMAND_PATH, "--reviewer <role-id>"): ("CSA-17\n", ("--reviewer", "CSA-17")),
-            ("eval candidates", "--out <dir>"): ("/fictitious/packet folder\n", ("--out", "/fictitious/packet folder")),
             ("restore", "--from staging|target"): ("2\n", ("--from", "target")),
             ("upgrade", "<tag>"): ("v9.9.9-fixture\n", ("v9.9.9-fixture",)),
         }
@@ -358,15 +357,16 @@ class Menu(unittest.TestCase):
     def test_usage_error_returns_to_the_value_and_only_the_corrected_argv_runs(self) -> None:
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
-            build_parser().parse_args(["eval", "candidates", "--out", "--fixture-invalid"])
+            build_parser().parse_args([*review.COMMAND_PATH.split(), "--reviewer", "--fixture-invalid"])
         transcript, host, env = self.session(
-            f"{entry_number('eval candidates')}\n--fixture-invalid\n/fictitious/packet\n\nq\n",
+            f"{entry_number(review.COMMAND_PATH)}\n--fixture-invalid\nCSA-17\n\nq\n",
         )
         self.assertIn(err.getvalue(), transcript)
-        self.assertEqual(transcript.count("Enter dir"), 2)
+        self.assertEqual(transcript.count("Enter role ID"), 2)
         self.assertEqual(transcript.count("$ "), 1)
-        argv = (sys.executable, "-u", "-m", "gideon", "eval", "candidates", "--out", "/fictitious/packet")
-        self.assertEqual(host.launches, [(argv, ROOT, env)])
+        argv = (sys.executable, "-u", "-m", "gideon", *review.COMMAND_PATH.split(), "--reviewer", "CSA-17")
+        self.assertEqual(host.attached_launches, [(argv, ROOT, env)])
+        self.assertEqual(host.launches, [])
 
     def test_help_prints_the_parser_help_and_returns_to_the_menu(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -470,15 +470,16 @@ class Menu(unittest.TestCase):
 
     def test_invalid_input_reasks_and_back_from_a_value_or_confirmation_never_launches(self) -> None:
         transcript, host, _ = self.session(
-            f"0\n{entry_number('logs')}\n0\nb\n{entry_number('eval candidates')}\n\nb\n"
+            f"0\n{entry_number('logs')}\n0\nb\n{entry_number(review.COMMAND_PATH)}\n\nb\n"
             f"{entry_number('status')}\nlater\nb\nq\n",
         )
         self.assertIn("Enter a number from the list, ? for help, or q to quit.", transcript)
         self.assertIn("Enter a number from the list, b to go back, or q to quit.", transcript)
-        self.assertIn("Enter dir, b to go back, or q to quit.", transcript)
+        self.assertIn("Enter role ID, b to go back, or q to quit.", transcript)
         self.assertIn("Press Enter to run, o for options, b to go back, or q to quit.", transcript)
         self.assertEqual(transcript.count("Where to start:"), 4)
         self.assertEqual(host.launches, [])
+        self.assertEqual(host.attached_launches, [])
 
     def test_quit_eof_and_interrupt_at_each_prompt_end_the_session(self) -> None:
         for keys in ("", f"{entry_number('logs')}\n", f"{entry_number('status')}\n", f"{entry_number('status')}\no\n"):
@@ -1030,7 +1031,7 @@ class StyledMenu(unittest.TestCase):
         assert_safe_screen(self, raw, live=True)
 
     def test_resize_between_openings_switches_from_two_columns_to_purposes(self) -> None:
-        raw, _ = self.session(f"{entry_number('status')}\nb\nq\n", windows=((120, 30), (120, 30), (120, 45)))
+        raw, _ = self.session(f"{entry_number('status')}\nb\nq\n", windows=((120, 29), (120, 29), (120, 45)))
         first, second, _ = strip_sgr(raw).split(menuscreen.PROMPT)
         top_left, top_right = startscreen.SITUATIONS[0].heading, startscreen.SITUATIONS[3].heading
         self.assertTrue(any(line.startswith(top_left) and line.endswith(top_right) for line in first.splitlines()))

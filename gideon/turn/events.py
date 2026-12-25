@@ -11,8 +11,9 @@ EndWord = Literal["complete", "truncated", "tripped", "abstained", "unverified"]
 SentenceKind = Literal["source_claim", "user_fact", "analysis"]
 SentenceShown = Literal["sentence", "placeholder", "removed"]
 
-# exempt: the wire vocabulary for citation forms.
+# exempt: the wire vocabulary for citation forms and pincite words.
 CitationForm = Literal["full", "short"]
+PinciteWord = Literal["found", "unavailable", "none"]
 
 # exempt: the wire vocabulary for closing parts.
 ClosingPartKind = Literal["refusal", "thin_support", "cut_short", "removals", "reach", "statutes", "footer"]
@@ -26,6 +27,9 @@ class CitationPayload(TypedDict):
     form: CitationForm
     bare_text: str
     unpinciteable_line: str | None
+    pages: str | None
+    pincite: PinciteWord
+    full_bare_text: str
 
 
 class QuotationPayload(TypedDict):

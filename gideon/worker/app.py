@@ -33,5 +33,5 @@ def build_app(settings: Settings) -> procrastinate.App:
         connector=connector,
         worker_defaults=options,
     )
-    register_tasks(app)
+    register_tasks(app, reader_configured=settings.reader_configured)
     return app

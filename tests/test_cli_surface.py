@@ -188,7 +188,6 @@ class Help(unittest.TestCase):
             ("proposals", "read the improvement proposals; read-only report unless --record writes one count row as root"),
             ("feedback review", "Review kept rated turns one at a time at a terminal and write adopted questions "
              "to the candidates file. Needs root."),
-            ("eval candidates", "write the month's rated-down turns as a candidate packet for a person; root-only"),
             ("apply", "render → diff → recreate changed services → verify"),
         ):
             with self.subTest(path=path):
@@ -599,6 +598,13 @@ class Help(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         self.assertIn("invalid choice", stderr.getvalue())
 
+    def test_retired_eval_candidates_is_a_usage_error(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            main(["eval", "candidates"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("invalid choice: 'candidates'", stderr.getvalue())
+
     def test_eval_override_parses_ordered_keys_and_raw_values(self) -> None:
         parser = build_parser()
         argv = ["eval", "run", "--slice", "judgments"]
@@ -654,14 +660,6 @@ class Help(unittest.TestCase):
             self.assertIn(phrase, help_text)
         self.assertNotIn("brief", help_text)
         self.assertNotIn(".scratch", help_text)
-
-    def test_eval_candidates_help_names_root_and_default_month(self) -> None:
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
-            main(["eval", "candidates", "--help"])
-        self.assertEqual(ctx.exception.code, 0)
-        self.assertIn("root", out.getvalue())
-        self.assertIn("default: last month", collapsed(out.getvalue()))
 
     def test_audit_query_help_describes_selectors_window_and_output(self) -> None:
         out = io.StringIO()

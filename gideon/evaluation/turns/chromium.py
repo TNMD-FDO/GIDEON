@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import importlib.metadata
 import os
+import socket
 import subprocess
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, replace
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlsplit
@@ -35,7 +38,9 @@ PAGE_TIMEOUT_SECONDS: Final[float] = 30.0
 # child no stdin, and this bound closes the other way a prompt could hang a run.
 CERTUTIL_TIMEOUT_SECONDS: Final[float] = 60.0
 
-type Disposition = Literal["continue", "abort"]
+LOOPBACK_CHANNEL: Final = "chromium-headless-shell"
+PROXY_FAILURE: Final = "net::ERR_PROXY_CONNECTION_FAILED"
+type Disposition = Literal["continue", "abort", "answered", "unresolved"]
 type RequestKind = Literal["request", "websocket"]
 
 
@@ -57,6 +62,8 @@ class RequestCounts:
     on_host: int
     off_host: int
     off_hostnames: tuple[str, ...]
+    answered: int = 0
+    unresolved: int = 0
 
 
 class RequestLog:
@@ -66,6 +73,7 @@ class RequestLog:
         self._monotonic = monotonic
         self._started = monotonic()
         self._entries: list[RequestEntry] = []
+        self._redirects: dict[playwright.sync_api.Request, int] = {}
 
     @property
     def entries(self) -> tuple[RequestEntry, ...]:
@@ -90,6 +98,27 @@ class RequestLog:
             )
         )
 
+    def redirect(self, request: playwright.sync_api.Request, origin: str) -> None:
+        """Track each redirect separately, pending evidence for an off-origin hop."""
+
+        decision = loopback_disposition(request.url, origin)
+        if decision == "abort":
+            self._redirects[request] = len(self._entries)
+            decision = "unresolved"
+        self.append("request", request.method, request.url, decision)
+
+    def response(self, response: playwright.sync_api.Response) -> None:
+        """An answer settles a hop even if the response body later fails."""
+
+        if (index := self._redirects.pop(response.request, None)) is not None:
+            self._entries[index] = replace(self._entries[index], disposition="answered")
+
+    def failed(self, request: playwright.sync_api.Request) -> None:
+        """Only the held proxy's refusal proves a redirect was blocked."""
+
+        if request.failure == PROXY_FAILURE and (index := self._redirects.pop(request, None)) is not None:
+            self._entries[index] = replace(self._entries[index], disposition="abort")
+
     def render(self) -> str:
         """Render one stable, non-secret line for every observed entry."""
 
@@ -102,21 +131,55 @@ class RequestLog:
     def counts(self) -> RequestCounts:
         """Count allowed and blocked entries and name every blocked host."""
 
-        off_hostnames = sorted(
-            {
-                parsed.hostname
-                for entry in self._entries
-                if entry.disposition == "abort"
-                for parsed in (urlsplit(entry.url),)
-                if parsed.hostname is not None
-            }
-        )
-        off_host = sum(entry.disposition == "abort" for entry in self._entries)
+        off_hostnames = set()
+        off_host = answered = unresolved = 0
+        for entry in self._entries:
+            if entry.disposition == "continue":
+                continue
+            off_host += 1
+            answered += entry.disposition == "answered"
+            unresolved += entry.disposition == "unresolved"
+            try:
+                if hostname := urlsplit(entry.url).hostname:
+                    off_hostnames.add(hostname)
+            except ValueError:
+                # A malformed authority still counts as an off-origin request.
+                continue
         return RequestCounts(
             on_host=len(self._entries) - off_host,
             off_host=off_host,
-            off_hostnames=tuple(off_hostnames),
+            off_hostnames=tuple(sorted(off_hostnames)),
+            answered=answered,
+            unresolved=unresolved,
         )
+
+
+def loopback_disposition(url: str, origin: str) -> Disposition:
+    """Admit the sibling's HTTP and WebSocket endpoint and in-page schemes."""
+
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme in {"data", "blob", "about"}:
+            return "continue"
+        target = urlsplit(origin)
+        if (parsed.scheme in {"http", "ws"} and parsed.hostname == target.hostname
+                and parsed.port == target.port and target.port is not None):
+            return "continue"
+    except ValueError:
+        return "abort"
+    return "abort"
+
+
+def loopback_args(origin: str, proxy_port: int) -> list[str]:
+    """Keep redirects inside the sibling's bypass even when routing sees only the first URL."""
+
+    target = urlsplit(origin)
+    return [
+        f"--proxy-server=http://127.0.0.1:{proxy_port}",
+        # The pinned shell gives a later rule precedence, so the origin follows the loopback subtraction.
+        f"--proxy-bypass-list=<-loopback>;{target.hostname}:{target.port}",
+        f"--host-resolver-rules=MAP * ^NOTFOUND , EXCLUDE {target.hostname}",
+    ]
 
 
 def disposition(url: str, hostname: str) -> Disposition:
@@ -441,9 +504,9 @@ class PlaywrightPage:
     :class:`PageError`, so the driver's rows never see a foreign exception.
     """
 
-    def __init__(self, page: playwright.sync_api.Page, hostname: str) -> None:
+    def __init__(self, page: playwright.sync_api.Page, hostname: str, *, origin: str | None = None) -> None:
         self._page = page
-        self._origin = f"https://{hostname}"
+        self._origin = origin or f"https://{hostname}"
 
     def goto(self, path: str) -> None:
         target = path if urlsplit(path).scheme else f"{self._origin}{path}"
@@ -601,6 +664,87 @@ class PlaywrightPage:
                 raise PageError("the page observer returned invalid regions")
             normalized_regions[name] = value
         return PageDrain(frames=tuple(frames), regions=normalized_regions)
+
+
+def launch_loopback(
+    origin: str,
+    *,
+    browsers_dir: Path,
+    browser_home: Path,
+    request_log: RequestLog,
+    page_timeout: float,
+    locale: str | None = None,
+) -> tuple[PlaywrightPage, Callable[[], None], Callable[[], tuple[bool, bool]]]:
+    """Launch the sibling shell and return its page, once-only close and cookie flags."""
+
+    from playwright.sync_api import sync_playwright
+
+    target = urlsplit(origin)
+    address = target.hostname
+    if target.scheme != "http" or not address or not IPv4Address(address).is_loopback or not target.port:
+        raise ValueError("The sibling origin needs an HTTP loopback address and port.")
+    environment: dict[str, str | float | bool] = dict(os.environ)
+    environment["HOME"] = str(browser_home)
+    environment["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
+
+    def route_request(route: playwright.sync_api.Route) -> None:
+        request = route.request
+        decision = loopback_disposition(request.url, origin)
+        request_log.append("request", request.method, request.url, decision)
+        if decision == "continue":
+            route.continue_()
+        else:
+            route.abort()
+
+    def route_websocket(route: playwright.sync_api.WebSocketRoute) -> None:
+        decision = loopback_disposition(route.url, origin)
+        request_log.append("websocket", "GET", route.url, decision)
+        if decision == "continue":
+            route.connect_to_server()
+        else:
+            route.close()
+
+    def redirected(request: playwright.sync_api.Request) -> None:
+        if request.redirected_from is not None:
+            request_log.redirect(request, origin)
+
+    def cookie() -> tuple[bool, bool]:
+        # Filtering by URL hides a Secure cookie on HTTP loopback.
+        for item in context.cookies():
+            if item["name"] == "token" and item["domain"] == address:
+                return True, item["secure"]
+        return False, False
+
+    with ExitStack() as resources:
+        # The listeners stay attached through the close, so a late reply is still counted; a closed
+        # context emits nothing more, and removing them then would message a stopped driver.
+        proxy = resources.enter_context(closing(socket.socket()))
+        proxy.bind(("127.0.0.1", 0))
+        previous_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
+        try:
+            driver = sync_playwright().start()
+        finally:
+            if previous_path is None:
+                os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+            else:
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = previous_path
+        resources.callback(driver.stop)
+        browser = driver.chromium.launch(
+            headless=True, channel=LOOPBACK_CHANNEL, env=environment,
+            args=loopback_args(origin, proxy.getsockname()[1]),
+        )
+        resources.callback(browser.close)
+        context = browser.new_context(service_workers="block", locale=locale)
+        resources.callback(context.close)
+        context.set_default_timeout(page_timeout * 1000)
+        context.route("**/*", route_request)
+        context.route_web_socket("**/*", route_websocket)
+        context.on("request", redirected)
+        context.on("response", request_log.response)
+        context.on("requestfailed", request_log.failed)
+        page = PlaywrightPage(context.new_page(), address, origin=origin)
+        return page, resources.pop_all().close, cookie
 
 
 def launch(

@@ -219,9 +219,10 @@ class LogRow(unittest.TestCase):
         kept = turnlog.kept_values(turn, elapsed_ms=lambda: 1.0)
         pg = cast(Mapping[str, Mapping[str, int]], kept["gate_report"])
 
-        def query(argv: list[str], *, input: str) -> subprocess.CompletedProcess[str]:
+        def query(argv: list[str], *, input: str, timeout: float | None) -> subprocess.CompletedProcess[str]:
             self.assertEqual(argv, stages.psql_argv(DRILL_ROOT, "gideon", on_error_stop=True))
-            self.assertIn(f"FROM public.{turnlog.TURN_LOG_TABLE} WHERE message_id = '{kept['message_id']}'", input)
+            self.assertEqual(input.splitlines()[0], f"\\set v_message_id '{kept['message_id']}'")
+            self.assertIn(f"FROM public.{turnlog.TURN_LOG_TABLE}\n    WHERE message_id = :'v_message_id'", input)
             paths = re.findall(r"gate_report #>> '\{([^,{}]+),([^{}]+)\}'", input)
             self.assertEqual(len(paths), 2)
             return subprocess.CompletedProcess(argv, 0, json.dumps({

@@ -2,18 +2,20 @@
 
 import ast
 import shlex
+import subprocess
 import sys
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_host_import_boundary import absolute_targets, iter_imports, resolve_internal
 
 from gideon.evaluation import baselines, treeconfig
 from gideon.evaluation.results import JSONValue
 from gideon.host.report import Problem
+from gideon.host.sysio import BoundedOutputHost
 from gideon.turn.config import RETRIEVAL_CONFIG, OverrideRefusal, effective_config
 from gideon.turn.research import (
     RESEARCH_CONFIG,
@@ -127,6 +129,11 @@ class Baselines(unittest.TestCase):
         for baseline, overrides, label in LABEL_CASES:
             with self.subTest(baseline=baseline, overrides=overrides):
                 self.assertEqual(baselines.baseline_label(baseline, tuple(overrides)), label)
+
+    def test_plan_clause_names_the_effective_word_when_supplied(self) -> None:
+        self.assertEqual(baselines.plan_clause(None), "")
+        self.assertEqual(baselines.plan_clause("on"), ", plan on")
+        self.assertEqual(baselines.plan_clause("off"), ", plan off")
 
     def test_override_value_reads_json_or_keeps_the_original_text(self) -> None:
         repeated_member = '{"fictitious": {"member": 1, "member": 2}}'
@@ -242,16 +249,46 @@ class Baselines(unittest.TestCase):
         self.assertIsInstance(baselines.expected_config_hash({"rerank.stage2": "on"}, reranker=False), Problem)
 
     def test_query_plan_for_shipped_and_named_baselines(self) -> None:
+        self.assertEqual(baselines.effective_query_plan(None), RETRIEVAL_CONFIG["query_plan"])
         self.assertEqual(baselines.query_plan_on(None), RETRIEVAL_CONFIG["query_plan"] == "on")
         for name, overrides in baselines.BASELINES.items():
             with self.subTest(baseline=name):
-                self.assertEqual(baselines.query_plan_on(overrides), overrides.get("query_plan", RETRIEVAL_CONFIG["query_plan"]) == "on")
+                expected = overrides.get("query_plan", RETRIEVAL_CONFIG["query_plan"])
+                self.assertEqual(baselines.effective_query_plan(overrides), expected)
+                self.assertEqual(baselines.query_plan_on(overrides), expected == "on")
 
     def test_query_plan_accepts_reranker_overrides_and_reads_refused_sets_as_off(self) -> None:
         plan_on = {"query_plan": "on"}
+        self.assertEqual(baselines.effective_query_plan(plan_on), "on")
+        self.assertEqual(baselines.effective_query_plan({**plan_on, "rerank.stage2": "on"}), "on")
+        self.assertIsNone(baselines.effective_query_plan({**plan_on, "fictitious-override": True}))
+        self.assertIsNone(baselines.effective_query_plan({"query_plan": _PRIVATE_OVERRIDE}))
         self.assertTrue(baselines.query_plan_on(plan_on))
         self.assertTrue(baselines.query_plan_on({**plan_on, "rerank.stage2": "on"}))
         self.assertFalse(baselines.query_plan_on({**plan_on, "fictitious-override": True}))
+
+    def test_query_plan_reads_the_siblings_word(self) -> None:
+        host = Mock(spec=BoundedOutputHost)
+        for word in ("on", "off"):
+            with self.subTest(word=word):
+                digest = turn_hash({"fictitious-tree-key": word})
+                host.run_bounded.return_value = subprocess.CompletedProcess([], 0, f"{digest} {word}\n".encode(), b"")
+                reader = treeconfig.SiblingReader(host, Path("/example/sibling"))
+                self.assertEqual(baselines.effective_query_plan(None, reader=reader), word)
+                self.assertEqual(baselines.query_plan_on(None, reader=reader), word == "on")
+
+    def test_pinning_the_effective_plan_preserves_every_baselines_hash(self) -> None:
+        for shipped in ("on", "off"):
+            with patch("gideon.turn.config.RETRIEVAL_CONFIG", {**RETRIEVAL_CONFIG, "query_plan": shipped}):
+                for name, overrides in ((None, None), *baselines.BASELINES.items()):
+                    for reranker in (True, False):
+                        with self.subTest(shipped=shipped, baseline=name, reranker=reranker):
+                            plan = baselines.effective_query_plan(overrides)
+                            self.assertIn(plan, ("on", "off"))
+                            pinned = {**(overrides or {}), "query_plan": plan}
+                            expected = baselines.expected_config_hash(overrides, reranker=reranker)
+                            self.assertIsInstance(expected, str)
+                            self.assertEqual(baselines.expected_config_hash(pinned, reranker=reranker), expected)
 
     def test_controlling_reservation_override_is_hashed_with_the_shipped_configuration(self) -> None:
         overrides = {"reservations.controlling": 1}
@@ -319,6 +356,8 @@ class Baselines(unittest.TestCase):
                          {**overrides, **required})
         reader.read.assert_called_with(treeconfig.Request({**overrides, **required}, True))
         self.assertTrue(baselines.query_plan_on(overrides, reader=reader))
+        self.assertEqual(baselines.effective_query_plan(overrides, reader=reader), "on")
+        reader.read.assert_called_with(treeconfig.Request(overrides, True))
         self.assertEqual(baselines.expected_config_hash(overrides, reranker=False, thinking_budget=2,
                                                         sampling=SAMPLING_IDS[0], reader=reader), digest)
         reader.read.assert_called_with(treeconfig.Request(overrides, False, 2, SAMPLING_IDS[0]))
@@ -338,8 +377,10 @@ class Baselines(unittest.TestCase):
         self.assertEqual(baselines.merge_overrides(None, tuple(overrides.items()), reader=reader), problem)
         self.assertEqual(baselines.merge_required_overrides("fictitious-slice", None, overrides, reader=reader), problem)
         self.assertEqual(baselines.query_plan_on(overrides, reader=reader), problem)
+        self.assertEqual(baselines.effective_query_plan(overrides, reader=reader), problem)
         self.assertEqual(baselines.expected_config_hash(overrides, reranker=True, reader=reader), problem)
         reader.read.return_value = "override_not_allowed"
         self.assertEqual(baselines.merge_overrides(None, tuple(overrides.items()), reader=reader), OVERRIDE_REFUSALS[-1][2])
         self.assertEqual(baselines.expected_config_hash(overrides, reranker=True, reader=reader), OVERRIDE_REFUSALS[-1][2])
         self.assertFalse(baselines.query_plan_on(overrides, reader=reader))
+        self.assertIsNone(baselines.effective_query_plan(overrides, reader=reader))

@@ -7,7 +7,7 @@ The release registry on the box (`/data/registry`, in the backup set) is the onl
 ## 1. When a build is due
 
 - A **pin-watch proposal** on a built pin moves the base (`images.postgres`, the stock base moved) or a watched build argument. An argument may be watched at an apt index, as `images.postgres.build_args.PGBACKREST_VERSION` is when PGDG publishes a newer pgBackRest, or on PyPI (`pypi_project` in the lock's `watch` entry; a newer stable release). Its hosted checks are red by design until the rebuild.
-- A proposal on `images.gideon-parse.build_args.DOCLING_VERSION` needs one step before the rebuild. The image's other packages were resolved together with Docling, so its two package files are resolved again first (§2, "A Docling proposal").
+- A proposal on `images.gideon-parse.build_args.DOCLING_VERSION` needs one step before the rebuild. The image's other packages were resolved together with Docling, so the build tool's `--resolve` writes its two package files again first (§2, "A Docling proposal").
 - A change under `images/<name>/` requires a rebuild because the Dockerfile and the build files are build inputs. The lock's `inputs_digest` stops matching and the hosted checks go red.
 - A new built pin, written with `digest: unbuilt` and `inputs_digest: unbuilt`.
 
@@ -52,23 +52,32 @@ The `gideon-parse` smoke runs with no network, as the service does. It prints th
 The two images start from the same base tag, and a lock test holds the tags equal so both run one interpreter line.
 
 - **A digest refresh under the same tag** lands for each image by its own proposal and its own rebuild, in either order. The two base digests may differ in between.
-- **A tag change** arrives as one proposal for each image, and neither passes the hosted checks alone. Check out one proposal's branch, type the other image's `base` and `base_digest` there, build and check both images, and merge that one pull request. Leave the other open. The next pin-watch run finds `main` carrying its value and withdraws it.
+- **A tag change** arrives as one proposal for each image, and neither passes the hosted checks alone. Check out one proposal's branch, type the other image's `base` and `base_digest` there, build and check both images, and merge that one pull request. Leave the other open. The next pin-watch run finds `main` carrying its value and withdraws it. For `gideon-parse`, resolve its package set as in "A Docling proposal" step 1, after step 1's mirror from that branch and before its build, because the package files name wheels built for the old interpreter, which do not install on the new one.
 
 ### A Docling proposal
 
 The pin watch follows Docling alone in the `gideon-parse` image. Every other package there moves only when the set is resolved again, because Docling's own version ranges decide which versions fit together. The proposal's hosted checks are red until the steps below are done, and editing one line of a package file by hand leaves them red as well.
 
-1. Check out the proposal's branch. In a container on the pin's base, resolve Docling with its OCR extras at the proposed version, against both indexes, and keep pip's report:
+1. Check out the proposal's branch, mirror the base from that checkout as in step 1 above, so that the mirror reads the branch's lock, and resolve the set:
 
    ```bash
+   sudo python3 -m tools.imagebuild gideon-parse --to 127.0.0.1:5000 --resolve
+   ```
+
+   The command reads the lock as the branch has it, so it also serves a base tag change and a fresh resolution at the same Docling version. In a container on the pin's mirrored base, it resolves Docling with its OCR extras at the lock's version against PyPI and PyTorch's index of processor-only wheels, as this pip command does, and then runs `pip check` over what it installed:
+
+   ```text
    pip --isolated install --ignore-installed --only-binary=:all: --no-cache-dir --index-url https://pypi.org/simple --extra-index-url https://download.pytorch.org/whl/cpu --report <report>.json "docling[rapidocr,onnxruntime]==<version>"
    ```
 
-2. Write `torch` and `torchvision` into `images/gideon-parse/requirements-torch.txt`, at their `+cpu` versions and with the SHA-256 the report gives.
-3. Write every other package in the report into `images/gideon-parse/requirements.txt`, with the SHA-256 PyPI publishes for that wheel. Do this whichever index the report names, because PyTorch's index also serves a few ordinary packages and publishes no digest for some of them. Replace each file whole, with the names normalized and sorted. If PyPI does not serve a package at the resolved version, leave the proposal open and ask the developer.
-4. Build, check, and commit as in steps 1–4 above, with both package files in the same commit as `images.lock` and `tests/fixtures/render/`. The build refuses when the installed Docling is not the version the lock names.
+   It writes `torch` and `torchvision` at their `+cpu` versions into `requirements-torch.txt`, with the SHA-256 PyTorch's index gives. Every other package goes into `requirements.txt` with the SHA-256 PyPI publishes for that wheel, whichever index served it, because PyTorch's index also serves a few ordinary packages and publishes no digest for some of them. Each file is replaced whole, with the names normalized and sorted, and the `resolved` row names each file's package count and whether its contents changed. A `note` row names a package whose digest on PyTorch's index differs from PyPI's, and the file holds PyPI's.
 
-A fix in one of the other packages therefore reaches the image at the next Docling proposal, or sooner when a person resolves the set again at the same Docling version.
+   When a check fails, the command writes neither file and its refusal names the package and the fix. A failed resolution or a failed `pip check` means the proposed version does not install cleanly on the base. A package PyPI does not serve at the resolved wheel, a wheel PyPI has yanked, and a Docling release that no longer offers one of the two OCR extras each leave the proposal open: ask the developer, since a missing extra would take the image's OCR packages with it.
+
+2. Build, check, and commit as in steps 1–4 above, with both package files in the same commit as `images.lock` and `tests/fixtures/render/`. The build refuses when the installed Docling is not the version the lock names.
+3. Before the merge, converge the `gideon-ci` sibling stack from the proposal's branch with `sudo python3 -m tools.cistack up` and convert one PDF in its `gideon-parse-1` container on the rebuilt image. The conversion shows that both models still load from folders named `<owner>--<name>`, that the pipeline still accepts the option names that turn OCR, remote services, and plugins off, and that no OCR engine was built. A Docling release can change any of these without failing the build's smoke check, which loads no model and converts nothing.
+
+A fix in one of the other packages therefore reaches the image at the next Docling proposal, or sooner when the command is run again at the same Docling version and followed by steps 2 and 3.
 
 ### Several proposals for one image
 

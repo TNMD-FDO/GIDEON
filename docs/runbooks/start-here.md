@@ -11,7 +11,7 @@ Each item gives a command, when there is one, and the runbook section with its s
 - When a page with subject `[GIDEON <office>] FIRING: <rule>` arrives, run `gideon status`, then follow the rule's row. [docs/runbooks/observability.md §4](observability.md)
 - `Upstream watch notice` pages only the maintaining office. Run `gideon proposals` to see what to cut. Receiving offices owe nothing. The release ships the lockfile. [docs/runbooks/release-files.md §10](release-files.md)
 - Planned restore or driver move: `window set --silence` per rule it trips; backup-target windows: by hand. [docs/runbooks/observability.md §5](observability.md)
-- `Proposals waiting`: fired `gideon proposals` rows go to the developer for a ruling; rated answers to `gideon feedback review --reviewer <role-id>`. [docs/runbooks/observability.md §10](observability.md); [docs/runbooks/release-files.md §7](release-files.md)
+- `Proposals waiting`: fired `gideon proposals` rows go to the developer for a ruling; rated answers to `gideon feedback review --reviewer <role-id>`. [docs/runbooks/observability.md §10](observability.md); [docs/runbooks/release-files.md §7](release-files.md); [docs/runbooks/feedback-review.md §2](feedback-review.md)
 
 ## 3. Once a week
 
@@ -20,12 +20,11 @@ Each item gives a command, when there is one, and the runbook section with its s
 - The maintaining office rebuilds a built-pin proposal on the box before merging. [docs/runbooks/built-images.md §2](built-images.md)
 - A frontend or model bump goes to the developer for its proof and release decision. [docs/runbooks/model-upgrade.md §2](model-upgrade.md)
 
-## 4. Once a month
+## 4. A review is waiting
 
-- First, run `gideon eval candidates --out /root/candidates/<YYYY-MM>`; read the page with `less` on the box and write candidates in your own words. [docs/runbooks/feedback-packet.md §1](feedback-packet.md)
-- Next, run `gideon proposals`; read its guardrail section, inspect each report in the same packet, and bring reports to the developer. [docs/runbooks/guardrail.md §3](guardrail.md)
-- Last, delete that month's packet after both reviews. [docs/runbooks/feedback-packet.md §8](feedback-packet.md)
-- When reviewing kept ratings, run `gideon feedback review --reviewer <role-id>` and write candidate questions in your own words. [docs/runbooks/feedback-packet.md §6](feedback-packet.md)
+- Run `gideon proposals` and read its `review`, `feedback`, and `guardrail` sections. [docs/runbooks/guardrail.md §3](guardrail.md)
+- Run `gideon feedback review --reviewer <role-id>` and write candidate questions in your own words. [docs/runbooks/feedback-review.md §2](feedback-review.md); [docs/runbooks/feedback-review.md §5](feedback-review.md)
+- When a reported refusal comes up in the queue, read it and rule on it within the office. [docs/runbooks/guardrail.md §3](guardrail.md)
 
 ## 5. Upgrade day
 
@@ -44,7 +43,7 @@ Each item gives a command, when there is one, and the runbook section with its s
 - After an engine or driver change, run `gideon engine verify`. [docs/runbooks/model-upgrade.md §7](model-upgrade.md)
 - When `gideon upgrade <tag>` or `gideon preflight` refuses on `hardware-profile` naming GPU count or DRAM, the box is under its profile's floor. [docs/runbooks/install-upgrade.md §12](install-upgrade.md)
 - When someone joins or leaves, change the directory group, then run `gideon users reconcile --now`. [docs/runbooks/office-services-setup.md §1](office-services-setup.md)
-- Any command's refusal prints its fix; follow the refusal for that command. [docs/runbooks/install-upgrade.md §4](install-upgrade.md); [docs/runbooks/feedback-packet.md §9](feedback-packet.md)
+- Any command's refusal prints its fix; follow the refusal for that command. [docs/runbooks/install-upgrade.md §4](install-upgrade.md); [docs/runbooks/feedback-review.md §7](feedback-review.md)
 
 ## 7. Corpus work
 

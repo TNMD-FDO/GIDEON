@@ -49,7 +49,7 @@ class SiteSchema(unittest.TestCase):
             elif (
                 kind == "string list"
                 or kind == "non-empty string list"
-                or kind == "CIDR list"
+                or kind == "IPv4 CIDR list"
                 or kind == "IPv4 CIDR list or empty"
             ):
                 self.assertEqual(leaf["type"], "array")
@@ -59,7 +59,7 @@ class SiteSchema(unittest.TestCase):
 
             if spec.allowed_values:
                 if kind in (
-                    "string list", "non-empty string list", "CIDR list",
+                    "string list", "non-empty string list", "IPv4 CIDR list",
                     "IPv4 CIDR list or empty",
                 ):
                     self.assertEqual(leaf["items"]["enum"], list(spec.allowed_values))

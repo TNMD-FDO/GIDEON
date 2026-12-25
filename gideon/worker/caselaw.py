@@ -30,6 +30,7 @@ from . import (
     fetch,
     opiniontext,
     sectionauthors,
+    sectionforms,
     sections,
     staging,
     treatment,
@@ -111,6 +112,10 @@ PRESENT_SQL: Final = (
     "AND s.typed_by IN ('row', 'line') AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
     "AND NOT EXISTS (SELECT 1 FROM section_authors AS sa "
     "WHERE sa.section_id = s.section_id AND sa.pipeline = s.pipeline)) AS section_authors_missing, "
+    "EXISTS (SELECT 1 FROM sections AS s WHERE s.doc_id = d.doc_id AND s.pipeline = %s "
+    "AND s.section_type IN ('concurrence', 'dissent', 'concurrence_dissent') "
+    "AND NOT EXISTS (SELECT 1 FROM section_forms AS sf "
+    "WHERE sf.section_id = s.section_id AND sf.pipeline = s.pipeline)) AS section_forms_missing, "
     "o.precedential "
     "FROM opinions AS o JOIN documents AS d ON d.doc_id = o.doc_id "
     "WHERE d.source = %s AND d.source_snapshot = %s AND o.court = %s"
@@ -137,6 +142,7 @@ WRITE_DATE_CONTRADICTIONS_SQL: Final = (
     "UPDATE opinions SET decided_date_contradicted = %s WHERE doc_id = ANY(%s)"
 )
 READ_AUTHORED_SECTION_IDS_SQL: Final = "SELECT section_id FROM section_authors WHERE doc_id = %s AND pipeline = %s"
+READ_FORMED_SECTION_IDS_SQL: Final = "SELECT section_id FROM section_forms WHERE doc_id = %s AND pipeline = %s"
 FINISH_READY_SQL: Final = (
     "UPDATE documents SET status = 'ready', sha256 = %s, canonical_text_sha256 = %s, "
     "ingested_at = %s, anchored_at = %s, citations_parsed_at = %s, "
@@ -144,6 +150,9 @@ FINISH_READY_SQL: Final = (
 )
 SECTION_AUTHOR_SQL: Final = (
     "INSERT INTO section_authors (section_id, doc_id, pipeline, author, basis) VALUES (%s, %s, %s, %s, %s)"
+)
+SECTION_FORM_SQL: Final = (
+    "INSERT INTO section_forms (section_id, doc_id, pipeline, form) VALUES (%s, %s, %s, %s)"
 )
 ANCHORED_SQL: Final = "UPDATE documents SET anchored_at = %s WHERE doc_id = %s"
 READ_SECTIONS_SQL: Final = (
@@ -223,6 +232,7 @@ class PresentRow:
     en_banc_read: bool
     citation_count_read: bool
     section_authors_missing: bool
+    section_forms_missing: bool
     precedential: str
 
     def treated_at(self, pipeline: str) -> bool:
@@ -280,6 +290,9 @@ class IngestCounts:
     en_banc_by_rule: Mapping[enbanc.RuleName, int]
     section_authored: int
     section_author_mismatched: int
+    section_formed: int  # documents given form rows
+    section_forms_kept: int  # inserted rows with a non-null form
+    section_form_mismatched: int
     precedential_rewritten: int
     citation_count_backfilled: int
     citation_count_positive: int
@@ -306,6 +319,10 @@ class DocumentRecord(Protocol):
     def read_authored_section_ids(self, doc_id: str, pipeline: str) -> frozenset[str]: ...
     def write_section_authors(
         self, doc_id: str, pipeline: str, rows: tuple[sectionauthors.SectionAuthorRow, ...],
+    ) -> None: ...
+    def read_formed_section_ids(self, doc_id: str, pipeline: str) -> frozenset[str]: ...
+    def write_section_forms(
+        self, doc_id: str, pipeline: str, rows: tuple[sectionforms.SectionFormRow, ...],
     ) -> None: ...
     def read_volume_dates(
         self, source: str, snapshot_date: date, court: str,
@@ -380,7 +397,9 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
     ) -> dict[int, PresentRow]:
         """Read existing opinion states for one source, snapshot, and court."""
 
-        rows = self._run(((PRESENT_SQL, (pipeline, pipeline, pipeline, source, snapshot_date, court)),), read=True)
+        rows = self._run((
+            (PRESENT_SQL, (pipeline, pipeline, pipeline, pipeline, source, snapshot_date, court)),
+        ), read=True)
         return {
             int(opinion_id): PresentRow(
                 str(doc_id), str(status), int(attempts),
@@ -391,12 +410,12 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
                 str(treated_under) if treated_under is not None else None,
                 str(treated_pipeline) if treated_pipeline is not None else None,
                 bool(chunked), bool(named), bool(flagged), bool(authored), bool(en_banc_read),
-                bool(citation_count_read), bool(section_authors_missing), str(precedential),
+                bool(citation_count_read), bool(section_authors_missing), bool(section_forms_missing), str(precedential),
             )
             for opinion_id, doc_id, status, attempts, text_source, sha256,
             canonical_sha256, sectioned, anchored, cited, treated_under,
             treated_pipeline, chunked, named, flagged, authored, en_banc_read,
-            citation_count_read, section_authors_missing, precedential in rows
+            citation_count_read, section_authors_missing, section_forms_missing, precedential in rows
         }
 
     def begin(self, document: NewDocument, opinion: NewOpinion) -> None:
@@ -461,6 +480,22 @@ class PsycopgRecord(documents.PsycopgDocumentRecord):
 
         self._run(tuple(
             (SECTION_AUTHOR_SQL, (row.section_id, doc_id, pipeline, row.author, row.basis))
+            for row in rows
+        ))
+
+    def read_formed_section_ids(self, doc_id: str, pipeline: str) -> frozenset[str]:
+        """Read the section ids with a form row for this document and pipeline."""
+
+        rows = self._run(((READ_FORMED_SECTION_IDS_SQL, (doc_id, pipeline)),), read=True)
+        return frozenset(section_id for (section_id,) in rows)
+
+    def write_section_forms(
+        self, doc_id: str, pipeline: str, rows: tuple[sectionforms.SectionFormRow, ...],
+    ) -> None:
+        """Commit one document's section form rows together."""
+
+        self._run(tuple(
+            (SECTION_FORM_SQL, (row.section_id, doc_id, pipeline, row.form))
             for row in rows
         ))
 
@@ -612,6 +647,7 @@ class _PendingSectionAuthor:
 
 
 _SectionAuthorQueue = dict[str, tuple[_PendingSectionAuthor, ...]]
+_SectionFormQueue = dict[str, tuple[sectionforms.SectionFormRow, ...]]
 
 
 @dataclass(slots=True)
@@ -646,6 +682,9 @@ class _Progress:
     error: str = "-"
     section_authored: int = 0
     section_author_mismatched: int = 0
+    section_formed: int = 0
+    section_forms_kept: int = 0
+    section_form_mismatched: int = 0
     precedential_rewritten: int = 0
     citation_count_backfilled: int = 0
     citation_count_positive: int = 0
@@ -666,7 +705,8 @@ class _Progress:
             self.pgmap_checked, self.pgmap_disagreeing, self.cited,
             self.treated, self.signalled, self.chunked, self.named, self.flagged, self.authored,
             self.en_banc_backfilled, self.en_banc_true, dict(self.en_banc_by_rule),
-            self.section_authored, self.section_author_mismatched, self.precedential_rewritten,
+            self.section_authored, self.section_author_mismatched,
+            self.section_formed, self.section_forms_kept, self.section_form_mismatched, self.precedential_rewritten,
             self.citation_count_backfilled, self.citation_count_positive,
             self.citation_count_zero, self.citation_count_blank,
             self.date_contradiction_rows_written, dict(self.date_contradicted_by_reporter),
@@ -689,6 +729,7 @@ def _log(progress: _Progress, action: str) -> None:
         "pgmap_checked=%d pgmap_disagreeing=%d cited=%d treated=%d "
         "signalled=%d chunked=%d named=%d flagged=%d authored=%d "
         "en_banc_backfilled=%d section_authored=%d section_author_mismatched=%d "
+        "section_formed=%d section_forms_kept=%d section_form_mismatched=%d form_rule=%d "
         "precedential_rewritten=%d en_banc_true=%d en_banc_by_rule=%s%s en_banc_rule=%d "
         "citation_count_backfilled=%d citation_count_positive=%d citation_count_zero=%d citation_count_blank=%d "
         "ambiguous=%d seconds=%.3f error=%s",
@@ -699,6 +740,7 @@ def _log(progress: _Progress, action: str) -> None:
         progress.treated, progress.signalled, progress.chunked, progress.named,
         progress.flagged, progress.authored, progress.en_banc_backfilled,
         progress.section_authored, progress.section_author_mismatched,
+        progress.section_formed, progress.section_forms_kept, progress.section_form_mismatched, sectionforms.FORM_RULE,
         progress.precedential_rewritten, progress.en_banc_true,
         ",".join(f"{rule}={count}" for rule, count in sorted(progress.en_banc_by_rule.items())) or "-",
         volume_dates, enbanc.EN_BANC_RULE,
@@ -924,6 +966,20 @@ def _queue_section_authors(
         queue[doc_id] = tuple(pending)
 
 
+def _queue_section_forms(
+    queue: _SectionFormQueue, doc_id: str,
+    section_rows: tuple[NewSection, ...], section_result: tuple[sections.Section, ...],
+    *, formed_section_ids: frozenset[str] = frozenset(),
+) -> None:
+    pending = tuple(
+        sectionforms.SectionFormRow(row.section_id, section.form)
+        for row, section in zip(section_rows, section_result, strict=True)
+        if section.section_type in _SEPARATE_TYPES and row.section_id not in formed_section_ids
+    )
+    if pending:
+        queue[doc_id] = pending
+
+
 def _anchor_rows(
     doc_id: str, pipeline: str, parsed: opiniontext.Parsed,
     section_result: tuple[sections.Section, ...],
@@ -1000,7 +1056,7 @@ def _parse_opinion(
     citing: treatment.Geography, cluster_court: Mapping[int, str],
     geography: Mapping[str, treatment.Geography],
     pipeline: Pipeline, count: Counter,
-    *, author: str, section_author_queue: _SectionAuthorQueue,
+    *, author: str, section_author_queue: _SectionAuthorQueue, section_form_queue: _SectionFormQueue,
 ) -> None:
     if chosen is None:
         record.finish_failed(doc_id, "no-text", clock())
@@ -1038,6 +1094,7 @@ def _parse_opinion(
         signal_rows, chunk_rows,
     )
     _queue_section_authors(section_author_queue, doc_id, section_rows, section_result, author)
+    _queue_section_forms(section_form_queue, doc_id, section_rows, section_result)
     progress.ready += 1
     progress.anchored += 1
     progress.pgmap_checked += checked
@@ -1065,11 +1122,12 @@ def _read_original(
     return present.text_source, parsed
 
 
-def _backfill_section_authors(
+def _backfill_section_readings(
     record: DocumentRecord, present: PresentRow, pipeline: str, staged_text: Mapping[str, str],
-    *, opinion_type: str, per_curiam: bool, author: str, queue: _SectionAuthorQueue,
+    *, opinion_type: str, per_curiam: bool, author: str,
+    section_author_queue: _SectionAuthorQueue, section_form_queue: _SectionFormQueue,
 ) -> bool:
-    """Queue staged section authors if the walk reproduces the recorded sections."""
+    """Queue missing author and form readings if the walk reproduces the recorded sections."""
 
     chosen = opiniontext.choose(staged_text)
     if chosen is None or chosen[0] != present.text_source:
@@ -1090,10 +1148,17 @@ def _backfill_section_authors(
         for row, saved in zip(section_rows, recorded, strict=True)
     ):
         return False
-    authored_section_ids = record.read_authored_section_ids(present.doc_id, pipeline)
-    _queue_section_authors(
-        queue, present.doc_id, section_rows, section_result, author, authored_section_ids=authored_section_ids,
-    )
+    if present.section_authors_missing:
+        authored_section_ids = record.read_authored_section_ids(present.doc_id, pipeline)
+        _queue_section_authors(
+            section_author_queue, present.doc_id, section_rows, section_result, author,
+            authored_section_ids=authored_section_ids,
+        )
+    if present.section_forms_missing:
+        formed_section_ids = record.read_formed_section_ids(present.doc_id, pipeline)
+        _queue_section_forms(
+            section_form_queue, present.doc_id, section_rows, section_result, formed_section_ids=formed_section_ids,
+        )
     return True
 
 
@@ -1107,6 +1172,7 @@ def _backfill(
     geography: Mapping[str, treatment.Geography],
     pipeline: Pipeline, count: Counter,
     section_author_queue: _SectionAuthorQueue,
+    section_form_queue: _SectionFormQueue,
 ) -> None:
     if present.canonical_text_sha256 is None:
         raise CaselawFailure("text-mismatch")
@@ -1134,6 +1200,7 @@ def _backfill(
             citation_rows, signal_rows, chunk_rows, clock(),
         )
         _queue_section_authors(section_author_queue, present.doc_id, section_rows, section_result, author)
+        _queue_section_forms(section_form_queue, present.doc_id, section_rows, section_result)
         progress.sectioned += 1
         progress.anchored += 1
         progress.pgmap_checked += checked
@@ -1265,7 +1332,7 @@ def _mark_date_contradictions(
 
 
 def ingest(
-    snapshots_root: Path, work_root: Path, store_root: Path,
+    work_root: Path, store_root: Path,
     label: str, snapshot: str, court: str, limit: int | None, job: int,
     record: DocumentRecord,
     *, courts: Mapping[str, Mapping[str, object]] | None = None,
@@ -1277,7 +1344,6 @@ def ingest(
 ) -> IngestCounts:
     """Stream one staged court into document rows and stored text objects."""
 
-    del snapshots_root
     started = monotonic()
     progress = _Progress(job, label, court, started, started, monotonic)
     try:
@@ -1325,6 +1391,7 @@ def ingest(
                 present = record.present(source, snapshot_date, court, pipeline)
                 host = RealHost()
                 section_author_queue: _SectionAuthorQueue = {}
+                section_form_queue: _SectionFormQueue = {}
                 with _table_rows(court_dir, "opinions", _OPINION_COLUMNS, progress) as (columns, rows):
                     for fields, _ in itertools.islice(rows, limit):
                         progress.seen += 1
@@ -1365,14 +1432,16 @@ def ingest(
                                 record, previous, _cluster_precedential(cluster, level, appendix_only), progress,
                             )
                         if (previous is not None and previous.status == "ready"
-                                and previous.sectioned and previous.section_authors_missing):
+                                and previous.sectioned
+                                and (previous.section_authors_missing or previous.section_forms_missing)):
                             staged_text = {name: fields[columns[name]] for name in opiniontext.TEXT_SOURCES}
-                            if not _backfill_section_authors(
+                            if not _backfill_section_readings(
                                 record, previous, pipeline, staged_text,
                                 opinion_type=opinion_type, per_curiam=per_curiam, author=author,
-                                queue=section_author_queue,
+                                section_author_queue=section_author_queue, section_form_queue=section_form_queue,
                             ):
-                                progress.section_author_mismatched += 1
+                                progress.section_author_mismatched += int(previous.section_authors_missing)
+                                progress.section_form_mismatched += int(previous.section_forms_missing)
                         if (previous is not None and previous.status == "ready"
                                 and not (previous.sectioned and previous.anchored
                                          and previous.cited and previous.treated_at(pipeline)
@@ -1386,6 +1455,7 @@ def ingest(
                                 geography=geography,
                                 pipeline=selected_pipeline, count=count,
                                 section_author_queue=section_author_queue,
+                                section_form_queue=section_form_queue,
                             )
                             continue
                         # Only a processing row is unfinished; every other status is final here.
@@ -1441,7 +1511,7 @@ def ingest(
                                 find, cite_map.get,
                                 geography[court], cluster_court, geography,
                                 selected_pipeline, count,
-                                author=author, section_author_queue=section_author_queue,
+                                author=author, section_author_queue=section_author_queue, section_form_queue=section_form_queue,
                             )
                         except CaselawFailure as exc:
                             if active_doc is not None and exc.reason in {
@@ -1465,6 +1535,10 @@ def ingest(
                             author_rows.append(sectionauthors.SectionAuthorRow(section.section_id, author, basis))
                         record.write_section_authors(doc_id, pipeline, tuple(author_rows))
                         progress.section_authored += 1
+                for doc_id, pending_forms in section_form_queue.items():
+                    record.write_section_forms(doc_id, pipeline, pending_forms)
+                    progress.section_formed += 1
+                    progress.section_forms_kept += sum(row.form is not None for row in pending_forms)
                 if level == "circuit":
                     _mark_date_contradictions(record, source, snapshot_date, progress)
             except BaseException:

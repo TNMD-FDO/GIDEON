@@ -48,6 +48,7 @@ EXCLUDED_PREFIXES = (
     "tools/tracker.py",  # the tracker board
     "tools/cycles.py",  # the cycles record
     "tools/proofs.py",  # the proofs queue
+    "tools/rendered.py",  # the rendered tree reader
     "tools/testchanges.py",  # the land check reads omitted plans
     "tools/references.py",  # import a checked reference into the development checkout
     "tools/replay",  # the implement-phase replay engine
@@ -63,6 +64,7 @@ EXCLUDED_PREFIXES = (
     "tests/test_tracker.py",  # the tracker board's tests
     "tests/test_cycles.py",  # the cycles record's tests
     "tests/test_proofs.py",  # the proofs queue's tests
+    "tests/test_rendered.py",  # the rendered tree reader's tests
     "tests/test_testchanges.py",  # the land check's tests
     "tests/test_references_tool.py",  # the reference importer's tests
     "tests/test_replay.py",  # the replay engine's tests

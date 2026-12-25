@@ -196,6 +196,7 @@ def inputs(**overrides: object) -> RenderInputs:
         images=images,
         facts=HostFacts(("GPU-a", "GPU-b"), service_gid=4242),
         profile=profile,
+        unserved=models.unserved,
         templates=render_templates(),
         release="fixture",
         secrets={
@@ -500,6 +501,11 @@ class Compose(unittest.TestCase):
             worker.CORPUS_DATABASE_NAME_ENV: worker.WORKER_DATABASE_NAME,
             worker.CORPUS_DATABASE_ROLE_ENV: SIBLING_READER_ROLE,
             worker.CORPUS_PASSWORD_FILE_ENV: f"/run/secrets/{CI_CORPUS_SECRET_NAME}",
+            worker.READER_DATABASE_HOST_ENV: worker.WORKER_DATABASE_HOST,
+            worker.READER_DATABASE_PORT_ENV: str(worker.WORKER_DATABASE_PORT),
+            worker.READER_DATABASE_NAME_ENV: worker.READER_DATABASE_NAME,
+            worker.READER_DATABASE_ROLE_ENV: worker.READER_ROLE,
+            worker.READER_PASSWORD_FILE_ENV: f"/run/secrets/{worker.READER_SECRET_NAME}",
             worker.EMBED_URL_ENV: f"http://{EMBED_RELAY_SERVICE_NAME}:{EMBED.port}",
             worker.SERVING_CEILING_CHUNKS_ENV: str(
                 CI_QDRANT_MEMORY_GB * GIGABYTE // render_inputs.profile.chunk_guards.resident_bytes_per_chunk
@@ -509,6 +515,7 @@ class Compose(unittest.TestCase):
         assert isinstance(secrets, list)
         self.assertEqual(sibling["secrets"], [*secrets, CI_CORPUS_SECRET_NAME])
         self.assertIn(EMBED_SECRET_NAME, secrets)
+        self.assertIn(worker.READER_SECRET_NAME, secrets)
         self.assertEqual(sibling["networks"], [NETWORK_NAME])
         self.assertEqual("memswap_limit" in sibling, not WorkerService.swap)
 
@@ -717,7 +724,7 @@ class Compose(unittest.TestCase):
             secrets[TURN_READER_SECRET_NAME],
             {"file": f"{CI_SECRETS_DIR}/{TURN_READER_SECRET_NAME}"},
         )
-        for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME):
+        for name in (EXTRACTION_SECRET_NAME, UPLOAD_SECRET_NAME, worker.READER_SECRET_NAME):
             self.assertEqual(secrets[name], {"file": f"{CI_SECRETS_DIR}/{name}"})
         for value in secrets.values():
             secret = mapping(value)

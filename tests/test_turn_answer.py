@@ -176,7 +176,10 @@ class TurnAnswer(unittest.TestCase):
                 self.assertIs(AnswerStep(end=end, _sentences=spans).has_checked_text, expected)
 
     def test_cited_text_requires_a_citation_on_a_shown_terminal_sentence(self) -> None:
-        citation = PlacedCitation(21, " ", "Fictitious Harbor v. Beacon [1]", 1, "full", "Fictitious Harbor v. Beacon", None)
+        citation = PlacedCitation(
+            21, " ", "Fictitious Harbor v. Beacon [1]", 1, "full", "Fictitious Harbor v. Beacon", None,
+            None, "none", "Fictitious Harbor v. Beacon",
+        )
         uncited = SentenceSpan(0, 10, "analysis", "sentence")
         cited = SentenceSpan(11, 21, "source_claim", "sentence", citations=(citation,))
         removed = replace(cited, shown="removed")
@@ -207,6 +210,7 @@ class TurnAnswer(unittest.TestCase):
         text = " ".join((first, notice.REMOVAL_NOTICE, second, third))
         cited = PlacedCitation(
             len(first) - 1, " ", "Fictitious Harbor v. Beacon [2]", 2, "full", "Fictitious Harbor v. Beacon", None,
+            None, "none", "Fictitious Harbor v. Beacon",
         )
         last_offset = text.index(third) + len(third) - 1
         spans = (
@@ -217,7 +221,10 @@ class TurnAnswer(unittest.TestCase):
             SentenceSpan(
                 text.index(third), len(text), "source_claim", "sentence", citations=(
                     replace(cited, offset=last_offset),
-                    replace(cited, offset=last_offset, passage=1, text="Fictitious Quay [1]", bare_text="Fictitious Quay"),
+                    replace(
+                        cited, offset=last_offset, passage=1, text="Fictitious Quay [1]",
+                        bare_text="Fictitious Quay", full_bare_text="Fictitious Quay",
+                    ),
                 ),
             ),
         )
@@ -254,6 +261,7 @@ class TurnAnswer(unittest.TestCase):
         placed: events.CitationPayload = {
             "offset": 0, "passage": CITATION_HIT.number, "before": "", "text": rendered,
             "form": "full", "bare_text": CITATION_HIT.case_name or "", "unpinciteable_line": None,
+            "pages": None, "pincite": "none", "full_bare_text": CITATION_HIT.case_name or "",
         }
         spans = [sentence_payload("", "source_claim", citations=(placed,))]
         for trailing in ("", "\n"):
@@ -695,6 +703,7 @@ class TurnAnswer(unittest.TestCase):
         placed: events.CitationPayload = {
             "offset": len(clean) - 1, "passage": hit.number, "before": " ", "text": rendered,
             "form": "full", "bare_text": hit.case_name or "", "unpinciteable_line": None,
+            "pages": None, "pincite": "none", "full_bare_text": hit.case_name or "",
         }
         quotation: events.QuotationPayload = {"start": clean.index("“"), "end": len(clean) - 1, "whole": False}
         span = {**sentence_payload(clean, "source_claim", citations=(placed,)), "quotations": [quotation]}
@@ -722,6 +731,7 @@ class TurnAnswer(unittest.TestCase):
         placed: events.CitationPayload = {
             "offset": len(claim), "passage": hit.number, "before": " ", "text": rendered,
             "form": "full", "bare_text": hit.case_name or "", "unpinciteable_line": None,
+            "pages": None, "pincite": "none", "full_bare_text": hit.case_name or "",
         }
         quotation: events.QuotationPayload = {"start": claim.index("“"), "end": len(claim), "whole": True}
         spans = [
@@ -750,6 +760,55 @@ class TurnAnswer(unittest.TestCase):
                     assert terminal.report is not None
                     self.assertEqual(terminal.report.sentences_checked, 2)
                     self.assertEqual(terminal.report.tallies["quote_verbatim"]["passed"], 1)
+
+    def test_heading_stream_never_takes_back_text_at_every_byte_split(self) -> None:
+        opening = "The fictitious ferry left [SRC:1].\n\n"
+        unsupported = "The fictitious keeper listed 729 lanterns.\n\n"
+        heading = "## Lantern — review"
+        body = "The fictitious harbor opened."
+        following = "The fictitious record describes the harbor.\n\n"
+        padding = following * (guardrail.LAG_CHARS // len(following) + 2)
+        chunks = (
+            opening + "## Un",
+            "used\n\n" + unsupported + "## Lantern —",
+            " review\n\nThe fictitious harbor opened [SRC:",
+            "1].\n\n" + padding,
+            "## Unused last",
+        )
+        expected = opening.replace(" [SRC:1]", "") + notice.REMOVAL_NOTICE + "\n\n" + heading + "\n\n" + body + "\n\n" + padding
+        raw = b"".join(
+            b"data: " + json.dumps(json.loads(payload({"content": chunk}, finish_reason=reason)), ensure_ascii=False).encode() + b"\n\n"
+            for chunk, reason in zip(chunks, (None, None, None, None, "stop"), strict=True)
+        ) + b"data: [DONE]\n\n"
+        for split in range(len(raw) + 1):
+            results = []
+            for unit in ("paragraph", "sentence"):
+                with self.subTest(split=split, unit=unit):
+                    reader = EventReassembler()
+                    items = reader.feed(raw[:split]) + reader.feed(raw[split:])
+                    self.assertFalse(reader.has_pending_bytes())
+                    mechanics = AnswerMechanics(
+                        stream_state(QUESTION, guardrail.EVAL_SOURCE), (CITATION_HIT,),
+                        {**RESEARCH_CONFIG, RELEASE_UNIT: unit}, **citation_inputs(),
+                    )
+                    terminal, released = self.consume(mechanics, items)
+                    self.assertIsNone(mechanics.failure)
+                    self.assertEqual((terminal.outcome, terminal.end), ("finished", "complete"))
+                    self.assertGreater(len(released), len(terminal.events))
+                    answer = terminal.answer_event({})
+                    assert answer is not None and terminal.report is not None
+                    final = event_data(answer, "answer")
+                    self.assertEqual(final["text"], expected)
+                    streamed = ""
+                    for release in released:
+                        text = event_data(release, "text")["text"]
+                        streamed += text
+                        self.assertTrue(final["text"].startswith(streamed))
+                        self.assertEqual(heading in text, body in text)
+                        self.assertNotIn("## Unused", text)
+                    self.assertEqual(streamed, final["text"])
+                    results.append((answer, replace(terminal.report, release_unit="paragraph")))
+            self.assertEqual(results[0], results[1])
 
     def test_a_tag_split_deadline_trips_before_release_at_every_stream_byte_split(self) -> None:
         head, tag, tail = TAGGED_DEADLINE.partition("[SRC:1]")
@@ -909,6 +968,7 @@ class TurnAnswer(unittest.TestCase):
             "offset": len(sourced), "passage": CITATION_HIT.number,
             "before": " ", "text": render_citation(CITATION_HIT),
             "form": "full", "bare_text": CITATION_HIT.case_name or "", "unpinciteable_line": None,
+            "pages": None, "pincite": "none", "full_bare_text": CITATION_HIT.case_name or "",
         }
         (release,) = finish.events
         analysis = [sentence_payload(sentence, offset=start) for start in range(0, len(prefix), len(sentence))]

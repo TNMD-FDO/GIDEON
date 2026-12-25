@@ -2,7 +2,7 @@
 by chat id and reports ids and figures.
 
 A thumbs-down in a tripped chat is a user's report of a false trip, which a
-person reads and rules on at the monthly review. Its rows are ``rated`` or
+person reads and rules on in the review queue. Its rows are ``rated`` or
 ``not fired`` and never ``fired``, so the report's fired count and ``status``'s
 waiting block pass them by. The eval identity's deliberate trips are outside it.
 """

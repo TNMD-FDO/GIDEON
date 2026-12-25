@@ -12,7 +12,7 @@ QUIET_WINDOW_START_HOUR: Final[int] = 19
 QUIET_WINDOW_END_HOUR: Final[int] = 6
 """The quiet window ends at 06:00 office time."""
 
-NIGHTLY_START_HOUR: Final[int] = 21
+NIGHTLY_START_HOUR: Final[int] = 22
 """The nightly timer's start in office time, set by E62."""
 
 WEEKEND_DAYS: Final[frozenset[int]] = frozenset({5, 6})

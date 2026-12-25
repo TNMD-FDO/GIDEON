@@ -168,12 +168,6 @@ def _run_cross_judge(args: argparse.Namespace) -> int:
     return host_cli._guarded("eval cross-judge", cross_judge_command.run_cross_judge, args)
 
 
-def _run_candidates(args: argparse.Namespace) -> int:
-    from gideon.improvement import packet
-
-    return host_cli._guarded("eval candidates", packet.run_candidates, args)
-
-
 def _run_proposals(args: argparse.Namespace) -> int:
     from gideon.improvement import proposals
 
@@ -661,26 +655,6 @@ def build_parser() -> menu.CommandParser:
     )
     eval_cross_judge.add_argument("--seed", type=int, metavar="<int>", help="seed for self-agreement, never 0")
     eval_cross_judge.set_defaults(handler=_run_cross_judge, command_path="eval cross-judge")
-    eval_candidates = eval_sub.add_parser(
-        "candidates",
-        help="write the month's rated-down turns as a packet",
-        description="write the month's rated-down turns as a candidate packet for a person; root-only",
-    )
-    eval_candidates.add_argument(
-        "--out",
-        required=True,
-        metavar="DIR",
-        help="an empty directory outside every backup-set root and checkout",
-    )
-    eval_candidates.add_argument(
-        "--month",
-        metavar="YYYY-MM",
-        help="the calendar month in office time (default: last month)",
-    )
-    eval_candidates.set_defaults(
-        handler=_run_candidates,
-        command_path="eval candidates",
-    )
 
     proposals = commands.add_parser(
         "proposals",

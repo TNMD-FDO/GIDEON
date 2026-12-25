@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import unittest
@@ -48,7 +49,14 @@ from gideon.host.render.stackroots import PRODUCTION_STACK
 from gideon.host.render.worker import METRICS_ROLE
 from gideon.host.report import Problem
 from gideon.host.sysio import Command, PathLike, RealHost
-from gideon.improvement import keptfeedback, owuifeedback, proposals, triggers
+from gideon.improvement import (
+    keptfeedback,
+    omissionruns,
+    owuifeedback,
+    proposals,
+    supportruns,
+    triggers,
+)
 from gideon.improvement.feedback import SectionRatings
 from gideon.improvement.sections import (
     FEEDBACK_WINDOW_DAYS,
@@ -81,6 +89,9 @@ NOW = datetime(2099, 1, 3, 12, tzinfo=UTC)
 DEMAND_SQL = demand.statement(NOW.timestamp())
 KEPT_FEEDBACK_SQL = keptfeedback.statement(NOW.timestamp(), retention.RETENTION_DAYS["1y"])
 SHAPE_SQL = shape.statement({"fictional-message"})
+OMISSION_SQL = omissionruns.statement(NOW.timestamp())
+SUPPORT_SQL = supportruns.statement(NOW.timestamp())
+CANDIDATES_PATH = Path("/tmp/gideon-status/candidates.txt")
 CERTIFICATE = "-----BEGIN CERTIFICATE-----\nFICTITIOUS\n-----END CERTIFICATE-----\n"
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text(encoding="utf-8")
 _SITE_CONFIG = site.load_site_text(SITE_TEXT).config
@@ -258,6 +269,7 @@ class ReadOnlyHost:
         self.x509_rc = x509_rc
         self.x509_stdout = x509_stdout
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
+        self.byte_reads: list[str] = []
         self.write_attempted = False
         for path in (*self.files, *self.directories):
             self.directories.update(parent.as_posix() for parent in Path(path).parents)
@@ -282,6 +294,8 @@ class ReadOnlyHost:
                     if isinstance(self.window_reply, OSError):
                         raise self.window_reply
                     return self._completed(command_argv, *self.window_reply)
+                if input in (OMISSION_SQL, SUPPORT_SQL):
+                    return self._completed(command_argv, self.psql_rc, "")
                 if input is not None and "FROM eval_runs" in input:
                     return self._completed(
                         command_argv, self.eval_run_rc, self.eval_run_stdout
@@ -372,9 +386,24 @@ class ReadOnlyHost:
         del path, missing_ok
         self._refuse_write()
 
+    def read_bytes(self, path: PathLike) -> bytes:
+        key = os.fspath(path)
+        self.byte_reads.append(key)
+        if key not in self.files:
+            raise FileNotFoundError(key)
+        return self.files[key].encode("utf-8")
+
     def stat(self, path: PathLike) -> os.stat_result:
-        del path
-        raise FileNotFoundError
+        key = os.fspath(path)
+        if key not in self.directories:
+            raise FileNotFoundError(key)
+        return os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 2, 0, 0, 0, 0, 0, 0))
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        key = os.fspath(path)
+        if key in self.files:
+            return os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        return self.stat(path)
 
     def chmod(self, path: PathLike, mode: int) -> None:
         del path, mode
@@ -536,6 +565,7 @@ class Status(unittest.TestCase):
                 argparse.Namespace(),
                 host=host,
                 site_path=site_path,
+                candidates_path=CANDIDATES_PATH,
                 rendered_dir=RENDERED,
                 staging=STAGING,
                 checkout_root=CHECKOUT,
@@ -1448,6 +1478,33 @@ class Status(unittest.TestCase):
             waiting,
             "review: the kept-turns reading is not bound Fix: Bind the kept-turns reader in the report context, then retry.",
         )
+
+    def test_committed_registry_prints_a_fired_candidates_trigger_on_the_build_box(self) -> None:
+        candidates = (
+            "# reviewed support-1 2098-09-01\nFictional waiting question?\n\n"
+            "# taken eval-v1 support-2 2098-08-01\nFictional taken question?\n"
+        )
+        for build_box in (True, False):
+            with self.subTest(build_box=build_box):
+                host = self.make_host(build_box=build_box)
+                host.files[os.fspath(CANDIDATES_PATH)] = candidates
+                host.files[os.fspath(secrets.secret_path(owuifeedback.ADMIN_KEY_SECRET))] = "fictional-admin-key"
+                client = FakeClient([_response({"items": [], "total": 0})])
+                factory = Mock(return_value=cast(owui.Client, client))
+                code, stdout, stderr, _ = self.run_status(host, FakeGrafana(), sections=None, owui_factory=factory)
+
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertNotIn("is not bound", stdout)
+                if build_box:
+                    [row] = (line for line in _developer_lines(stdout) if line.startswith("triggers:"))
+                    self.assertTrue(row.startswith(
+                        "triggers: eval-set-cut — any: accepted_waiting 1 at-least 30; "
+                        "oldest_waiting_days 124 at-least 90;"
+                    ), row)
+                    self.assertEqual(host.byte_reads, [os.fspath(CANDIDATES_PATH)])
+                else:
+                    self.assertNotIn("developer\n", stdout)
+                    self.assertEqual(host.byte_reads, [])
 
     def test_office_sections_share_feedback_and_rated_and_counted_rows_do_not_wait(self) -> None:
         stamp = int(NOW.timestamp()) - 10

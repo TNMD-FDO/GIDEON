@@ -469,7 +469,7 @@ class FakeHost:
     def _put_back_sql(self, command: tuple[str, ...], sql: str) -> subprocess.CompletedProcess[str]:
         assert str(Path(DRILL_ROOT) / "compose.yaml") in command
         if "FROM public.turn_log" in sql:
-            match = re.search(r"WHERE message_id = '([^']+)'", sql)
+            match = re.fullmatch(r"\\set v_message_id '([^']+)'", sql.splitlines()[0])
             assert match is not None
             message_id = match[1]
             assert len(self.turn_ids) == 2 and message_id == self.turn_ids[-1]
@@ -1414,11 +1414,45 @@ class StoreChecks(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(sum(sleeps), drillturn.ROW_WAIT_SECONDS)
         self.assertEqual(len(host.turn_ids), 2)
-        self.assertEqual(host.turn_row_ids, [host.turn_ids[1]] * (len(sleeps) + 1))
+        self.assertEqual(host.turn_row_ids, [host.turn_ids[1]] * len(sleeps))
         self.assertEqual(cast(Mapping[str, float], detail["seconds"])["served_turn"], 5.5)
         row = next(line for line in output.splitlines() if line.startswith("served-turn: refuse"))
         self.assertIn(f"no turn_log row arrived within {drillturn.ROW_WAIT_SECONDS} s", row)
         self.assertIn(report.command("engine verify"), row)
+        self._assert_engine_released_before_teardown(host)
+
+    def test_slow_empty_turn_row_query_does_not_count_against_the_wait(self) -> None:
+        host = self._live_host()
+        host.turn_row = None
+        wait = drillturn.ROW_WAIT_SECONDS
+        query_seconds = wait / 2
+        wall_now = 0.0
+        sleeps: list[float] = []
+        read_sql = host._put_back_sql
+
+        def query(command: tuple[str, ...], sql: str) -> subprocess.CompletedProcess[str]:
+            nonlocal wall_now
+            if "FROM public.turn_log" in sql and not host.turn_row_ids:
+                wall_now += query_seconds
+            return read_sql(command, sql)
+
+        def sleep(seconds: float) -> None:
+            nonlocal wall_now
+            sleeps.append(seconds)
+            wall_now += seconds
+
+        with mock.patch.object(host, "_put_back_sql", side_effect=query):
+            code, output, detail = self._observe(host, now=None, clock=lambda: wall_now, sleep=sleep)
+        self.assertEqual(code, 1)
+        timeouts = [timeout for _, sql, _, timeout in host.calls if sql is not None and "FROM public.turn_log" in sql]
+        self.assertEqual(timeouts, list(range(wait, 0, -1)))
+        self.assertEqual(sum(sleeps), wait)
+        self.assertEqual(wall_now, query_seconds + wait)
+        self.assertEqual(len(host.turn_ids), 2)
+        row = next(line for line in output.splitlines() if line.startswith("served-turn: refuse"))
+        self.assertIn(f"no turn_log row arrived within {wait} s", row)
+        self.assertIn(report.command("engine verify"), row)
+        self.assertEqual(cast(Mapping[str, str], detail["checks"])["served_turn"], "failed")
         self._assert_engine_released_before_teardown(host)
 
 

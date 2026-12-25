@@ -133,7 +133,10 @@ LockLoader.add_constructor(
 )
 
 
-_FIX: Final = "Edit host.lock; consult docs/runbooks/release-files.md §2."
+HOST_LOCK_FIX: Final = (
+    "Restore host.lock from the installed release tag; "
+    "a change to it is a pull request; consult docs/runbooks/release-files.md §2."
+)
 _ROOT_KEYS: Final = (
     "os_lts",
     "kernel_tested",
@@ -187,7 +190,7 @@ def _unknown(path: str, valid: Sequence[str]) -> LockError:
         problem=(
             f"Unknown key '{path}'; nearest valid key is '{_nearest(path, valid)}'."
         ),
-        fix=_FIX,
+        fix=HOST_LOCK_FIX,
     )
 
 
@@ -222,7 +225,7 @@ def _error(path: str, detail: str) -> LockError:
     return LockError(
         key_path=path,
         problem=f"Invalid value for '{path}': {detail}.",
-        fix=_FIX,
+        fix=HOST_LOCK_FIX,
     )
 
 
@@ -545,23 +548,23 @@ def read_host_lock(path: PathLike, *, host: Host | None = None) -> HostLockLoadR
         text = io.read_text(path)
     except FileNotFoundError:
         return HostLockLoadResult(
-            errors=(LockError(None, f"host lock is missing: {path}", _FIX),)
+            errors=(LockError(None, f"host lock is missing: {path}", HOST_LOCK_FIX),)
         )
     except PermissionError:
         return HostLockLoadResult(
             errors=(
                 LockError(
-                    None, f"host lock is unreadable due to permissions: {path}", _FIX
+                    None, f"host lock is unreadable due to permissions: {path}", HOST_LOCK_FIX
                 ),
             )
         )
     except UnicodeDecodeError:
         return HostLockLoadResult(
-            errors=(LockError(None, f"host lock is not valid UTF-8: {path}", _FIX),)
+            errors=(LockError(None, f"host lock is not valid UTF-8: {path}", HOST_LOCK_FIX),)
         )
     except OSError as exc:
         return HostLockLoadResult(
-            errors=(LockError(None, f"host lock is unreadable: {path} ({exc})", _FIX),)
+            errors=(LockError(None, f"host lock is unreadable: {path} ({exc})", HOST_LOCK_FIX),)
         )
     return parse_host_lock(text)
 
@@ -573,7 +576,7 @@ def parse_host_lock(text: str) -> HostLockLoadResult:
         document = yaml.load(text, Loader=LockLoader)
     except _DuplicateKeyError as exc:
         return HostLockLoadResult(
-            errors=(LockError(None, f"host lock has a {exc}", _FIX),)
+            errors=(LockError(None, f"host lock has a {exc}", HOST_LOCK_FIX),)
         )
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
@@ -582,15 +585,15 @@ def parse_host_lock(text: str) -> HostLockLoadResult:
         return HostLockLoadResult(
             errors=(
                 LockError(
-                    None, f"host lock has a YAML parse error{location}: {exc}", _FIX
+                    None, f"host lock has a YAML parse error{location}: {exc}", HOST_LOCK_FIX
                 ),
             )
         )
     if document is None:
-        return HostLockLoadResult(errors=(LockError(None, "host lock is empty", _FIX),))
+        return HostLockLoadResult(errors=(LockError(None, "host lock is empty", HOST_LOCK_FIX),))
     if not isinstance(document, Mapping):
         return HostLockLoadResult(
-            errors=(LockError(None, "host lock root must be a mapping", _FIX),)
+            errors=(LockError(None, "host lock root must be a mapping", HOST_LOCK_FIX),)
         )
     return HostLockLoadResult(document=cast(Mapping[str, object], document))
 

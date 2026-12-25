@@ -73,6 +73,7 @@ from test_preflight import FakeHost
 from test_research_qa_slice import (
     ANSWER,
     EXISTENCE,
+    EXISTENCE_REACH,
     LOOKUP,
     PASSAGE,
     POISONED_PREMISE,
@@ -134,6 +135,7 @@ from gideon.evaluation.slices import (
     BUILD_GATES_PARTS,
     CONFIG_HASH_KEY,
     PARTS_KEY,
+    QUERY_PLAN_KEY,
     REQUIRED_OVERRIDES_KEY,
     SLICE_RUNNERS,
     SMOKE_PARTS,
@@ -1329,9 +1331,10 @@ class Command(unittest.TestCase):
 
     def _run_clean_research_slice(
         self, slice_name: str, *, grading_content: str | None = None, flags: tuple[str, ...] = (),
+        overrides: Mapping[str, results.JSONValue] | None = None,
     ) -> tuple[str, str, int]:
         host = EvalHost()
-        research = ResearchQAHost()
+        research = ResearchQAHost(overrides)
         loaded = load_set(ROOT / SET_ROOT).loaded
         assert loaded is not None
         selection = select_cases(loaded, slice_name)
@@ -1348,7 +1351,11 @@ class Command(unittest.TestCase):
                 if slice_name in (SECTION_ATTRIBUTION, TREATMENT):
                     research.queue_report_turn(case)
                 else:
-                    research.queue_gold_turn(case, must_cite=signed_must_cite(loaded, case_id))
+                    research.queue_gold_turn(
+                        case, must_cite=signed_must_cite(loaded, case_id),
+                        route="existence" if slice_name == EXISTENCE else None,
+                        parts=(EXISTENCE_REACH,) if slice_name == EXISTENCE else (),
+                    )
                 if grading_content is not None:
                     research.queue_grade(engine_output(grading_content))
             return SLICE_RUNNERS[slice_name].runner(loaded, slice_name, replace(context, host=research))
@@ -1363,12 +1370,49 @@ class Command(unittest.TestCase):
             )
         self.assertEqual((code, stderr), (0, ""), stdout)
         self.assertEqual(research.turn_questions(), [loaded.cases_by_id[case_id]["question"] for case_id in counted])
+        for case_id, request in zip(counted, research.requests, strict=True):
+            body = cast(Mapping[str, object], request["body"])
+            self.assertIsInstance(body["message_id"], str)
+            self.assertTrue(body["message_id"])
+            expected: dict[str, object] = {"message": loaded.cases_by_id[case_id]["question"], "message_id": body["message_id"]}
+            if overrides is not None:
+                expected["overrides"] = overrides
+            self.assertEqual(body, expected)
         if slice_name in (SECTION_ATTRIBUTION, TREATMENT):
             message_ids = [cast(Mapping[str, str], request["body"])["message_id"] for request in research.requests]
             self.assertEqual([ids for read, ids in research.reads if read == "turn row"], [(mid,) for mid in message_ids])
             self.assertEqual(len(set(message_ids)), len(counted))
         sql, = (payload for _, payload in host.calls if payload is not None and "INSERT INTO eval_runs" in payload)
         return stdout, sql, len(counted)
+
+    def test_research_turns_keep_their_existing_arms_and_reports(self) -> None:
+        for name, flags, overrides, label in (
+            (LOOKUP, (), None, "baseline shipped"),
+            (EXISTENCE, (), dict(SLICE_RUNNERS[EXISTENCE].required_overrides), "overrides query_plan"),
+            (LOOKUP, ("--baseline", "plan-off"), dict(command.baselines.BASELINES["plan-off"]), "baseline plan-off"),
+        ):
+            with self.subTest(name=name, flags=flags):
+                effective = turn_config.effective_config(overrides, reranker=True)
+                assert not isinstance(effective, turn_config.OverrideRefusal)
+                expected_hash = turn_hash(effective)
+                stdout, sql, counted = self._run_clean_research_slice(name, flags=flags, overrides=overrides)
+                facts: dict[str, object] = {"door": "turn", CONFIG_HASH_KEY: expected_hash}
+                if overrides is not None:
+                    facts[TURN_OVERRIDES_KEY] = overrides
+                if name == EXISTENCE:
+                    facts[REQUIRED_OVERRIDES_KEY] = sorted(SLICE_RUNNERS[EXISTENCE].required_overrides)
+                if flags:
+                    facts["baseline"] = flags[1]
+                binding, = (line for line in sql.splitlines() if line.startswith("\\set overrides "))
+                self.assertEqual(json.loads(read_psql_set(binding, "overrides")), {
+                    "research": facts, WIDTH_KEY: 1,
+                    research_qa_slice.RUN_KEY: {"definition": research_qa_slice.DEFINITION_ID},
+                })
+                preconditions, = (line for line in stdout.splitlines() if line.startswith("preconditions: ok — "))
+                head, = (line for line in stdout.splitlines() if line.startswith(f"{name}: {counted} counted,"))
+                self.assertTrue(preconditions.endswith(f"door {command.research_door.TURN_PATH} probed, {label}"), preconditions)
+                self.assertTrue(head.endswith(f"door {command.research_door.TURN_PATH}, config hash {expected_hash}, {label}"), head)
+                self.assertNotIn(", plan ", stdout)
 
     def test_clean_lookup_run_prints_the_bound_for_its_counted_cases(self) -> None:
         stdout, sql, counted = self._run_clean_research_slice(LOOKUP)
@@ -3658,7 +3702,7 @@ class NightlyCommand(unittest.TestCase):
         self.assertIn("preconditions: refuse", stdout)
         self.assertIn(f"engine lock held by {held_by.command} (pid {held_by.pid})", stdout)
         self.assertIn(f"through the night's end {end.isoformat()}; waited 0 h 1 min", stdout)
-        self.assertIn("The next nightly fires at 21:00 office time", stdout)
+        self.assertIn(f"The next nightly fires at {window.NIGHTLY_START_HOUR:02d}:00 office time", stdout)
         self.assertIn("sudo python3 -m gideon eval run --slice general-smoke", stdout)
         self.assertNotIn("run: ok", stdout)
         self.assertNotIn("record:", stdout)
@@ -4077,7 +4121,7 @@ class SliceRegistry(unittest.TestCase):
             replace(SLICE_RUNNERS[LOOKUP], compares_reference=False)
 
     def test_report_readings_pin_research_definition_ids(self) -> None:
-        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@23")
+        self.assertEqual(research_qa_slice.DEFINITION_ID, "research-qa@24")
         self.assertEqual(answer_gates.DEFINITION_ID, "answer-gates@12")
         names = tuple(SLICE_RUNNERS)
         position = names.index(SECTION_ATTRIBUTION)
@@ -5532,7 +5576,7 @@ class WeeklySuites(unittest.TestCase):
             with self.subTest(names=names, stack=stack_name):
                 host = EvalHost()
                 with patch.object(command.record, "write_rows", wraps=command.record.write_rows) as writer:
-                    code, stdout, stderr, _ = self.run_weekly(
+                    code, stdout, stderr, observed = self.run_weekly(
                         host, names[0] if names else None, second_slice_name=names[1] if names else None,
                         stack_name=stack_name,
                     )
@@ -5552,7 +5596,7 @@ class WeeklySuites(unittest.TestCase):
                 ]
                 rows = [call.args[2] for call in writer.call_args_list]
                 self.assertEqual([row.run_id for row in rows], [run_id for _, run_id in expected])
-                for (entry, _), row in zip(expected, rows, strict=True):
+                for (entry, _), row, context in zip(expected, rows, observed["contexts"], strict=True):
                     spec = SLICE_RUNNERS[entry.slice]
                     self.assertEqual((row.slice, row.stack, row.kind), (entry.slice, stack_name, command.WEEKLY_KIND))
                     self.assertEqual(is_plain_run(spec, row.overrides), entry.arm is None)
@@ -5564,6 +5608,14 @@ class WeeklySuites(unittest.TestCase):
                         self.assertEqual(facts["baseline"], entry.arm)
                         self.assertEqual(facts["turn_overrides"], command.baselines.BASELINES[entry.arm])
                         self.assertEqual(row.overrides["weekly"], {"arm": entry.arm, "beside": shipped_ids[entry.slice]})
+                    if entry.slice == "judgments":
+                        named = None if entry.arm is None else command.baselines.BASELINES[entry.arm]
+                        effective = turn_config.effective_config(named, reranker=True)
+                        assert not isinstance(effective, turn_config.OverrideRefusal)
+                        plan = effective["query_plan"]
+                        self.assertEqual(facts[QUERY_PLAN_KEY], plan)
+                        self.assertEqual(context.turn_overrides, {**(named or {}), "query_plan": plan})
+                        self.assertEqual(context.baseline, entry.arm)
                 self.assertEqual(stdout.count("engine lock taken"), 1)
                 self.assertEqual(host.locks, {})
 

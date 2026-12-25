@@ -18,7 +18,7 @@ import procrastinate
 from procrastinate.testing import InMemoryConnector
 
 from gideon.worker import app as worker_app
-from gideon.worker import dense, health, logs, settings, tasks
+from gideon.worker import dense, health, logs, reconcile, settings, tasks
 from gideon.worker.__main__ import (
     SCHEMA_PROBE,
     install_stop_handlers,
@@ -148,6 +148,70 @@ class WorkerSettings(unittest.TestCase):
             settings.EMBED_SPACE_ENV: "fictitious-embedding-space",
             settings.EMBED_DIMENSIONS_ENV: "123",
         }
+
+        self.reader_password_file = Path(self.directory.name) / "reader-password"
+        self.reader_password_file.write_text("fictional-reader-password\n", encoding="utf-8")
+        self.reader_environment = {
+            settings.READER_DATABASE_HOST_ENV: "frontend.example.test",
+            settings.READER_DATABASE_PORT_ENV: "6544",
+            settings.READER_DATABASE_NAME_ENV: "example-frontend",
+            settings.READER_DATABASE_ROLE_ENV: "example-frontend-reader",
+            settings.READER_PASSWORD_FILE_ENV: str(self.reader_password_file),
+        }
+
+    def test_reader_credentials_are_read_for_each_connection(self) -> None:
+        loaded = settings.load_settings({**self.environ, **self.reader_environment})
+        self.assertTrue(loaded.reader_configured)
+        self.assertNotIn("fictional-reader-password", repr(loaded))
+        for password in ("fictional-first", "fictional-rotated"):
+            self.reader_password_file.write_text(password + "\n", encoding="utf-8")
+            self.assertEqual(settings.reader_connection_kwargs(loaded), {
+                "host": self.reader_environment[settings.READER_DATABASE_HOST_ENV],
+                "port": int(self.reader_environment[settings.READER_DATABASE_PORT_ENV]),
+                "dbname": self.reader_environment[settings.READER_DATABASE_NAME_ENV],
+                "user": self.reader_environment[settings.READER_DATABASE_ROLE_ENV],
+                "password": password,
+            })
+        self.reader_password_file.unlink()
+        with self.assertRaisesRegex(settings.WorkerSettingsError, self.reader_password_file.name):
+            settings.reader_connection_kwargs(loaded)
+
+    def test_absent_reader_leaves_the_schedule_off(self) -> None:
+        loaded = settings.load_settings(self.environ)
+        self.assertFalse(loaded.reader_configured)
+        self.assertEqual((
+            loaded.reader_database_host, loaded.reader_database_port, loaded.reader_database_name,
+            loaded.reader_database_role, loaded.reader_password_file,
+        ), (None, None, None, None, None))
+        with self.assertRaisesRegex(settings.WorkerSettingsError, "apply"):
+            settings.reader_connection_kwargs(loaded)
+        key = (reconcile.RECONCILE_TASK, "")
+        self.assertNotIn(key, worker_app.build_app(loaded).periodic_registry.periodic_tasks)
+        configured = settings.load_settings({**self.environ, **self.reader_environment})
+        self.assertEqual(worker_app.build_app(configured).periodic_registry.periodic_tasks[key].cron,
+                         reconcile.RECONCILE_CRON)
+
+    def test_reader_refuses_each_partial_set_by_missing_name(self) -> None:
+        for count in range(1, len(self.reader_environment)):
+            for present in combinations(self.reader_environment, count):
+                missing = next(name for name in self.reader_environment if name not in present)
+                with self.subTest(present=present), self.assertRaises(settings.WorkerSettingsError) as caught:
+                    supplied = {name: self.reader_environment[name] for name in present}
+                    settings.load_settings({**self.environ, **supplied})
+                self.assertIn(missing, str(caught.exception))
+                self.assertIn("apply", str(caught.exception))
+
+    def test_reader_validates_the_port_and_password_at_load(self) -> None:
+        values = {**self.environ, **self.reader_environment}
+        for port in ("invalid", "0", "65536"):
+            with (
+                self.subTest(port=port),
+                self.assertRaisesRegex(settings.WorkerSettingsError, settings.READER_DATABASE_PORT_ENV),
+            ):
+                settings.load_settings({**values, settings.READER_DATABASE_PORT_ENV: port})
+        self.reader_password_file.write_text("  \n", encoding="utf-8")
+        with self.assertRaisesRegex(settings.WorkerSettingsError, self.reader_password_file.name):
+            settings.load_settings(values)
 
     def test_embed_identity_is_optional_as_a_set(self) -> None:
         loaded = settings.load_settings(self.environ)
@@ -581,7 +645,9 @@ class WorkerSettings(unittest.TestCase):
             root.handlers[:] = handlers
             root.setLevel(level)
 
-    def _run_main_case(self, failure: Exception | None) -> tuple[list[str], int, str]:
+    def _run_main_case(
+        self, failure: Exception | None, environ: Mapping[str, str] | None = None,
+    ) -> tuple[list[str], int, str]:
         events: list[str] = []
         server = Mock(spec=HTTPServer)
         server.shutdown.side_effect = lambda: events.append("stop")
@@ -607,8 +673,19 @@ class WorkerSettings(unittest.TestCase):
             patch("gideon.worker.__main__.build_app", side_effect=build),
             redirect_stderr(output),
         ):
-            code = main(self.environ, server_factory=listen)
+            code = main(self.environ if environ is None else environ, server_factory=listen)
         return events, code, output.getvalue()
+
+    def test_startup_names_apply_only_when_the_reader_is_absent(self) -> None:
+        with self.assertLogs("gideon.worker.__main__", level="INFO") as captured:
+            _, code, _ = self._run_main_case(None)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(captured.output), 1)
+        self.assertIn("reconcile is not scheduled", captured.output[0])
+        self.assertIn("apply", captured.output[0])
+        with self.assertNoLogs("gideon.worker.__main__", level="INFO"):
+            _, code, _ = self._run_main_case(None, {**self.environ, **self.reader_environment})
+        self.assertEqual(code, 0)
 
     def test_main_starts_listener_after_wait_and_stops_after_run(self) -> None:
         for failure in (None, RuntimeError("private run detail")):

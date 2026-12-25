@@ -319,6 +319,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             "citations": [{
                 "offset": citation_offset, "passage": 1, "before": " ", "text": _PASSAGES[0][2],
                 "form": "full", "bare_text": _BARE_CITATION_A, "unpinciteable_line": None,
+                "pages": None, "pincite": "none", "full_bare_text": _BARE_CITATION_A,
             }],
             "quotations": [], "reason": None,
         }
@@ -388,7 +389,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         self.assertFalse(chips.get("output"))
         expected_sources = [
             {
-                "source": {"name": name},
+                "source": {"name": name.replace(" ", "\u00a0").replace("-", "\u2011")},
                 "document": [f"**Citation**\n\n{bare_citation}\n\n*{notes}*", f"**Passage**\n\n{document}"],
                 "metadata": [{"source": chunk}, {**_passage_payload(chunk), "source": chunk}],
             }
@@ -416,6 +417,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
             "citations": [{
                 "offset": len(_SUPPORTED), "passage": 1, "before": " ", "text": citation,
                 "form": "full", "bare_text": bare_citation, "unpinciteable_line": None,
+                "pages": None, "pincite": "none", "full_bare_text": bare_citation,
             }],
             "quotations": [], "reason": None,
         }
@@ -427,7 +429,7 @@ class LegalPipeContract(manifest_contract.FrontendContract):
         chips, = turn.checkpoints
         self.assertEqual(chips.get("content"), "")
         expected_sources = [{
-            "source": {"name": name},
+            "source": {"name": name.replace(" ", "\u00a0").replace("-", "\u2011")},
             "document": [
                 f"**Citation**\n\n{bare_citation}\n\n*{_TREATMENT_NOTES}*",
                 f"**Passage**\n\n{document}",

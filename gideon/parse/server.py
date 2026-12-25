@@ -30,6 +30,13 @@ from .limits import (
     Limits,
 )
 from .readers import READERS
+from .settings import (
+    HUB_OFFLINE_ENV,
+    HUB_OFFLINE_VALUE,
+    MODEL_SNAPSHOTS_ENV,
+    ModelSnapshot,
+    write_model_snapshots,
+)
 from .watch import CgroupCounters, Watch, hold_own_counters, scratch_usage
 
 
@@ -225,6 +232,7 @@ class ParseServer:
         readers: Mapping[str, str] = READERS,
         limits: Limits | None = None,
         writable_locations: Sequence[Path] | None = None,
+        model_snapshots: tuple[ModelSnapshot, ...] = (),
         watch_factory: Callable[[], ProcessWatch] | None = None,
         clock: Callable[[], float] = time.monotonic,
         child_command: Callable[[str], Sequence[str]] = _child_command,
@@ -238,6 +246,7 @@ class ParseServer:
                 )
             )
         )
+        self.model_snapshots = model_snapshots
         self.readers = readers
         self.limits = limits if limits is not None else Limits()
         self.watch_factory = (
@@ -525,16 +534,20 @@ class ParseServer:
                 json.dumps(asdict(self.limits)), encoding="utf-8"
             )
             request.watch = self.watch_factory()
+            env = {
+                "PATH": os.defpath,
+                "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+                "HOME": str(request.workdir),
+                "TMPDIR": str(request.workdir),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                HUB_OFFLINE_ENV: HUB_OFFLINE_VALUE,
+            }
+            if self.model_snapshots:
+                env[MODEL_SNAPSHOTS_ENV] = write_model_snapshots(self.model_snapshots)
             request.child = subprocess.Popen(
                 self.child_command(self.readers[request.reader]),
                 cwd=request.workdir,
-                env={
-                    "PATH": os.defpath,
-                    "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
-                    "HOME": str(request.workdir),
-                    "TMPDIR": str(request.workdir),
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                },
+                env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

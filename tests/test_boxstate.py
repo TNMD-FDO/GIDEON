@@ -14,7 +14,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 from gideon.host import boxstate, logs
 from gideon.host.render.ci import CI_PROJECT, CI_STACK
@@ -881,6 +881,187 @@ class NightlyTimer(TestCase):
                     self.assertEqual(self.machine.calls, [])
         finally:
             os.close(fd)
+
+
+class RenderedUnits(TestCase):
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "example-render"
+        self.units = self.root / "example-units"
+        self.units.mkdir(parents=True)
+        self.manifest = self.root / "example-manifest"
+        self.applied = self.root / "example-applied"
+        self.compose = Path(temporary.name) / "example-ci" / "compose.yaml"
+        self.target = "/example/target"
+        self.facts: boxstate.Facts = {
+            "rendered_root": str(self.root), "units_dir": self.units.name,
+            "manifest_name": self.manifest.name, "applied_name": self.applied.name,
+            "sibling_compose": str(self.compose), "source_mount_target": self.target,
+        }
+        self.missing = {"records": "missing", "rendered_at": None}
+        self.absent = {"sibling": "absent", "sources": [], "other": 0}
+
+    def invoke(self, *words: str, uid: int = 0) -> tuple[int, str, str]:
+        run = Mock()
+        result = run_boxstate("rendered", words, self.facts, run=run, uid=uid)
+        run.assert_not_called()
+        return result
+
+    def rows(self) -> list[dict[str, object]]:
+        code, stdout, stderr = self.invoke()
+        self.assertEqual((code, stderr), (0, ""))
+        return [json.loads(line) for line in stdout.splitlines()]
+
+    def refused(self, *words: str, uid: int = 0, status: int = 1) -> None:
+        code, stdout, stderr = self.invoke(*words, uid=uid)
+        self.assertEqual((code, stdout), (status, ""))
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assertIn("gideon-dev-rendered:", stderr)
+        self.assertIn(" Fix: ", stderr)
+        self.assertNotIn("MARKED", stderr)
+
+    def test_arguments_and_non_root_refused_before_open(self) -> None:
+        with patch.object(os, "open") as opened:
+            for word in ("/example/path", "--example", "--help", ""):
+                with self.subTest(word=word):
+                    self.refused(word, status=2)
+            self.refused(uid=12345, status=2)
+            opened.assert_not_called()
+
+    def test_order_and_only_checked_directories_in_line_order(self) -> None:
+        (self.units / "z.service").write_text("Environment=MARKED\n")
+        (self.units / "a.service").write_text(
+            "ExecStart=/MARKED/program\nWorkingDirectory=/example/a+b-2._///\n"
+            "# WorkingDirectory=/MARKED\nWorkingDirectory=/example/second\n"
+        )
+        (self.units / "example.timer").write_text("WorkingDirectory=/MARKED\n")
+        self.assertEqual(self.rows(), [
+            {"units": "listed", "count": 2},
+            {"unit": "a.service", "directories": ["/example/a+b-2._", "/example/second"], "other": 0},
+            {"unit": "z.service", "directories": [], "other": 0},
+            self.missing, self.absent,
+        ])
+
+    def test_each_other_value_is_counted_without_disclosure(self) -> None:
+        for value in ("MARKED", "/MARKED/..", "/./MARKED", "/MARKED path", "--MARKED",
+                      "/MARKED --flag", "a MARKED sentence.", "", "/", "/MARKED//tree",
+                      "/MARKED" + "x" * boxstate.PATH_LIMIT):
+            with self.subTest(value=value):
+                (self.units / "example.service").write_text(f"WorkingDirectory={value}\n")
+                self.assertEqual(self.rows(), [
+                    {"units": "listed", "count": 1},
+                    {"unit": "example.service", "directories": [], "other": 1},
+                    self.missing, self.absent,
+                ])
+
+    def test_only_missing_directories_are_absent(self) -> None:
+        self.assertEqual(self.rows(), [{"units": "listed", "count": 0}, self.missing, self.absent])
+        with patch.object(os, "scandir", side_effect=PermissionError):
+            self.refused()
+        self.units.rmdir()
+        self.assertEqual(self.rows(), [{"units": "absent", "count": 0}, self.missing, self.absent])
+        self.units.symlink_to(self.root)
+        self.refused()
+        self.units.unlink()
+        self.root.rmdir()
+        self.assertEqual(self.rows(), [{"units": "absent", "count": 0}, self.missing, self.absent])
+        self.root.touch()
+        self.refused()
+
+    def test_link_and_non_regular_unit_refused(self) -> None:
+        target = self.root / "target"
+        target.write_text("WorkingDirectory=/MARKED\n")
+        unit = self.units / "example.service"
+        unit.symlink_to(target)
+        self.refused()
+        unit.unlink()
+        unit.mkdir()
+        self.refused()
+
+    def test_bad_names_refuse_the_whole_listing(self) -> None:
+        (self.units / "a.service").touch()
+        for name in ("MARKED name.service", "MARKED\n.service", "A MARKED sentence.service", ".service", "--MARKED.service"):
+            with self.subTest(name=name):
+                unit = self.units / name
+                unit.touch()
+                self.refused()
+                unit.unlink()
+
+    def test_size_and_count_at_and_past_the_bounds(self) -> None:
+        unit = self.units / "example.service"
+        unit.write_bytes(b"x" * boxstate.UNIT_BYTES)
+        for index in range(boxstate.UNIT_LIMIT - 1):
+            (self.units / f"example-{index}.service").touch()
+        self.assertEqual(len(self.rows()), boxstate.UNIT_LIMIT + 3)
+        unit.write_bytes(b"x" * (boxstate.UNIT_BYTES + 1))
+        self.refused()
+        unit.write_bytes(b"")
+        (self.units / "extra.service").touch()
+        self.refused()
+
+    def test_comparison_uses_whole_bytes_and_only_the_manifest_time(self) -> None:
+        self.manifest.write_bytes(b"MARKED\xff\r\n")
+        self.assertEqual(self.rows()[-2], self.missing)
+        self.applied.write_bytes(self.manifest.read_bytes())
+        os.utime(self.manifest, (123456789.75, 123456789.75))
+        stamp = self.manifest.stat().st_mtime_ns // 1_000_000_000
+        self.assertEqual(self.rows(), [
+            {"units": "listed", "count": 0}, {"records": "agree", "rendered_at": stamp}, self.absent,
+        ])
+        self.applied.write_bytes(b"MARKED\xff\n")
+        self.assertEqual(self.rows()[-2], {"records": "differ", "rendered_at": stamp})
+        self.manifest.unlink()
+        self.assertEqual(self.rows()[-2], self.missing)
+
+    def test_either_unsafe_record_refuses_even_if_its_peer_is_missing(self) -> None:
+        target = self.root / "target"
+        target.write_text("MARKED")
+        for record in (self.manifest, self.applied):
+            with self.subTest(record=record.name):
+                record.symlink_to(target)
+                self.refused()
+                record.unlink()
+                record.write_bytes(b"x" * boxstate.RECORD_BYTES)
+                self.assertEqual(self.rows()[-2], self.missing)
+                record.write_bytes(b"x" * (boxstate.RECORD_BYTES + 1))
+                self.refused()
+                record.unlink()
+                record.mkdir()
+                self.refused()
+                record.rmdir()
+
+    def test_only_source_mounts_reach_the_sorted_sibling_row(self) -> None:
+        self.compose.parent.mkdir()
+        self.compose.write_text(
+            "environment:\n  - MARKED=value\n  OTHER: MARKED\nvolumes:\n"
+            f"  - /example/z:{self.target}:ro\n"
+            f"  - '/example/a+1:{self.target}'\n"
+            f"  - /example/z///:{self.target}\n"
+            f"  - /MARKED:{self.target}/longer:ro\n"
+            "  - /MARKED/relay:/example/relay:ro\n"
+            f"  - /MARKED space:{self.target}:ro\n"
+            f"  - /MARKED/../tree:{self.target}\n"
+        )
+        self.assertEqual(self.rows()[-1], {
+            "sibling": "listed", "sources": ["/example/a+1", "/example/z"], "other": 2,
+        })
+
+    def test_only_missing_compose_or_parent_is_absent(self) -> None:
+        self.assertEqual(self.rows()[-1], self.absent)
+        self.compose.parent.touch()
+        self.refused()
+        self.compose.parent.unlink()
+        self.compose.parent.mkdir()
+        self.assertEqual(self.rows()[-1], self.absent)
+        self.manifest.write_text("MARKED")
+        self.compose.symlink_to(self.manifest)
+        self.refused()
+        self.compose.unlink()
+        self.compose.write_bytes(b"x" * boxstate.COMPOSE_BYTES)
+        self.assertEqual(self.rows()[-1], {"sibling": "listed", "sources": [], "other": 0})
+        self.compose.write_bytes(b"x" * (boxstate.COMPOSE_BYTES + 1))
+        self.refused()
 
 
 class ImportBoundary(TestCase):

@@ -1,5 +1,5 @@
 {
-  "citation_format": 15,
+  "citation_format": 16,
   "defaults": {
     "number": 1,
     "chunk_id": "example-chunk",
@@ -146,6 +146,26 @@
     "named concurrence": {
       "hit": {"section_type": "concurrence", "section_author": "Willow"},
       "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., concurring) [1]"
+    },
+    "named concurrence in the judgment": {
+      "hit": {"section_type": "concurrence", "section_author": "Willow", "section_form": "concurring in the judgment"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., concurring in the judgment) [1]"
+    },
+    "unnamed concurrence in part and in the judgment": {
+      "hit": {"section_type": "concurrence", "section_form": "concurring in part and concurring in the judgment"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (opinion concurring in part and concurring in the judgment) [1]"
+    },
+    "combined section with dissenting form": {
+      "hit": {"section_type": "concurrence_dissent", "section_author": "Willow", "section_form": "dissenting in part"},
+      "expected": "Beacon v. Lantern, 999 F.3d 42 (6th Cir. 2020) (Willow, J., dissenting in part) [1]"
+    },
+    "short footnote with a parent form": {
+      "hit": {
+        "section_type": "footnote", "footnote_label": "2", "parent_section_type": "concurrence_dissent",
+        "parent_section_author": "Willow", "parent_section_form": "concurring in the result"
+      },
+      "short": true,
+      "expected": "Beacon, 999 F.3d 42 (Willow, J., concurring in the result) [fn 2] [1]"
     },
     "concurrence with adjacent capitals in the author name": {
       "hit": {"section_type": "concurrence", "section_author": "McQUILLWHISTLE"},

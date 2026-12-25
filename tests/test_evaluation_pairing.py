@@ -195,6 +195,28 @@ def refusal_cases(tested: ComparandRun, comparand: ComparandRun) -> tuple[Refusa
 
 
 class Figures(unittest.TestCase):
+    def test_plan_fact_preserves_the_decoded_arm_and_pair(self) -> None:
+        loaded = _loaded()
+        for plan in ("on", "off"):
+            for named in ({}, {"baseline": f"plan-{plan}", "turn_overrides": {"query_plan": plan, "collapse": "off"}}):
+                with self.subTest(plan=plan, named=named):
+                    older_facts = {"definition": DEFINITION_ID, "config_hash": CONFIG_HASH, **named}
+                    comparand = replace(recorded_run(loaded, COMPARAND_ID, (
+                        row(FIRST, top_ten=_ranking(GOLD), hole_at_10=0.0, recall_at_50=1.0, ndcg_at_10=1.0),
+                    )), overrides={"judgments": older_facts})
+                    tested = replace(comparand, run_id=TESTED_ID,
+                                     overrides={"judgments": {**older_facts, "query_plan": plan}})
+                    old = pairing.read_arm(comparand)
+                    new = pairing.read_arm(tested)
+                    assert isinstance(old, pairing.Arm) and isinstance(new, pairing.Arm)
+                    self.assertEqual(new, replace(old, run_id=TESTED_ID))
+                    reading = pairing.pair(loaded, tested, comparand)
+                    assert isinstance(reading, pairing.Reading), reading
+                    self.assertEqual(reading.tested, new)
+                    self.assertEqual(reading.comparand, old)
+                    self.assertEqual(pairing.lines(reading)[1].removeprefix("tested "),
+                                     pairing.lines(reading)[2].removeprefix("comparand "))
+
     def test_reading_exposes_clusters_and_each_runs_holes_by_query(self) -> None:
         loaded = _loaded()
         cases = dict(loaded.cases_by_id)

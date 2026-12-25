@@ -114,6 +114,7 @@ def stream(
                     "citations": [{
                         "offset": len(CLAIM), "passage": 1, "before": " ", "text": pincite,
                         "form": "full", "bare_text": pincite, "unpinciteable_line": None,
+                        "pages": pincite.rsplit(" ", 1)[-1], "pincite": "found", "full_bare_text": pincite,
                     }],
                     "quotations": [{"start": CLAIM.index("“"), "end": len(CLAIM), "whole": True}], "reason": None,
                 })
@@ -149,13 +150,14 @@ def placed(entries: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Number each stored chip's marker by its place, as the Pipe's own turn writes it."""
 
     marker = re.compile(r" \[[1-9][0-9]*\]$")
+    name_marker = re.compile(r"\u00a0\[[1-9][0-9]*\]$")
     result = []
     for ordinal, entry in enumerate(entries, 1):
         citation_block, *documents = entry["document"]
         label, citation, notes = citation_block.split("\n\n")
         result.append({
             **entry,
-            "source": {**entry["source"], "name": marker.sub(f" [{ordinal}]", entry["source"]["name"])},
+            "source": {**entry["source"], "name": name_marker.sub(f"\u00a0[{ordinal}]", entry["source"]["name"])},
             "document": ["\n\n".join((label, marker.sub(f" [{ordinal}]", citation), notes)), *documents],
         })
     return result
@@ -523,6 +525,27 @@ class LastMile(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 self.assertEqual(getattr(lastmile, name), getattr(PIPE, name))
+        self.assertEqual(
+            lastmile._SOURCE_NAME_ORDINARY,
+            {ord(label): chr(ordinary) for ordinary, label in PIPE._SOURCE_NAME_NO_BREAK.items()},
+        )
+
+    def test_a_source_name_reads_the_same_in_its_no_break_and_ordinary_forms(self) -> None:
+        frames = stream()
+        door = read_door(frames)
+        content, sources = render_pipe(frames)
+        self.assertTrue(all("\u00a0" in source["source"]["name"] for source in sources))
+        ordinary = [
+            {**source, "source": {**source["source"], "name": source["source"]["name"].translate(
+                lastmile._SOURCE_NAME_ORDINARY,
+            )}}
+            for source in sources
+        ]
+        for label, stored_sources in (("no-break", sources), ("ordinary", ordinary)):
+            with self.subTest(form=label):
+                row = lastmile.compare(door, lastmile.read_stored(content, stored_sources))
+                self.assertIsNone(row.difference)
+                self.assertEqual((row.shared, row.door_only, row.stored_only), (len(sources), 0, 0))
 
     def test_link_escape_pairs_read_back_as_typed(self) -> None:
         self.assertEqual(lastmile._LINK_SITE, PIPE._LINK_SITE)

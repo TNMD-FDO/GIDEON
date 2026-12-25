@@ -4,7 +4,7 @@ Each down rating is joined to its logged turn by message id, so a guardrail
 refusal is counted by family from the turn's record and never from its text.
 
 A ``rated`` row is never ``fired``: a thumbs-down becomes a person's step only
-through the monthly packet, so the report's fired count and ``status``'s
+through the review queue, so the report's fired count and ``status``'s
 waiting block pass these rows by.
 """
 

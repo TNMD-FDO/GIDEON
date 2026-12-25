@@ -3,10 +3,11 @@
 import ast
 import json
 import os
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -14,18 +15,20 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import unquote
 from uuid import UUID
 
 import yaml  # type: ignore[import-untyped]
+from test_turns_seat import LABEL, SECRET, SOURCE, TREE, reply
 
 from gideon import guardrail
 from gideon.api import progress
-from gideon.evaluation.turns import browser, cases, chromium, classify, run
-from gideon.host import backuplock, tls
+from gideon.evaluation.turns import browser, cases, chromium, classify, run, seat
+from gideon.host import backuplock, owui, secrets, tls
 from gideon.host.owui import Client, Response
-from gideon.host.report import Problem
+from gideon.host.render.ci import CI_BASE_URL, CI_STACK
+from gideon.host.report import Problem, StageResult, stage_line
 from gideon.host.sysio import Command, PathLike
 from tools.turns import cli
 
@@ -33,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SITE_PATH = Path("/etc/gideon/site.yaml")
 SITE_TEXT = (ROOT / "config/site.example.yaml").read_text(encoding="utf-8")
 ALLOWED_EXTERNAL = frozenset(sys.stdlib_module_names) | {"yaml"}
+LOGS_FIX = "Read the frontend log, then retry."
 
 
 class FakeHost:
@@ -152,11 +156,166 @@ class FakeHost:
         return self.euid
 
 
+class SeatFormHost(FakeHost):
+    """Caller-owned seat files and the sibling program wrapper over a recorded host."""
+
+    def __init__(self, home: Path) -> None:
+        super().__init__()
+        self.euid = 1234
+        self.paths = seat.footprint(home)
+        self.files = {str(self.paths.password): SECRET.value, str(seat.PROGRAM): SOURCE}
+        self.stats = {
+            str(self.paths.password): SimpleNamespace(st_uid=self.euid, st_mode=stat.S_IFREG | 0o600),
+            str(self.paths.password.parent): SimpleNamespace(st_uid=self.euid, st_mode=stat.S_IFDIR | 0o700),
+        }
+        shell = "chromium_headless_shell-example"
+        self.directories[str(self.paths.browsers)] = [shell]
+        self.directories[str(self.paths.browsers / shell)] = []
+        self.lookups: list[Path] = []
+        self.responses = [reply("created joined"), reply("present")]
+
+    def lstat(self, path: PathLike) -> os.stat_result:
+        self.lookups.append(Path(path))
+        return self.stat(path)
+
+    def exists(self, path: PathLike) -> bool:
+        self.lookups.append(Path(path))
+        return super().exists(path)
+
+    def listdir(self, path: PathLike) -> list[str]:
+        self.lookups.append(Path(path))
+        return super().listdir(path)
+
+    def run(self, argv: Command, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        self.commands.append([str(arg) for arg in argv])
+        return self.responses.pop(0)
+
+
 def completed(command: Sequence[str], returncode: int = 0, stdout: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(list(command), returncode, stdout, "certutil failed")
 
 
 class BrowserSurface(TestCase):
+    def test_loopback_requires_the_address_literal_port_and_plain_scheme(self) -> None:
+        origin = CI_BASE_URL
+        endpoint = origin.removeprefix("http://")
+        address, port = endpoint.split(":")
+        for url in (f"{origin}/auth", f"ws://{endpoint}/ws", "data:,example", "blob:example", "about:blank"):
+            with self.subTest(url=url):
+                self.assertEqual(chromium.loopback_disposition(url, origin), "continue")
+        for url in (
+            f"https://{address}:443", f"https://{endpoint}", f"wss://{endpoint}",
+            f"http://{address}:{int(port) + 1}", f"http://localhost:{port}", f"http://outside.example:{port}",
+            f"http://{address}", f"http://{address}:invalid", f"ftp://{endpoint}", "http://[", "relative",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(chromium.loopback_disposition(url, origin), "abort")
+
+    def test_loopback_switches_use_the_parsed_endpoint_and_held_port(self) -> None:
+        self.assertEqual(chromium.loopback_args("http://127.0.0.7:4321", 5432), [
+            "--proxy-server=http://127.0.0.1:5432",
+            "--proxy-bypass-list=<-loopback>;127.0.0.7:4321",
+            "--host-resolver-rules=MAP * ^NOTFOUND , EXCLUDE 127.0.0.7",
+        ])
+
+    def test_loopback_routes_redirect_outcomes_cookie_and_once_only_close(self) -> None:
+        driver = Mock()
+        launch = driver.chromium.launch
+        shell = launch.return_value
+        context = shell.new_context.return_value
+        proxy = Mock()
+        proxy.getsockname.return_value = ("127.0.0.1", 5432)
+        log = chromium.RequestLog()
+        paths = Path("/example/seat")
+        api = Mock()
+        api.sync_playwright.return_value.start.return_value = driver
+        with (
+            patch.dict(sys.modules, {"playwright.sync_api": api}),
+            patch.object(chromium.socket, "socket", return_value=proxy),
+        ):
+            page, close, cookie = chromium.launch_loopback(
+                CI_BASE_URL, browsers_dir=paths / "browsers", browser_home=paths / "home",
+                request_log=log, page_timeout=chromium.PAGE_TIMEOUT_SECONDS, locale="fr",
+            )
+        proxy.bind.assert_called_once_with(("127.0.0.1", 0))
+        proxy.listen.assert_not_called()
+        proxy.close.assert_not_called()
+        options = launch.call_args.kwargs
+        self.assertNotIn("proxy", options)
+        self.assertEqual(options["channel"], "chromium-headless-shell")
+        self.assertEqual(options["args"], chromium.loopback_args(CI_BASE_URL, proxy.getsockname()[1]))
+        self.assertEqual(options["env"]["HOME"], str(paths / "home"))
+        self.assertEqual(options["env"]["PLAYWRIGHT_BROWSERS_PATH"], str(paths / "browsers"))
+        shell.new_context.assert_called_once_with(service_workers="block", locale="fr")
+        page.goto("/auth")
+        context.new_page.return_value.goto.assert_called_once_with(f"{CI_BASE_URL}/auth")
+
+        address = CI_BASE_URL.split("://")[1].split(":")[0]
+        context.cookies.return_value = [
+            {"name": "token", "domain": "foreign.example", "secure": True},
+            {"name": "refresh_token", "domain": address, "secure": True},
+        ]
+        self.assertEqual(cookie(), (False, False))
+        context.cookies.assert_called_once_with()
+        session = {"name": "token", "domain": address, "secure": False, "value": "fictional"}
+        context.cookies.return_value.append(session)
+        self.assertEqual(cookie(), (True, False))
+        session["secure"] = True
+        self.assertEqual(cookie(), (True, True))
+
+        handlers = {call.args[0]: call.args[1] for call in context.on.call_args_list}
+        direct = Mock(method="GET", url=f"{CI_BASE_URL}/auth", redirected_from=None)
+        handlers["request"](direct)
+        route = Mock(request=direct)
+        context.route.call_args.args[1](route)
+        route.continue_.assert_called_once_with()
+        self.assertEqual(len(log.entries), 1)
+        foreign = "http://elsewhere.example/"
+        route = Mock(request=Mock(method="GET", url=foreign))
+        context.route.call_args.args[1](route)
+        route.abort.assert_called_once_with()
+        ws = Mock(url=CI_BASE_URL.replace("http:", "ws:"))
+        context.route_web_socket.call_args.args[1](ws)
+        ws.connect_to_server.assert_called_once_with()
+        other = Mock(url="ws://elsewhere.example/")
+        context.route_web_socket.call_args.args[1](other)
+        other.close.assert_called_once_with()
+
+        blocked, unknown, late = (Mock(method="GET", url=foreign, redirected_from=direct) for _ in range(3))
+        for hop in (blocked, unknown, late):
+            handlers["request"](hop)
+        self.assertEqual(log.counts().unresolved, 3)
+        blocked.failure = chromium.PROXY_FAILURE
+        unknown.failure = "net::ERR_ABORTED"
+        handlers["requestfailed"](blocked)
+        handlers["requestfailed"](unknown)
+        self.assertEqual(log.counts().unresolved, 2)
+
+        order: list[str] = []
+
+        def during_close() -> None:
+            order.append("context")
+            context.remove_listener.assert_not_called()
+            handlers["response"](Mock(request=late))
+            late.failure = chromium.PROXY_FAILURE
+            handlers["requestfailed"](late)
+
+        context.close.side_effect = during_close
+        shell.close.side_effect = lambda: order.append("browser")
+        driver.stop.side_effect = lambda: order.append("driver")
+        proxy.close.side_effect = lambda: order.append("socket")
+        context.remove_listener.side_effect = lambda *_: order.append("remove")
+        close()
+        close()
+        # Removing a request listener messages the driver, which has stopped; the listeners stay.
+        self.assertEqual(order, ["context", "browser", "driver", "socket"])
+        self.assertEqual([entry.disposition for entry in log.entries], [
+            "continue", "abort", "continue", "abort", "abort", "unresolved", "answered",
+        ])
+        self.assertEqual(log.counts(), chromium.RequestCounts(2, 5, ("elsewhere.example",), 1, 1))
+        self.assertIn("answered", log.render())
+        self.assertIn("unresolved", log.render())
+
     def test_disposition_allows_only_the_site_origin_and_in_page_schemes(self) -> None:
         hostname = "Frontend.Example"
         allowed = (
@@ -462,7 +621,7 @@ class FakePage:
         self.clicks.append(selector)
         if selector == browser.LDAP_TOGGLE_SELECTOR:
             self.phase = "auth"
-        elif selector == browser.AUTHENTICATE_SELECTOR:
+        elif selector in {browser.AUTHENTICATE_SELECTOR, browser.SIGNIN_BUTTON_SELECTOR}:
             self.phase = "chat"
         elif selector == browser.SEND_BUTTON_SELECTOR:
             self.phase = "running"
@@ -500,12 +659,13 @@ class FakePage:
         return ()
 
     def count(self, selector: str) -> int:
+        if selector in {browser.EMAIL_SELECTOR, browser.SIGNIN_BUTTON_SELECTOR}:
+            return int(self.phase == "email")
+        if selector == browser.PASSWORD_SELECTOR:
+            return int(self.phase in {"email", "auth"})
         if selector == browser.USERNAME_SELECTOR:
             return int(self.phase == "auth")
-        if selector in {
-            browser.PASSWORD_SELECTOR,
-            browser.AUTHENTICATE_SELECTOR,
-        }:
+        if selector == browser.AUTHENTICATE_SELECTOR:
             return int(self.phase == "auth")
         if selector == browser.LDAP_TOGGLE_SELECTOR:
             return int(self.phase == "email")
@@ -633,6 +793,8 @@ class FakeFrontend:
         token: str | None,
     ) -> Response:
         self.calls.append((method, path, body, token))
+        if method == "POST" and path == "/api/v1/auths/signin" and token is None:
+            return Response(200, {"token": self.token})
         if token != self.token:
             return Response(403, {"detail": "not owner"})
         if method == "GET" and path == "/api/v1/chats/list":
@@ -646,6 +808,153 @@ class FakeFrontend:
 
 
 class BrowserTurnIntegration(TestCase):
+    def _form(
+        self, host: SeatFormHost, *args: str, close_error: bool = False,
+    ) -> tuple[int, str, Mock]:
+        frontend = FakeFrontend()
+        page = FakePage(frontend, email_form=True, drains=self._drains())
+        close = Mock(side_effect=RuntimeError(SECRET.value) if close_error else None)
+        resources = ExitStack()
+        resources.callback(close)
+        factory = Mock(return_value=(page, resources.close, lambda: (True, True)))
+        home = host.paths.password.parents[2]
+        stdout, stderr = StringIO(), StringIO()
+        with (
+            TemporaryDirectory() as directory, redirect_stdout(stdout), redirect_stderr(stderr),
+            patch.object(Path, "home", return_value=home),
+            patch.object(chromium, "playwright_problem", return_value=None),
+            patch.object(secrets, "select_directory", side_effect=AssertionError("selected a secrets directory")),
+            patch.object(owui, "loopback_client_factory", return_value=frontend.factory) as api,
+        ):
+            source = Path(directory) / "cases.yaml"
+            source.write_text(
+                "cases:\n  - id: answered\n    prompt: doctrinal prompt\n    expect: answered\n"
+                "  - id: other\n    prompt: other sample\n    expect: answered\n    search: true\n",
+                encoding="utf-8",
+            )
+            code = cli.main(
+                [str(source), "--browser", "--stack", CI_STACK, "--out", str(Path(directory) / "out"),
+                 "--case", "answered", *args],
+                host=host, checkout=TREE, page_factory=factory,
+                now=lambda: datetime(2026, 9, 5, 12, 0, tzinfo=UTC),
+            )
+            if factory.called:
+                api.assert_called_once_with(CI_BASE_URL)
+                self.assertEqual(factory.call_args.args[0], CI_BASE_URL)
+                self.assertEqual(close.call_count, 1)
+                self.assertEqual(frontend.chats, {})
+            else:
+                api.assert_not_called()
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertNotIn(SECRET.value, stdout.getvalue())
+        self.assertEqual(host.lock_log, [])
+        self.assertEqual(host.lock_records, [])
+        for path in [*host.lookups, *map(Path, host.read_paths)]:
+            self.assertFalse(path.is_relative_to("/data") or path.is_relative_to("/etc/gideon"), path)
+        return code, stdout.getvalue(), factory
+
+    def test_sibling_form_rows_and_caller_footprint_without_system_reads_or_lock(self) -> None:
+        host = SeatFormHost(Path("/example/session"))
+        code, text, launch = self._form(host)
+        self.assertEqual(code, 0, text)
+        launch.assert_called_once()
+        self.assertEqual([row.split(":")[0] for row in text.splitlines() if ": ok —" in row], [
+            "preconditions", "seat", "browser", "signin", "observe", "answered", "summary", "cleanup",
+            "requests", "record", "mount",
+        ])
+        self.assertIn("no office clock", text)
+        self.assertIn("engine lock not taken", text)
+        self.assertIn(f"seat: ok — {LABEL}; created joined", text)
+        self.assertIn(f"mount: ok — {LABEL}", text)
+        launch_row = next(row for row in text.splitlines() if row.startswith("browser:"))
+        for fact in (chromium.PLAYWRIGHT_VERSION, str(host.paths.browsers), CI_BASE_URL):
+            self.assertIn(fact, launch_row)
+        self.assertEqual(len(host.commands), 2)
+        for command in host.commands:
+            self.assertEqual(command[:5], ["sudo", "-n", str(seat.WRAPPER), "--worktree", str(TREE)])
+        record = json.loads(next(value for key, value in host.files.items() if key.endswith("run.json")))
+        self.assertEqual(record["browser"]["hostname"], CI_BASE_URL.partition("://")[2])
+        self.assertEqual(record["browser"]["footprint"], {
+            "harness_home": str(host.paths.password.parent), "browsers_dir": str(host.paths.browsers),
+            "browser_home": str(host.paths.home),
+        })
+
+    def test_sibling_mount_mismatch_refuses_at_seat_before_launch_or_at_mount_after_success(self) -> None:
+        refused = stage_line(StageResult("mount", False, "another tree", "Retry."))
+        changed = reply("present")
+        changed.stdout = changed.stdout.replace(LABEL, f"{TREE.name}/{'b' * 64}")
+        for stage, replies in (
+            ("seat", [completed([], 1, refused)]),
+            ("mount", [reply("reset member"), changed]),
+            ("mount", [reply("reset member"), reply("present", last=refused)]),
+        ):
+            with self.subTest(stage=stage, last=replies[-1].stdout):
+                host = SeatFormHost(Path("/example/session"))
+                host.responses = replies.copy()
+                code, text, launch = self._form(host)
+                self.assertEqual(code, 1, text)
+                self.assertIn(f"{stage}: refuse", text)
+                self.assertIn(str(seat.UP_WRAPPER), text)
+                if stage == "seat":
+                    launch.assert_not_called()
+                    self.assertNotIn("browser:", text)
+                    self.assertEqual(len(host.commands), 1)
+                else:
+                    self.assertIn("answered: ok", text)
+                    self.assertLess(text.index("record: ok"), text.index("mount: refuse"))
+
+    def test_sibling_mount_still_follows_failed_settle_and_successful_record(self) -> None:
+        host = SeatFormHost(Path("/example/session"))
+        code, text, _ = self._form(host, close_error=True)
+        self.assertEqual(code, 1, text)
+        self.assertLess(text.index("requests: refuse"), text.index("record: ok"))
+        self.assertLess(text.index("record: ok"), text.index("mount: ok"))
+
+    def test_sibling_allowance_at_every_hour_and_force_dry_run_without_wrappers(self) -> None:
+        host = SeatFormHost(Path("/example/session"))
+        per_turn = run.BROWSER_ENGINE_CALLS_PER_TURN
+        repeat = run.SMOKE_TURNS // per_turn + 1
+        flags = ("--dry-run", "--repeat", str(repeat))
+        code, text, launch = self._form(host, *flags)
+        self.assertEqual(code, 1, text)
+        self.assertIn(f"{repeat * per_turn} engine calls", text)
+        self.assertIn("--force", text)
+        launch.assert_not_called()
+        code, text, launch = self._form(host, *flags, "--force")
+        self.assertEqual(code, 0, text)
+        self.assertIn("overridden by --force", text)
+        for path in (host.paths.password, host.paths.browsers, host.paths.home):
+            self.assertIn(str(path), text)
+        self.assertNotIn(str(chromium.HARNESS_HOME), text)
+        self.assertEqual(host.commands, [])
+        launch.assert_not_called()
+
+    def test_sibling_unwritable_out_refuses_before_the_seat_or_a_launch(self) -> None:
+        class UnwritableOut(SeatFormHost):
+            def mkdir(self, path: PathLike, **kwargs: Any) -> None:
+                if Path(str(path)).name == "out":
+                    raise PermissionError(13, "denied")
+                super().mkdir(path, **kwargs)
+
+        host = UnwritableOut(Path("/example/session"))
+        code, text, launch = self._form(host)
+        self.assertEqual(code, 1, text)
+        self.assertIn("preconditions: refuse", text)
+        self.assertIn("could not be created", text)
+        self.assertEqual(host.commands, [])
+        launch.assert_not_called()
+
+    def test_sibling_certificate_and_lock_flags_refuse_before_the_footprint(self) -> None:
+        for flag in ("--trust-ca", "--beside"):
+            with self.subTest(flag=flag):
+                host = SeatFormHost(Path("/example/session"))
+                code, text, launch = self._form(host, flag)
+                self.assertEqual(code, 1)
+                self.assertIn(flag, text)
+                self.assertIn("Fix:", text)
+                self.assertEqual((host.commands, host.lookups, host.read_paths), ([], [], []))
+                launch.assert_not_called()
+
     def _host(self) -> FakeHost:
         host = FakeHost()
         password_path = str(chromium.PASSWORD_FILE)
@@ -671,6 +980,33 @@ class BrowserTurnIntegration(TestCase):
                 regions={"block": "", "answer": "A clean doctrinal answer."},
             ),
         )
+
+    def test_email_form_opens_relatively_and_never_reads_storage(self) -> None:
+        page = FakePage(FakeFrontend(), email_form=True)
+        self.assertIsNone(browser.open_loopback_auth(page, fix=LOGS_FIX))
+        self.assertEqual(page.gotos, ["/auth"])
+        with patch.object(page, "storage", side_effect=AssertionError("unexpected token read")):
+            self.assertIsNone(browser.form_signin(page, "sample@example.invalid", "fictional", timeout=1.0, fix=LOGS_FIX))
+        self.assertEqual(page.fills, [("#email", "sample@example.invalid"), ("#password", "fictional")])
+        self.assertEqual(page.clicks, ['role=button[name="Sign in"]'])
+        self.assertEqual(page.phase, "chat")
+
+    def test_email_form_refuses_each_missing_control_and_failed_navigation(self) -> None:
+        for missing in (browser.EMAIL_SELECTOR, browser.PASSWORD_SELECTOR, browser.SIGNIN_BUTTON_SELECTOR, browser.CHAT_INPUT_SELECTOR):
+            with self.subTest(missing=missing):
+                page = FakePage(FakeFrontend(), email_form=True)
+                def count(selector: str, page: FakePage = page, missing: str = missing) -> int:
+                    return 0 if selector == missing else FakePage.count(page, selector)
+
+                with patch.object(page, "count", side_effect=count):
+                    issue = browser.form_signin(page, "sample@example.invalid", "fictional", timeout=1.0, fix=LOGS_FIX)
+                assert isinstance(issue, Problem)
+                self.assertIn("email form", issue.problem)
+                self.assertNotIn("fictional", repr(issue))
+        page = FakePage(FakeFrontend(), certificate=True)
+        issue = browser.open_loopback_auth(page, fix=LOGS_FIX)
+        assert isinstance(issue, Problem)
+        self.assertEqual(issue.fix, LOGS_FIX)
 
     def test_signin_takes_the_ldap_toggle_and_reconstructs_frame_text(self) -> None:
         frontend = FakeFrontend()
@@ -778,6 +1114,112 @@ class BrowserTurnIntegration(TestCase):
                     site_path=Path("/etc/gideon/site.yaml"),
                 )
             return code, stdout.getvalue(), stderr.getvalue(), frontend, host
+
+    def _seat_run(
+        self, *, cookie: tuple[bool, bool] = (True, True), hop: str = "abort",
+    ) -> tuple[int, str, FakeHost]:
+        frontend = FakeFrontend()
+        page = FakePage(frontend, email_form=True, drains=self._drains())
+        page.token = "unused-page-token"
+        host = FakeHost()
+        log = chromium.RequestLog(lambda: 0.0)
+        redirect = Mock(method="GET", url="http://outside.example/")
+        log.redirect(redirect, CI_BASE_URL)
+        paths = seat.footprint(Path("/example/caller"))
+        footprint = {"browsers_dir": paths.browsers, "browser_home": paths.home}
+        output = StringIO()
+        password = "fictional-seat-password"
+        order: list[str] = []
+
+        def during_close() -> None:
+            order.append("close")
+            if hop == "answered":
+                log.response(Mock(request=redirect))
+            elif hop == "abort":
+                redirect.failure = chromium.PROXY_FAILURE
+                log.failed(redirect)
+            elif hop == "raises":
+                raise RuntimeError(password)
+
+        def counts() -> chromium.RequestCounts:
+            order.append("count")
+            return chromium.RequestLog.counts(log)
+
+        with TemporaryDirectory() as directory, ExitStack() as resources:
+            out = Path(directory)
+            resources.callback(during_close)
+            close = resources.close
+            setup = run.BrowserSetup(
+                page=page, close=close, detail="sample shell", hostname=CI_BASE_URL, account=seat.NAME,
+                request_log=log, page_timeout=1.0, poll=0.0,
+                seat=run.SeatAccess(seat.EMAIL, lambda: cookie), footprint=footprint, settle=close,
+            )
+            self.assertNotIn(password, repr(setup))
+            spec = run.RunSpec(out / "cases.yaml", 1, False, out, True, False, "sample", browser=True, stack=CI_STACK)
+            with (
+                redirect_stdout(output), patch.object(log, "counts", side_effect=counts),
+                patch.object(page, "storage", side_effect=AssertionError("unexpected storage read")),
+            ):
+                code = run.run(
+                    spec, cases=[cases.Case("answered", "doctrinal prompt", "answered")],
+                    password=password, guardrail=guardrail, client_factory=frontend.factory,
+                    now=lambda: datetime(2026, 9, 5, 12, 0, tzinfo=UTC), host=host, browser_setup=setup,
+                )
+            self.assertEqual(page.gotos[0], "/auth")
+            self.assertEqual(order.count("close"), 1)
+            self.assertNotIn(password, output.getvalue())
+            self.assertNotIn(password, repr(host.files))
+            if cookie == (True, True):
+                self.assertEqual(order[:2], ["close", "count"])
+                self.assertEqual(frontend.calls[0], (
+                    "POST", "/api/v1/auths/signin", {"email": seat.EMAIL, "password": password}, None,
+                ))
+                self.assertEqual(frontend.calls[1][-1], frontend.token)
+                record = json.loads(host.files[str(out / "run.json")])
+                self.assertEqual(record["browser"]["footprint"], {key: str(value) for key, value in footprint.items()})
+            else:
+                self.assertEqual(frontend.calls, [])
+        return code, output.getvalue(), host
+
+    def test_seat_signin_requires_the_cookie_before_api_access(self) -> None:
+        for flags in ((False, False), (True, False)):
+            with self.subTest(cookie=flags):
+                code, stdout, _host = self._seat_run(cookie=flags)
+                self.assertEqual(code, 1)
+                self.assertIn("signin: refuse", stdout)
+                self.assertIn("Secure", stdout)
+                self.assertIn("loopback", stdout)
+
+    def test_seat_signin_row_and_settled_proxy_refusal_pass(self) -> None:
+        code, stdout, _host = self._seat_run()
+        self.assertEqual(code, 0, stdout)
+        self.assertIn(
+            f"signin: ok — signed in as {seat.NAME} through the email form; session cookie secure; leftover chats: 0",
+            stdout.splitlines(),
+        )
+        self.assertIn("requests: ok", stdout)
+        self.assertIn("1 aborted, 0 answered, 0 unresolved", stdout)
+
+    def test_redirect_answered_during_close_or_left_unresolved_fails_the_recorded_run(self) -> None:
+        for state in ("answered", "unresolved"):
+            with self.subTest(state=state):
+                code, stdout, host = self._seat_run(hop=state)
+                self.assertEqual(code, 1)
+                self.assertIn("requests: refuse", stdout)
+                self.assertIn(f"1 {state}", stdout)
+                self.assertIn("record: ok", stdout)
+                record = json.loads(next(value for key, value in host.files.items() if key.endswith("run.json")))
+                self.assertEqual(record["browser"]["requests"][state], 1)
+                self.assertIn(state, next(value for key, value in host.files.items() if key.endswith("requests.log")))
+
+    def test_failed_settle_marks_incomplete_and_preserves_the_record(self) -> None:
+        code, stdout, host = self._seat_run(hop="raises")
+        self.assertEqual(code, 1)
+        self.assertIn("requests: refuse", stdout)
+        self.assertIn("requests.log incomplete: RuntimeError", stdout)
+        self.assertLess(stdout.index("requests: refuse"), stdout.index("record: ok"))
+        record = json.loads(next(value for key, value in host.files.items() if key.endswith("run.json")))
+        self.assertTrue(record["browser"]["requests"]["incomplete"])
 
     def test_one_browser_turn_reads_current_record_and_cleans_up(self) -> None:
         frontend = FakeFrontend()
@@ -1359,12 +1801,18 @@ class BrowserTurnIntegration(TestCase):
             page=page, args=[], page_factory=factory
         )
         self.assertEqual(code, 0)
-        self.assertIn("requests: ok — 2 requests to gideon.example.org; 1 off-host aborted (outside.example)", stdout)
+        self.assertIn("requests: ok — 2 requests to gideon.example.org; 1 off-host aborted (outside.example)", stdout.splitlines())
         request_log = next(value for key, value in host.files.items() if key.endswith("requests.log"))
         self.assertIn("continue", request_log)
         self.assertIn("abort", request_log)
         run_record = json.loads(next(value for key, value in host.files.items() if key.endswith("run.json")))
         browser_record = run_record["browser"]
+        self.assertEqual(browser_record["footprint"], {
+            "harness_home": str(chromium.HARNESS_HOME),
+            "browsers_dir": str(chromium.BROWSERS_DIR),
+            "browser_home": str(chromium.BROWSER_HOME),
+            "trust_store": str(chromium.TRUST_STORE_PATH),
+        })
         self.assertEqual(browser_record["requests"], {"on_host": 2, "off_host": 1, "off_hostnames": ["outside.example"]})
         self.assertEqual(browser_record["observation"]["selector_label"], "General")
         self.assertEqual(browser_record["observation"]["banners"], [])

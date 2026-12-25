@@ -216,6 +216,66 @@ class AttributionContracts(unittest.TestCase):
                 )
 
 
+class WheelReaderContracts(unittest.TestCase):
+    filename = "fictitious_project-1.0-py3-none-any.whl"
+    url = f"{pypi.PYPI_INDEX_ROOT}/{PROJECT}/"
+
+    def test_exact_filename_and_normalized_request(self) -> None:
+        digest = "ab12" * 16
+        wheel = {"filename": self.filename, "hashes": {"sha256": digest}}
+        fetcher = DictFetcher({self.url: response(index_reply(["1.0"], [wheel]))})
+        result = pypi.pypi_wheel(fetcher, "Fictitious._Project", self.filename)
+        self.assertEqual(result, pypi.WheelDigest(True, False, digest))
+        self.assertEqual(fetcher.calls, [(self.url, {"Accept": pypi.PYPI_ACCEPT}, "GET")])
+        self.assertEqual(
+            pypi.pypi_wheel(fetcher, PROJECT, self.filename.upper()),
+            pypi.WheelDigest(False, False, None),
+        )
+
+    def test_yanked_flag_and_reason(self) -> None:
+        for yanked in (True, "broken wheel"):
+            with self.subTest(yanked=yanked):
+                wheel = {"filename": self.filename, "yanked": yanked}
+                fetcher = DictFetcher({self.url: response(index_reply(["1.0"], [wheel]))})
+                self.assertEqual(
+                    pypi.pypi_wheel(fetcher, PROJECT, self.filename),
+                    pypi.WheelDigest(True, True, None),
+                )
+
+    def test_missing_or_malformed_digest_keeps_the_listing(self) -> None:
+        cases: tuple[object, ...] = (
+            None,
+            [],
+            {},
+            {"sha256": 7},
+            {"sha256": "abc"},
+            {"sha256": "A" * 64},
+            {"sha256": "g" * 64},
+        )
+        for hashes in cases:
+            with self.subTest(hashes=hashes):
+                wheel: dict[str, object] = {"filename": self.filename}
+                if hashes is not None:
+                    wheel["hashes"] = hashes
+                fetcher = DictFetcher({self.url: response(index_reply(["1.0"], [wheel]))})
+                self.assertEqual(
+                    pypi.pypi_wheel(fetcher, PROJECT, self.filename),
+                    pypi.WheelDigest(True, False, None),
+                )
+
+    def test_ambiguous_or_unusable_index_raises(self) -> None:
+        wheel = {"filename": self.filename}
+        for reply in (
+            response(index_reply(["1.0"], [wheel, wheel])),
+            response({}, status=503),
+            response(index_reply([], [], api_version="2.0")),
+            response(index_reply([], [], status={"status": "quarantined"})),
+            response(index_reply([], [{}])),
+        ):
+            with self.subTest(reply=reply), self.assertRaises(FetchError):
+                pypi.pypi_wheel(DictFetcher({self.url: reply}), PROJECT, self.filename)
+
+
 class IndexReaderContracts(unittest.TestCase):
     def _resolve(
         self,

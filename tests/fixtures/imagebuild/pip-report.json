@@ -1,0 +1,135 @@
+{
+  "version": "1",
+  "pip_version": "99.0",
+  "install": [
+    {
+      "download_info": {
+        "url": "https://files.pythonhosted.org/packages/docling-91.2.3-py3-none-any.whl",
+        "archive_info": {
+          "hashes": {
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      },
+      "is_direct": false,
+      "is_yanked": false,
+      "requested": true,
+      "metadata": {
+        "metadata_version": "2.4",
+        "name": "docling",
+        "version": "91.2.3",
+        "provides_extra": [
+          "rapidocr",
+          "onnxruntime"
+        ],
+        "summary": "Fictitious document converter"
+      }
+    },
+    {
+      "download_info": {
+        "url": "https://download-r2.pytorch.org/whl/cpu/torch-92.1%2Bcpu-py3-none-any.whl",
+        "archive_info": {
+          "hashes": {
+            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        }
+      },
+      "is_direct": false,
+      "is_yanked": false,
+      "requested": false,
+      "metadata": {
+        "metadata_version": "2.4",
+        "name": "torch",
+        "version": "92.1+cpu"
+      }
+    },
+    {
+      "download_info": {
+        "url": "https://download.pytorch.org/whl/cpu/torchvision-93.0%2Bcpu-py3-none-any.whl",
+        "archive_info": {
+          "hashes": {
+            "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          }
+        }
+      },
+      "is_direct": false,
+      "is_yanked": false,
+      "requested": false,
+      "metadata": {
+        "metadata_version": "2.4",
+        "name": "torchvision",
+        "version": "93.0+cpu"
+      }
+    },
+    {
+      "download_info": {
+        "url": "https://files.pythonhosted.org/packages/fictitious_parser_core-94.0-py3-none-any.whl",
+        "archive_info": {
+          "hashes": {
+            "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          }
+        }
+      },
+      "is_direct": false,
+      "is_yanked": false,
+      "requested": false,
+      "metadata": {
+        "metadata_version": "2.4",
+        "name": "Fictitious.Parser_Core",
+        "version": "94.0"
+      }
+    },
+    {
+      "download_info": {
+        "url": "https://files.pythonhosted.org/packages/fictitious_legacy-95.0-py3-none-any.whl",
+        "archive_info": {
+          "hash": "sha256=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      },
+      "is_direct": false,
+      "is_yanked": false,
+      "requested": false,
+      "metadata": {
+        "metadata_version": "2.4",
+        "name": "fictitious-legacy",
+        "version": "95.0"
+      }
+    },
+    {
+      "download_info": {
+        "url": "https://download-r2.pytorch.org/whl/cpu/fictitious_template-96.0-py3-none-any.whl",
+        "archive_info": {}
+      },
+      "is_direct": false,
+      "is_yanked": false,
+      "requested": false,
+      "metadata": {
+        "metadata_version": "2.4",
+        "name": "fictitious-template",
+        "version": "96.0"
+      }
+    },
+    {
+      "download_info": {
+        "url": "https://download.pytorch.org/whl/cpu/fictitious_render-97.0-py3-none-any.whl",
+        "archive_info": {
+          "hashes": {
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        }
+      },
+      "is_direct": false,
+      "is_yanked": false,
+      "requested": false,
+      "metadata": {
+        "metadata_version": "2.4",
+        "name": "fictitious-render",
+        "version": "97.0"
+      }
+    }
+  ],
+  "environment": {
+    "implementation_name": "cpython",
+    "sys_platform": "linux"
+  }
+}
